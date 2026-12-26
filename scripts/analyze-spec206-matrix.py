@@ -15,7 +15,7 @@ REPO = Path(__file__).resolve().parents[1]
 SYSTEM_BENEFITS = REPO / "Experiments/system-benefits"
 sys.path.insert(0, str(SYSTEM_BENEFITS))
 from run_spec206_matrix import (FEEDBACK_CONTRACT, cell_name,
-                                frozen_provenance, validate_feedback_cell,
+                                frozen_provenance, window_contract, validate_feedback_cell,
                                 validate_feedback_reanalysis)
 
 ANALYZER = REPO / "Experiments/system-benefits/analyze_spec206.py"
@@ -23,6 +23,7 @@ ARMS = ("SOLICIT", "NSC", "GRPC")
 FEEDBACK_CONTRASTS = (("FEEDBACK", "ACK_ALL_USER_FILTER"),
                       ("FEEDBACK", "ACK_ALL"),
                       ("ACK_ALL_USER_FILTER", "ACK_ALL"))
+WINDOW_CONTRASTS = (("F175", "F250"), ("U175", "U250"), ("F175", "U175"), ("F250", "U250"))
 FEEDBACK_METRICS = ("success_rate_pp", "success_rate", "failure_penalty_ms",
                     "gross_ip_kib_per_task", "attempts_per_task")
 
@@ -136,15 +137,40 @@ def block_contrast(left, right, pair):
     }
 
 
+def describe_blocks(values, seed):
+    return {"mean": statistics.mean(values), "block_bootstrap_95_ci": interval(values, seed),
+            "positive_blocks": sum(value > 0 for value in values),
+            "zero_blocks": sum(value == 0 for value in values),
+            "negative_blocks": sum(value < 0 for value in values), "blocks": values}
+
+
+def window_interaction(seed, runs):
+    """Keep the six preassigned visits in each stratum, even when no callback fired."""
+    states = ("LHHL" if seed < 30104 else "HLLH") * 3
+    costs, gaps = {}, {}
+    for state in ("L", "H"):
+        costs[state] = {}
+        for cell, run in runs.items():
+            rows = {row["task"]: row["first"] for row in run["outcomes"]}
+            require(set(rows) == set(range(1, 14)), "incomplete window task roster")
+            values = [rows[j]["callback_cost_ms"] for j, s in enumerate(states, 2) if s == state]
+            costs[state][cell] = statistics.mean(values)
+        y = costs[state]
+        gaps[state] = (y["F250"] - y["F175"]) - (y["U250"] - y["U175"])
+    return {"first_cost_ms": costs, "gap_ms": gaps, "interaction_ms": gaps["L"] - gaps["H"]}
+
+
 def summarize_receipts(blocks, contract=FEEDBACK_CONTRACT):
     """Aggregate already-validated receipts; failures stay in the denominator."""
+    window = "orders" in contract
+    comparisons = WINDOW_CONTRASTS if window else FEEDBACK_CONTRASTS
     results = []
     for block in blocks:
         runs = block["runs"]
         require(set(runs) == set(contract["arms"]), "feedback arm roster mismatch")
         arms = {arm: block_arm(runs[arm]) for arm in contract["arms"]}
         pairs, contrasts = {}, {}
-        for left_arm, right_arm in FEEDBACK_CONTRASTS:
+        for left_arm, right_arm in comparisons:
             pair = paired_outcomes(runs[left_arm], runs[right_arm])
             key = left_arm + "_vs_" + right_arm
             pairs[key] = {"left_arm": left_arm, "right_arm": right_arm, **pair}
@@ -154,8 +180,14 @@ def summarize_receipts(blocks, contract=FEEDBACK_CONTRACT):
                         "archive": block["archive"],
                         "manifest_sha256": block["manifest_sha256"],
                         "reanalysis_sha256": block["reanalysis_sha256"],
-                        "arm_order": [run["arm"] for run in runs.values()],
+                        "arm_order": list(runs),
                         "arms": arms, "pairs": pairs, "contrasts": contrasts})
+
+        if window:
+            for cell, run in runs.items():
+                arms[cell]["first"] = [dict(task=r["task"], **r["first"]) for r in run["outcomes"]]
+            if contract["profile"] == "window-paired":
+                results[-1]["window"] = window_interaction(block["seed"], runs)
 
     arm_summary = {}
     for arm in contract["arms"]:
@@ -202,23 +234,17 @@ def summarize_receipts(blocks, contract=FEEDBACK_CONTRACT):
         }
 
     contrast_summary = {}
-    for left_arm, right_arm in FEEDBACK_CONTRASTS:
+    for left_arm, right_arm in comparisons:
         name = left_arm + "_minus_" + right_arm
         rows = [block["contrasts"][name] for block in results]
         metrics = {}
         for metric in FEEDBACK_METRICS:
             values = [row[metric] for row in rows]
-            metrics[metric] = {
-                "mean": statistics.mean(values),
-                "block_bootstrap_95_ci": interval(values, contract["bootstrap_seed"]),
-                "positive_blocks": sum(value > 0 for value in values),
-                "zero_blocks": sum(value == 0 for value in values),
-                "negative_blocks": sum(value < 0 for value in values),
-                "blocks": values,
-            }
+            metrics[metric] = describe_blocks(values, contract["bootstrap_seed"])
         contrast_summary[name] = {
             "left_arm": left_arm, "right_arm": right_arm,
-            "primary": name == "FEEDBACK_minus_ACK_ALL_USER_FILTER",
+            "primary": (name == "F175_minus_F250" and contract["profile"] == "fast"
+                        if window else name == "FEEDBACK_minus_ACK_ALL_USER_FILTER"),
             "metrics": metrics,
         }
 
@@ -228,7 +254,7 @@ def summarize_receipts(blocks, contract=FEEDBACK_CONTRACT):
                      for row in block["arms"].values())
     ceiling = all(row["successes"] == row["tasks"]
                   for block in results for row in block["arms"].values())
-    return {
+    summary = {
         "schema": contract["summary_schema"],
         "contract": contract,
         "scope": "paired planned-task outcomes; failures retained; block bootstrap",
@@ -246,27 +272,49 @@ def summarize_receipts(blocks, contract=FEEDBACK_CONTRACT):
             "tasks_per_block": contract["tasks_per_block"],
             "bootstrap_seed": contract["bootstrap_seed"],
             "bootstrap_samples": contract["bootstrap_samples"],
-            "independent_unit": "seed block carrying all three arms",
+            "independent_unit": ("seed block carrying all four cells" if window
+                                 else "seed block carrying all three arms"),
             "note": "planned tasks are not independent replicates",
         },
     }
 
+    if window:
+        summary["statistical_scale"]["note"] = "paired four-cell blocks, not independent visits"
+        if contract["profile"] == "window-paired":
+            values = [r["window"]["interaction_ms"] for r in results]
+            summary["interaction_ms"] = describe_blocks(values, contract["bootstrap_seed"])
+            summary["by_state_order_ms"] = {
+                order: statistics.mean(r["window"]["interaction_ms"] for r in results
+                                       if (r["seed"] < 30104) == (order == "LHHL"))
+                for order in ("LHHL", "HLLH")}
+        else:
+            latency = contrast_summary["F175_minus_F250"]["metrics"]["failure_penalty_ms"]
+            f, u, original = (arm_summary[name] for name in ("F175", "U175", "F250"))
+            summary["engineering_criteria"] = {
+                "faster_than_F250": latency["mean"] < 0 and latency["block_bootstrap_95_ci"][1] < 0,
+                "no_fewer_successes": f["successes"] >= max(u["successes"], original["successes"]),
+                "less_traffic_than_U175": f["gross_ip_bytes"] < u["gross_ip_bytes"],
+                "no_late_or_duplicate_executions": f["late_executions"] == f["duplicate_executions"] == 0,
+            }
+    return summary
 
-def feedback_summary(root, *, reanalyze_cell=reanalyze):
+
+def feedback_summary(root, *, reanalyze_cell=reanalyze, expected_contract=FEEDBACK_CONTRACT):
     root = Path(root).resolve()
     freeze_path = root / "freeze.json"
     require(freeze_path.is_file(), "missing feedback freeze")
     freeze = json.loads(freeze_path.read_text())
     contract = freeze.get("contract")
-    require(contract == FEEDBACK_CONTRACT
+    require(contract == expected_contract
             and freeze.get("schema") == contract["schema"],
             "feedback matrix contract changed")
     provenance = freeze.get("provenance")
     require(isinstance(provenance, dict), "feedback matrix is not frozen")
     blocks = []
+    tag = "cell" if "orders" in contract else "arm"
     for index, seed in enumerate(contract["seeds"]):
-        archive = root / cell_name(index)
-        manifest = validate_feedback_cell(archive, seed)
+        archive = root / cell_name(index, contract["profile"])
+        manifest = validate_feedback_cell(archive, seed, contract=contract)
         require(frozen_provenance(manifest) == provenance,
                 "feedback source/binary identity changed: " + archive.name)
         stored_path = archive / "reanalysis.json"
@@ -274,14 +322,14 @@ def feedback_summary(root, *, reanalyze_cell=reanalyze):
                 "missing feedback reanalysis receipt: " + archive.name)
         stored = json.loads(stored_path.read_text())
         replayed = reanalyze_cell(archive)
-        validate_feedback_reanalysis(archive, manifest, seed, replayed)
+        validate_feedback_reanalysis(archive, manifest, seed, replayed, contract)
         require(replayed == stored,
                 "stored feedback reanalysis differs: " + archive.name)
         blocks.append({
             "index": index + 1, "seed": seed, "archive": archive.name,
             "manifest_sha256": digest(archive / "manifest.json"),
             "reanalysis_sha256": digest(stored_path),
-            "runs": {run["arm"]: run for run in replayed["runs"]},
+            "runs": {run[tag]: run for run in replayed["runs"]},
         })
     result = summarize_receipts(blocks, contract)
     result.update(freeze_sha256=digest(freeze_path), provenance=provenance)
@@ -294,7 +342,17 @@ def main():
     parser.add_argument("--spec207-coarse", action="store_true")
     parser.add_argument("--feedback-v2", action="store_true",
                         help="recompute the twelve-block feedback ablation")
+    parser.add_argument("--feedback-window", action="store_true")
+    parser.add_argument("--window-fast", action="store_true")
     args = parser.parse_args()
+    if args.window_fast and not args.feedback_window:
+        parser.error("--window-fast requires --feedback-window")
+    if args.feedback_window:
+        if args.feedback_v2 or args.spec207_coarse:
+            parser.error("choose one matrix design")
+        contract = window_contract(args.window_fast)
+        print(json.dumps(feedback_summary(args.root, expected_contract=contract), sort_keys=True))
+        return
     if args.feedback_v2 and args.spec207_coarse:
         parser.error("choose one matrix design")
     root = Path(args.root).resolve()

@@ -35,6 +35,14 @@ int main(int argc,char** argv) try {
     throw std::invalid_argument("feedback strategy requires SOLICIT participation study");
   if (filterResources && !excludeDeclined)
     throw std::invalid_argument("resource filtering requires decline exclusion");
+  // Opt-in collection window study.  Only the normal V3 F/U policy is valid.
+  const auto studyWindow = options.get("--study-ack-ms");
+  if (options.values.count("--study-ack-ms") && studyWindow != "175" && studyWindow != "250")
+    throw std::invalid_argument("study ack window must be 175 or 250");
+  const int studyAckMs = options.number("--study-ack-ms", 0);
+  if (studyAckMs && (!participationStudy || mode != "SOLICIT"
+                     || !excludeDeclined || !filterResources))
+    throw std::invalid_argument("window study requires SOLICIT F/U policy");
   if(mode!="SOLICIT" && mode!="ADS100" && mode!="ADS1000" && mode!="ADS_EVENT"
       && mode!="ADS_COARSE")
     throw std::invalid_argument("mode");
@@ -43,6 +51,8 @@ int main(int argc,char** argv) try {
   const std::vector<ndn::Name> providers{ndn::Name("/example/hello/provider/A"),ndn::Name("/example/hello/provider/B")};
   const auto windowMs=options.number("--window-ms",60000);
   const auto periodMs=options.number("--period-ms",4700);
+  if (studyAckMs && (windowMs != 60000 || periodMs != 4700))
+    throw std::invalid_argument("window study schedule");
   if(periodMs!=100 && periodMs!=1000 && periodMs!=4700)
     throw std::invalid_argument("unsupported period");
   if(windowMs<1000 || windowMs>60000 || session.empty()) throw std::invalid_argument("window/session");
@@ -61,7 +71,24 @@ int main(int argc,char** argv) try {
       {"participation_study",participationStudy},{"filter_resources",filterResources},
       {"exclude_declined",excludeDeclined},
       {"retry_policy","exclude-confirmed-decline-v1"},
-      {"attempt_ms",600},{"ack_ms",250},{"max_attempts",3},{"mono_ns",nowNs()}});
+      {"attempt_ms",600},{"ack_ms",studyAckMs ? studyAckMs : 250},
+      {"max_attempts",3},{"mono_ns",nowNs()}});
+  // Bounded window-study observations; the callback performs no I/O.
+  constexpr size_t LIFECYCLE_LIMIT = 117;
+  std::vector<Json> lifecycleRows;
+  std::mutex lifecycleMutex;
+  size_t lifecycleOverflow = 0;
+  bool lifecycleRegistered = false;
+  auto recordLifecycle = [&](const nsf::ServiceUser::RequestLifecycleStatus& status) {
+    using State = nsf::ServiceUser::RequestLifecycleState;
+    if (status.state != State::REQUEST_PUBLISHED && status.state != State::ACK_MATCHED) return;
+    const auto mono = nowNs();
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
+    if (lifecycleRows.size() >= LIFECYCLE_LIMIT) { ++lifecycleOverflow; return; }
+    lifecycleRows.push_back({{"event","ack_lifecycle"},
+      {"state",nsf::ServiceUser::requestLifecycleStateToString(status.state)},
+      {"request_id",status.requestId.toUri()},{"mono_ns",mono}});
+  };
   // Record only authenticated public binding metadata, never token key material.
   const auto responseBinding = [](const nsf::ResponseMessage& response) {
     Json binding = Json::object();
@@ -355,6 +382,11 @@ int main(int argc,char** argv) try {
         }
       }
       const int budget=std::max<int>(1,(attempt->deadline-now)/1000000);
+      // First logical task protects the initial trust/history warm-up; every
+      // later task uses the configured study window, always clipped to budget.
+      const int effectiveAckMs = studyAckMs
+        ? std::min<int>(task->sequence == 1 ? 250 : studyAckMs, budget)
+        : std::min(250, budget);
       ++task->attempts;
       attempt->timer=scheduler.schedule(ndn::time::milliseconds(budget),[&,attempt]{settle(attempt,nullptr);});
       nsf::RequestMessage request;
@@ -369,7 +401,7 @@ int main(int argc,char** argv) try {
       };
       try {
         ndn::Name id;
-        if(mode=="SOLICIT") id=user.RequestService(providers,service,request,std::min(250,budget),
+        if(mode=="SOLICIT") id=user.RequestService(providers,service,request,effectiveAckMs,
           nsf::ServiceUser::AckCandidatesHandler([&,attempt](const std::vector<nsf::AckSelectionCandidate>& candidates) {
             std::vector<nsf::AckSelectionCandidate> selected;
             Json observed=Json::array();
@@ -433,9 +465,12 @@ int main(int argc,char** argv) try {
           nsf::tlv::FirstResponding);
         else id=user.RequestServiceTargeted(attempt->target,service,request,budget,timeout,response);
         attempt->requestId=id;
-        records.write({{"event","attempt_submitted"},{"sequence",task->sequence},{"attempt",attempt->index},
-          {"request_id",id.toUri()},{"target",attempt->target.toUri()},{"begin_ns",now},
-          {"deadline_ns",attempt->deadline}});
+        Json submitted{{"event","attempt_submitted"},{"sequence",task->sequence},
+          {"attempt",attempt->index},{"request_id",id.toUri()},
+          {"target",attempt->target.toUri()},{"begin_ns",now},
+          {"deadline_ns",attempt->deadline}};
+        if (studyAckMs) submitted["effective_ack_ms"] = effectiveAckMs;
+        records.write(submitted);
         if(!attempt->target.empty()) {
           Json observations = Json::array();
           for (const auto& entry : visible) observations.push_back(snapshotJson(entry.second));
@@ -533,6 +568,11 @@ int main(int argc,char** argv) try {
         }
       }else if(warmed==2) {
         if(!warmReady){warmReady=true;std::cout<<"SPEC204_USER_WARM_READY"<<std::endl;}
+        // Register only after the directed warm-up and before the first next().
+        if (studyAckMs && !lifecycleRegistered) {
+          user.setRequestLifecycleCallback(recordLifecycle);
+          lifecycleRegistered = true;
+        }
         const auto origin=readOrigin(originPath);
         if(origin && nowNs()>=origin) {
           started=true;t0=origin;t1=t0+uint64_t(windowMs)*1000000;
@@ -552,7 +592,19 @@ int main(int argc,char** argv) try {
       activeTask->terminal = true;
     }
   }
+  bool lifecycleFailed = false;
+  if (studyAckMs) {
+    // Workers have joined; emit the bounded observations before shutdown.
+    std::lock_guard<std::mutex> lock(lifecycleMutex);
+    for (const auto& row : lifecycleRows) records.write(row);
+    if (lifecycleOverflow || !lifecycleRegistered) {
+      lifecycleFailed = true;
+      records.write({{"event","ack_lifecycle_overflow"},{"count",lifecycleOverflow},
+                     {"registered",lifecycleRegistered},{"mono_ns",nowNs()}});
+    }
+  }
   discovery.reset();records.write({{"event","shutdown"},{"started",started},{"tasks",sequence},
     {"planned_tasks",taskPlan.size()},{"terminals",terminals},{"invalid",invalid}});
-  return started && draining && sequence==taskPlan.size() && sequence==terminals && !invalid?0:2;
+  return started && draining && sequence==taskPlan.size() && sequence==terminals
+    && !invalid && !lifecycleFailed?0:2;
 }catch(const std::exception& e){std::cerr<<"SPEC204_USER_ERROR "<<e.what()<<std::endl;return 2;}

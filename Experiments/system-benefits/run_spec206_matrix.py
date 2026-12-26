@@ -81,8 +81,39 @@ def write_json(path, value):
     temporary.replace(path)
 
 
-def cell_name(index):
-    return f"block-{index + 1:02d}-task-busy-fast"
+def cell_name(index, profile="fast"):
+    return f"block-{index + 1:02d}-task-busy-{profile}"
+
+
+def window_contract(fast=False):
+    """Freeze the diagnostic and the independent fast workload in separate archives."""
+    from run_dynamic import WINDOW_CELLS, WINDOW_SCHEMA, WINDOW_OFFSETS, window_order
+    base = 30200 if fast else 30100
+    seeds = [base + k for k in WINDOW_OFFSETS]
+    profile = "fast" if fast else "window-paired"
+    contract = {k: FEEDBACK_CONTRACT[k] for k in (
+        "condition", "window_ms", "period_ms", "dwell_ms", "handler_ms",
+        "logical_deadline_ms", "max_attempts", "attempt_ms", "settling_idle_ms",
+        "retry_policy", "post_selection_wait", "tasks_per_block",
+        "bootstrap_samples", "interval_percentiles")}
+    contract.update(
+        schema="ndnsf-feedback-window-matrix-v1", manifest_schema=WINDOW_SCHEMA,
+        reanalysis_schema="ndnsf-feedback-window-reanalysis-v1",
+        summary_schema="ndnsf-feedback-window-summary-v1", profile=profile,
+        seeds=seeds, blocks=8, arms=list(WINDOW_CELLS), first_task_ack_ms=250,
+        planned_task_positions=104, arm_executions=416, bootstrap_seed=base + 1,
+        orders=[window_order(seed, profile) for seed in seeds],
+        inputs=("fast complementary traces, original task phases" if fast else
+                "compute then 12 memory visits, A full, B LHHL x3 or HLLH x3"),
+        analysis=("F175 minus F250 deadline-penalized terminal ms, all 13 tasks" if fast else
+                  "first callback cost (2000 if absent), (F250-F175)-(U250-U175), L minus H"))
+    return contract
+
+
+def treatment_order(seed, contract):
+    if "orders" in contract:
+        return contract["orders"][contract["seeds"].index(seed)]
+    return feedback_order(seed)
 
 
 def feedback_order(seed):
@@ -93,21 +124,20 @@ def feedback_order(seed):
     return arms[offset:] + arms[:offset]
 
 
-def planned_tasks(seed):
-    contract = FEEDBACK_CONTRACT
+def planned_tasks(seed, contract=FEEDBACK_CONTRACT):
     classes = ("compute", "compute", "memory", "memory")
     return [{"task": index + 1, "arrival_ms": offset,
-             "class": classes[(index + seed) % 4]}
+             "class": (("memory" if index else "compute") if contract["profile"] == "window-paired"
+                       else classes[(index + seed) % 4])}
             for index, offset in enumerate(range(0, contract["window_ms"],
                                                 contract["period_ms"]))]
 
 
-def expected_availability(seed):
+def expected_availability(seed, contract=FEEDBACK_CONTRACT):
     if str(HERE) not in sys.path:
         sys.path.insert(0, str(HERE))
     from run_dynamic import availability_traces
-    return availability_traces(FEEDBACK_CONTRACT["profile"],
-                               FEEDBACK_CONTRACT["window_ms"], seed)
+    return availability_traces(contract["profile"], contract["window_ms"], seed)
 
 
 def frozen_provenance(manifest):
@@ -120,10 +150,10 @@ def frozen_provenance(manifest):
     return provenance
 
 
-def validate_feedback_cell(directory, seed, manifest=None):
-    """Validate one three-arm block without trusting its reanalysis receipt."""
+def validate_feedback_cell(directory, seed, manifest=None, *, contract=FEEDBACK_CONTRACT):
+    """Validate one complete block without trusting its reanalysis receipt."""
     directory = Path(directory)
-    contract = FEEDBACK_CONTRACT
+    window = "orders" in contract
     manifest_path = directory / "manifest.json"
     require(manifest_path.is_file(), "missing feedback manifest")
     manifest = json.loads(manifest_path.read_text()) if manifest is None else manifest
@@ -150,8 +180,12 @@ def validate_feedback_cell(directory, seed, manifest=None):
     require(all(manifest.get(key) is True for key in
                 ("writer_released", "network_stopped", "workspace_unlocked")),
             "feedback block did not release its resources")
+    if window:
+        require("ack_ms" not in manifest, "window budget must be per treatment")
+    else:
+        require(manifest.get("ack_ms") == contract["ack_ms"], "feedback budget changed: ack_ms")
     for key in ("window_ms", "period_ms", "dwell_ms", "handler_ms",
-                "logical_deadline_ms", "max_attempts", "attempt_ms", "ack_ms",
+                "logical_deadline_ms", "max_attempts", "attempt_ms",
                 "settling_idle_ms"):
         require(manifest.get(key) == contract[key],
                 "feedback budget changed: " + key)
@@ -167,13 +201,13 @@ def validate_feedback_cell(directory, seed, manifest=None):
             and plan.get("window_ms") == contract["window_ms"]
             and plan.get("period_ms") == contract["period_ms"],
             "feedback task plan budget mismatch")
-    require(plan.get("tasks") == planned_tasks(seed),
+    require(plan.get("tasks") == planned_tasks(seed, contract),
             "feedback task plan differs from the frozen schedule")
 
     reference = manifest.get("availability_trace", {})
     require(reference.get("profile") == contract["profile"],
             "wrong feedback availability profile")
-    traces = expected_availability(seed)
+    traces = expected_availability(seed, contract)
     references = reference.get("files", [])
     require(len(references) == len(traces) == 2,
             "wrong feedback availability trace count")
@@ -185,14 +219,19 @@ def validate_feedback_cell(directory, seed, manifest=None):
                 and json.loads(path.read_text()) == trace,
                 "feedback availability trace mismatch: " + path.name)
 
-    expected = feedback_order(seed)
+    tag = "cell" if window else "arm"
+    expected = treatment_order(seed, contract)
     runs = manifest.get("runs", [])
     require(manifest.get("arm_order") == expected and len(runs) == len(expected)
-            and [run.get("arm") for run in runs] == expected,
+            and [run.get(tag) for run in runs] == expected,
             "feedback arm order or roster mismatch")
     for run in runs:
         arm = run["arm"]
-        require(run.get("id") == f"b{seed}-d0-p4700-{arm}"
+        if window:
+            from run_dynamic import WINDOW_CELLS
+            require(WINDOW_CELLS[run["cell"]] == (arm, run.get("ack_ms")),
+                    "unexpected window policy or duration")
+        require(run.get("id") == f"b{seed}-d0-p4700-{run[tag]}"
                 and run.get("user_exit") == 0,
                 "feedback run identity mismatch")
         require(run.get("ack_all") is (arm != "FEEDBACK"),
@@ -234,10 +273,10 @@ def validate_feedback_cell(directory, seed, manifest=None):
     return manifest
 
 
-def validate_feedback_reanalysis(directory, manifest, seed, analyzed):
+def validate_feedback_reanalysis(directory, manifest, seed, analyzed, contract=FEEDBACK_CONTRACT):
     """Validate the reanalysis contract consumed by the matrix summarizer."""
     directory = Path(directory)
-    contract = FEEDBACK_CONTRACT
+    window = "orders" in contract
     require(analyzed.get("schema") == contract["reanalysis_schema"],
             "wrong feedback reanalysis schema")
     require(analyzed.get("manifest_sha256") == sha256(directory / "manifest.json"),
@@ -248,17 +287,21 @@ def validate_feedback_reanalysis(directory, manifest, seed, analyzed):
             "reanalysis analyzer digest mismatch")
     require(analyzed.get("purpose") == "qualification",
             "wrong reanalysis purpose")
-    expected = feedback_order(seed)
+    tag = "cell" if window else "arm"
+    expected = treatment_order(seed, contract)
     runs = analyzed.get("runs", [])
     require(len(runs) == len(expected)
-            and [run.get("arm") for run in runs] == expected,
+            and [run.get(tag) for run in runs] == expected,
             "reanalysis arm order or roster mismatch")
-    tasks = planned_tasks(seed)
-    trace = expected_availability(seed)[0]["changes"]
-    manifest_runs = {run.get("arm"): run for run in manifest["runs"]}
+    tasks = planned_tasks(seed, contract)
+    trace = expected_availability(seed, contract)[0]["changes"]
+    manifest_runs = {run[tag]: run for run in manifest["runs"]}
     for run in runs:
-        arm = run["arm"]
-        label = manifest_runs[arm]["id"]
+        recorded = manifest_runs[run[tag]]
+        if window:
+            require(run.get("arm") == recorded["arm"] and run.get("ack_ms") == recorded["ack_ms"],
+                    "window reanalysis treatment mismatch")
+        label = recorded["id"]
         require(run.get("run_id") == label
                 and run.get("condition") == contract["condition"],
                 "reanalysis run identity mismatch")
@@ -291,6 +334,13 @@ def validate_feedback_reanalysis(directory, manifest, seed, analyzed):
                     "reanalysis arrival eligibility mismatch")
             require(type(row.get("success")) is bool,
                     "reanalysis success flag is not boolean")
+            if window:
+                first = row["first"]
+                cost = first["callback_cost_ms"]
+                require(type(cost) in (float, int) and 0 <= cost <= 2000
+                        and first["status"] in ("selected", "empty", "absent", "unsubmitted", "late")
+                        and ((cost < 2000) == (first["status"] in ("selected", "empty"))),
+                        "invalid first callback cost")
             latency = row.get("latency_ms")
             require(type(latency) in (int, float) and math.isfinite(latency),
                     "reanalysis latency is not finite")
@@ -339,11 +389,11 @@ def validate_feedback_reanalysis(directory, manifest, seed, analyzed):
     return analyzed
 
 
-def run_feedback_cell(archive, seed):
-    contract = FEEDBACK_CONTRACT
+def run_feedback_cell(archive, seed, contract=FEEDBACK_CONTRACT):
+    window = "orders" in contract
     subprocess.run([
         sys.executable, str(HERE / "run_dynamic.py"),
-        "--feedback-v2", "--participation-study",
+        "--feedback-window" if window else "--feedback-v2", "--participation-study",
         "--comparison-condition", contract["condition"],
         "--availability-profile", contract["profile"],
         "--seed", str(seed),
@@ -354,21 +404,26 @@ def run_feedback_cell(archive, seed):
     ], check=True)
 
 
-def ensure_feedback_cell(archive, seed, *, run=run_feedback_cell):
+def ensure_feedback_cell(archive, seed, *, run=None, contract=FEEDBACK_CONTRACT):
     """Reuse a complete block on restart; never rerun normal business failures."""
     if archive.exists():
         try:
-            return validate_feedback_cell(archive, seed), False
+            return validate_feedback_cell(archive, seed, contract=contract), False
         except Exception as error:
             raise RuntimeError(
                 "incomplete feedback cell " + str(archive) +
                 "; preserve it and move it aside before a documented whole-block "
                 "retry: " + str(error)) from error
-    run(archive, seed)
-    return validate_feedback_cell(archive, seed), True
+    if run is None:
+        run_feedback_cell(archive, seed, contract)
+    else:
+        run(archive, seed)
+    return validate_feedback_cell(archive, seed, contract=contract), True
 
 
-def run_feedback_matrix(root):
+def run_feedback_matrix(root, contract=None):
+    if contract is None:
+        contract = FEEDBACK_CONTRACT
     root = Path(root).resolve()
     root.mkdir(parents=True, exist_ok=True)
     with (root / ".matrix.lock").open("a") as lock:
@@ -379,17 +434,17 @@ def run_feedback_matrix(root):
         freeze_path = root / "freeze.json"
         if freeze_path.exists():
             freeze = json.loads(freeze_path.read_text())
-            require(freeze.get("schema") == FEEDBACK_CONTRACT["schema"]
-                    and freeze.get("contract") == FEEDBACK_CONTRACT,
+            require(freeze.get("schema") == contract["schema"]
+                    and freeze.get("contract") == contract,
                     "feedback matrix contract changed")
         else:
-            freeze = {"schema": FEEDBACK_CONTRACT["schema"],
-                      "contract": FEEDBACK_CONTRACT, "provenance": None}
+            freeze = {"schema": contract["schema"],
+                      "contract": contract, "provenance": None}
             write_json(freeze_path, freeze)
         analyzer = HERE / "analyze_spec206.py"
-        for index, seed in enumerate(FEEDBACK_CONTRACT["seeds"]):
-            archive = root / cell_name(index)
-            manifest, started = ensure_feedback_cell(archive, seed)
+        for index, seed in enumerate(contract["seeds"]):
+            archive = root / cell_name(index, contract["profile"])
+            manifest, started = ensure_feedback_cell(archive, seed, contract=contract)
             print("MATRIX_START" if started else "MATRIX_REUSE", archive.name,
                   flush=True)
             provenance = frozen_provenance(manifest)
@@ -405,14 +460,14 @@ def run_feedback_matrix(root):
                 raise RuntimeError("feedback analyzer rejected " + archive.name + ": "
                                    + replay.stderr.strip())
             analyzed = json.loads(replay.stdout)
-            validate_feedback_reanalysis(archive, manifest, seed, analyzed)
+            validate_feedback_reanalysis(archive, manifest, seed, analyzed, contract)
             receipt = archive / "reanalysis.json"
             if receipt.exists() and json.loads(receipt.read_text()) != analyzed:
                 raise RuntimeError("feedback reanalysis changed: " + archive.name)
             if not receipt.exists():
                 write_json(receipt, analyzed)
             print("MATRIX_QUALIFIED", archive.name,
-                  " ".join(f"{run['arm']}={run['successes']}/{run['tasks']}"
+                  " ".join(f"{run.get('cell', run['arm'])}={run['successes']}/{run['tasks']}"
                            for run in analyzed["runs"]), flush=True)
         print("MATRIX_COMPLETE", root, flush=True)
 
@@ -424,7 +479,16 @@ def main():
     parser.add_argument("--spec207-coarse", action="store_true")
     parser.add_argument("--feedback-v2", action="store_true",
                         help="run the frozen twelve-block feedback ablation")
+    parser.add_argument("--feedback-window", action="store_true")
+    parser.add_argument("--window-fast", action="store_true")
     args = parser.parse_args()
+    if args.window_fast and not args.feedback_window:
+        parser.error("--window-fast requires --feedback-window")
+    if args.feedback_window:
+        if args.feedback_v2 or args.task_busy_followup or args.spec207_coarse:
+            parser.error("choose one matrix design")
+        run_feedback_matrix(Path(args.output_root), window_contract(args.window_fast))
+        return
     if args.feedback_v2 and (args.task_busy_followup or args.spec207_coarse):
         parser.error("choose one matrix design")
     if args.feedback_v2:
@@ -514,7 +578,7 @@ def main():
                 if not receipt.exists():
                     write_json(receipt, analyzed)
                 print("MATRIX_QUALIFIED", name,
-                      " ".join(f"{run['arm']}={run['successes']}/{run['tasks']}"
+                      " ".join(f"{run.get('cell', run['arm'])}={run['successes']}/{run['tasks']}"
                                for run in analyzed["runs"]), flush=True)
         print("MATRIX_COMPLETE", root, flush=True)
 

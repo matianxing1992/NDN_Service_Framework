@@ -554,6 +554,32 @@ ACK_ALL_USER_FILTER in percentage points. Each block retains all 13 positions.
 Resample whole blocks. Count failed tasks at 2000 ms for the latency cost.
 Report observed IP bytes including forwarding and background traffic.
 
+#### ACK collection windows for F and U (Spec 300)
+
+Use `--feedback-window` in place of `--feedback-v2` on all three commands above.
+For a pilot, use `--availability-profile window-paired --seed 30099` or
+`--availability-profile fast --seed 30199`. For the fast matrix and its replay
+also pass `--window-fast`. Use a separate output root per profile. Neither pilot
+belongs to the eight formal seed blocks. Each block contains four ordinary
+SOLICIT runs. The `ndnsf-feedback-window-v1` manifest keys each run by `cell`
+(F250, U250, F175 or U175), with `arm` equal to FEEDBACK or ACK_ALL_USER_FILTER
+and a per-run `ack_ms`. F suppresses ineligible positive ACKs. Both Users apply
+the same resource and retry rules. The installed User accepts `--study-ack-ms`
+only with those rules. The first task uses 250 ms on every attempt. Later tasks
+use the assigned limit. All attempts record `effective_ack_ms` after clipping
+to the remaining attempt budget. Other modes retain the existing default.
+
+The User buffers at most 117 lifecycle observations (13 tasks × 3 attempts ×
+one publication and two matches). Join `ack_lifecycle` by request ID. Publication
+and match timestamps refer to User notifications. The first callback cost
+starts at the planned arrival, includes empty decisions and charges 2000 ms
+for an absent or late first callback, even if a retry succeeds. For the paired
+profile A stays eligible. B alternates between restricted L and full H on
+tasks 2–13. Estimate (F250 − F175) − (U250 − U175) on each state and subtract
+H from L within each block. The fast profile estimates F175 − F250 terminal
+cost on all 13 tasks. Report success, duplicate and late effects, and gross
+relay IP bytes alongside cost. Resample whole blocks within each profile.
+
 ### CD-18 Continued permission-management comparison (T012)
 
 沿用nativecredential-cost/network/receiver/archiveoracle与原三方案；distributioncomparison与productionControllerrecovery分开。

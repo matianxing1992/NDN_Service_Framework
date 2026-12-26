@@ -31,6 +31,10 @@ GROUP = "/example/hello/group/spec204"
 ARMS = ["SOLICIT", "ADS100", "ADS1000", "ADS_EVENT"]
 FEEDBACK_SCHEMA = "ndnsf-feedback-ablation-v2"
 FEEDBACK_ARMS = ("FEEDBACK", "ACK_ALL_USER_FILTER", "ACK_ALL")
+WINDOW_OFFSETS = (0, 5, 2, 7, 4, 1, 6, 3)
+WINDOW_SCHEMA = "ndnsf-feedback-window-v1"
+WINDOW_CELLS = {"F250": ("FEEDBACK", 250), "U250": ("ACK_ALL_USER_FILTER", 250),
+                "F175": ("FEEDBACK", 175), "U175": ("ACK_ALL_USER_FILTER", 175)}
 RETRY_POLICY = "exclude-confirmed-decline-v1"
 
 
@@ -60,12 +64,27 @@ def feedback_order(seed):
     return arms[offset:] + arms[:offset]
 
 
+def window_order(seed, profile):
+    """Counterbalance four treatments. The separate pilots never enter a matrix."""
+    paired = profile == "window-paired"
+    base = 30100 if paired else 30200
+    if profile not in ("fast", "window-paired") or not base - 1 <= seed < base + 8:
+        raise ValueError("invalid window-study seed/profile")
+    index = max(0, seed - base)
+    row = ((0, 1, 3, 2), (1, 2, 0, 3), (2, 3, 1, 0), (3, 0, 2, 1))[index % 4]
+    cells = tuple(WINDOW_CELLS)
+    order = [cells[i] for i in row]
+    return order[::-1] if not paired and index in WINDOW_OFFSETS[4:] else order
+
+
 def feedback_context(manifest, run):
     fields = ("schema", "seed", "condition", "retry_policy", "post_selection_wait",
               "recovery_condition", "clock_anchor", "task_plan", "availability_trace",
               "window_ms", "period_ms", "dwell_ms", "handler_ms", "force_unavailable",
               "logical_deadline_ms", "attempt_ms", "max_attempts", "ack_ms", "arm_order",
               "ndn_certificates", "configuration", "topology", "git_head", "source_sha256")
+    if manifest["schema"] == WINDOW_SCHEMA:
+        fields = tuple(key for key in fields if key != "ack_ms")
     labels = ["controller", *(run["id"] + suffix for suffix in
                               ("-user", "-drone1", "-drone2", "-capture-relay-any"))]
     return {"manifest": {key: manifest[key] for key in fields},
@@ -82,10 +101,19 @@ def usage():
 
 def availability_traces(profile, window_ms, seed):
     """Freeze complementary, balanced traces; users never receive future states."""
-    if profile not in ("stable", "slow", "fast") or window_ms not in (3000, 60000):
+    if profile not in ("stable", "slow", "fast", "window-paired") or window_ms not in (3000, 60000):
         raise ValueError("unsupported availability profile/window")
     rows = [[{"offset_ms": 0, "available": True}] for _ in range(2)]
-    if profile != "stable":
+    if profile == "window-paired":
+        if window_ms != 60000 or not 30099 <= seed <= 30107:
+            raise ValueError("invalid paired window trace")
+        # A stays eligible. Change B in the idle gap before each planned visit.
+        states = "LHHL" if seed < 30104 else "HLLH"
+        for index, state in enumerate(states * 3, 1):
+            full = state == "H"
+            if rows[1][-1]["available"] != full:
+                rows[1].append({"offset_ms": index * 4700 - 1000, "available": full})
+    elif profile != "stable":
         count = max(1, window_ms // (10000 if profile == "slow" else 1000))
         weights = [3 + index % 5 for index in range(count)]
         random.Random(seed).shuffle(weights)
@@ -194,6 +222,7 @@ def stop_link_trace(ndn, active):
 
 
 def run(args, parser):
+    study = args.feedback_v2 or args.feedback_window
     started = usage()
     root = Path(args.workspace).resolve()
     root.mkdir(parents=True, exist_ok=True)
@@ -204,15 +233,17 @@ def run(args, parser):
         try:
             run_locked(args, parser, root, output, lock, started)
         except BaseException as error:
-            if args.feedback_v2 and not lock.closed:
+            if study and not lock.closed:
                 fcntl.flock(lock, fcntl.LOCK_UN)
-                save(output / "manifest.json", {"schema": FEEDBACK_SCHEMA, "status": "PARTIAL",
+                save(output / "manifest.json", {"schema": WINDOW_SCHEMA if args.feedback_window else FEEDBACK_SCHEMA,
+                     "status": "PARTIAL",
                      "seed": args.seed, "first_failure": str(error), "workspace_unlocked": True,
                      "started": started, "ended": usage()})
             raise
 
 
 def run_locked(args, parser, root, output, lock, started):
+    study = args.feedback_v2 or args.feedback_window
     from mininet.topo import Topo
     from minindn.minindn import Minindn
     from minindn.apps.app_manager import AppManager
@@ -225,7 +256,9 @@ def run_locked(args, parser, root, output, lock, started):
     task_plan = {
         "version": 1, "window_ms": args.window_ms, "period_ms": args.period_ms,
         "tasks": [{"task": index + 1, "arrival_ms": arrival,
-                   "class": (task_classes[(index + args.seed) % 4]
+                   "class": (("compute" if index == 0 else "memory")
+                             if args.availability_profile == "window-paired" else
+                             task_classes[(index + args.seed) % 4]
                              if args.comparison_condition == "task-busy" else
                              "memory" if (index + args.seed) % 2 else "compute")}
                   for index, arrival in enumerate(range(0, args.window_ms, args.period_ms))]}
@@ -237,7 +270,7 @@ def run_locked(args, parser, root, output, lock, started):
     calibrated_handler = (coarse_comparison and args.comparison_condition in ("task-busy", "offline")
                           and args.handler_ms == 80)
     if comparison:
-        if (args.availability_profile not in ("legacy", "slow", "fast") or args.dwell_ms != 0 or
+        if (args.availability_profile not in ("legacy", "slow", "fast", "window-paired") or args.dwell_ms != 0 or
                 (args.handler_ms != 5 and not calibrated_handler)
                 or args.force_unavailable or
                 args.recovery_condition not in ("none", "prepared")):
@@ -261,9 +294,9 @@ def run_locked(args, parser, root, output, lock, started):
     origin_path.unlink(missing_ok=True)
     policy, trust = output / "hello.policies", output / "trust-schema.conf"
     shutil.copy2(REPO / "examples/hello.policies", policy)
-    authority = root / "feedback" if args.feedback_v2 else root
-    seed = seed_keys(authority, fixed_root=True, runtime_signing=args.feedback_v2)
-    controller_cert = pin_feedback_controller(seed) if args.feedback_v2 else None
+    authority = root / "feedback" if study else root
+    seed = seed_keys(authority, fixed_root=True, runtime_signing=study)
+    controller_cert = pin_feedback_controller(seed) if study else None
     prepare_trust_schema(seed, trust, svs_group="spec204")
     tls = prepare_tls(root) if cross_baselines else None
     topo = Topo()
@@ -313,13 +346,16 @@ def run_locked(args, parser, root, output, lock, started):
         manifest["capture_policy"] = "relay any interface; count each observed link transmission"
     sources = list(HERE.glob("*.cpp")) + list(HERE.glob("*.hpp")) + list(HERE.glob("*.py")) + [HERE / "wscript"]
     sources.extend([HERE.parent/"targeted-invocation/common.hpp",HERE.parent/"targeted-invocation/run_minindn.py"])
-    if args.feedback_v2:
+    if study:
         sources.append(REPO / "scripts/analyze-spec206-matrix.py")
         manifest.update(schema=FEEDBACK_SCHEMA, retry_policy=RETRY_POLICY,
                         arm_order=feedback_order(args.seed), started=started,
                         topology={"links": [["gs", "relay"], ["relay", "drone1"],
                                             ["relay", "drone2"]], "mbps": 1000,
                                   "delay_ms": 10, "loss_percent": 0})
+        if args.feedback_window:
+            manifest.update(schema=WINDOW_SCHEMA, arm_order=window_order(args.seed, profile))
+            del manifest["ack_ms"]
         manifest.pop("baseline_attempt_ms")
         certs = [seed / "root.cert", *sorted(seed.glob("leaf-*.cert"))]
         manifest["ndn_certificates"] = {p.name: digest(p) for p in certs}
@@ -361,7 +397,7 @@ def run_locked(args, parser, root, output, lock, started):
     manifest["configuration"] = {p.name: digest(p) for p in [policy, trust]}
     manifest["contract_sha256"] = digest(HERE / "contracts.md")
     manifest["inherited_environment"] = {
-        k: (hashlib.sha256(v.encode()).hexdigest() if args.feedback_v2 else v)
+        k: (hashlib.sha256(v.encode()).hexdigest() if study else v)
         for k, v in os.environ.items() if k.startswith(("NDNSF_", "NDN_"))}
     children = []
     nfd_manager, controller, writer = None, None, None
@@ -388,7 +424,7 @@ def run_locked(args, parser, root, output, lock, started):
             owned = keychain_environment(seed / node.name)
             env.update({key: owned[key] for key in ("NDN_CLIENT_PIB", "NDN_CLIENT_TPM")})
         manifest.setdefault("actor_environment", {})[label] = env
-        if args.feedback_v2:
+        if study:
             manifest.setdefault("commands", {})[label] = list(command)
         proc = getPopen(node, command, envDict=env, stdout=handle, stderr=subprocess.STDOUT)
         children.append((label, proc, handle))
@@ -554,7 +590,7 @@ def run_locked(args, parser, root, output, lock, started):
             routing_file = output / (node.name + "-routing.txt")
             faces = node.cmd("nfdc face list")
             routes = listing + fib + node.cmd("nfdc route list") + faces + node.cmd("tc qdisc show")
-            if args.feedback_v2:
+            if study:
                 neighbors = routing.getNeighborIP(node)
                 for peer, address in neighbors.items():
                     name = node.connectionsTo(ndn.net[peer])[0][0].name
@@ -577,7 +613,7 @@ def run_locked(args, parser, root, output, lock, started):
                                                     + re.escape(address) + r":", faces):
                             raise RuntimeError(f"wrong FIB path {node.name} {prefix} via {address}")
             routing_file.write_text(routes)
-            if args.feedback_v2:
+            if study:
                 manifest.setdefault("routing", {})[routing_file.name] = digest(routing_file)
             for prefix, strategy in [("/example/hello", "best-route"), (GROUP, "multicast")]:
                 lines = [line for line in listing.splitlines() if "prefix=" + prefix + " " in line]
@@ -589,7 +625,7 @@ def run_locked(args, parser, root, output, lock, started):
         if "NDNSF_CONTROLLER_VERSION generation=" not in log.read_text(errors="replace"):
             raise RuntimeError("controller generation ownership unavailable; preserve existing writer lock")
         writer = generation_lock.read_bytes()
-        if args.feedback_v2:
+        if study:
             arms = manifest["arm_order"]
         elif args.participation_study:
             base_arms = ["FEEDBACK", "ACK_ALL"]
@@ -611,13 +647,14 @@ def run_locked(args, parser, root, output, lock, started):
         manifest["arm_order"] = arms
         if cross_baselines and args.arm == "SOLICIT":
             manifest["arm_scope"] = "ndnsf-only"
-        for index, mode in enumerate(arms):
+        for index, cell in enumerate(arms):
+            mode, study_ms = WINDOW_CELLS[cell] if args.feedback_window else (cell, None)
             arm_start = usage()
             if comparison:
                 origin_path.write_text("0\n")
             else:
                 origin_path.unlink(missing_ok=True)
-            label = f"b{args.seed}-d{args.dwell_ms}-p{args.period_ms}-{mode}"
+            label = f"b{args.seed}-d{args.dwell_ms}-p{args.period_ms}-{cell}"
             native_mode = "SOLICIT" if mode in FEEDBACK_ARMS else mode
             ack_all = mode in ("ACK_ALL", "ACK_ALL_USER_FILTER")
             filter_resources = mode in ("FEEDBACK", "ACK_ALL_USER_FILTER")
@@ -656,7 +693,7 @@ def run_locked(args, parser, root, output, lock, started):
                          "--handler-ms",str(args.handler_ms),"--force-unavailable","1" if args.force_unavailable else "0",
                          "--records", str(output / (label + "-" + node_name + ".jsonl"))]
                         + (["--task-busy", "1"] if args.comparison_condition == "task-busy" else [])
-                        + (["--ack-all", str(int(ack_all))] if args.feedback_v2 or ack_all else [])
+                        + (["--ack-all", str(int(ack_all))] if study or ack_all else [])
                         + (["--availability-trace", str(output / trace_references[provider_index]["file"]),
                             "--window-ms", str(args.window_ms)]
                            if trace_references and args.comparison_condition != "offline" else []))
@@ -671,7 +708,8 @@ def run_locked(args, parser, root, output, lock, started):
                     "--records", str(output / (label + "-user.jsonl"))]
                     + (["--participation-study", "1"] if args.participation_study else [])
                     + (["--exclude-declined", "1", "--filter-resources", str(int(filter_resources))]
-                       if args.feedback_v2 else []))
+                       if study else [])
+                    + (["--study-ack-ms", str(study_ms)] if args.feedback_window else []))
                 wait_marker(user, log, "SPEC204_USER_WARM_READY")
                 if args.recovery_condition != "none":
                     for provider in providers:
@@ -700,7 +738,7 @@ def run_locked(args, parser, root, output, lock, started):
                     if stop(provider):
                         raise RuntimeError("provider shutdown failed")
             except Exception as error:
-                if args.feedback_v2:
+                if study:
                     manifest.setdefault("first_failure", str(error))
                 raise
             finally:
@@ -716,9 +754,11 @@ def run_locked(args, parser, root, output, lock, started):
                         raise RuntimeError("capture exit/drop qualification failed")
             manifest["runs"].append({"id": label, "arm": mode, "session": session, "group": group,
                                      "origin_ns": origin, "user_exit": user.returncode})
-            if args.feedback_v2:
+            if study:
                 manifest["runs"][-1].update(ack_all=ack_all, filter_resources=filter_resources,
                                             exclude_declined=True, started=arm_start, ended=usage())
+                if args.feedback_window:
+                    manifest["runs"][-1].update(cell=cell, ack_ms=study_ms)
                 capture_record = manifest["capture"][label + "-relay-any"]
                 capture_record["sha256"] = digest(output / capture_record["pcap"])
             save(output / "manifest.json", manifest)
@@ -739,7 +779,7 @@ def run_locked(args, parser, root, output, lock, started):
                 receipt["context"]["manifest"]["clock_anchor"] = manifest["clock_anchor"]
             if trace_references:
                 receipt["context"]["manifest"]["availability_trace"] = manifest["availability_trace"]
-            if args.feedback_v2:
+            if study:
                 receipt["context"] = feedback_context(manifest, manifest["runs"][-1])
             if receipt["binary_sha256"] != manifest["binaries"][oracle]:
                 raise RuntimeError("installed archive oracle changed during run")
@@ -747,8 +787,8 @@ def run_locked(args, parser, root, output, lock, started):
                                      "--run-id", label], capture_output=True, text=True,
                                     timeout=60, env=dict(os.environ, LD_LIBRARY_PATH="/usr/local/lib"))
             oracle_log = output / (label + "-record-oracle.log")
-            oracle_log.write_text(result.stdout if args.feedback_v2 else result.stdout + result.stderr)
-            if args.feedback_v2 and result.stderr:
+            oracle_log.write_text(result.stdout if study else result.stdout + result.stderr)
+            if study and result.stderr:
                 (output / (label + "-record-oracle.stderr")).write_text(result.stderr)
             receipt.update({"exit": result.returncode, "output": oracle_log.name,
                             "output_sha256": digest(oracle_log)})
@@ -797,7 +837,7 @@ def run_locked(args, parser, root, output, lock, started):
                             manifest["status"]="PARTIAL"
             if controller and controller.poll() is not None and writer is not None:
                 verify_writer_released(generation_lock, writer)
-                if args.feedback_v2:
+                if study:
                     manifest["writer_released"] = True
             if generation.exists():
                 shutil.copy2(generation, output / generation.name)
@@ -808,7 +848,7 @@ def run_locked(args, parser, root, output, lock, started):
             try:
                 if ndn is not None:
                     ndn.stop()
-                    if args.feedback_v2:
+                    if study:
                         manifest["network_stopped"] = True
             except Exception as error:
                 manifest.setdefault("cleanup_errors", []).append("network stop: "+str(error))
@@ -816,7 +856,7 @@ def run_locked(args, parser, root, output, lock, started):
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
                 lock.close()
-                if args.feedback_v2:
+                if study:
                     before, wall, after = time.monotonic_ns(), time.time_ns(), time.monotonic_ns()
                     manifest.update(workspace_unlocked=True, ended=usage(),
                                     final_clock_anchor={"wall_ns": wall, "mono_ns": (before + after) // 2,
@@ -828,7 +868,7 @@ def run_locked(args, parser, root, output, lock, started):
                         manifest["status"] = "PARTIAL"
                         manifest.setdefault("first_failure", manifest["cleanup_errors"][0])
                 save(output / "manifest.json", manifest)
-    if args.feedback_v2 and manifest["status"] != "RUN_COMPLETE":
+    if study and manifest["status"] != "RUN_COMPLETE":
         raise RuntimeError(manifest.get("first_failure", "incomplete feedback run"))
     print("DYNAMIC_CELL_COMPLETE", output, flush=True)
 
@@ -839,13 +879,15 @@ if __name__ == "__main__":
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--seed", type=int, default=20401)
     parser.add_argument("--dwell-ms", type=int, choices=(0, 500, 5000), default=0)
-    parser.add_argument("--availability-profile", choices=("legacy", "stable", "slow", "fast"),
+    parser.add_argument("--availability-profile", choices=("legacy", "stable", "slow", "fast", "window-paired"),
                         default="legacy")
     parser.add_argument("--window-ms", type=int, choices=(3000, 60000), default=60000)
     parser.add_argument("--period-ms",type=int,choices=(100,1000,4700),default=4700)
     parser.add_argument("--arm", choices=ARMS + ["ADS_COARSE", "NSC", "GRPC", "FEEDBACK", "ACK_ALL"])
     parser.add_argument("--participation-study", action="store_true",
                         help="paired 2-second task-feedback/ACK-all ablation")
+    parser.add_argument("--feedback-window", action="store_true",
+                        help="paired 250/175 ms F and U runs, first task at 250 ms")
     parser.add_argument("--feedback-v2", action="store_true",
                         help="matched provider filtering, user filtering and ACK-all study")
     parser.add_argument("--spec207-coarse", action="store_true",
@@ -861,11 +903,20 @@ if __name__ == "__main__":
     args, extra = parser.parse_known_args()
     if any(option.split("=")[0] == "--result-dir" for option in extra):
         parser.error("--result-dir would move reusable state")
-    if args.feedback_v2 and (not args.participation_study or args.arm or extra
-                             or args.availability_profile != "fast" or args.dwell_ms
+    if args.feedback_window:
+        if args.feedback_v2:
+            parser.error("choose one feedback study")
+        try:
+            window_order(args.seed, args.availability_profile)
+        except ValueError as error:
+            parser.error(str(error))
+    elif args.availability_profile == "window-paired":
+        parser.error("paired window profile requires --feedback-window")
+    if (args.feedback_v2 or args.feedback_window) and (not args.participation_study or args.arm or extra
+                             or (args.feedback_v2 and args.availability_profile != "fast") or args.dwell_ms
                              or args.recovery_condition not in ("none", "prepared")
                              or args.force_unavailable or args.comparison_attempt_ms != 600):
-        parser.error("feedback v2 requires complete fast participation study with fixed budgets")
+        parser.error("feedback study requires complete participation study with fixed budgets")
     if args.arm in FEEDBACK_ARMS and not args.participation_study:
         parser.error("feedback arms require --participation-study")
     if args.arm in ("NSC", "GRPC") and args.comparison_condition is None:

@@ -332,7 +332,7 @@ def test_matrix_runner_freezes_schema_and_receipts(tmp_path, monkeypatch):
     contract = dict(MATRIX.FEEDBACK_CONTRACT, seeds=[seed])
     monkeypatch.setattr(MATRIX, "FEEDBACK_CONTRACT", contract)
 
-    def ensure(archive, value):
+    def ensure(archive, value, *, contract):
         _, manifest, _ = make_cell(archive, value)
         return manifest, True
 
@@ -372,7 +372,7 @@ def test_feedback_summary_replays_stored_receipts(tmp_path, monkeypatch):
         (archive / "manifest.json").write_text("{}\n")
         stored[archive] = synthetic_receipt(seed)
         write_json(archive / "reanalysis.json", stored[archive])
-    monkeypatch.setattr(ANALYSIS, "validate_feedback_cell", lambda archive, seed: {})
+    monkeypatch.setattr(ANALYSIS, "validate_feedback_cell", lambda archive, seed, *, contract: {})
     monkeypatch.setattr(ANALYSIS, "frozen_provenance", lambda manifest: provenance)
     monkeypatch.setattr(ANALYSIS, "validate_feedback_reanalysis", lambda *args: None)
     replay = lambda archive: copy.deepcopy(stored[archive])
@@ -448,3 +448,164 @@ def test_pin_only_the_controller_and_require_peer_readback(tmp_path, monkeypatch
     owners["leaf-0-ecdsa.cert"] = controller
     with pytest.raises(RuntimeError, match="ambiguous"):
         runner.pin_feedback_controller(tmp_path)
+
+
+@pytest.mark.parametrize("fast", [False, True])
+def test_window_order_and_per_visit_inputs(fast):
+    import run_dynamic as actor
+    contract = MATRIX.window_contract(fast)
+    orders = ["abdc", "bcad", "cdba", "dacb"]
+    expected = orders + ([s[::-1] for s in orders] if fast else orders)
+    keys = dict(zip("abcd", ("F250", "U250", "F175", "U175")))
+    assert contract["orders"] == [[keys[c] for c in order] for order in expected]
+    base = 30200 if fast else 30100
+    assert contract["seeds"] == [base + n for n in [0, 5, 2, 7, 4, 1, 6, 3]]
+    with pytest.raises(ValueError):
+        actor.window_order(base + 100, contract["profile"])
+    for seed in contract["seeds"]:
+        tasks = MATRIX.planned_tasks(seed, contract)
+        if fast:
+            assert tasks == MATRIX.planned_tasks(seed)
+            assert MATRIX.expected_availability(seed, contract) == MATRIX.expected_availability(seed)
+            continue
+        assert [t["class"] for t in tasks] == ["compute"] + ["memory"] * 12
+        a, b = MATRIX.expected_availability(seed, contract)
+        assert a["changes"] == [{"offset_ms": 0, "available": True}]
+        trace = b["changes"]
+        states = "H" + ("LHHL" if seed < 30104 else "HLLH") * 3
+        for task, state in zip(tasks, states, strict=True):
+            for offset in (task["arrival_ms"], task["arrival_ms"] + 1999):
+                full = next(c["available"] for c in reversed(trace) if c["offset_ms"] <= offset)
+                assert full is (state == "H")
+
+
+def test_window_cost_only_uses_the_first_attempt():
+    import analyze_spec206 as single
+    tasks = MATRIX.planned_tasks(30100, MATRIX.window_contract())
+    outcomes = [{"task": i} for i in range(1, 14)]
+    rows = []
+    for task in (1, 2, 3):
+        begin = tasks[task - 1]["arrival_ms"] * 1000000 + 1000000
+        rows.extend([
+            dict(event="attempt_submitted", sequence=task, attempt=1, begin_ns=begin,
+                 request_id=str(task), effective_ack_ms=250 if task == 1 else 175),
+            dict(event="ack_lifecycle", state="REQUEST_PUBLISHED", request_id=str(task),
+                 mono_ns=begin + 1000000)])
+    rows.extend([
+        dict(event="ack_selection", sequence=1, attempt=1, selected="", mono_ns=90000000),
+        dict(event="ack_selection", sequence=1, attempt=2, selected="A", mono_ns=180000000),
+        dict(event="ack_selection", sequence=3, attempt=1, selected="", mono_ns=11400000000)])
+    single.window_measurements(rows, outcomes, 0, tasks)
+    first = [r["first"] for r in outcomes]
+    assert first[0]["after_publish_ms"] == 88 and first[0]["callback_cost_ms"] == 90
+    assert first[0]["after_match_ms"] is None
+    assert [r["status"] for r in first[:4]] == ["empty", "absent", "late", "unsubmitted"]
+    assert all(r["callback_cost_ms"] == 2000 for r in first[1:])
+
+
+def window_block(contract, seed, index):
+    runs = {}
+    tasks = MATRIX.planned_tasks(seed, contract)
+    for cell in MATRIX.treatment_order(seed, contract):
+        arm = "FEEDBACK" if cell[0] == "F" else "ACK_ALL_USER_FILTER"
+        run = synthetic_run(seed, arm, set(range(1, 14)))
+        run.update(cell=cell, ack_ms=int(cell[1:]), run_id=f"b{seed}-d0-p4700-{cell}")
+        for row, task in zip(run["outcomes"], tasks, strict=True):
+            row["class"] = task["class"]
+            row["first"] = {"callback_cost_ms": 100, "status": "selected"}
+        runs[cell] = run
+    return {"index": index, "seed": seed, "archive": MATRIX.cell_name(index - 1, contract["profile"]),
+            "manifest_sha256": digest_text("manifest"), "reanalysis_sha256": digest_text("receipt"),
+            "runs": runs}
+
+
+def test_window_interaction_sign_and_roster():
+    contract = MATRIX.window_contract()
+    blocks = [window_block(contract, seed, i) for i, seed in enumerate(contract["seeds"], 1)]
+    for block in blocks:
+        seed, runs = block["seed"], block["runs"]
+        low = (2, 5, 6, 9, 10, 13) if seed < 30104 else (3, 4, 7, 8, 11, 12)
+        for row in runs["F250"]["outcomes"]:
+            if row["task"] in low:
+                row["first"]["callback_cost_ms"] = 250
+        assert ANALYSIS.window_interaction(seed, runs)["interaction_ms"] == 150
+        flipped = dict(runs, F250=runs["U250"], U250=runs["F250"])
+        assert ANALYSIS.window_interaction(seed, flipped)["interaction_ms"] == -150
+        both = dict(runs, U250=runs["F250"])
+        assert ANALYSIS.window_interaction(seed, both)["interaction_ms"] == 0
+    summary = ANALYSIS.summarize_receipts(blocks, contract)
+    assert summary["statistical_scale"]["arm_executions"] == 416
+    assert summary["interaction_ms"]["block_bootstrap_95_ci"] == [150, 150]
+    del blocks[-1]["runs"]["U250"]
+    with pytest.raises(ValueError, match="roster"):
+        ANALYSIS.summarize_receipts(blocks, contract)
+
+
+def test_fast_window_qualification_keeps_failed_task_and_traffic_cost():
+    contract = MATRIX.window_contract(True)
+    blocks = [window_block(contract, seed, i) for i, seed in enumerate(contract["seeds"], 1)]
+    for block in blocks:
+        for row in block["runs"]["F175"]["outcomes"]:
+            row["latency_ms"] -= 40
+        block["runs"]["F175"]["traffic"]["ip_bytes"] -= 20
+    summary = ANALYSIS.summarize_receipts(blocks, contract)
+    assert all(summary["engineering_criteria"].values())
+    run = blocks[-1]["runs"]["F175"]
+    run["outcomes"][0]["success"] = False
+    run["successes"] -= 1
+    summary = ANALYSIS.summarize_receipts(blocks, contract)
+    assert summary["arms"]["F175"]["successes"] == 103
+    assert summary["blocks"][-1]["arms"]["F175"]["penalty_latency_ms"][0] == 2000
+    assert not summary["engineering_criteria"]["no_fewer_successes"]
+
+
+@pytest.mark.parametrize("fast", [False, True])
+def test_window_archive_binds_cells_to_receipts_and_budgets(tmp_path, fast):
+    contract = MATRIX.window_contract(fast)
+    seed = contract["seeds"][0]
+    directory, manifest, receipt = make_cell(tmp_path / "block", seed)
+    plan = json.loads((directory / "task-plan.json").read_text())
+    plan["tasks"] = MATRIX.planned_tasks(seed, contract)
+    write_json(directory / "task-plan.json", plan)
+    manifest["task_plan"]["sha256"] = digest(directory / "task-plan.json")
+    manifest["availability_trace"]["profile"] = contract["profile"]
+    for index, trace in enumerate(MATRIX.expected_availability(seed, contract)):
+        path = directory / f"availability-{index}.json"
+        write_json(path, trace)
+        manifest["availability_trace"]["files"][index]["sha256"] = digest(path)
+    manifest.pop("ack_ms")
+    manifest.update(schema=contract["manifest_schema"], arm_order=contract["orders"][0])
+    old = {run["arm"]: run for run in manifest["runs"]}
+    manifest["runs"] = []
+    runs = window_block(contract, seed, 1)["runs"]
+    for cell in manifest["arm_order"]:
+        run = runs[cell]
+        label = run["run_id"]
+        manifest["runs"].append(dict(old[run["arm"]], id=label, cell=cell,
+                                     ack_ms=run["ack_ms"], session="s-" + label, group="g-" + label))
+        path = directory / (label + "-relay-any.pcap")
+        path.write_bytes(label.encode())
+        run["traffic"]["pcap_sha256"] = digest(path)
+        for row in run["outcomes"]:
+            row["a_eligible_at_arrival"] = not fast or row["a_eligible_at_arrival"]
+    write_json(directory / "manifest.json", manifest)
+    receipt.update(schema=contract["reanalysis_schema"], runs=[runs[k] for k in manifest["arm_order"]],
+                   manifest_sha256=digest(directory / "manifest.json"),
+                   plan_sha256=manifest["task_plan"]["sha256"])
+    MATRIX.validate_feedback_cell(directory, seed, contract=contract)
+    MATRIX.validate_feedback_reanalysis(directory, manifest, seed, receipt, contract)
+    with pytest.raises(ValueError, match="per treatment"):
+        MATRIX.validate_feedback_cell(directory, seed, dict(manifest, ack_ms=250), contract=contract)
+    manifest["runs"][0]["ack_ms"] = 175
+    with pytest.raises(ValueError, match="window policy"):
+        MATRIX.validate_feedback_cell(directory, seed, manifest, contract=contract)
+    with pytest.raises(ValueError, match="treatment mismatch"):
+        MATRIX.validate_feedback_reanalysis(directory, manifest, seed, receipt, contract)
+
+
+@pytest.mark.parametrize("extra", [["--window-fast"], ["--feedback-window", "--feedback-v2"]])
+def test_reject_mixed_window_options_before_launch(tmp_path, monkeypatch, extra):
+    monkeypatch.setattr(sys, "argv", ["matrix", "--output-root", str(tmp_path / "out"), *extra])
+    with pytest.raises(SystemExit) as failure:
+        MATRIX.main()
+    assert failure.value.code == 2 and not (tmp_path / "out").exists()

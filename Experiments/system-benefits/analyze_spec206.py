@@ -185,7 +185,11 @@ def grpc_outcomes(directory, manifest, run, tasks, window_ms):
 
 def validate_feedback_archive(directory, manifest, tasks):
     """Validate the whole block only after the runner has released its resources."""
-    from run_dynamic import FEEDBACK_ARMS, RETRY_POLICY, availability_traces, feedback_context
+    from run_dynamic import (FEEDBACK_ARMS, RETRY_POLICY, WINDOW_CELLS, WINDOW_SCHEMA,
+                             availability_traces, feedback_context)
+    window = manifest["schema"] == WINDOW_SCHEMA
+    require(("ack_ms" not in manifest) if window else manifest.get("ack_ms") == 250,
+            "wrong scope or value for ACK window")
 
     require(manifest["condition"] == "task-busy" and manifest["retry_policy"] == RETRY_POLICY
             and manifest["post_selection_wait"] is True and manifest["recovery_condition"] == "prepared"
@@ -197,7 +201,7 @@ def validate_feedback_archive(directory, manifest, tasks):
             "wrong feedback treatment")
     for key, value in (("window_ms", 60000), ("period_ms", 4700), ("handler_ms", 5),
                        ("logical_deadline_ms", 2000), ("max_attempts", 3), ("dwell_ms", 0),
-                       ("attempt_ms", 600), ("ack_ms", 250), ("settling_idle_ms", 10000)):
+                       ("attempt_ms", 600), ("settling_idle_ms", 10000)):
         require(manifest[key] == value, "feedback budget changed: " + key)
     require(all(manifest.get(key) is True for key in
                 ("writer_released", "network_stopped", "workspace_unlocked")),
@@ -213,13 +217,15 @@ def validate_feedback_archive(directory, manifest, tasks):
             any(key.endswith("-ecdsa.cert") for key in manifest["ndn_certificates"]),
             "missing public trust material")
     seed = manifest["seed"]
-    require(len(tasks) == 13 and all(
-        task["class"] == ("compute", "compute", "memory", "memory")[(seed + i) % 4]
-        for i, task in enumerate(tasks)), "feedback task phase mismatch")
     references = manifest["availability_trace"]
-    require(references["profile"] == "fast" and len(references["files"]) == 2,
+    profile = references["profile"]
+    paired = window and profile == "window-paired"
+    require((profile == "fast" or paired) and len(references["files"]) == 2,
             "wrong feedback profile")
-    traces = availability_traces("fast", 60000, seed)
+    classes = (["compute"] + ["memory"] * 12 if paired else
+               [("compute", "compute", "memory", "memory")[(seed + i) % 4] for i in range(13)])
+    require([task["class"] for task in tasks] == classes, "feedback task phase mismatch")
+    traces = availability_traces(profile, 60000, seed)
     for i, trace in enumerate(traces):
         path = directory / f"availability-{i}.json"
         require(references["files"][i] == {"file": path.name, "producer": trace["producer"],
@@ -234,7 +240,10 @@ def validate_feedback_archive(directory, manifest, tasks):
     last_end = manifest["started"]["mono_ns"]
     for run in manifest["runs"]:
         label, arm = run["id"], run["arm"]
-        require(arm in FEEDBACK_ARMS and label == f"b{seed}-d0-p4700-{arm}"
+        tag = run["cell"] if window else arm
+        if window:
+            require(WINDOW_CELLS.get(tag) == (arm, run["ack_ms"]), "wrong window treatment")
+        require(arm in FEEDBACK_ARMS and label == f"b{seed}-d0-p4700-{tag}"
                 and run["user_exit"] == 0 and run["ack_all"] is (arm != "FEEDBACK")
                 and run["exclude_declined"] is True and run["filter_resources"] is (arm != "ACK_ALL"),
                 "feedback actor policy mismatch")
@@ -257,6 +266,8 @@ def validate_feedback_archive(directory, manifest, tasks):
                     and flags["--mode"] == "SOLICIT" and flags["--session"] == run["session"]
                     and flags["--group"] == run["group"], "actor invocation mismatch")
             if suffix == "-user":
+                require(flags.get("--study-ack-ms") == (str(run["ack_ms"]) if window else None),
+                        "window option mismatch")
                 require(flags["--period-ms"] == "4700" and Path(flags["--task-plan"]).name == "task-plan.json"
                         and flags["--participation-study"] == flags["--exclude-declined"] == "1"
                         and flags["--filter-resources"] == str(int(run["filter_resources"])),
@@ -284,8 +295,46 @@ def validate_feedback_archive(directory, manifest, tasks):
             sorted(labels) == sorted(child["label"] for child in manifest["children"]),
             "incomplete feedback child roster")
     for field in ("session", "group"):
-        require(len({run[field] for run in manifest["runs"]}) == 3, "reused " + field)
+        require(len({run[field] for run in manifest["runs"]}) == len(manifest["runs"]), "reused " + field)
     return traces[0]["changes"]
+
+
+def window_measurements(records, outcomes, origin, tasks):
+    """Timing only. The installed oracle already validated every submission and match."""
+    starts = {r["sequence"]: r for r in records
+              if r["event"] == "attempt_submitted" and r["attempt"] == 1}
+    selections = {r["sequence"]: r for r in records
+                  if r["event"] == "ack_selection" and r["attempt"] == 1}
+    published, matched = {}, {}
+    for r in records:
+        if r["event"] == "ack_lifecycle":
+            target = published if r["state"] == "REQUEST_PUBLISHED" else matched
+            target.setdefault(r["request_id"], []).append(r["mono_ns"])
+
+    def span(end, start):
+        return (end - start) / 1e6 if end is not None and start is not None else None
+
+    for row in outcomes:
+        task = row["task"]
+        planned = origin + tasks[task - 1]["arrival_ms"] * 1000000
+        start = starts.get(task, {})
+        request = start.get("request_id")
+        begin = start.get("begin_ns")
+        decision = selections.get(task, {})
+        callback = decision.get("mono_ns")
+        pub = next(iter(published.get(request, [])), None)
+        matches = matched.get(request, [])
+        cost = span(callback, planned)
+        row["first"] = {
+            "callback_cost_ms": min(2000, cost) if cost is not None else 2000,
+            "status": ("unsubmitted" if not start else "absent" if not decision else
+                       "late" if cost >= 2000 else "selected" if decision["selected"] else "empty"),
+            "provider": decision.get("selected"), "matched": len(matches),
+            "effective_ack_ms": start.get("effective_ack_ms"),
+            "submit_ms": span(begin, planned), "publish_ms": span(pub, begin),
+            "after_publish_ms": span(callback, pub),
+            "after_match_ms": span(callback, max(matches, default=None)),
+        }
 
 
 def analyze(directory, oracle, *, ndnsf_only=False):
@@ -293,12 +342,13 @@ def analyze(directory, oracle, *, ndnsf_only=False):
     manifest_path = directory / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
     coarse = manifest["schema"] == "ndnsf-spec207-coarse-v1"
-    v2 = manifest["schema"] == "ndnsf-feedback-ablation-v2"
-    feedback = v2 or manifest["schema"] == "ndnsf-feedback-ablation-v1"
+    window = manifest["schema"] == "ndnsf-feedback-window-v1"
+    audited = window or manifest["schema"] == "ndnsf-feedback-ablation-v2"
+    feedback = audited or manifest["schema"] == "ndnsf-feedback-ablation-v1"
     require(not manifest.get("cleanup_errors") and manifest.get("children") and
             all(child["exit"] == 0 for child in manifest["children"]),
             "incomplete cleanup or abnormal process exit")
-    require(manifest["schema"] in ("ndnsf-spec206-comparison-v1", "ndnsf-spec207-coarse-v1",
+    require(manifest["schema"] in ("ndnsf-feedback-window-v1", "ndnsf-spec206-comparison-v1", "ndnsf-spec207-coarse-v1",
                                    "ndnsf-feedback-ablation-v1", "ndnsf-feedback-ablation-v2") and
             manifest["status"] == ("RUN_COMPLETE" if feedback else "ACTORS_COMPLETE_UNQUALIFIED") and
             (manifest["condition"] in ("task-busy", "offline") if coarse else
@@ -327,14 +377,17 @@ def analyze(directory, oracle, *, ndnsf_only=False):
             ["SOLICIT"] if ndnsf_only else ["SOLICIT", "NSC", "GRPC"])
     offset = manifest["seed"] % len(arms)
     expected = arms[offset:] + arms[:offset]
-    if v2:
+    if window:
+        from run_dynamic import window_order
+        expected = window_order(manifest["seed"], manifest["availability_trace"]["profile"])
+    elif audited:
         from run_dynamic import feedback_order
         expected = feedback_order(manifest["seed"])
     require(manifest["arm_order"] == expected and
-            [run["arm"] for run in manifest["runs"]] == expected and
+            [run["cell" if window else "arm"] for run in manifest["runs"]] == expected and
             len({run["id"] for run in manifest["runs"]}) == len(expected),
             "missing, duplicate or misordered comparison arms")
-    if v2:
+    if audited:
         changes = validate_feedback_archive(directory, manifest, tasks)
     runs = []
     for run in manifest["runs"]:
@@ -348,13 +401,13 @@ def analyze(directory, oracle, *, ndnsf_only=False):
             result = subprocess.run(
                 [str(oracle), "--manifest", str(manifest_path), "--run-id", run["id"]],
                 capture_output=True, text=True, timeout=30,
-                env=dict(os.environ, LD_LIBRARY_PATH="/usr/local/lib") if v2 else None)
+                env=dict(os.environ, LD_LIBRARY_PATH="/usr/local/lib") if audited else None)
             require(result.returncode == 0,
                     "native oracle rejected " + run["id"] + ": " + result.stderr.strip())
             native = json.loads(result.stdout)
             require(native["qualified"] is True and native["tasks"] == len(tasks),
                     "native oracle incomplete")
-            if v2:
+            if audited:
                 require(native == run["record_oracle"]["result"] and native["run_id"] == run["id"]
                         and digest(oracle) == run["record_oracle"]["binary_sha256"],
                         "feedback native replay differs from original receipt")
@@ -376,7 +429,7 @@ def analyze(directory, oracle, *, ndnsf_only=False):
                                                     tasks[task - 1]["arrival_ms"] * 1000000) / 1e6,
                                      "provider": row.get("success_provider", row.get("target"))})
             require(len(outcomes) == len(tasks), "native outcome count mismatch")
-            if v2:
+            if audited:
                 require(sorted(row["task"] for row in outcomes) == list(range(1, 14)),
                         "feedback outcome identity")
                 for row in outcomes:
@@ -385,6 +438,8 @@ def analyze(directory, oracle, *, ndnsf_only=False):
                                 if c["offset_ms"] <= task["arrival_ms"])
                     row.update({"class": task["class"],
                                 "a_eligible_at_arrival": task["class"] == "memory" or full})
+            if window:
+                window_measurements(records, outcomes, run["origin_ns"], tasks)
             require(sum(row["success"] for row in outcomes) == native["successes"] and
                     sum(row["client_success"] for row in outcomes) == native["client_successes"],
                     "native corrected outcome mismatch")
@@ -450,7 +505,7 @@ def analyze(directory, oracle, *, ndnsf_only=False):
                                              "selected" if row["selected"] else "empty"),
                                 "callback_ms": (None if row is None else
                                                 (row["mono_ns"] - begin) / 1e6)})
-                if v2:
+                if audited:
                     for src, dest in (("candidate_count", "candidates"),
                                       ("resource_eligible", "resource_eligible"),
                                       ("remaining", "remaining")):
@@ -466,7 +521,7 @@ def analyze(directory, oracle, *, ndnsf_only=False):
                     for node in ("drone1", "drone2")
                     for row in read_jsonl(directory / (run["id"] + "-" + node + ".jsonl"))),
             }
-            if v2:
+            if audited:
                 diagnostics.update(
                     explicit_declines=sum(row.get("event") == "attempt_settled" and
                                           row["reason"] == "declined" for row in records),
@@ -490,7 +545,10 @@ def analyze(directory, oracle, *, ndnsf_only=False):
                      "attempts": attempts,
                      "diagnostics": diagnostics,
                      "native_receipt": native, "traffic": traffic})
-    return {"schema": "ndnsf-feedback-reanalysis-v2" if v2 else
+        if window:
+            runs[-1].update(cell=run["cell"], ack_ms=run["ack_ms"])
+    return {"schema": "ndnsf-feedback-window-reanalysis-v1" if window else
+            "ndnsf-feedback-reanalysis-v2" if audited else
             "ndnsf-feedback-reanalysis-v1" if feedback else
             "ndnsf-spec207-reanalysis-v1" if coarse else "ndnsf-spec206-reanalysis-v1",
             "scope": "record/capture consistency, not standalone signature re-verification",

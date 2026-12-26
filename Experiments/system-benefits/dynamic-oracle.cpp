@@ -91,7 +91,9 @@ checkRecoveryRecords(const Json& manifest, const Json& run,
     check(prepared.at("condition") == condition && before > 0
           && (condition == "prepared" ? after == before : after > before),
           "recovery generation transition");
-    if (manifest.value("schema",std::string{}) == "ndnsf-feedback-ablation-v2") {
+    const auto schema = manifest.value("schema",std::string{});
+    if (schema == "ndnsf-feedback-ablation-v2"
+        || schema == "ndnsf-feedback-window-v1") {
       const auto mode = unsignedField(warmExecutions.at(name),"request_mode");
       check(mode == nsf::tlv::TargetedRequest || mode == nsf::tlv::TargetedBootstrapRequest,
             "feedback-v2 targeted warmup mode");
@@ -176,11 +178,36 @@ struct FeedbackV2View
 Json
 checkFeedbackV2(const FeedbackV2View& view)
 {
+  const auto schema = view.manifest.value("schema", std::string{});
+  const bool windowStudy = schema == "ndnsf-feedback-window-v1";
+  check(schema == "ndnsf-feedback-ablation-v2" || windowStudy,
+        "feedback-v2 schema");
   const auto arm = view.run.at("arm").get<std::string>();
-  check(arm == "FEEDBACK" || arm == "ACK_ALL_USER_FILTER" || arm == "ACK_ALL",
+  check(arm == "FEEDBACK" || arm == "ACK_ALL_USER_FILTER"
+        || (!windowStudy && arm == "ACK_ALL"),
         "feedback-v2 arm identity");
   const bool ackAll = arm != "FEEDBACK";
-  const bool filterResources = arm != "ACK_ALL";
+  const bool filterResources = windowStudy || arm != "ACK_ALL";
+  uint64_t windowAckMs = 250;
+  if (windowStudy) {
+    // The per-run cell is authoritative; there is no manifest-wide window.
+    check(!view.manifest.contains("ack_ms"), "feedback-window manifest ack_ms");
+    check(view.run.contains("cell") && view.run.at("cell").is_string(),
+          "feedback-window cell");
+    const auto cell = view.run.at("cell").get<std::string>();
+    check(cell == "F250" || cell == "U250" || cell == "F175" || cell == "U175",
+          "feedback-window cell");
+    windowAckMs = cell.compare(1,3,"250") == 0 ? 250 : 175;
+    check(arm == (cell[0] == 'F' ? "FEEDBACK" : "ACK_ALL_USER_FILTER"),
+          "feedback-window cell arm");
+    check(view.run.contains("ack_ms") && view.run.at("ack_ms").is_number_unsigned()
+          && view.run.at("ack_ms").get<uint64_t>() == windowAckMs,
+          "feedback-window cell window");
+    const auto& reference = view.manifest.at("availability_trace");
+    check(reference.at("profile") == "window-paired"
+          || reference.at("profile") == "fast",
+          "feedback-window availability profile");
+  }
   check(view.manifest.contains("retry_policy")
         && view.manifest.at("retry_policy") == "exclude-confirmed-decline-v1",
         "feedback-v2 retry policy");
@@ -204,10 +231,32 @@ checkFeedbackV2(const FeedbackV2View& view)
   check(strategy.at("mode") == "SOLICIT" && strategy.at("participation_study") == true
         && strategy.at("filter_resources") == filterResources
         && strategy.at("exclude_declined") == true
-        && strategy.at("attempt_ms") == 600 && strategy.at("ack_ms") == 250
+        && strategy.at("attempt_ms") == 600
+        && strategy.at("ack_ms") == (windowStudy ? windowAckMs : 250)
         && strategy.at("max_attempts") == 3 && unsignedField(strategy,"mono_ns") < view.origin
         && strategy.at("retry_policy") == "exclude-confirmed-decline-v1",
         "feedback-v2 startup strategy");
+
+  std::map<std::string,std::vector<const Json*>> lifecycles;
+  size_t lifecycleRows = 0;
+  bool shutdownSeen = false;
+  for (const auto& row : view.users) {
+    if (row.at("event") == "shutdown") shutdownSeen = true;
+    check(row.at("event") != "ack_lifecycle_overflow",
+          "feedback-window lifecycle overflow");
+    if (row.at("event") != "ack_lifecycle") continue;
+    check(windowStudy, "unexpected lifecycle record");
+    check(!shutdownSeen, "feedback-window lifecycle after shutdown");
+    ++lifecycleRows;
+    check(row.contains("state") && row.at("state").is_string()
+          && row.contains("request_id") && row.at("request_id").is_string(),
+          "feedback-window lifecycle shape");
+    unsignedField(row,"mono_ns");
+    lifecycles[row.at("request_id").get<std::string>()].push_back(&row);
+  }
+  check(lifecycleRows <= 117, "feedback-window lifecycle bound");
+  for (const auto& entry : lifecycles)
+    check(view.requestKeys.count(entry.first), "feedback-window lifecycle request identity");
 
   check(!view.acknowledgments.empty(), "feedback-v2 missing Provider decisions");
   std::set<std::string> decided;
@@ -313,6 +362,47 @@ checkFeedbackV2(const FeedbackV2View& view)
       check(request != "/" && !request.empty(), "feedback-v2 attempt request identity");
       check(unsignedField(attempt,"deadline_ns") == std::min<uint64_t>(deadline,begin+600000000),
             "feedback-v2 attempt deadline");
+      if (windowStudy) {
+        check(attempt.contains("effective_ack_ms")
+              && attempt.at("effective_ack_ms").is_number_unsigned(),
+              "feedback-window effective ACK");
+        const auto localDeadline = std::min<uint64_t>(deadline,begin+600000000);
+        const int budget = localDeadline > begin
+          ? static_cast<int>((localDeadline-begin)/1000000) : 0;
+        const int plannedAck = std::min<int>(id == 1 ? 250
+          : static_cast<int>(windowAckMs),std::max(1,budget));
+        check(attempt.at("effective_ack_ms") == plannedAck,
+              "feedback-window effective ACK");
+        const bool hasSelection = view.selections.count(key) != 0;
+        const uint64_t decision = hasSelection
+          ? unsignedField(view.selections.at(key),"mono_ns") : deadline;
+        const auto found = lifecycles.find(request);
+        size_t publishes = 0, matched = 0;
+        uint64_t publishNs = 0, earliestMatch = 0;
+        if (found != lifecycles.end()) {
+          for (const Json* row : found->second) {
+            const auto state = row->at("state").get<std::string>();
+            const auto observed = unsignedField(*row,"mono_ns");
+            check(observed >= begin && observed <= decision,
+                  "feedback-window lifecycle timing");
+            if (state == "REQUEST_PUBLISHED") {
+              check(++publishes == 1, "feedback-window duplicate publish");
+              publishNs = observed;
+            }
+            else if (state == "ACK_MATCHED") {
+              if (matched == 0 || observed < earliestMatch) earliestMatch = observed;
+              ++matched;
+            }
+            else throw std::runtime_error("feedback-window lifecycle state");
+          }
+        }
+        check((!hasSelection && !matched) || publishes == 1, "feedback-window lifecycle publish");
+        check(!publishes || !matched || publishNs <= earliestMatch,
+              "feedback-window lifecycle order");
+        check(hasSelection ? matched == view.selections.at(key).at("candidates").size()
+                           : matched <= 2,
+              "feedback-window lifecycle match count");
+      }
       const bool timeout = number == attemptCount && terminal.at("terminal") == "timeout"
                            && terminalNs >= deadline;
       if (!view.selections.count(key)) {
@@ -333,7 +423,10 @@ checkFeedbackV2(const FeedbackV2View& view)
       check(selection.at("filter_resources") == filterResources
             && selection.at("exclude_declined") == true,
             "feedback-v2 selection policy record");
-      check(decision >= begin && decision < deadline, "feedback-v2 selection time");
+      const bool harmlessLate = windowStudy && timeout && !view.executions.count(request)
+                                && !responses.count(key);
+      check(decision >= begin && (decision < deadline || harmlessLate),
+            "feedback-v2 selection time");
       std::set<std::string> snapshot;
       check(selection.contains("excluded") && selection.at("excluded").is_array(),
             "feedback-v2 excluded snapshot");
@@ -551,13 +644,16 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
   const auto tasks = decodeTaskPlan(plan,unsignedField(manifest,"window_ms"),
                                    unsignedField(manifest,"period_ms"));
   const auto schema = manifest.value("schema", std::string{});
-  const bool feedbackV2 = schema == "ndnsf-feedback-ablation-v2";
+  const bool feedbackWindow = schema == "ndnsf-feedback-window-v1";
+  const bool feedbackV2 = schema == "ndnsf-feedback-ablation-v2" || feedbackWindow;
   const bool comparison = schema == "ndnsf-spec206-comparison-v1"
     || schema == "ndnsf-spec207-coarse-v1"
     || schema == "ndnsf-feedback-ablation-v1"
-    || schema == "ndnsf-feedback-ablation-v2";
+    || schema == "ndnsf-feedback-ablation-v2"
+    || feedbackWindow;
   const bool participationStudy = schema == "ndnsf-feedback-ablation-v1"
-    || schema == "ndnsf-feedback-ablation-v2";
+    || schema == "ndnsf-feedback-ablation-v2"
+    || feedbackWindow;
   const bool coarse = schema == "ndnsf-spec207-coarse-v1"
     && run.at("arm") == "ADS_COARSE";
   if (schema == "ndnsf-spec207-coarse-v1")
@@ -1868,6 +1964,128 @@ checkRecordFixtures()
   broken = xArchive;
   v2FindUser(broken.users,"attempt_response",1,1)["error"] = "ordinary failure";
   denyV2(broken,"feedback-v2 settlement reason");
+
+  // Spec300 window study: one per-run cell/window plus bounded lifecycle rows.
+  auto windowBuild = [&](const std::string& cell,uint64_t window,
+                         const std::vector<V2TaskSpec>& planned) {
+    const std::string arm = cell[0] == 'F' ? "FEEDBACK" : "ACK_ALL_USER_FILTER";
+    auto archive = v2Build(arm,window,planned);
+    archive.manifest["schema"] = "ndnsf-feedback-window-v1";
+    archive.manifest["availability_trace"] = {{"profile","window-paired"},
+      {"files",Json::array()}};
+    archive.run["cell"] = cell;
+    archive.run["ack_ms"] = cell.compare(1,3,"250") == 0 ? uint64_t{250} : uint64_t{175};
+    const uint64_t configured = archive.run.at("ack_ms").get<uint64_t>();
+    for (auto& row : archive.users) {
+      if (row.at("event") == "strategy") row["ack_ms"] = configured;
+      if (row.at("event") != "attempt_submitted") continue;
+      const auto begin = unsignedField(row,"begin_ns");
+      const auto deadline = unsignedField(row,"deadline_ns");
+      const auto budget = deadline > begin ? (deadline - begin) / 1000000 : 0;
+      const auto ack = std::min<int>(unsignedField(row,"sequence") == 1 ? 250
+        : static_cast<int>(configured),std::max<int>(1,static_cast<int>(budget)));
+      row["effective_ack_ms"] = ack;
+    }
+    std::vector<Json> lifecycle;
+    for (const auto& row : archive.users) {
+      if (row.at("event") != "attempt_submitted") continue;
+      const auto begin = unsignedField(row,"begin_ns");
+      const auto sequence = unsignedField(row,"sequence");
+      const auto number = unsignedField(row,"attempt");
+      const auto request = row.at("request_id").get<std::string>();
+      lifecycle.push_back({{"event","ack_lifecycle"},{"state","REQUEST_PUBLISHED"},
+        {"request_id",request},{"mono_ns",begin + 5000000ULL}});
+      const auto selection = std::find_if(archive.users.begin(),archive.users.end(),
+        [&](const Json& candidate) {
+          return candidate.at("event") == "ack_selection"
+            && unsignedField(candidate,"sequence") == sequence
+            && unsignedField(candidate,"attempt") == number;
+        });
+      if (selection == archive.users.end()) continue;
+      for (size_t index = 0; index < selection->at("candidates").size(); ++index)
+        lifecycle.push_back({{"event","ack_lifecycle"},{"state","ACK_MATCHED"},
+          {"request_id",request},{"mono_ns",begin + 10000000ULL}});
+    }
+    const auto shutdown = std::find_if(archive.users.begin(),archive.users.end(),
+      [](const Json& row) { return row.at("event") == "shutdown"; });
+    check(shutdown != archive.users.end(),"window shutdown row missing");
+    archive.users.insert(shutdown,lifecycle.begin(),lifecycle.end());
+    for (auto& row : archive.users) row = Json::parse(row.dump());
+    return archive;
+  };
+  const auto windowArchive = windowBuild("U250",5000,{
+    {v2Compute,0,{{100000000,{a,b},b,"",b,140000000,150000000,"success"}}},
+    {v2Memory,4700,{{4800000000,{a,b},a,"",a,4840000000,4850000000,"success"}}}});
+  v2Require(windowArchive,0,2,0);
+  const auto fWindow = windowBuild("F175",5000,{
+    {v2Compute,0,{{100000000,{b},b,"",b,140000000,150000000,"success"}}},
+    {v2Memory,4700,{{4800000000,{a,b},a,"",a,4840000000,4850000000,"success"}}}});
+  v2Require(fWindow,0,2,0);
+  auto delayed = unresolved(windowBuild("U175",3000,{{v2Compute,0,{
+    {100000000,{a,b},b,"",b,140000000,150000000,"success"}}}}));
+  v2FindUser(delayed.users,"ack_selection",1,1)["mono_ns"] = v2Origin + 2000000000ULL;
+  v2Require(delayed,0,0,0);
+  delayed.users.erase(std::remove_if(delayed.users.begin(),delayed.users.end(),
+    [](const Json& row) { return row.at("event") == "ack_selection"; }),delayed.users.end());
+  v2Require(delayed,0,0,0);
+  const auto clipped = windowBuild("U175",3000,{{v2Compute,0,{
+    {100000000,{a},"","","",0,700000000,"empty"},
+    {1850000000,{a,b},b,"",b,1890000000,1900000000,"success"}}}});
+  v2Require(clipped,0,1,1);
+  auto brokenWindow = clipped;
+  auto& retry = v2FindUser(brokenWindow.users,"attempt_submitted",1,2);
+  check(retry.at("effective_ack_ms") == 150, "window budget clipping");
+  retry["effective_ack_ms"] = uint64_t{175};
+  denyV2(brokenWindow,"feedback-window effective ACK");
+  brokenWindow = windowArchive;
+  brokenWindow.users.erase(std::remove_if(brokenWindow.users.begin(),brokenWindow.users.end(),
+    [](const Json& row) {
+      return row.at("event") == "ack_lifecycle" && row.at("state") == "ACK_MATCHED"
+        && row.at("request_id") == "/request/1/1";
+    }),brokenWindow.users.end());
+  denyV2(brokenWindow,"feedback-window lifecycle match count");
+  brokenWindow = windowArchive;
+  for (auto& row : brokenWindow.users)
+    if (row.at("event") == "ack_lifecycle") row["request_id"] = "/unknown";
+  denyV2(brokenWindow,"feedback-window lifecycle request identity");
+  brokenWindow = windowArchive;
+  {
+    auto& publish = [&]() -> Json& {
+      for (auto& row : brokenWindow.users)
+        if (row.at("event") == "ack_lifecycle"
+            && row.at("state") == "REQUEST_PUBLISHED"
+            && row.at("request_id") == "/request/1/1") return row;
+      throw std::runtime_error("window publish row missing");
+    }();
+    publish["mono_ns"] = v2Origin + 121000000ULL;
+  }
+  denyV2(brokenWindow,"feedback-window lifecycle timing");
+  brokenWindow = windowArchive;
+  for (auto& row : brokenWindow.users)
+    if (row.at("event") == "attempt_submitted" && row.at("sequence") == 1
+        && row.at("attempt") == 1) row["effective_ack_ms"] = 175;
+  denyV2(brokenWindow,"feedback-window effective ACK");
+  brokenWindow = windowArchive;
+  brokenWindow.run["cell"] = "U175";
+  denyV2(brokenWindow,"feedback-window cell window");
+  brokenWindow = windowArchive;
+  brokenWindow.manifest["ack_ms"] = 250;
+  denyV2(brokenWindow,"feedback-window manifest ack_ms");
+  brokenWindow = windowArchive;
+  brokenWindow.manifest["availability_trace"]["profile"] = "slow";
+  denyV2(brokenWindow,"feedback-window availability profile");
+  brokenWindow = windowArchive;
+  {
+    const auto duplicate = std::find_if(brokenWindow.users.begin(),brokenWindow.users.end(),
+      [](const Json& row) {
+        return row.at("event") == "ack_lifecycle"
+          && row.at("state") == "REQUEST_PUBLISHED"
+          && row.at("request_id") == "/request/1/1";
+      });
+    check(duplicate != brokenWindow.users.end(),"window publish row missing");
+    brokenWindow.users.insert(duplicate + 1,*duplicate);
+  }
+  denyV2(brokenWindow,"feedback-window duplicate publish");
   return rejected;
 }
 
@@ -2033,7 +2251,8 @@ checkArchive(const std::string& manifestPath, const std::string& runId)
   const std::string planText((std::istreambuf_iterator<char>(planFile)),{});
   const auto manifest = Json::parse(manifestFile), plan = Json::parse(planText);
   const auto archiveSchema = manifest.at("schema").get<std::string>();
-  const bool feedbackV2 = archiveSchema == "ndnsf-feedback-ablation-v2";
+  const bool feedbackWindow = archiveSchema == "ndnsf-feedback-window-v1";
+  const bool feedbackV2 = archiveSchema == "ndnsf-feedback-ablation-v2" || feedbackWindow;
   check(archiveSchema == "ndnsf-dynamic205-v2"
         || archiveSchema == "ndnsf-dynamic205-e2-v1"
         || archiveSchema == "ndnsf-dynamic205-e3-v1"
@@ -2049,6 +2268,12 @@ checkArchive(const std::string& manifestPath, const std::string& runId)
           && manifest.at("post_selection_wait") == true,
           "feedback-v2 archive post-selection wait");
     check(manifest.at("condition") == "task-busy", "feedback-v2 archive condition");
+  }
+  if (feedbackWindow) {
+    check(unsignedField(manifest,"window_ms") == 60000
+          && unsignedField(manifest,"period_ms") == 4700, "feedback-window schedule");
+    check(manifest.at("recovery_condition") == "prepared",
+          "feedback-window archive recovery condition");
   }
   unsigned char digest[SHA256_DIGEST_LENGTH];
   SHA256(reinterpret_cast<const unsigned char*>(planText.data()),planText.size(),digest);
@@ -2082,7 +2307,7 @@ checkArchive(const std::string& manifestPath, const std::string& runId)
       check(runs.front().at("user_exit") == 0, "feedback-v2 User exit");
       check(runs.front().at("arm") == "FEEDBACK"
             || runs.front().at("arm") == "ACK_ALL_USER_FILTER"
-            || runs.front().at("arm") == "ACK_ALL",
+            || (!feedbackWindow && runs.front().at("arm") == "ACK_ALL"),
             "feedback-v2 archive arm");
     }
     const auto& capture = manifest.at("capture").at(runId + "-relay-any");
@@ -2099,7 +2324,8 @@ checkArchive(const std::string& manifestPath, const std::string& runId)
     const auto& reference = manifest.at("availability_trace");
     check(reference.is_object() && reference.size() == 2
           && (reference.at("profile") == "stable" || reference.at("profile") == "slow"
-              || reference.at("profile") == "fast")
+              || reference.at("profile") == "fast"
+              || (feedbackWindow && reference.at("profile") == "window-paired"))
           && reference.at("files").is_array() && reference.at("files").size() == 2,
           "archive trace references");
     for (size_t index = 0; index < 2; ++index) {
