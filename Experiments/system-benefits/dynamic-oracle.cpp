@@ -205,7 +205,8 @@ checkFeedbackV2(const FeedbackV2View& view)
           "feedback-window cell window");
     const auto& reference = view.manifest.at("availability_trace");
     check(reference.at("profile") == "window-paired"
-          || reference.at("profile") == "fast",
+          || reference.at("profile") == "fast"
+          || reference.at("profile") == "shortage",
           "feedback-window availability profile");
   }
   check(view.manifest.contains("retry_policy")
@@ -645,6 +646,9 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
                                    unsignedField(manifest,"period_ms"));
   const auto schema = manifest.value("schema", std::string{});
   const bool feedbackWindow = schema == "ndnsf-feedback-window-v1";
+  const bool shortage = feedbackWindow
+    && manifest.value("availability_trace", Json::object())
+         .value("profile", std::string{}) == "shortage";
   const bool feedbackV2 = schema == "ndnsf-feedback-ablation-v2" || feedbackWindow;
   const bool comparison = schema == "ndnsf-spec206-comparison-v1"
     || schema == "ndnsf-spec207-coarse-v1"
@@ -756,13 +760,17 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
       return task.memory == (index == 1) ? 2000 : 1000;
     }
     const bool full = available(index,time);
-    const int compute = index == 0 ? (taskBusy && !full ? 3 : 8) : 4;
-    const int memory = index == 1 ? (taskBusy && !full ? 3 : 8) : 4;
+    const bool constricted = taskBusy && !full;
+    const int compute = shortage && constricted ? 3 :
+                        index == 0 ? (constricted ? 3 : 8) : 4;
+    const int memory = shortage && constricted ? 3 :
+                       index == 1 ? (constricted ? 3 : 8) : 4;
     check(state.at("compute_units") == compute && state.at("memory_units") == memory,
           "resource identity mismatch");
     check(state.at("available") == (taskBusy || full),"availability trace mismatch");
     if (!taskBusy && !full) return 0;
-    if (taskBusy && !full && task.memory == (index == 1)) return 0;
+    if (shortage && constricted) return 0;
+    if (!shortage && constricted && task.memory == (index == 1)) return 0;
     return task.memory == (index == 1) ? 2000 : 1000;
   };
   for (const auto& row : users) {
@@ -2325,7 +2333,8 @@ checkArchive(const std::string& manifestPath, const std::string& runId)
     check(reference.is_object() && reference.size() == 2
           && (reference.at("profile") == "stable" || reference.at("profile") == "slow"
               || reference.at("profile") == "fast"
-              || (feedbackWindow && reference.at("profile") == "window-paired"))
+              || (feedbackWindow && (reference.at("profile") == "window-paired"
+                                     || reference.at("profile") == "shortage")))
           && reference.at("files").is_array() && reference.at("files").size() == 2,
           "archive trace references");
     for (size_t index = 0; index < 2; ++index) {

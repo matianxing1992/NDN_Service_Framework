@@ -609,3 +609,54 @@ def test_reject_mixed_window_options_before_launch(tmp_path, monkeypatch, extra)
     with pytest.raises(SystemExit) as failure:
         MATRIX.main()
     assert failure.value.code == 2 and not (tmp_path / "out").exists()
+
+
+def test_shortage_schedule_and_shared_states():
+    import run_dynamic as actor
+    assert actor.window_order(30300, "shortage") == ["F250", "U250", "U175", "F175"]
+    traces = actor.availability_traces("shortage", 60000, 30300)
+    assert [trace["producer"] for trace in traces] == [
+        "/example/hello/provider/A", "/example/hello/provider/B"]
+    assert traces[0]["changes"] == traces[1]["changes"]
+    delays = (0, 850, 1500, 2300)
+    expected = []
+    for index in range(1, 13):
+        delay = delays[((index - 1) % 4 + (index - 1) // 4) % 4]
+        if delay:
+            expected.extend([
+                {"offset_ms": index * 4700 - 400, "available": False},
+                {"offset_ms": index * 4700 + delay, "available": True}])
+    assert traces[0]["changes"] == [{"offset_ms": 0, "available": True}, *expected]
+
+
+def test_shortage_profile_and_seed_are_single_opt_in():
+    import run_dynamic as actor
+    with pytest.raises(ValueError, match="shortage"):
+        actor.window_order(30301, "shortage")
+    with pytest.raises(ValueError, match="shortage"):
+        actor.window_order(30200, "shortage")
+    with pytest.raises(ValueError, match="shortage"):
+        actor.availability_traces("shortage", 60000, 30301)
+    with pytest.raises(ValueError, match="shortage"):
+        actor.availability_traces("shortage", 3000, 30300)
+    # Old window profiles keep their original seed boundaries and orders.
+    assert actor.window_order(30200, "fast") == ["F250", "U250", "U175", "F175"]
+    assert actor.window_order(30100, "window-paired") == ["F250", "U250", "U175", "F175"]
+    with pytest.raises(ValueError):
+        actor.window_order(30208, "fast")
+    with pytest.raises(ValueError):
+        actor.availability_traces("window-paired", 60000, 30108)
+
+
+def test_shortage_arrival_eligibility_requires_full_state():
+    import analyze_spec206 as single
+    changes = [{"offset_ms": 0, "available": True},
+               {"offset_ms": 4300, "available": False},
+               {"offset_ms": 5550, "available": True}]
+    compute = {"arrival_ms": 4700, "class": "compute"}
+    memory = {"arrival_ms": 4700, "class": "memory"}
+    assert not single.arrival_eligibility(compute, changes, True)
+    assert not single.arrival_eligibility(memory, changes, True)
+    assert single.arrival_eligibility(memory, changes, False)
+    assert single.arrival_eligibility({"arrival_ms": 0, "class": "compute"},
+                                      changes, True)

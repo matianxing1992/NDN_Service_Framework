@@ -13,8 +13,11 @@ int main(int argc,char** argv) try {
   const int providerIndex = options.number("--index", 0);
   const bool taskBusy = options.number("--task-busy", 0) == 1;
   const bool ackAll = options.number("--ack-all", 0) == 1;
+  const bool jointShortage = options.number("--joint-shortage", 0) == 1;
   if (ackAll && (mode != "SOLICIT" || !taskBusy))
     throw std::invalid_argument("ACK-all requires SOLICIT task-busy study");
+  if (jointShortage && (mode != "SOLICIT" || !taskBusy))
+    throw std::invalid_argument("joint shortage requires SOLICIT task-busy study");
   if (recoveryCondition != "none" && recoveryCondition != "prepared"
       && recoveryCondition != "reregister")
     throw std::invalid_argument("recovery condition");
@@ -50,7 +53,8 @@ int main(int argc,char** argv) try {
     int compute = state.computeUnits(), memory = state.memoryUnits();
     const bool full = state.available(now);
     if (taskBusy && !full) {
-      if (providerIndex == 0) compute = 3;
+      if (jointShortage) compute = memory = 3;
+      else if (providerIndex == 0) compute = 3;
       else memory = 3;
     }
     return std::tuple<bool, int, int>{taskBusy || full, compute, memory};

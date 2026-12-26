@@ -220,8 +220,10 @@ def validate_feedback_archive(directory, manifest, tasks):
     references = manifest["availability_trace"]
     profile = references["profile"]
     paired = window and profile == "window-paired"
-    require((profile == "fast" or paired) and len(references["files"]) == 2,
+    shortage = window and profile == "shortage"
+    require((profile == "fast" or paired or shortage) and len(references["files"]) == 2,
             "wrong feedback profile")
+    require(not shortage or seed == 30300, "wrong shortage seed")
     classes = (["compute"] + ["memory"] * 12 if paired else
                [("compute", "compute", "memory", "memory")[(seed + i) % 4] for i in range(13)])
     require([task["class"] for task in tasks] == classes, "feedback task phase mismatch")
@@ -277,6 +279,7 @@ def validate_feedback_archive(directory, manifest, tasks):
                 require(flags["--identity"] == trace["producer"]
                         and flags["--recovery-condition"] == "prepared"
                         and flags["--force-unavailable"] == flags["--dwell-ms"] == "0"
+                        and flags.get("--joint-shortage") == ("1" if shortage else None)
                         and Path(flags["--availability-trace"]).name ==
                         references["files"][0 if suffix == "-drone1" else 1]["file"]
                         and flags["--ack-all"] == str(int(run["ack_all"])) and
@@ -297,6 +300,12 @@ def validate_feedback_archive(directory, manifest, tasks):
     for field in ("session", "group"):
         require(len({run[field] for run in manifest["runs"]}) == len(manifest["runs"]), "reused " + field)
     return traces[0]["changes"]
+
+
+def arrival_eligibility(task, changes, shortage):
+    full = next(change["available"] for change in reversed(changes)
+                if change["offset_ms"] <= task["arrival_ms"])
+    return full if shortage else task["class"] == "memory" or full
 
 
 def window_measurements(records, outcomes, origin, tasks):
@@ -344,6 +353,7 @@ def analyze(directory, oracle, *, ndnsf_only=False):
     coarse = manifest["schema"] == "ndnsf-spec207-coarse-v1"
     window = manifest["schema"] == "ndnsf-feedback-window-v1"
     audited = window or manifest["schema"] == "ndnsf-feedback-ablation-v2"
+    shortage = window and manifest.get("availability_trace", {}).get("profile") == "shortage"
     feedback = audited or manifest["schema"] == "ndnsf-feedback-ablation-v1"
     require(not manifest.get("cleanup_errors") and manifest.get("children") and
             all(child["exit"] == 0 for child in manifest["children"]),
@@ -434,10 +444,9 @@ def analyze(directory, oracle, *, ndnsf_only=False):
                         "feedback outcome identity")
                 for row in outcomes:
                     task = tasks[row["task"] - 1]
-                    full = next(c["available"] for c in reversed(changes)
-                                if c["offset_ms"] <= task["arrival_ms"])
                     row.update({"class": task["class"],
-                                "a_eligible_at_arrival": task["class"] == "memory" or full})
+                                "a_eligible_at_arrival": arrival_eligibility(
+                                    task, changes, shortage)})
             if window:
                 window_measurements(records, outcomes, run["origin_ns"], tasks)
             require(sum(row["success"] for row in outcomes) == native["successes"] and

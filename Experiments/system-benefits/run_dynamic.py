@@ -38,6 +38,28 @@ WINDOW_CELLS = {"F250": ("FEEDBACK", 250), "U250": ("ACK_ALL_USER_FILTER", 250),
 RETRY_POLICY = "exclude-confirmed-decline-v1"
 
 
+def git_argv(*args):
+    """Run Git as the checkout owner; a mapped owner needs no runuser."""
+    owner = REPO.stat().st_uid
+    prefix = ([] if owner == os.geteuid() else
+              ["runuser", "-u", pwd.getpwuid(owner).pw_name, "--"])
+    return prefix + ["git", "-C", str(REPO), *args]
+
+
+def tcpdump_privilege():
+    """Keep mapped root only for a verified single-UID user namespace."""
+    try:
+        rows = [line.split() for line in
+                Path("/proc/self/uid_map").read_text().splitlines() if line.strip()]
+        if os.geteuid() == 0 and len(rows) == 1:
+            inside, outside, length = (int(value) for value in rows[0])
+            if inside == 0 and outside != 0 and length == 1:
+                return ["-Z", "root"]
+    except (OSError, ValueError):
+        pass
+    return []
+
+
 def pin_feedback_controller(seed):
     """Match the Controller's pinned signing key on all peers after seed reconciliation."""
     identity = IDENTITIES["gs"][0]
@@ -66,6 +88,10 @@ def feedback_order(seed):
 
 def window_order(seed, profile):
     """Counterbalance four treatments. The separate pilots never enter a matrix."""
+    if profile == "shortage":
+        if seed != 30300:
+            raise ValueError("invalid shortage-study seed/profile")
+        return [tuple(WINDOW_CELLS)[index] for index in (0, 1, 3, 2)]
     paired = profile == "window-paired"
     base = 30100 if paired else 30200
     if profile not in ("fast", "window-paired") or not base - 1 <= seed < base + 8:
@@ -101,7 +127,7 @@ def usage():
 
 def availability_traces(profile, window_ms, seed):
     """Freeze complementary, balanced traces; users never receive future states."""
-    if profile not in ("stable", "slow", "fast", "window-paired") or window_ms not in (3000, 60000):
+    if profile not in ("stable", "slow", "fast", "window-paired", "shortage") or window_ms not in (3000, 60000):
         raise ValueError("unsupported availability profile/window")
     rows = [[{"offset_ms": 0, "available": True}] for _ in range(2)]
     if profile == "window-paired":
@@ -113,6 +139,17 @@ def availability_traces(profile, window_ms, seed):
             full = state == "H"
             if rows[1][-1]["available"] != full:
                 rows[1].append({"offset_ms": index * 4700 - 1000, "available": full})
+    elif profile == "shortage":
+        if window_ms != 60000 or seed != 30300:
+            raise ValueError("invalid shortage trace")
+        delays = (0, 850, 1500, 2300)
+        for index in range(1, 13):
+            delay = delays[((index - 1) % 4 + (index - 1) // 4) % 4]
+            if delay == 0:
+                continue
+            for row in rows:
+                row.append({"offset_ms": index * 4700 - 400, "available": False})
+                row.append({"offset_ms": index * 4700 + delay, "available": True})
     elif profile != "stable":
         count = max(1, window_ms // (10000 if profile == "slow" else 1000))
         weights = [3 + index % 5 for index in range(count)]
@@ -270,7 +307,7 @@ def run_locked(args, parser, root, output, lock, started):
     calibrated_handler = (coarse_comparison and args.comparison_condition in ("task-busy", "offline")
                           and args.handler_ms == 80)
     if comparison:
-        if (args.availability_profile not in ("legacy", "slow", "fast", "window-paired") or args.dwell_ms != 0 or
+        if (args.availability_profile not in ("legacy", "slow", "fast", "window-paired", "shortage") or args.dwell_ms != 0 or
                 (args.handler_ms != 5 and not calibrated_handler)
                 or args.force_unavailable or
                 args.recovery_condition not in ("none", "prepared")):
@@ -328,8 +365,7 @@ def run_locked(args, parser, root, output, lock, started):
                 "scope": "protected native invocation; simulated availability, not real flight",
                 "advertisement_transport": "public SVSPubSub, Producer-cert signed; experiment baseline, not unmodified NDNSD",
                 "trust_profile": "fixed root; root-issued actor certificates; per-node private keys",
-                "git_head": subprocess.check_output(["runuser", "-u",pwd.getpwuid(REPO.stat().st_uid).pw_name,
-                    "--","git","-C",str(REPO),"rev-parse","HEAD"],text=True).strip()}
+                "git_head": subprocess.check_output(git_argv("rev-parse", "HEAD"), text=True).strip()}
     if args.recovery_condition != "none":
         manifest["schema"] = "ndnsf-dynamic205-e2-v1"
         manifest["recovery_condition"] = args.recovery_condition
@@ -361,12 +397,11 @@ def run_locked(args, parser, root, output, lock, started):
         manifest["ndn_certificates"] = {p.name: digest(p) for p in certs}
         for cert in certs:
             shutil.copyfile(cert, output / cert.name)
-        owner = pwd.getpwuid(REPO.stat().st_uid).pw_name
-        diff = subprocess.check_output(["runuser", "-u", owner, "--", "git", "-C", str(REPO),
-                                        "diff", "--binary", "HEAD", "--", "ndn-service-framework",
-                                        "examples", "Experiments/system-benefits",
-                                        "Experiments/targeted-invocation", "wscript",
-                                        "scripts/analyze-spec206-matrix.py"])
+        diff = subprocess.check_output(git_argv(
+            "diff", "--binary", "HEAD", "--", "ndn-service-framework",
+            "examples", "Experiments/system-benefits",
+            "Experiments/targeted-invocation", "wscript",
+            "scripts/analyze-spec206-matrix.py"))
         manifest["tracked_diff_sha256"] = hashlib.sha256(diff).hexdigest()
     manifest["source_sha256"] = {p.name: digest(p) for p in sources}
     if cross_baselines:
@@ -668,7 +703,7 @@ def run_locked(args, parser, root, output, lock, started):
                 interface = ("any" if comparison else
                              ndn.net["relay"].connectionsTo(ndn.net[peer])[0][0].name)
                 capture, log = launch(ndn.net["relay"], label + "-capture-" + peer,
-                    ["tcpdump", "-n", "-U", "-s", "0", "-i", interface, "-w",
+                    ["tcpdump", "-n", "-U", "-s", "0", *tcpdump_privilege(), "-i", interface, "-w",
                      str(output / (label + "-" + peer + ".pcap")), "ip"])
                 wait_marker(capture, log, "listening on", seconds=5)
                 captures.append(capture)
@@ -693,6 +728,8 @@ def run_locked(args, parser, root, output, lock, started):
                          "--handler-ms",str(args.handler_ms),"--force-unavailable","1" if args.force_unavailable else "0",
                          "--records", str(output / (label + "-" + node_name + ".jsonl"))]
                         + (["--task-busy", "1"] if args.comparison_condition == "task-busy" else [])
+                        + (["--joint-shortage", "1"]
+                           if args.availability_profile == "shortage" else [])
                         + (["--ack-all", str(int(ack_all))] if study or ack_all else [])
                         + (["--availability-trace", str(output / trace_references[provider_index]["file"]),
                             "--window-ms", str(args.window_ms)]
@@ -879,7 +916,8 @@ if __name__ == "__main__":
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--seed", type=int, default=20401)
     parser.add_argument("--dwell-ms", type=int, choices=(0, 500, 5000), default=0)
-    parser.add_argument("--availability-profile", choices=("legacy", "stable", "slow", "fast", "window-paired"),
+    parser.add_argument("--availability-profile", choices=("legacy", "stable", "slow", "fast", "window-paired",
+                                                           "shortage"),
                         default="legacy")
     parser.add_argument("--window-ms", type=int, choices=(3000, 60000), default=60000)
     parser.add_argument("--period-ms",type=int,choices=(100,1000,4700),default=4700)
@@ -906,12 +944,15 @@ if __name__ == "__main__":
     if args.feedback_window:
         if args.feedback_v2:
             parser.error("choose one feedback study")
+        if args.availability_profile == "shortage" and (
+                args.seed != 30300 or args.window_ms != 60000 or args.period_ms != 4700):
+            parser.error("shortage profile requires seed 30300, 60 s and 4700 ms arrivals")
         try:
             window_order(args.seed, args.availability_profile)
         except ValueError as error:
             parser.error(str(error))
-    elif args.availability_profile == "window-paired":
-        parser.error("paired window profile requires --feedback-window")
+    elif args.availability_profile in ("window-paired", "shortage"):
+        parser.error("window-paired/shortage profile requires --feedback-window")
     if (args.feedback_v2 or args.feedback_window) and (not args.participation_study or args.arm or extra
                              or (args.feedback_v2 and args.availability_profile != "fast") or args.dwell_ms
                              or args.recovery_condition not in ("none", "prepared")
