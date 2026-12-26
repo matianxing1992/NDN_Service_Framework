@@ -4,7 +4,9 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-local.hpp"
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -12,6 +14,18 @@
 namespace ndnsf::di {
 
 namespace {
+
+bool
+isSubnormal(float value)
+{
+  // A worker may treat subnormal inputs as zero independently of its rounding
+  // mode. Inspect the FP32 bits before conversion to double or comparison.
+  std::uint32_t bits;
+  static_assert(sizeof(bits) == sizeof(value));
+  std::memcpy(&bits, &value, sizeof(bits));
+  const auto magnitude = bits & 0x7fffffffU;
+  return magnitude != 0 && magnitude < 0x00800000U;
+}
 
 std::uint64_t
 parameterElements(const std::vector<std::int64_t>& shape)
@@ -113,6 +127,34 @@ TrainingStateStore::lastDecision() const
   return m_lastDecision;
 }
 
+std::string
+TrainingStateStore::parameterDigest(const std::vector<float>& parameters)
+{
+  std::lock_guard<std::mutex> lock(m_mutex);
+  return parameterDigestLocked(parameters);
+}
+
+std::string
+TrainingStateStore::parameterDigestLocked(const std::vector<float>& parameters)
+{
+  if (parameters.size() != m_parameters.size())
+    throw std::invalid_argument("training parameter vector differs from the layout");
+  if (std::fegetround() != FE_TONEAREST ||
+      std::any_of(parameters.begin(), parameters.end(), isSubnormal))
+    return nativeTrainingParameterDigest(m_layout, parameters);
+
+  // The byte digest is a local lookup key, never a decision or wire identity.
+  // Rehash the actual input even on commit. Signed zeros have distinct JSON.
+  auto key = nativePlanningDigest(reinterpret_cast<const std::uint8_t*>(parameters.data()),
+                                  parameters.size() * sizeof(float));
+  if (key != m_valueBytesDigest) {
+    auto canonical = nativeTrainingParameterDigest(m_layout, parameters);
+    m_parameterDigest.swap(canonical);
+    m_valueBytesDigest.swap(key);
+  }
+  return m_parameterDigest;
+}
+
 TrainingDecisionRecord
 TrainingStateStore::commit(TrainingDecisionRecord decision,
                            const std::vector<float>& candidate)
@@ -135,7 +177,7 @@ TrainingStateStore::commit(TrainingDecisionRecord decision,
         decision.members.end()) {
     throw std::invalid_argument("training decision member set is not sorted and unique");
   }
-  const auto candidateDigest = nativeTrainingParameterDigest(m_layout, candidate);
+  const auto candidateDigest = parameterDigestLocked(candidate);
   if (decision.parameterDigest != candidateDigest)
     throw std::invalid_argument("training decision parameter digest differs from its candidate");
   m_parameters = candidate;

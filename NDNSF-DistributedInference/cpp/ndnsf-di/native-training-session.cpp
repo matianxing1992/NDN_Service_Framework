@@ -312,7 +312,7 @@ NativeTrainingSession::finish()
   const auto& layout = m_admission.program.layout();
   const auto parameters = m_store->committedParameters();
   const auto table = nativeTrainingParameterTableJson(layout, parameters);
-  const auto parameterDigest = nativeTrainingParameterDigest(layout, parameters);
+  const auto parameterDigest = m_store->parameterDigest(parameters);
   NativeJson result{
     {"schema", NATIVE_TRAINING_RESULT_SCHEMA_V1},
     {"request_id", m_admission.requestId},
@@ -1070,8 +1070,7 @@ NativeTrainingSession::aggregateContributions()
   m_roundSamples = samples;
   m_roundLossSum = loss;
   m_candidate = m_executor->applyUpdate(m_state, gradient);
-  m_candidateDigest = nativeTrainingParameterDigest(m_admission.program.layout(),
-                                                    m_candidate.parameters);
+  m_candidateDigest = m_store->parameterDigest(m_candidate.parameters);
 }
 
 void
@@ -1151,8 +1150,7 @@ NativeTrainingSession::aggregateDeltas()
 
   m_roundSamples = samples;
   m_roundLossSum = loss;
-  m_candidateDigest = nativeTrainingParameterDigest(m_admission.program.layout(),
-                                                    m_candidate.parameters);
+  m_candidateDigest = m_store->parameterDigest(m_candidate.parameters);
 }
 
 void
@@ -1243,7 +1241,7 @@ NativeTrainingSession::verifyCandidate()
       parameters[offset + element] = value;
     }
   }
-  if (nativeTrainingParameterDigest(layout, parameters) != first.candidateDigest)
+  if (m_store->parameterDigest(parameters) != first.candidateDigest)
     throw std::invalid_argument("training candidate differs from its recomputed digest");
 
   m_candidate = m_state;
@@ -1329,7 +1327,7 @@ NativeTrainingSession::advanceMulti()
         }
         if (m_coordinator) {
           auto facts = baseFacts("START", 0);
-          facts.stateDigest = nativeTrainingParameterDigest(layout, m_state.parameters);
+          facts.stateDigest = m_store->parameterDigest(m_state.parameters);
           facts.parameterCount = layout.parameterCount();
           facts.members = m_roles;
           publishObject("START", 0, facts, {});
@@ -1342,7 +1340,7 @@ NativeTrainingSession::advanceMulti()
                                     false};
         if (const auto wait = awaitObjects({request})) return *wait;
         const auto& facts = m_admitted.at(request.key).facts;
-        if (facts.stateDigest != nativeTrainingParameterDigest(layout, m_state.parameters))
+        if (facts.stateDigest != m_store->parameterDigest(m_state.parameters))
           throw std::invalid_argument("training START state differs from the committed version");
         if (facts.members != m_roles)
           throw std::invalid_argument("training START member set differs from the sealed roles");
@@ -1713,8 +1711,7 @@ NativeTrainingSession::advance()
     decision.attemptEpoch = m_admission.attemptEpoch;
     decision.version = m_committedVersion + 1;
     decision.members = {m_admission.role};
-    decision.parameterDigest = nativeTrainingParameterDigest(
-      m_admission.program.layout(), next.parameters);
+    decision.parameterDigest = m_store->parameterDigest(next.parameters);
     const bool publish = commitDecision(decision, next.parameters);
     if (publish) {
       m_state = std::move(next);

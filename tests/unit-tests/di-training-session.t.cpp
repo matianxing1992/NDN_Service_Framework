@@ -21,6 +21,7 @@
 #include "tests/fixtures/spec294/training-runtime-fixture.hpp"
 
 #include <atomic>
+#include <cfenv>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -28,12 +29,17 @@
 #include <future>
 #include <iomanip>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
+
+#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__)) && defined(__SSE__)
+#include <xmmintrin.h>
+#endif
 
 namespace ndnsf::di::test {
 namespace {
@@ -666,6 +672,83 @@ BOOST_AUTO_TEST_CASE(CommitAdvancesTheCommittedVersionExactlyOnce)
   BOOST_CHECK_EQUAL(store.committedParameters().front(), 0.125f);
   BOOST_CHECK_EQUAL(store.lastDecision()->version, 2U);
 }
+
+BOOST_AUTO_TEST_CASE(CandidateIdentityFollowsValuesAcrossCommitAndStart)
+{
+  const auto layout = sessionLayout(1);
+  TrainingStateStore store(nativePlanningDigest("session-plan"), "/session/store",
+                           ATTEMPT_EPOCH, layout, {0.5f});
+  std::vector<float> candidate{0.0f};
+  TrainingDecisionRecord decision{store.planDigest(), store.requestId(), ATTEMPT_EPOCH,
+                                  1, {"trainer-0"}, store.parameterDigest(candidate)};
+  BOOST_CHECK_EQUAL(decision.parameterDigest, nativeTrainingParameterDigest(layout, candidate));
+  candidate.front() = -0.0f;
+  BOOST_CHECK_THROW(store.commit(decision, candidate), std::invalid_argument);
+  BOOST_CHECK_EQUAL(store.committedVersion(), 0U);
+  BOOST_CHECK_THROW(store.parameterDigest({}), std::invalid_argument);
+  // A failed conversion cannot populate the cache for a repeated invalid input.
+  const std::vector<float> invalid{std::numeric_limits<float>::infinity()};
+  for (int i = 0; i < 2; ++i)
+    BOOST_CHECK_THROW(store.parameterDigest(invalid), std::invalid_argument);
+
+  candidate.front() = 0.1f;
+  decision.parameterDigest = store.parameterDigest(candidate);
+  BOOST_CHECK_EQUAL(decision.parameterDigest, nativeTrainingParameterDigest(layout, candidate));
+  auto wrong = decision;
+  wrong.parameterDigest = nativePlanningDigest("foreign");
+  BOOST_CHECK_THROW(store.commit(wrong, candidate), std::invalid_argument);
+  store.commit(decision, candidate);
+  BOOST_CHECK_EQUAL(store.parameterDigest(store.committedParameters()), decision.parameterDigest);
+  candidate.front() = 0.25f;
+  BOOST_CHECK_EQUAL(store.parameterDigest(candidate),
+                    nativeTrainingParameterDigest(layout, candidate));
+  BOOST_CHECK_EQUAL(store.parameterDigest(store.committedParameters()), decision.parameterDigest);
+}
+
+BOOST_AUTO_TEST_CASE(ParameterIdentityRespectsTheActiveRoundingMode)
+{
+  struct RestoreRounding
+  {
+    int saved = std::fegetround();
+    ~RestoreRounding() { std::fesetround(saved); }
+  } restore;
+  const auto layout = sessionLayout(1);
+  TrainingStateStore store(nativePlanningDigest("session-plan"), "/session/store",
+                           ATTEMPT_EPOCH, layout, {0.5f});
+  const std::vector<float> candidate{0.1f};
+  for (int mode : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TONEAREST}) {
+    BOOST_REQUIRE_EQUAL(std::fesetround(mode), 0);
+    std::string expected;
+    try {
+      expected = nativeTrainingParameterDigest(layout, candidate);
+    }
+    catch (const std::invalid_argument&) {
+      BOOST_CHECK_THROW(store.parameterDigest(candidate), std::invalid_argument);
+      continue;
+    }
+    BOOST_CHECK_EQUAL(store.parameterDigest(candidate), expected);
+  }
+}
+
+#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__)) && defined(__SSE__)
+BOOST_AUTO_TEST_CASE(ParameterIdentityDoesNotReuseSubnormalConversions)
+{
+  struct RestoreControls
+  {
+    unsigned int saved = _mm_getcsr();
+    ~RestoreControls() { _mm_setcsr(saved); }
+  } controls;
+  const auto layout = sessionLayout(1);
+  TrainingStateStore store(nativePlanningDigest("session-plan"), "/session/store",
+                           ATTEMPT_EPOCH, layout, {0.5f});
+  const std::vector<float> candidate{std::numeric_limits<float>::denorm_min()};
+  for (unsigned mode : {0U, 0x0040U, 0U}) {
+    _mm_setcsr((controls.saved & ~0x0040U) | mode);
+    BOOST_CHECK_EQUAL(store.parameterDigest(candidate),
+                      nativeTrainingParameterDigest(layout, candidate));
+  }
+}
+#endif
 
 BOOST_AUTO_TEST_CASE(EveryInvalidDecisionIsRejectedBeforeAnyStateChange)
 {

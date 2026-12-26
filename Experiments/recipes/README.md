@@ -816,3 +816,23 @@ matrices use actual services as rows and predictions as columns, both in A–D o
 ```sh
 qwen_routing benchmark --adapter "$ADAPTER" --output "$HOST/paired-results.json"
 ```
+
+### Add matched training requests
+
+Use `qwen_routing prepare --paired --data-dir "$DATA"` in a fresh directory. This recipe
+uses the 128 original training examples and [64 new pairs](qwen-lora-pairs-train.json)
+once each. It fixes the original update budget of 32 steps at learning rate 0.01 and
+reports validation metrics for that single setting. Each pair asks for different
+operations on the same material. Preparation checks for duplicate requests across
+the original corpus and all three sets of pairs after Unicode normalization.
+
+Run the same two-Provider launcher and export steps above with fresh paths. Keep the
+original export as `PREVIOUS`. Set `ADAPTER` to the new export. The following commands
+compare both adapters and the base model on [independent scenes](qwen-lora-pairs-test.json)
+and run the original paired benchmark again.
+
+```sh
+qwen_routing benchmark --adapter "$ADAPTER" --baseline-adapter "$PREVIOUS" \
+  --fresh --output "$HOST/fresh.json"
+qwen_routing benchmark --adapter "$ADAPTER" --output "$HOST/regression.json"
+```

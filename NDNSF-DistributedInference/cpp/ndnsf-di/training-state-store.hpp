@@ -100,6 +100,11 @@ public:
   /** The last committed decision, or nothing before the first commit. */
   std::optional<TrainingDecisionRecord> lastDecision() const;
 
+  /** Canonical identity under this store's immutable layout. Reuse only locally
+   *  validated values across aggregation, commit and the next START. */
+  std::string
+  parameterDigest(const std::vector<float>& parameters);
+
   /**
    * Atomically switch the committed parameters to `candidate` and record the
    * decision. `decision.version` must be exactly one past the committed
@@ -142,6 +147,9 @@ public:
   restoreCommittedState(TrainingCommittedState state);
 
 private:
+  std::string
+  parameterDigestLocked(const std::vector<float>& parameters);
+
   const std::string m_planDigest;
   const std::string m_requestId;
   const std::uint64_t m_attemptEpoch;
@@ -150,6 +158,8 @@ private:
   std::vector<float> m_parameters;
   std::uint64_t m_version = 0;
   std::optional<TrainingDecisionRecord> m_lastDecision;
+  std::string m_valueBytesDigest;
+  std::string m_parameterDigest;
 };
 
 } // namespace ndnsf::di

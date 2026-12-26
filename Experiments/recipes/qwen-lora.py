@@ -24,6 +24,8 @@ from model_assets import file_digest, read_json, validate_manifest
 MODEL = read_json(HERE / "qwen3-0.6b-int4.json")
 CORPUS = HERE / "qwen-lora-routing.json"
 PAIRS = HERE / "qwen-lora-pairs.json"
+TRAIN_PAIRS = HERE / "qwen-lora-pairs-train.json"
+TEST_PAIRS = HERE / "qwen-lora-pairs-test.json"
 TARGET = "model.layers.27.mlp.down_proj"
 CODES = "ABCD"
 SERVICES = ["翻译", "摘要", "文字识别", "目标检测"]
@@ -58,18 +60,19 @@ def corpus():
     return splits
 
 
-def paired_examples():
-    def normalized(text):
-        return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
+def normalized(text):
+    return "".join(c for c in unicodedata.normalize("NFKC", text).casefold() if c.isalnum())
 
-    seen = {normalized(text) for split in corpus().values() for text, _ in split}
-    tables = read_json(PAIRS)
+
+def paired_examples(path, seen):
+    tables = read_json(path)
+    expected = 32 if path == TRAIN_PAIRS else 16
     if set(tables) != {"AB", "CD"}:
         raise ValueError("unexpected routing pair groups")
     rows = []
     for group in ("AB", "CD"):
-        if len(tables[group]) != 16:
-            raise ValueError("expected 16 scenes per routing pair group")
+        if len(tables[group]) != expected:
+            raise ValueError(f"expected {expected} scenes per routing pair group in {path}")
         for pair in tables[group]:
             if not isinstance(pair, list) or len(pair) != 2:
                 raise ValueError("each scene needs two requests")
@@ -80,6 +83,11 @@ def paired_examples():
                 seen.add(key)
                 rows.append((text, CODES.index(code)))
     return rows
+
+
+def pair_splits():
+    seen = {normalized(text) for split in corpus().values() for text, _ in split}
+    return {path: paired_examples(path, seen) for path in (PAIRS, TRAIN_PAIRS, TEST_PAIRS)}
 
 
 def forward(args, examples, *, features=False, adapter=None, prompt=PROMPT):
@@ -168,8 +176,8 @@ def factors(parameters):
     return {name: value.ravel().tolist() for name, value in zip("AB", parameters)}
 
 
-def select(oracle, size):
-    """Choose once on validation CE. Test features are unavailable here."""
+def select(oracle, size, paired):
+    """Use the original validation sweep or replay its fixed update budget on paired data."""
     rng = np.random.default_rng(294)
     scale = 3072**-0.5
     initial = (rng.uniform(-scale, scale, (2, 3072)).astype(np.float32).astype(np.float64),
@@ -177,19 +185,21 @@ def select(oracle, size):
     # Split each class once between providers. Shuffle within each shard per epoch.
     classes = [rng.permutation(np.where(oracle.y[:size] == i)[0]).reshape(2, -1)
                for i in range(4)]
+    epochs = 1 if paired else 3
+    rates = (0.01,) if paired else (0.001, 0.003, 0.01, 0.03)
     schedule = np.concatenate([np.stack([rng.permuted(part, axis=1) for part in classes],
-                                        axis=2).transpose(1, 0, 2) for _ in range(3)])
+                                        axis=2).transpose(1, 0, 2) for _ in range(epochs)])
     valid = slice(size, None)
     y = oracle.y[valid]
     base = oracle.base[valid]
     summary = dict(seed=294, base_ce=losses(base, y).mean(), base_accuracy=accuracy(base, y),
                    max_split_error=oracle.split_error, trials=[])
     best = None
-    for rate in (0.001, 0.003, 0.01, 0.03):
+    for rate in rates:
         weights = [p.copy() for p in initial]
         m, v = [0., 0.], [0., 0.]
         for step, batch in enumerate(schedule.reshape(-1, 8), 1):
-            if step == 2 and rate == 0.001:
+            if step == 2 and rate == rates[0]:
                 summary["gradient_errors"] = oracle.check_gradient(batch, weights)
             _, gradients = oracle.compute(batch, *weights)
             for i, g in enumerate(gradients):
@@ -216,11 +226,15 @@ def prepare(args):
     root = args.data_dir
     root.mkdir(mode=0o700)
     inputs = corpus()
+    if args.paired:
+        inputs["train"].extend(pair_splits()[TRAIN_PAIRS])
     development = inputs["train"] + inputs["validation"]
     rows = forward(args, development, features=True)
     oracle = Reference(args.asset_root, development, rows)
-    summary, initial, selected, schedule = select(oracle, len(inputs["train"]))
+    summary, initial, selected, schedule = select(oracle, len(inputs["train"]), args.paired)
     summary.update(corpus_sha256=file_digest(CORPUS), prompt=PROMPT)
+    if args.paired:
+        summary["training_pairs_sha256"] = file_digest(TRAIN_PAIRS)
     save(root / "selection.json", summary)
     print(json.dumps(summary, ensure_ascii=False), flush=True)
 
@@ -302,6 +316,9 @@ def export(args):
     root = args.data_dir
     recipe = read_json(root / "recipe.json", 64 << 20)
     selected = read_json(root / "selection.json")
+    if ("training_pairs_sha256" in selected and
+            selected["training_pairs_sha256"] != file_digest(TRAIN_PAIRS)):
+        raise ValueError("paired training requests differ from preparation")
     if (manifest["dataset"] != "qwen" or selected["prompt"] != PROMPT or
             selected["corpus_sha256"] != file_digest(CORPUS) or
             selected["selected"]["steps"] != recipe["steps"] or
@@ -366,13 +383,22 @@ def benchmark(args):
     receipt = validate_adapter(args.adapter)
     if args.output.exists():
         raise FileExistsError(args.output)
-    examples = paired_examples()
+    path = TEST_PAIRS if args.fresh else PAIRS
+    examples = pair_splits()[path]
+    models = [("base", None), ("lora", args.adapter)]
+    contrasts = [("base_private", "lora_private"), ("base_mapped", "lora_mapped"),
+                 ("base_mapped", "lora_private")]
+    baseline = None
+    if args.baseline_adapter:
+        baseline = validate_adapter(args.baseline_adapter)
+        models.insert(1, ("previous", args.baseline_adapter))
+        contrasts.extend([("previous_private", "lora_private"), ("previous_mapped", "lora_mapped")])
     y = np.asarray([label for _, label in examples])
     prompts = {"private": PROMPT, "mapped": MAPPED_PROMPT}
     conditions = {}
     hits = {}
     for name, prompt in prompts.items():
-        for model, adapter in (("base", None), ("lora", args.adapter)):
+        for model, adapter in models:
             key = f"{model}_{name}"
             before = resource.getrusage(resource.RUSAGE_CHILDREN)
             start = time.perf_counter()
@@ -391,13 +417,13 @@ def benchmark(args):
             conditions[key] = metrics
             print(key, metrics["correct"], "of", len(y), flush=True)
     comparisons = []
-    for first, second in (("base_private", "lora_private"), ("base_mapped", "lora_mapped"),
-                          ("base_mapped", "lora_private")):
+    for first, second in contrasts:
         a, b = hits[first], hits[second]
         comparisons.append(dict(first=first, second=second, both_correct=int(sum(a & b)),
                                 first_only=int(sum(a & ~b)), second_only=int(sum(~a & b)),
                                 both_wrong=int(sum(~a & ~b))))
-    save(args.output, dict(pairs_sha256=file_digest(PAIRS), corpus_sha256=file_digest(CORPUS),
+    save(args.output, dict(pairs_sha256=file_digest(path), corpus_sha256=file_digest(CORPUS),
+                           previous_weights_sha256=baseline["weights_sha256"] if baseline else None,
                            base_sha256=receipt["base_sha256"],
                            result_digest=receipt["result_digest"],
                            weights_sha256=receipt["weights_sha256"],
@@ -411,12 +437,17 @@ def main():
     modes = parser.add_subparsers(dest="mode", required=True)
     prepare_cli = modes.add_parser("prepare")
     prepare_cli.add_argument("--data-dir", type=Path, required=True)
+    prepare_cli.add_argument("--paired", action="store_true",
+                             help="train once on 128 original and 128 paired requests")
     export_cli = modes.add_parser("export")
     export_cli.add_argument("--data-dir", type=Path, required=True)
     export_cli.add_argument("--probe-root", type=Path, required=True)
     export_cli.add_argument("--adapter", type=Path, required=True)
     bench = modes.add_parser("benchmark")
     bench.add_argument("--adapter", type=Path, required=True)
+    bench.add_argument("--baseline-adapter", type=Path,
+                       help="also score a previously exported adapter on the same requests")
+    bench.add_argument("--fresh", action="store_true", help="use independent T010 scenes")
     bench.add_argument("--output", type=Path, required=True)
     predict = modes.add_parser("predict")
     predict.add_argument("--adapter", type=Path, required=True)
