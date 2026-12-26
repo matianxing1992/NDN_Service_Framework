@@ -152,7 +152,8 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
                      std::int32_t candidate = -1,
                      std::optional<std::size_t> blockCount = {},
                      bool expertClamp = false, bool withEngram = false,
-                     bool withWindowAttention = false, bool withCompressor = false)
+                     bool withWindowAttention = false, bool withCompressor = false,
+                     std::uint32_t contextLength = 32, std::uint32_t slidingWindow = 3)
 {
   Bytes bytes;
   bytes.raw("GGUF");
@@ -163,7 +164,7 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
   bytes.string("deepseek41.block_count");
   bytes.scalar(4, blockCount.value_or(ratios.size()));
   bytes.string("deepseek41.context_length");
-  bytes.scalar(4, 32);
+  bytes.scalar(4, contextLength);
   bytes.string("tokenizer.ggml.eos_token_id");
   bytes.scalar(4, 1);
   bytes.string("deepseek41.embedding_length");
@@ -233,7 +234,7 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
            {"attention.head_count", 2}, {"attention.head_count_kv", 1},
            {"attention.key_length", 32}, {"attention.value_length", 32},
            {"attention.q_lora_rank", 8}, {"attention.output_group_count", 2},
-           {"attention.output_lora_rank", 8}, {"attention.sliding_window", 3},
+           {"attention.output_lora_rank", 8}, {"attention.sliding_window", slidingWindow},
            {"rope.dimension_count", 8}}) {
       bytes.string("deepseek41." + key);
       bytes.scalar(4, value);

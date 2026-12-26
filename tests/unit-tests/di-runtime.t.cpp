@@ -22,6 +22,7 @@
 #include "ndnsf-distributed-repo/RepoSourceProvider.hpp"
 
 #include <boost/test/unit_test.hpp>
+#include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 
 #include <ndn-cxx/security/key-chain.hpp>
@@ -828,12 +829,12 @@ BOOST_AUTO_TEST_CASE(StoredModelOpenKeepsCoreOwnerUntilQuietReadCallbacksDrain)
   {
     ndn::Face& face;
     std::atomic<bool> running{true};
-    std::unique_ptr<boost::asio::io_context::work> work;
+    boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work;
     std::thread thread;
 
     explicit IoContextRunner(ndn::Face& value)
       : face(value)
-      , work(std::make_unique<boost::asio::io_context::work>(face.getIoContext()))
+      , work(face.getIoContext().get_executor())
       , thread([this] {
           while (running.load(std::memory_order_acquire)) {
             face.getIoContext().poll();

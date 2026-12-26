@@ -46,6 +46,7 @@
 #include <openssl/pem.h>
 
 #include <algorithm>
+#include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <cctype>
 #include <cstdlib>
@@ -55,6 +56,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <set>
@@ -831,7 +833,7 @@ struct CoreRuntimeOwner
   std::shared_ptr<EVP_PKEY> requesterPrivateKey;
   std::shared_ptr<EVP_PKEY> authorityPublicKey;
   std::shared_ptr<ndn_service_framework::OperationRuntime> operationRuntime;
-  std::unique_ptr<boost::asio::io_context::work> ioWork;
+  std::optional<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>> ioWork;
   std::thread ioThread;
   std::atomic<bool> ioRunning{false};
   std::atomic<bool> ioRecoveryStopped{false};
@@ -915,7 +917,7 @@ struct CoreRuntimeOwner
       certificatePublisher = std::make_unique<ndn_service_framework::CertificatePublisher>(
         *face, *keyChain, requesterSigningCertificate.getName());
     }
-    ioWork = std::make_unique<boost::asio::io_context::work>(io);
+    ioWork.emplace(io.get_executor());
     const std::weak_ptr<CoreRuntimeOwner> weakSelf = self;
     ioThread = std::thread([weakSelf] {
       if (const auto self = weakSelf.lock()) {

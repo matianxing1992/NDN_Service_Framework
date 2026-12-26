@@ -47,6 +47,7 @@
 #include <ggml-cpu.h>
 #endif
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -2177,12 +2178,16 @@ BOOST_AUTO_TEST_CASE(CpuExpertRunsPackedTripletsFromNvmeAndHost)
   }
 }
 
-BOOST_AUTO_TEST_CASE(CpuSlidingWindowKeepsOnlyCausalRowsAndDoesNotMutatePriorState)
+// Zero queries give every visible row equal weight. The two sinks add 1 and 2
+// to the denominators. Only the first two output coordinates have nonzero weights.
+static std::shared_ptr<const GgufPipelineMaterials>
+makeTwoHeadMaterial(const TempDirectory& directory, std::vector<std::uint8_t>& bytes,
+                    std::uint32_t contextLength, std::uint32_t window)
 {
-  TempDirectory directory;
-  const auto metadata = directory.path("metadata.gguf");
   const auto weights = directory.path("weights.gguf");
-  writeFile(metadata, makePipelineMetadata({0, 1}, {1}, {1}, -1, {}, true, false, true));
+  const auto metadata = directory.path("metadata.gguf");
+  writeFile(metadata, makePipelineMetadata({0, 1}, {1}, {1}, -1, {}, true, false,
+                                           true, false, contextLength, window));
   const std::vector<TensorSpec> tensors{
     {"blk.0.attn_q_a.weight", {32, 8}, 0, 0},
     {"blk.0.attn_q_a_norm.weight", {8}, 0, 1024},
@@ -2193,7 +2198,7 @@ BOOST_AUTO_TEST_CASE(CpuSlidingWindowKeepsOnlyCausalRowsAndDoesNotMutatePriorSta
     {"blk.0.attn_output_a.weight", {32, 16}, 0, 7360},
     {"blk.0.attn_output_b.weight", {16, 32}, 0, 9408}};
   constexpr std::size_t DATA_BYTES = 11456;
-  auto bytes = makeShard(tensors, false, 3, DATA_BYTES);
+  bytes = makeShard(tensors, false, 3, DATA_BYTES);
   const auto store = [&](std::size_t tensor, std::size_t item, float value) {
     std::memcpy(bytes.data() + bytes.size() - DATA_BYTES + tensors[tensor].offset +
                 item * sizeof(float), &value, sizeof(value));
@@ -2215,8 +2220,16 @@ BOOST_AUTO_TEST_CASE(CpuSlidingWindowKeepsOnlyCausalRowsAndDoesNotMutatePriorSta
   auto role = std::make_shared<NativeSelectionRoleV3>();
   role->layerEnd = 2;
   role->ggufMaterialIndexDigest = pin;
-  const auto material = std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+  return std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
     role, nativeOpenPinnedGgufMaterialIndexFile(index, pin)});
+}
+
+BOOST_AUTO_TEST_CASE(CpuSlidingWindowKeepsOnlyCausalRowsAndDoesNotMutatePriorState)
+{
+  TempDirectory directory;
+  const auto weights = directory.path("weights.gguf");
+  std::vector<std::uint8_t> bytes;
+  const auto material = makeTwoHeadMaterial(directory, bytes, 32, 3);
   GgufCpuSwa swa(material, 4U << 20, 2);
   const std::vector<float> positive(32, 1.0f), negative(32, -1.0f);
   auto four = positive;
@@ -2266,6 +2279,105 @@ BOOST_AUTO_TEST_CASE(CpuSlidingWindowKeepsOnlyCausalRowsAndDoesNotMutatePriorSta
       const auto part = token < 3 ? prefill.output[32 * token + col] : decode.output[col];
       BOOST_CHECK_SMALL(all.output[32 * token + col] - part, 1e-6f);
     }
+  }
+}
+
+BOOST_AUTO_TEST_CASE(CpuSlidingWindowDropsFirstRowAtPosition129)
+{
+  TempDirectory directory;
+  constexpr std::size_t WIDTH = 32;
+  constexpr std::size_t ROWS = 130;
+  constexpr std::size_t WINDOW = 128;
+  constexpr std::size_t PREFILL = WINDOW - 1;
+  std::vector<std::uint8_t> bytes;
+  const auto material = makeTwoHeadMaterial(directory, bytes, 256, WINDOW);
+  GgufCpuSwa swa(material, 4U << 20, 2);
+
+  std::vector<float> original;
+  original.reserve(ROWS * WIDTH);
+  // Rows 1-64 are +1 and the remaining rows are -1 (1-based row numbering).
+  for (std::size_t row = 0; row < ROWS; ++row)
+    original.insert(original.end(), WIDTH, row < 64 ? 1.0f : -1.0f);
+  auto changed = original;
+  std::fill_n(changed.begin(), WIDTH, -1.0f);
+
+  const auto expected = [&](const std::vector<float>& input) {
+    std::vector<double> values(input.size(), 0.0);
+    for (std::size_t token = 0; token < ROWS; ++token) {
+      const auto visible = std::min<std::size_t>(token + 1, WINDOW);
+      double signs = 0.0;
+      for (std::size_t row = token + 1 - visible; row <= token; ++row)
+        signs += input[row * WIDTH];
+      values[token * WIDTH] = signs / (visible + 1);
+      values[token * WIDTH + 1] = signs / (visible + 2);
+    }
+    return values;
+  };
+  const auto report = [&](const char* label, const GgufSwaResult& result) {
+    const auto offset = result.output.size() - WIDTH;
+    BOOST_TEST_MESSAGE(label << " nextPosition=" << result.nextState.nextPosition()
+                       << " retainedRows=" << result.nextState.retainedRows()
+                       << " coord0=" << result.output[offset]
+                       << " coord1=" << result.output[offset + 1]);
+  };
+  const auto isStateError = [](const std::exception& error) {
+    return std::string(error.what()) == "GGUF_CPU_SWA_STATE";
+  };
+
+  std::vector<float> originalOutput;
+  std::vector<float> changedOutput;
+  const auto verify = [&](const char* label, const std::vector<float>& input,
+                          std::vector<float>& result) {
+    const auto whole = swa.run(0, 0, input, {});
+    BOOST_REQUIRE_EQUAL(whole.output.size(), input.size());
+    BOOST_CHECK_EQUAL(whole.nextState.nextPosition(), ROWS);
+    BOOST_CHECK_EQUAL(whole.nextState.retainedRows(), WINDOW - 1);
+    const auto wanted = expected(input);
+    for (std::size_t index = 0; index < whole.output.size(); ++index)
+      BOOST_CHECK_SMALL(static_cast<double>(whole.output[index]) - wanted[index], 1e-5);
+
+    const auto prefill = swa.run(0, 0,
+      std::vector<float>(input.begin(), input.begin() + PREFILL * WIDTH), {});
+    BOOST_CHECK_EQUAL(prefill.nextState.nextPosition(), PREFILL);
+    BOOST_CHECK_EQUAL(prefill.nextState.retainedRows(), PREFILL);
+    BOOST_REQUIRE_EQUAL(prefill.output.size(), PREFILL * WIDTH);
+    report(label, prefill);
+    auto state = prefill.nextState;
+    std::vector<float> incremental = prefill.output;
+    for (std::size_t next = PREFILL; next < ROWS; ++next) {
+      const std::vector<float> row(input.begin() + next * WIDTH,
+                                   input.begin() + (next + 1) * WIDTH);
+      BOOST_CHECK_EXCEPTION(swa.run(0, next + 1, row, state), std::invalid_argument,
+                            isStateError);
+      BOOST_CHECK_EQUAL(state.nextPosition(), next);
+      BOOST_CHECK_EQUAL(state.retainedRows(), WINDOW - 1);
+      const auto step = swa.run(0, next, row, state);
+      BOOST_CHECK_EQUAL(step.nextState.nextPosition(), next + 1);
+      BOOST_CHECK_EQUAL(step.nextState.retainedRows(), WINDOW - 1);
+      incremental.insert(incremental.end(), step.output.begin(), step.output.end());
+      state = step.nextState;
+      BOOST_REQUIRE_EQUAL(step.output.size(), WIDTH);
+      report(label, step);
+    }
+    BOOST_REQUIRE_EQUAL(incremental.size(), whole.output.size());
+    for (std::size_t index = 0; index < incremental.size(); ++index) {
+      BOOST_CHECK_SMALL(static_cast<double>(incremental[index]) - wanted[index], 1e-5);
+      BOOST_CHECK_SMALL(whole.output[index] - incremental[index], 1e-6f);
+    }
+    result = whole.output;
+  };
+
+  verify("original", original, originalOutput);
+  verify("changed-first-row", changed, changedOutput);
+
+  // The first row is visible through row 128 (1-based) and evicted at row 129.
+  for (std::size_t col = 0; col < 2; ++col) {
+    BOOST_CHECK_GT(std::abs(originalOutput[127 * WIDTH + col] -
+                            changedOutput[127 * WIDTH + col]), 1e-3f);
+  }
+  for (std::size_t col = 0; col < WIDTH; ++col) {
+    BOOST_CHECK_SMALL(originalOutput[128 * WIDTH + col] -
+                      changedOutput[128 * WIDTH + col], 1e-6f);
   }
 }
 

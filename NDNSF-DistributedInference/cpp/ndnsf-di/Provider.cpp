@@ -36,6 +36,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <boost/asio/executor_work_guard.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
@@ -48,6 +49,7 @@
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -735,7 +737,7 @@ struct Provider::State
   mutable std::mutex serveMutex;
   std::vector<std::shared_ptr<ProviderRegistration::State>> registrations;
   bool stopped = false;
-  std::unique_ptr<boost::asio::io_context::work> ioWork;
+  std::optional<boost::asio::executor_work_guard<boost::asio::io_context::executor_type>> ioWork;
   std::thread ioThread;
   std::thread::id ioThreadId;
   std::condition_variable ioCondition;
@@ -1284,8 +1286,7 @@ void Provider::startIo()
     throw std::runtime_error("Provider is stopped");
   if (m_state->ioRunning || m_state->ioThread.joinable())
     return;
-  m_state->ioWork = std::make_unique<boost::asio::io_context::work>(
-    m_state->face->getIoContext());
+  m_state->ioWork.emplace(m_state->face->getIoContext().get_executor());
   m_state->ioStopped = false;
   m_state->ioFailed = false;
   m_state->ioStopRequested = false;
