@@ -222,8 +222,15 @@ def parse_verify(text: str) -> dict:
         "cancellation_requested_ts": marker("NDNSF_DI_NATIVE_CANCELLATION_REQUESTED"),
         "selection_accepted_ts": marker("NDNSF_DI_NATIVE_SELECTION_ACCEPTED", core_timer),
     }
+    digests = {}
+    for note in notes:
+        for key, field in (("result-digest=", "resultDigest"),
+                           ("parameter-digest=", "parameterDigest")):
+            if note.startswith(key) and field not in digests:
+                digests[field] = note[len(key):].strip()
     return {"checks": checks, "report": report, "lifecycle": lifecycle,
             "scenario": scenario, "failure": failure, "notes": notes,
+            "digests": digests,
             "cancellationReceipt": cancellation, "firstRejections": first_rejections}
 
 
@@ -580,6 +587,7 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
                 "report": parsed["report"],
                 "scenario": parsed["scenario"],
                 "failure": parsed["failure"],
+                "digests": parsed.get("digests") or {},
                 "lifecycleMs": lifecycle_deltas(parsed["lifecycle"]),
                 "failedChecks": [c for c in parsed["checks"] if not c["passed"]],
             }
@@ -656,6 +664,17 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
     }
     expected = c4_expectation(mode, replicas, steps, rounds) if replicas and (
         steps or rounds) else None
+    round_count = len(round_entries) if round_entries else 1
+    if expected is not None and round_count > 1:
+        # The cumulative statistics cover every repeated round; scale the
+        # single-request C4 prediction by the number of rounds.
+        for key in ("coordinator_pub", "member_pub", "coordinator_recv",
+                    "member_recv", "total_pub", "total_recv", "remote_contributions"):
+            expected[key] *= round_count
+        for key in expected["per_version"]:
+            expected["per_version"][key] *= round_count
+        expected["singleRequest"] = c4_expectation(mode, replicas, steps, rounds)
+        expected["repeatedRounds"] = round_count
     if expected is not None and trainer_rows:
         coordinator_role = str(trainer_rows[0]["role"])
         expected_roles = {}
@@ -671,16 +690,48 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
                     "publication": expected["member_pub"],
                     "receive": expected["member_recv"],
                 }
-        for row in trainer_rows:
-            want = expected_roles[str(row["role"])]
-            row["c4Expected"] = want
-            row["c4Matches"] = (row["publication"]["objects"] == want["publication"] and
-                                row["receive"]["objects"] == want["receive"])
+        # A repeated run has one request row per role per round; the per-row
+        # expected values belong to one request, so only the aggregated total
+        # is compared across rounds.
+        if round_count <= 1:
+            for row in trainer_rows:
+                want = expected_roles[str(row["role"])]
+                row["c4Expected"] = want
+                row["c4Matches"] = (row["publication"]["objects"] == want["publication"] and
+                                    row["receive"]["objects"] == want["receive"])
         expected["observedTotalPub"] = totals["publicationObjects"]
         expected["observedTotalRecv"] = totals["receiveObjects"]
         expected["observedMatches"] = (
             totals["publicationObjects"] == expected["total_pub"] and
             totals["receiveObjects"] == expected["total_recv"])
+    if expected is not None and round_entries:
+        single = expected.get("singleRequest") or expected
+        for entry in round_entries:
+            rows = [row for row in (entry.get("providerRequests") or [])
+                    if row.get("newInRound") and str(row.get("role", "")).startswith("trainer-")]
+            rows.sort(key=lambda item: str(item["role"]))
+            if not rows:
+                continue
+            coordinator_role = str(rows[0]["role"])
+            per_round = {"pub": 0, "recv": 0, "expectedPub": 0, "expectedRecv": 0,
+                         "match": True, "roles": {}}
+            for row in rows:
+                role = str(row["role"])
+                if role == coordinator_role:
+                    want_pub, want_recv = single["coordinator_pub"], single["coordinator_recv"]
+                else:
+                    want_pub, want_recv = single["member_pub"], single["member_recv"]
+                got_pub, got_recv = row["publication"]["objects"], row["receive"]["objects"]
+                per_round["pub"] += got_pub
+                per_round["recv"] += got_recv
+                per_round["expectedPub"] += want_pub
+                per_round["expectedRecv"] += want_recv
+                per_round["roles"][role] = {"pub": got_pub, "recv": got_recv,
+                                            "expectedPub": want_pub,
+                                            "expectedRecv": want_recv,
+                                            "match": got_pub == want_pub and got_recv == want_recv}
+                per_round["match"] = per_round["match"] and got_pub == want_pub and got_recv == want_recv
+            entry["c4"] = per_round
     samples_per_second = None
     if effective_samples and verify_seconds:
         samples_per_second = round(effective_samples / verify_seconds, 3)
@@ -722,6 +773,7 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
             "report": verify["report"],
             "failedChecks": [item for item in verify["checks"] if not item["passed"]],
             "checkCount": len(verify["checks"]),
+            "digests": verify.get("digests") or {},
         },
         "samples": {
             "effectiveSamples": effective_samples,
@@ -817,6 +869,11 @@ def render_table(result: dict) -> str:
         lifecycle = (entry.get("verify") or {}).get("lifecycleMs") or {}
         if lifecycle.get("request_begin_to_response_ms") is not None:
             parts.append(f"submit->response={fmt(lifecycle['request_begin_to_response_ms'])}ms")
+        digests = (entry.get("verify") or {}).get("digests") or {}
+        if digests.get("resultDigest"):
+            parts.append("result-digest=" + digests["resultDigest"][:23])
+        if digests.get("parameterDigest"):
+            parts.append("parameter-digest=" + digests["parameterDigest"][:23])
         lines.append("- " + " ".join(parts))
     life = result["lifecycleMs"]
     lines.append("- probe lifecycle: submit->ACK_CLOSED="
@@ -825,6 +882,45 @@ def render_table(result: dict) -> str:
                  f"SELECTION_COMMITTED->response={fmt(life['selection_committed_to_response_ms'])}ms "
                  f"request_begin->response={fmt(life['request_begin_to_response_ms'])}ms")
     lines.append("")
+    rounds = result.get("rounds") or []
+    if rounds:
+        for entry in rounds:
+            c4_round = entry.get("c4")
+            lines.append(f"Round {entry['round']} ({'cold' if entry['warm'] is False else 'warm'}):")
+            lines.append("| role | wall ms | process CPU ms | pub obj/bytes | recv obj/bytes | "
+                         "C4 pub/recv | C4 match | Provider VmHWM MiB | Provider CPU ticks |")
+            lines.append("|---|---|---|---|---|---|---|---|---|")
+            rows = [row for row in (entry.get("providerRequests") or [])
+                    if row.get("newInRound") and str(row.get("role", "")).startswith("trainer-")]
+            rows.sort(key=lambda item: str(item["role"]))
+            worker = {}
+            for identity, sample in (result.get("providerResources") or {}).items():
+                worker[str(identity)] = sample
+            for row in rows:
+                role = str(row["role"])
+                c4_roles = (c4_round or {}).get("roles") or {}
+                got = c4_roles.get(role) or {}
+                provider_key = ""
+                match = re.search(r"provider(\d*)$", str(row.get("provider") or ""))
+                if match:
+                    provider_key = match.group(1) or "0"
+                sampled = worker.get(provider_key) or {}
+                lines.append(
+                    f"| {role} | {fmt(row['wallMs'])} | {fmt(row['processCpuMs'])} | "
+                    f"{row['publication']['objects']}/{row['publication']['dataWireBytes']} | "
+                    f"{row['receive']['objects']}/{row['receive']['dataWireBytes']} | "
+                    f"{fmt(got.get('expectedPub')) + '/' + fmt(got.get('expectedRecv')) if got else 'n/a'} | "
+                    f"{fmt(got.get('match'))} | "
+                    f"{fmt(((sampled.get('vmHwmBytes') or 0) / 1048576), 2)} | "
+                    f"{fmt(sampled.get('cpuTicks'))} ticks |")
+            if c4_round:
+                lines.append(f"| round total | {fmt(entry.get('newRequestWallMs'))} | "
+                             f"{fmt(entry.get('newRequestProcessCpuMs'))} | "
+                             f"{c4_round['pub']} | {c4_round['recv']} | "
+                             f"{c4_round['expectedPub']}/{c4_round['expectedRecv']} | "
+                             f"{fmt(c4_round['match'])} | | |")
+            lines.append("")
+        lines.append("Cumulative across all rounds (Provider request statistics):")
     lines.append("| role | wall ms | process CPU ms | pub obj/bytes | recv obj/bytes | "
                  "C4 pub/recv | C4 match | worker peak RSS MiB | worker CPU ms |")
     lines.append("|---|---|---|---|---|---|---|---|---|")
@@ -858,6 +954,12 @@ def render_table(result: dict) -> str:
                      f"total_pub={c4.get('observedTotalPub', 'n/a')} "
                      f"total_recv={c4.get('observedTotalRecv', 'n/a')} "
                      f"matches={c4.get('observedMatches', 'n/a')}")
+    if result.get("providerResources"):
+        sampled = ", ".join(
+            f"provider{key}: VmHWM={fmt((item.get('vmHwmBytes') or 0) / 1048576, 2)} MiB "
+            f"cpuTicks={fmt(item.get('cpuTicks'))} samples={fmt(item.get('samples'))}"
+            for key, item in sorted(result["providerResources"].items()))
+        lines.append("- launcher-sampled Provider process (verify phase; 100 ms cadence): " + sampled)
     lines.append("- phase split (ms, exclusive wall; status reporting is every 1000 ms):")
     for role, split in result["phaseSplitMs"].items():
         parts = " ".join(f"{name}={fmt(value)}" for name, value in split.items()
