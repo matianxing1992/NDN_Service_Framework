@@ -2793,6 +2793,119 @@ def test_native_qualification_barriers_reject_unsafe_inputs(ops, minindn_deploym
         parser.load_deployment(write_config(root, config))
 
 
+def training_forwarding_case(sites):
+    """Build independent RIB/FIB, face and interface receipts for the five leaves."""
+    checker = runpy.run_path(str(ROOT / 'Experiments/check-minindn-star.py'))
+    providers = [f'provider{i}' for i in range(4)]
+    leaves = ['requester', *providers]
+    routers = ['router', 'router2'] if sites else ['router']
+    links = {name: [] for name in leaves + routers}
+    edges = [(leaf, 'router2' if sites and leaf in providers[2:] else 'router')
+             for leaf in leaves]
+    if sites:
+        edges.append(('router', 'router2'))
+    for i, (left, right) in enumerate(edges, 1):
+        slow = sites == 'constrained' and left == 'router'
+        for src, dst, side in ((left, right, 1), (right, left, 2)):
+            links[src].append(dict(
+                peer=dst, interface=f'{src}-{dst}', ip=f'10.0.{i}.{side}', peer_ip=f'10.0.{i}.{3-side}',
+                rxBytes=0, txBytes=0, delay='2ms' if slow else '0.05ms', bw=100 if slow else 1000,
+                qdisc='netem delay 1.999ms' if slow else 'netem delay 49us',
+                **{'class': 'htb rate 100Mbit' if slow else 'htb rate 1Gbit'}))
+    identities = dict(controller='/c', authority='/a', requester='/requester',
+                      providers=['/' + n for n in providers], group='/g')
+    actors = [dict(role=i, node=n, identity='/' + n, pid=100 + i) for i, n in enumerate(providers)]
+    record = dict(schema='ndnsf-di-installed-training-minindn-v1', dataset='qwen', providers=4,
+                  mode='sync-dp', placement='fixed', scenario='normal', verify_repeat=1,
+                  topology_nodes=list(links), identities=identities, phases=dict(providers=actors))
+    origins = {'/c': ['router'], '/a': ['router'], **{'/' + n: [n] for n in leaves}}
+    origins.update({prefix + '/KEY': owners for prefix, owners in origins.items()})
+    origins['/g'] = leaves
+    strategies = ['prefix=/g/v=3 strategy=/localhost/nfd/strategy/multicast/v=1']
+    strategies += [f'prefix={prefix} strategy=/localhost/nfd/strategy/best-route/v=5'
+                   for prefix in origins]
+    before = {}
+    for i, (node, adj) in enumerate(links.items(), 1):
+        sock = f'/run/nfd/{node}.sock'
+        peers = {link['peer']: j for j, link in enumerate(adj, 1)}
+        faces = [f'faceid=99 remote=fd://4 local=unix://{sock} ']
+        for link in adj:
+            faces.append(f"faceid={peers[link['peer']]} remote=udp4://{link['peer_ip']}:6363 "
+                         f"local=udp4://{link['ip']}:6363 in={{0i 0d 0n 0B}} out={{0i 0d 0n 0B}}")
+        rib, fib = [], []
+        for prefix, owners in origins.items():
+            hops = set()
+            for owner in set(owners) - {node}:
+                if node in leaves:
+                    hops.add(1)
+                elif owner in peers:
+                    hops.add(peers[owner])
+                else:
+                    hops.add(peers['router2' if node == 'router' else 'router'])
+            rib.extend(f'prefix={prefix} nexthop={h}' for h in hops)
+            fib.append(prefix + ' nexthops={' + ' '.join(f'faceid={h}' for h in hops) + '}')
+        before[node] = dict(host=node, socket=sock, pid=i, netns=f'net:[{i}]', status='running',
+                            links=adj, face='\n'.join(faces), route='\n'.join(rib),
+                            fib='\n'.join(fib), strategy='\n'.join(strategies))
+    after = copy.deepcopy(before)
+    for row in after.values():
+        row['face'] = row['face'].replace('0i 0d 0n 0B', '1i 2d 0n 300B')
+        for link in row['links']:
+            link.update(rxBytes=1000, txBytes=1000)
+    if sites:
+        path = ROOT / 'Experiments/Topology' / f'qwen-cpu-sites-{sites}.conf'
+        record.update(sites=sites, topology_sha256='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest())
+        pids = {'nfd/' + n: dict(pid=row['pid']) for n, row in before.items()}
+        pids.update({p['node']: dict(pid=p['pid']) for p in actors})
+        counters = {link['interface'] + '/' + k: 0 for n in routers for link in links[n]
+                    for k in ('rx', 'tx')}
+        empty = {edge: dict(txBytes=0, rxBytes=0) for edge in ('router/router2', 'router2/router')}
+        evaluate = dict(routerBytes=counters.copy(), siteBytes=empty, actors=pids)
+        counters.update({'router-router2/tx': 501, 'router2-router/rx': 500,
+                         'router2-router/tx': 403, 'router-router2/rx': 400})
+        measured = {'router/router2': dict(txBytes=501, rxBytes=500),
+                    'router2/router': dict(txBytes=403, rxBytes=400)}
+        record['phases']['rounds'] = [dict(round=1, routerBytes=counters, siteBytes=measured,
+                                           actors=pids, evaluate=evaluate)]
+    return checker, record, before, after
+
+
+@pytest.mark.parametrize('sites', [None, 'fast', 'constrained'])
+def test_training_forwarding_verifies_each_tree_edge(sites):
+    checker, record, before, after = training_forwarding_case(sites)
+    delta = checker['check'](checker['training_config'](record), before, after)
+    assert len(delta) == (12 if sites else 10)
+    edge = 'router2/provider3' if sites else 'router/provider3'
+    assert delta[edge]['txBytes'] == 1000 and delta[edge]['outData'] == 2
+
+
+@pytest.mark.parametrize('change,message', [
+    (lambda s, r: s['provider2']['links'][0].update(peer='router'), 'bypass|asymmetric'),
+    (lambda s, r: s['router2'].update(face=s['router2']['face'].replace(
+        'local=udp4://10.0.6.2', 'local=udp4://10.0.4.2')), 'wrong local face'),
+    (lambda s, r: s['router'].update(route=s['router']['route'].replace(
+        'prefix=/provider3 nexthop=4', 'prefix=/provider3 nexthop=2')), 'next hop'),
+    (lambda s, r: s['router2'].update(fib=s['router2']['fib'].replace(
+        '/g nexthops=', '/missing nexthops=')), 'next hop'),
+    (lambda s, r: s['router2']['links'][-1].update(qdisc='netem delay 49us'), 'link parameters'),
+    (lambda s, r: s['router']['links'][-1].update({'class': 'htb rate 1Gbit'}), 'link parameters'),
+    (lambda s, r: s['provider1']['links'][0].pop('txBytes'), 'missing training link'),
+    (lambda s, r: r['providers'][2].update(role=1), 'Provider assignment'),
+    (lambda s, r: r['rounds'][0].pop('siteBytes'), 'site byte direction'),
+    (lambda s, r: r['rounds'][0]['routerBytes'].pop('router2-router/tx'), 'interface cover'),
+    (lambda s, r: r['rounds'][0]['siteBytes']['router/router2'].update(rxBytes=400),
+     'site byte direction'),
+    (lambda s, r: r['rounds'][0]['evaluate']['routerBytes'].update({'router-router2/tx': 500}),
+     'interface byte window'),
+])
+def test_two_site_training_rejects_wrong_or_missing_evidence(change, message):
+    checker, record, before, after = training_forwarding_case('constrained')
+    config = checker['training_config'](record)
+    change(after, record['phases'])
+    with pytest.raises(ValueError, match=message):
+        checker['check'](config, before, after)
+
+
 @pytest.mark.parametrize('late,refetch,shared', [('3', False, True), ('2', False, False),
                                                 ('3', True, False)])
 def test_tensor_cs_trace_requires_another_consumer_without_refetch(tmp_path, monkeypatch,
@@ -2855,6 +2968,81 @@ def test_gradient_events_keep_segments_and_cs_nonces_separate():
     lines[2] = lines[2].replace('a' * 64, 'b' * 64)
     with pytest.raises(ValueError):
         parse({name, other})
+
+
+def test_gradient_trace_separates_site_readers_from_named_data(tmp_path, monkeypatch):
+    verify = runpy.run_path(str(ROOT / 'Experiments/check-minindn-star.py'))['verify_gradients']
+    faces = {('router', peer): (face, []) for face, peer in
+             [('1', 'provider0'), ('2', 'provider1'), ('3', 'router2')]}
+    monkeypatch.setitem(verify.__globals__, 'check_snapshot', lambda *_: faces)
+    providers = [f'/test/p{i}' for i in range(4)]
+    request = '/requester/r1'
+    record = dict(sites='constrained', steps=1, identities=dict(providers=providers),
+                  phases=dict(rounds=[dict(training_request_id=request, exit=0,
+                                           evaluate=dict(exit=0))]))
+    logs = [[] for _ in providers]
+    lines = []
+    for i, producer in enumerate(providers):
+        role = f'trainer-{i}'
+        name = (producer + '/NDNSF-DI/tensor/request/r1/attempt/1/round/0/phase/execute/'
+                f'role/{role}/step/role-execution/layers/none/none/op/GRADIENT/rank/{i}/'
+                f'batch/0/port/role-execution%2Fstep%2F0/rep/test{i}')
+        envelope = dict(operation='GRADIENT', dataName=name, requestId=request, role=role,
+                        segments=2, inlineFirstSegment=False, segmentManifest=False,
+                        publishedDataPackets=3)
+        logs[i].append('NDNSF_DI_TENSOR_ENVELOPE ' + json.dumps(envelope))
+        for j, log in enumerate(logs):
+            direction = 'publish-exact-ndn' if i == j else 'fetch-exact-ndn'
+            log.append(f'NDNSF_DI_DEPENDENCY_OBJECT planned_name={name} session={request} '
+                       f'status=ok producer={role} consumer=trainer-{j} direction={direction}')
+        # A sees each B-side Producer and both B-side readers on face 3.
+        owner = ['1', '2', '3', '3'][i]
+        first, second = sorted({'1', '2', '3'} - {owner})
+        for suffix in ('/MANIFEST', '/DATA/seg=0', '/DATA/seg=1'):
+            packet = name + suffix
+            lines.extend([f'onIncomingInterest in={first} interest={packet} nonce=01',
+                          f'onOutgoingInterest out={owner} interest={packet} nonce=01',
+                          f'onIncomingInterest in={second} interest={packet} nonce=02'])
+            extra = i == 2 and suffix == '/MANIFEST'
+            if extra:
+                lines.append(f'onOutgoingInterest out=3 interest={packet} nonce=02')
+            lines.extend([f'onIncomingData in={owner} data={packet}',
+                          f'onOutgoingData out={first} data={packet}',
+                          f'onOutgoingData out={second} data={packet}'])
+            if extra:
+                lines.extend([f'onIncomingData in=3 data={packet}',
+                              f'onDataUnsolicited in=3 data={packet} decision=drop'])
+            if i == 0 and suffix == '/DATA/seg=0':
+                lines.extend([f'onIncomingInterest in=3 interest={packet} nonce=03',
+                              f'onContentStoreHit interest={packet} nonce=03',
+                              f'onOutgoingData out=3 data={packet}'])
+    for i, log in enumerate(logs):
+        (tmp_path / f'provider-{i}.log').write_text('\n'.join(log))
+
+    def check(trace):
+        data = '\n'.join(trace).encode()
+        (tmp_path / 'nfd.router.log').write_bytes(data)
+        record['gradientTrace'] = dict(complete=True, bytes=len(data), maxBytes=1 << 20,
+                                       sha256='sha256:' + hashlib.sha256(data).hexdigest(),
+                                       routerCs='on')
+        return verify(tmp_path, {}, {}, record)
+
+    result = check(lines)
+    assert result['publications'] == 4 and result['fetches'] == 12
+    assert result['siteTraffic'] == {
+        'router/router2': dict(objects=2, logicalReads=4, manifest=dict(names=2, dataPackets=2),
+                               segments=dict(names=4, dataPackets=5)),
+        'router2/router': dict(objects=2, logicalReads=4, manifest=dict(names=2, dataPackets=3),
+                               segments=dict(names=4, dataPackets=4))}
+    with pytest.raises(ValueError, match='incomplete inter-site gradient'):
+        check(lines[:-1])
+    with pytest.raises(ValueError, match='incomplete inter-site gradient'):
+        check([line.replace('IncomingData in=3', 'IncomingData in=2') for line in lines])
+    with pytest.raises(ValueError, match='unexpected gradient name'):
+        check([lines[0].replace('rep/test0', 'rep/unpublished')] + lines[1:])
+    (tmp_path / 'provider-3.log').write_text('\n'.join(logs[3][1:]))
+    with pytest.raises(ValueError, match='gradient reader cover'):
+        check(lines)
 
 
 def test_gradient_packet_counts_distinct_readers_per_arrival():

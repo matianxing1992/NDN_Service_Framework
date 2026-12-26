@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the installed DI training probe over the maintained star MiniNDN topology.
+"""Run the installed DI training probe on a star or two-site MiniNDN topology.
 
 Host-side orchestration only: topology start/stop, credential and configuration
 files, process start/stop, evidence collection and cleanup. Every protocol,
@@ -391,8 +391,12 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prefix", type=Path, default=Path("/usr/local"))
     parser.add_argument("--work-root", type=Path, required=True)
-    parser.add_argument("--topology", type=Path,
-                        default=ROOT / "Experiments/Topology/qwen-cpu-star.conf")
+    network = parser.add_mutually_exclusive_group()
+    network.add_argument("--topology", type=Path,
+                         default=ROOT / "Experiments/Topology/qwen-cpu-star.conf")
+    network.add_argument("--sites", choices=("fast", "constrained"),
+                         help="run four fixed Qwen Providers at two simulated sites, with "
+                              "a 1000 Mbps/0.05 ms or 100 Mbps/2 ms one-way link")
     parser.add_argument("--namespace", default="/example/hello")
     parser.add_argument("--service", default=PROBE_SERVICE)
     parser.add_argument("--steps", type=int,
@@ -409,7 +413,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--providers", type=int, default=1,
                         help="number of installed Providers (logical training roles) to start; "
                              "each gets its own identity, credentials and training configuration")
-    parser.add_argument("--placement", choices=("dynamic", "fixed"), default="dynamic",
+    parser.add_argument("--placement", choices=("dynamic", "fixed"),
                         help="training placement control: dynamic lets the planner search; "
                              "fixed pins each logical role to its own Provider identity")
     parser.add_argument("--run-for-ms", type=int, default=900000)
@@ -448,6 +452,13 @@ def main(argv: list[str] | None = None) -> int:
                              "work root: round 1 is the cold round and later rounds are warm "
                              "rounds that reuse read-only material with fresh requests")
     args = parser.parse_args(argv)
+    if args.sites:
+        if args.dataset != "qwen" or args.providers != 4 or args.placement == "dynamic":
+            raise SystemExit("--sites requires --dataset qwen --providers 4 and fixed placement")
+        args.topology = ROOT / "Experiments/Topology" / f"qwen-cpu-sites-{args.sites}.conf"
+        args.placement = "fixed"
+    elif args.placement is None:
+        args.placement = "dynamic"
     actor_env: dict[str, str] = {}
     for item in args.actor_env:
         name, separator, value = item.partition("=")
@@ -609,6 +620,8 @@ def main(argv: list[str] | None = None) -> int:
                                    "requester": user, "provider": provider,
                                    "providers": providers, "group": group},
                     "phases": {}}
+    if args.sites:
+        record["sites"] = args.sites
     record["diagnostics"] = {"actor_log": args.actor_log, "actor_env": dict(actor_env)}
     artifacts = binaries + [prefix / "lib" / name for name in
                             ("libndnsf-distributed-inference.so", "libndn-service-framework.so")]
@@ -997,7 +1010,7 @@ def main(argv: list[str] | None = None) -> int:
         "max_source_bytes": max_source_bytes, "max_assembled_bytes": max_assembled_bytes,
     }
 
-    # 3. Star MiniNDN topology with the maintained route management.
+    # 3. MiniNDN topology with the maintained route management.
     from minindn.apps.app_manager import AppManager
     from minindn.apps.nfd import Nfd
     from minindn.helpers.ndn_routing_helper import NdnRoutingHelper
@@ -1163,7 +1176,7 @@ def main(argv: list[str] | None = None) -> int:
                                              "admit", args.gradient_trace, "serve", args.gradient_trace)
             read_cs("csBefore")
         # The installed NdnRoutingHelper parses a link's routing cost with int(),
-        # which rejects the maintained 0.05ms star delay. Normalize only that
+        # which rejects the maintained 0.05ms link delay. Normalize only that
         # cost input; the created links keep the topology's netem delay.
         routing_costs = {}
         declared_links = {}
@@ -1225,7 +1238,7 @@ def main(argv: list[str] | None = None) -> int:
                                        "authority": str(authority_log)}
 
         # 5. Installed Providers with the arguments the probe printed, one per
-        # logical training role, each on its own star leaf.
+        # logical training role, each on its own leaf.
         record["phases"]["providers"] = []
         for item in provider_configurations:
             node = item["node"]
@@ -1389,11 +1402,28 @@ def main(argv: list[str] | None = None) -> int:
                            if not item.get("skipped")})
         record["clock_ticks_per_second"] = os.sysconf("SC_CLK_TCK")
 
+        routers = ("router", "router2") if args.sites else ("router",)
+        site_interfaces = {}
+        if args.sites:
+            for node in routers:
+                interface, = (link["interface"] for link in before[node]["links"]
+                              if link["peer"] in routers)
+                site_interfaces[node] = interface
+
         def router_octets() -> dict[str, int]:
-            """Count each star hop at the router, without counting its peer twice."""
-            rows = json.loads(inspect_node("router", "ip", "-j", "-s", "link", "show"))
-            return {row["ifname"] + "/" + direction: row["stats64"][direction]["bytes"]
-                    for row in rows if row["ifname"] != "lo" for direction in ("rx", "tx")}
+            """Collect per-interface counters at the routers bounding the request window."""
+            totals = {}
+            for node in routers:
+                rows = json.loads(inspect_node(node, "ip", "-j", "-s", "link", "show"))
+                for row in rows:
+                    interface = row["ifname"]
+                    if interface == "lo":
+                        continue
+                    if interface + "/tx" in totals:
+                        raise RuntimeError(f"ambiguous router interface: {interface}")
+                    for direction in ("rx", "tx"):
+                        totals[interface + "/" + direction] = row["stats64"][direction]["bytes"]
+            return totals
 
         def run_requester(command: list[str], label: str) -> tuple[dict, str]:
             """Run and drain one isolated Requester before reusing its NDN identity."""
@@ -1451,6 +1481,16 @@ def main(argv: list[str] | None = None) -> int:
                 "requester": summarize_samples(requester_samples),
                 "source_tree_hidden": not args.no_hide_source_tree,
             }
+            if args.sites:
+                # Each direction is measured once at source TX. Peer RX is a
+                # separate observation, sampled in a different namespace.
+                receipt["siteBytes"] = {
+                    source + "/" + peer: {
+                        "txBytes": receipt["routerBytes"][site_interfaces[source] + "/tx"],
+                        "rxBytes": receipt["routerBytes"][site_interfaces[peer] + "/rx"],
+                    }
+                    for source, peer in (("router", "router2"), ("router2", "router"))
+                }
             for tag in ("result-digest", "parameter-digest", "restore-digest",
                         "optimizer-digest", "prediction-digest", "restored-version",
                         "training-request-id", "training-us"):

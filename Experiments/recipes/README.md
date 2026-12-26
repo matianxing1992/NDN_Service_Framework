@@ -891,3 +891,21 @@ the trained down branch when differentiating the up projection. These are two li
 layers in Transformer block 27. The other blocks remain frozen. Export runs both
 projections at every position in the original 28-block model and checks the final
 token against the installed prediction graph.
+
+### Measure communication between two emulated sites
+
+Use the four-Provider command with the same joint recipe. Run once with `--sites fast`
+and once with `--sites constrained`, using fresh work roots. Omit progress checks and
+verbose logging for timing. The launcher pins trainers 0 and 1 to the first site's
+Providers and trainers 2 and 3 to the second site's Providers. It uses the ordinary
+selection and lease path. The Requester, Controller and Authority stay at the first
+site. Both routers and all five leaves have separate NFD processes on one host.
+
+All leaf links use 1000 Mbps and 0.05 ms one way. The inter-router link uses the same
+settings in the fast profile and 100 Mbps and 2 ms in the constrained profile. Compare
+these as two joint link conditions. In each verify record, sum the two directional
+`siteBytes` TX values once. Peer RX is a separate observation. These counters include
+model traffic, control, retries and link headers across the entire verify process.
+They exclude the subsequent evaluation. Use a fresh diagnostic run with
+`--gradient-trace on --actor-log '*=INFO' --check-progress` and the checker above
+to compare named gradient Data on the inter-router face with logical reader counts.

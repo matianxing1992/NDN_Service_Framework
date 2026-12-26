@@ -690,6 +690,8 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
                 entry[name].update({key: measured.get(key) for key in
                                     ("seconds", "pid", "command", "exit", "timeout", "requester",
                                      "routerBytes", "actors", "source_tree_hidden")})
+                if record.get("sites") and "siteBytes" in measured:
+                    entry[name]["siteBytes"] = measured["siteBytes"]
         round_entries.append(entry)
     if round_entries:
         summarize_round_statistics(evidence, round_entries, round_count)
@@ -899,6 +901,7 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
             "dataset": record.get("dataset", "synthetic"),
             "topology": record.get("topology"),
             "topologySha256": record.get("topology_sha256"),
+            "sites": record.get("sites"),
             "service": record.get("service"),
             "namespace": record.get("namespace"),
         },
@@ -1043,6 +1046,9 @@ def render_table(result: dict) -> str:
         for entry in rounds:
             c4_round = entry.get("c4")
             lines.append(f"Round {entry['round']} ({'cold' if entry['warm'] is False else 'warm'}):")
+            for direction, traffic in (entry.get("verify") or {}).get("siteBytes", {}).items():
+                lines.append(f"- {direction} verify TX {traffic['txBytes']} bytes, "
+                             f"peer RX {traffic['rxBytes']} bytes")
             lines.append("| role | wall ms | process CPU ms | pub obj/bytes | recv obj/bytes | "
                          "C4 pub/recv | C4 match | Provider VmHWM MiB | Provider CPU ticks |")
             lines.append("|---|---|---|---|---|---|---|---|---|")
