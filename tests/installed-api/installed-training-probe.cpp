@@ -1780,6 +1780,9 @@ struct VerifyArguments
   std::uint64_t cancelAfterMs = 1000;
   /** Print the encoded result digest so repeated runs can be compared. */
   bool printResultDigest = false;
+  /** Sample and check the public training progress view. Off by default so the
+   *  normal acceptance check counts stay exactly as previously recorded. */
+  bool checkProgress = false;
 };
 
 /** One logical role of the plan this verify run submits. */
@@ -2328,7 +2331,46 @@ runVerify(const VerifyArguments& options)
   }
 
   const auto handle = user.request(std::move(request));
+  // Sample the public progress view while the request runs. The training
+  // progress overlay is refreshed on a bounded interval, so fast runs may
+  // finish before the first refresh; the observed samples are recorded either
+  // way and the terminal phase is checked after the result arrives.
+  struct ProgressSample
+  {
+    std::uint64_t completed = 0;
+    std::uint64_t total = 0;
+    bool completedKnown = false;
+    bool totalKnown = false;
+    std::set<int> phases;
+  };
+  auto progressSamples = std::make_shared<ProgressSample>();
+  std::atomic<bool> progressStop{false};
+  std::thread progressThread;
+  if (options.checkProgress) {
+    progressThread = std::thread([handle, progressSamples, &progressStop] {
+      while (!progressStop.load()) {
+        try {
+          const auto snapshot = handle.progress();
+          progressSamples->phases.insert(static_cast<int>(snapshot.phase));
+          if (snapshot.completed.has_value()) {
+            progressSamples->completedKnown = true;
+            progressSamples->completed = std::max(progressSamples->completed, *snapshot.completed);
+          }
+          if (snapshot.total.has_value()) {
+            progressSamples->totalKnown = true;
+            progressSamples->total = std::max(progressSamples->total, *snapshot.total);
+          }
+        }
+        catch (...) {
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
+    });
+  }
   const auto result = handle.result(std::chrono::milliseconds(600000));
+  progressStop.store(true);
+  if (progressThread.joinable())
+    progressThread.join();
   const auto trained = result.training();
 
   const auto expectedVersion = fedAvg ? options.rounds : options.steps;
@@ -2339,6 +2381,36 @@ runVerify(const VerifyArguments& options)
   report.check("member-count", trained.memberCount == roles.size(),
                "member count " + std::to_string(trained.memberCount) + " differs from " +
                std::to_string(roles.size()));
+
+  // Progress view: the terminal snapshot must report SUCCEEDED and any
+  // observed global update count must never exceed the committed version.
+  if (options.checkProgress) {
+    const auto terminal = handle.progress();
+    report.check("progress-terminal-succeeded", terminal.phase == RequestPhase::SUCCEEDED,
+                 "terminal progress phase is not SUCCEEDED");
+    std::string observed = "observedCompleted=" +
+      (progressSamples->completedKnown ? std::to_string(progressSamples->completed)
+                                       : std::string("unknown")) +
+      " observedTotal=" +
+      (progressSamples->totalKnown ? std::to_string(progressSamples->total)
+                                   : std::string("unknown")) +
+      " terminalCompleted=" +
+      (terminal.completed.has_value() ? std::to_string(*terminal.completed)
+                                      : std::string("unknown")) +
+      " terminalTotal=" +
+      (terminal.total.has_value() ? std::to_string(*terminal.total) : std::string("unknown")) +
+      " phases=";
+    for (const auto phase : progressSamples->phases)
+      observed += std::to_string(phase) + ",";
+    report.note("progress " + observed);
+    const auto consistent =
+      (!progressSamples->completedKnown || progressSamples->completed <= expectedVersion) &&
+      (!progressSamples->totalKnown || progressSamples->total == expectedVersion) &&
+      terminal.completed.has_value() && *terminal.completed == expectedVersion &&
+      terminal.total.has_value() && *terminal.total == expectedVersion;
+    report.check("progress-updates-consistent", consistent,
+                 "observed progress is inconsistent with the committed version: " + observed);
+  }
 
   // The encoded result and its independently kept digest.
   const auto resultPath = temporary / "training-result.bin";
@@ -2931,6 +3003,7 @@ main(int argc, char** argv)
         else if (option == "--scenario") options.scenario = value();
         else if (option == "--cancel-after-ms") options.cancelAfterMs = std::stoull(value());
         else if (option == "--print-result-digest") options.printResultDigest = true;
+        else if (option == "--check-progress") options.checkProgress = true;
         else throw std::invalid_argument("unknown option " + option);
       }
       if (options.scenario != "normal" && options.scenario != "cancel" &&

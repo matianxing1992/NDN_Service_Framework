@@ -1221,14 +1221,26 @@ consumeTrainingProgressStatus(const std::shared_ptr<NativeInferenceHandle::Opera
                               std::uint64_t attempt)
 {
   std::string coreRequestId;
-  std::string planDigest;
+  std::string trainingPlanDigest;
   {
     std::lock_guard<std::mutex> lock(operation->mutex);
     if (operation->cancelled->load() || operation->attempt != attempt ||
         operation->phase == DiRequestPhase::Terminal || !operation->planned)
       return;
     coreRequestId = operation->coreRequestId;
-    planDigest = operation->planned->sealed.planDigest;
+    // A training progress report carries the sealed training-template digest
+    // (NativeTrainingRoleBindingV1::planDigest), which is a different identity
+    // from the DI execution-plan digest and must not be compared here. Every
+    // sealed role of one training plan binds the same template, so read it from
+    // the committed role contracts.
+    for (const auto& [role, contract] : operation->planned->sealed.core.roleContracts()) {
+      if (contract.trainingBinding && !contract.trainingBinding->planDigest.empty()) {
+        trainingPlanDigest = contract.trainingBinding->planDigest;
+        break;
+      }
+    }
+    if (trainingPlanDigest.empty())
+      return;
   }
   if (status.requestId.toUri() != coreRequestId)
     return;
@@ -1286,7 +1298,7 @@ consumeTrainingProgressStatus(const std::shared_ptr<NativeInferenceHandle::Opera
     const auto phase = details.at("phase").get<std::string>();
     const auto lossBasis = details.at("loss_basis").get<std::string>();
     if (details.at("request_id").get<std::string>() != coreRequestId ||
-        details.at("plan_digest").get<std::string>() != planDigest ||
+        details.at("plan_digest").get<std::string>() != trainingPlanDigest ||
         !nativeTrainingPhaseKnown(phase) || (lossBasis != "local" && lossBasis != "global"))
       continue;
     const auto completed = details.at("completed").get<std::uint64_t>();
@@ -1472,14 +1484,37 @@ applyTrainingProgress(const std::shared_ptr<NativeInferenceHandle::Operation>& o
   std::lock_guard<std::mutex> lock(operation->mutex);
   if (!operation->options.training)
     return;
-  if (snapshot.phase == RequestPhase::SUCCEEDED || snapshot.phase == RequestPhase::FAILED ||
-      snapshot.phase == RequestPhase::CANCELLED)
-    return;
   const auto& progress = operation->trainingProgress;
+  // The last validated counters stay visible at a terminal phase: progress
+  // reports the completed global work and the known total alongside the
+  // terminal state. A terminal snapshot never changes phase or failure from a
+  // Provider observation.
   if (progress.completedKnown)
     snapshot.completed = progress.completed;
   if (progress.totalKnown)
     snapshot.total = progress.total;
+  if (snapshot.phase == RequestPhase::SUCCEEDED) {
+    // A committed result means every sealed global update is complete, so a
+    // terminal success reports the full total as its completed work. The
+    // sealed training plan is the authority for that total when no Provider
+    // sample arrived before the request finished; the counters are derived
+    // from the committed plan, never from a status observation.
+    std::uint64_t total = 0;
+    if (progress.totalKnown) {
+      total = progress.total;
+    }
+    else if (operation->planned &&
+             operation->planned->sealed.core.executionPlan.training) {
+      total = operation->planned->sealed.core.executionPlan.training->totalSteps();
+    }
+    if (total != 0) {
+      snapshot.total = total;
+      snapshot.completed = total;
+    }
+    return;
+  }
+  if (snapshot.phase == RequestPhase::FAILED || snapshot.phase == RequestPhase::CANCELLED)
+    return;
   if (!progress.phase.empty() && progress.phase != "start" &&
       (snapshot.phase == RequestPhase::AWAITING_EXECUTION ||
        snapshot.phase == RequestPhase::EXECUTING))

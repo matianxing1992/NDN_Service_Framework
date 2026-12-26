@@ -285,6 +285,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cancel-after-ms", type=int, default=1000,
                         help="delay between submitting the training request and cancelling "
                              "it in the cancel scenario")
+    parser.add_argument("--check-progress", action="store_true",
+                        help="sample the public training progress view and check it against "
+                             "the committed version; off by default to keep the recorded "
+                             "normal check counts unchanged")
     parser.add_argument("--verify-repeat", type=int, default=1,
                         help="run the verifier this many times on the same deployment and "
                              "work root: round 1 is the cold round and later rounds are warm "
@@ -948,6 +952,8 @@ def main(argv: list[str] | None = None) -> int:
                             "--cancel-after-ms", str(args.cancel_after_ms)]
         if args.verify_repeat > 1:
             verify_base += ["--print-result-digest"]
+        if args.check_progress:
+            verify_base += ["--check-progress"]
         verify_env = node_env("requester", homes["requester"], log=args.actor_log)
 
         def wrap_hidden(command: list[str]) -> list[str]:

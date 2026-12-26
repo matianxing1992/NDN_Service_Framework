@@ -5421,7 +5421,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
               attemptAuthority->attemptAuthority.isAuthoritative(*admittedAttempt);
           };
         const auto trainingStatus = [this, role, executionOperationId, trainingStatusSequence,
-                                     trainingStatusAttempt]
+                                     trainingStatusAttempt, trainingPlanDigest]
           (const NativeTrainingProgressReport& entry) {
           auto& ctx = this->ctx;
           ndn_service_framework::ServiceProvider::ServiceOperationStatus status;
@@ -5449,6 +5449,14 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           status.detailsPayload = ndn::Buffer(
             reinterpret_cast<const std::uint8_t*>(entry.details.data()),
             entry.details.size());
+          logRuntimeEvidence(
+            std::string("NDNSF_DI_TRAINING_PROGRESS_REPORT provider=") +
+            ctx.localProvider().toUri() + " requestId=" + stageRequestId +
+            " role=" + role + " operationId=" + status.operationId +
+            " phase=" + entry.phase + " completed=" + std::to_string(entry.completed) +
+            " total=" + std::to_string(entry.total) +
+            " sequence=" + std::to_string(status.sequence) +
+            " planDigest=" + trainingPlanDigest);
           ctx.reportOperationStatus(std::move(status));
         };
         prepareRunner = [trainingPreparation, trainingStatus, role, trainingPlanDigest,

@@ -883,14 +883,84 @@ runVerify(const DigitsVerifyOptions& options)
   }
 
   const auto handle = user.request(std::move(request));
+  // Sample the public progress view while the 30-step or 3-round run executes.
+  // The training progress overlay is refreshed on a bounded interval, so the
+  // samples show the committed global count growing toward the sealed total.
+  std::uint64_t observedCompleted = 0;
+  std::uint64_t observedTotal = 0;
+  bool observedCompletedKnown = false;
+  bool observedTotalKnown = false;
+  std::set<int> observedPhases;
+  std::atomic<bool> progressStop{false};
+  std::thread progressThread([&] {
+    while (!progressStop.load()) {
+      try {
+        const auto snapshot = handle.progress();
+        observedPhases.insert(static_cast<int>(snapshot.phase));
+        if (snapshot.completed.has_value()) {
+          observedCompletedKnown = true;
+          observedCompleted = std::max(observedCompleted, *snapshot.completed);
+        }
+        if (snapshot.total.has_value()) {
+          observedTotalKnown = true;
+          observedTotal = std::max(observedTotal, *snapshot.total);
+        }
+      }
+      catch (...) {
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+  });
   const auto result = handle.result(std::chrono::milliseconds(600000));
+  progressStop.store(true);
+  progressThread.join();
   const auto trained = result.training();
+  {
+    const auto terminal = handle.progress();
+    std::ostringstream line;
+    line << "observedCompleted="
+         << (observedCompletedKnown ? std::to_string(observedCompleted) : std::string("unknown"))
+         << " observedTotal="
+         << (observedTotalKnown ? std::to_string(observedTotal) : std::string("unknown"))
+         << " terminalCompleted="
+         << (terminal.completed.has_value() ? std::to_string(*terminal.completed)
+                                            : std::string("unknown"))
+         << " terminalTotal="
+         << (terminal.total.has_value() ? std::to_string(*terminal.total) : std::string("unknown"))
+         << " terminalPhase=" << static_cast<int>(terminal.phase) << " phases=";
+    for (const auto phase : observedPhases)
+      line << phase << ",";
+    report.note("progress " + line.str());
+  }
   report.check(fedAvg ? "committed-rounds" : "committed-steps",
                trained.finalVersion == expectedVersion,
                "final version " + std::to_string(trained.finalVersion) + " differs from " +
                std::to_string(expectedVersion));
   report.check("member-count", trained.memberCount == 2,
                "member count " + std::to_string(trained.memberCount) + " differs from 2");
+  {
+    // The public progress view must report the committed global work: the
+    // terminal snapshot carries the sealed total as both completed and total,
+    // and no earlier sample may exceed the committed version.
+    const auto terminal = handle.progress();
+    const auto consistent =
+      (!observedCompletedKnown || observedCompleted <= expectedVersion) &&
+      (!observedTotalKnown || observedTotal == expectedVersion) &&
+      terminal.completed.has_value() && *terminal.completed == expectedVersion &&
+      terminal.total.has_value() && *terminal.total == expectedVersion;
+    report.check("progress-updates-consistent", consistent,
+                 "observed progress is inconsistent with the committed version: "
+                 "observedCompleted=" +
+                 (observedCompletedKnown ? std::to_string(observedCompleted)
+                                         : std::string("unknown")) +
+                 " terminalCompleted=" +
+                 (terminal.completed.has_value() ? std::to_string(*terminal.completed)
+                                                 : std::string("unknown")) +
+                 " terminalTotal=" +
+                 (terminal.total.has_value() ? std::to_string(*terminal.total)
+                                             : std::string("unknown")) +
+                 " expected=" + std::to_string(expectedVersion));
+  }
 
   const auto resultPath = temporary / "training-result.bin";
   writeFile(resultPath, std::string(result.payload.begin(), result.payload.end()));
