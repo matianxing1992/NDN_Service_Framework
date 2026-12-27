@@ -9,6 +9,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/yolo/NativeYoloMergeRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/training-bindings.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -454,9 +455,19 @@ void NativeRequestPreparation::validateRoleBindingsForCheckedCandidate(
     // A training candidate has no step template and no inference egress: every role is
     // one rank-zero full replica of the same canonical graph, bound to the sealed
     // training template. Only the shared identity, material and resource checks apply.
-    const auto planRoles = training->roles();
-    if (roles.size() != planRoles.size())
+    if (roles.size() != training->spec.replicas)
       throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+    try {
+      const detail::TrainingRoleBindings bindings(*training);
+      for (const auto& role : roles) {
+        if (!role.trainingBinding)
+          throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+        bindings.validate(*role.trainingBinding, role.role);
+      }
+    }
+    catch (const std::invalid_argument&) {
+      throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
+    }
     const auto sameContracts = [] (const auto& left, const auto& right) {
       return left.size() == right.size() &&
         std::equal(left.begin(), left.end(), right.begin(),
@@ -470,17 +481,8 @@ void NativeRequestPreparation::validateRoleBindingsForCheckedCandidate(
     for (const auto& role : roles) {
       if (role.rank != 0 || !seen.insert(role.role).second ||
           role.role != role.selectedRole || role.roleKind != "COMPONENT_SET" ||
-          role.layerBegin != 0 || role.layerEnd != 0 ||
-          std::find(planRoles.begin(), planRoles.end(), role.role) == planRoles.end())
+          role.layerBegin != 0 || role.layerEnd != 0)
         throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
-      if (!role.trainingBinding)
-        throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
-      try {
-        validateNativeTrainingRoleBinding(*training, *role.trainingBinding, role.role);
-      }
-      catch (const std::invalid_argument&) {
-        throw std::runtime_error("DI_NATIVE_ROLE_BINDING_MISMATCH");
-      }
       // No inference-only projection may reach a training replica.
       if (!role.mergeKind.empty() || !role.postprocessIdentity.empty() ||
           !role.postprocessOutputName.empty() || role.postprocessConfidenceThreshold != 0.0 ||

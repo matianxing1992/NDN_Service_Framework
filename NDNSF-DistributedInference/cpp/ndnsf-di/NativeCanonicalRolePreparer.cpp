@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxAssemblyWorker.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-split.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/yolo/NativeYoloMergeRunner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/training-bindings.hpp"
 
 #include <ndn-cxx/name.hpp>
 
@@ -496,6 +497,7 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
             return a.name == b.name && a.dtype == b.dtype && a.shape == b.shape;
           });
     };
+    const detail::TrainingRoleBindings bindings(*training);
     std::vector<NativeSelectionRoleV3> trainingRoles;
     for (std::size_t index = 0; index < planRoles.size(); ++index) {
       control.requireActive();
@@ -575,7 +577,7 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
       role.maxAssembledBytes = m_profile.maxAssembledBytes; role.maxNodes = m_profile.maxNodes;
       role.artifactCoordinate = assembledArtifactCoordinate(candidate, role, planningIndices,
                                                             {}, true, std::nullopt);
-      role.trainingBinding = nativeTrainingRoleBindingFor(*training, index);
+      role.trainingBinding = bindings.forRole(index);
       // The recipe digest covers the finished role contract, so it is computed only
       // after the sealed training binding is attached.
       role.recipeDigest = nativePlanningDigest(canonicalNativeOnnxRecipeJson(role));

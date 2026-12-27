@@ -10,6 +10,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanProjectionBuilder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/training-bindings.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
@@ -3074,14 +3075,18 @@ NativeSelectionProjectionV3 decodeSelectionProjectionV3(
   if (projection.plan.training) {
     // Every role this projection carries must bind the sealed training template
     // exactly; a role without a binding or with a foreign one is rejected here.
-    for (const auto* contract : {&projection.selectedRoleContract(),
-                                  &projection.assemblyContract()}) {
-      if (!contract->trainingBinding) {
+    const detail::TrainingRoleBindings bindings(*projection.plan.training);
+    const auto validateRole = [&](const NativeSelectionRoleV3& contract) {
+      if (!contract.trainingBinding) {
         throw std::invalid_argument("training Selection role has no training binding");
       }
-      validateNativeTrainingRoleBinding(*projection.plan.training, *contract->trainingBinding,
-                                        planRole);
-    }
+      bindings.validate(*contract.trainingBinding, planRole);
+    };
+    const auto& selected = projection.selectedRoleContract();
+    const auto& assemblyRole = projection.assemblyContract();
+    validateRole(selected);
+    if (&assemblyRole != &selected)
+      validateRole(assemblyRole);
   }
   if (!sameAssembly(projection.selectedRoleContract(), projection.assemblyContract()) ||
       projection.executionRole.roleId != planRole ||
@@ -3163,18 +3168,14 @@ NativeSelectionProjectionV3 detail::decodeNativeSelectionProjectionV3WithLegacyT
 }
 
 namespace {
-// Only the local serializer constructs a root and validates it with generatedHere.
-// External value validation always retains the exact typed JSON comparison.
-void validateGeneratedSelectionValue(
-  const NativeJson& value, const NativeSelectionProjectionV3& generated, bool generatedHere)
+boost::property_tree::ptree
+legacySelectionTree(const NativeJson& value, bool generatedHere)
 {
-  if (std::locale() != std::locale::classic()) {
-    decodeSelectionProjectionV3(value, legacyTreeFromValue(value), generated.executionRole.roleId,
-      nullptr, false, nullptr, generated.dataflow.endpointRange.has_value());
-    return;
-  }
   boost::property_tree::ptree root;
   for (auto it = value.begin(); it != value.end(); ++it) {
+    // The decoder reads and validates the full training template only from typedRoot.
+    if (generatedHere && it.key() == "training_template")
+      continue;
     const auto child = root.push_back({it.key(), {}});
     if (it.key() == "roles" && it.value().is_array()) {
       for (const auto& role : it.value()) {
@@ -3191,6 +3192,20 @@ void validateGeneratedSelectionValue(
       fillLegacyTreeFromValue(it.value(), child->second);
     }
   }
+  return root;
+}
+
+// Only the local serializer constructs a root and validates it with generatedHere.
+// External value validation always retains the exact typed JSON comparison.
+void validateGeneratedSelectionValue(
+  const NativeJson& value, const NativeSelectionProjectionV3& generated, bool generatedHere)
+{
+  if (std::locale() != std::locale::classic()) {
+    decodeSelectionProjectionV3(value, legacyTreeFromValue(value), generated.executionRole.roleId,
+      nullptr, false, nullptr, generated.dataflow.endpointRange.has_value());
+    return;
+  }
+  const auto root = legacySelectionTree(value, generatedHere);
   decodeSelectionProjectionV3(value, root, generated.executionRole.roleId, &generated, generatedHere,
     nullptr, generated.dataflow.endpointRange.has_value());
 }
@@ -4765,7 +4780,7 @@ makeSelectionInvocationValue(
     root["schema_version"] = 5;
   }
   // No role expansion or typed role parse on this path.
-  decodeSelectionProjectionV3(root, legacyTreeFromValue(root),
+  decodeSelectionProjectionV3(root, legacySelectionTree(root, true),
     projection.executionRole.roleId, nullptr, false, &fixedAssignment);
   return root;
 }

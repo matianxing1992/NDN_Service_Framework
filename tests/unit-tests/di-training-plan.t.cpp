@@ -697,6 +697,44 @@ BOOST_AUTO_TEST_CASE(PlanJsonRoundTripsAndRejectsTamperedTemplate)
     });
 }
 
+BOOST_AUTO_TEST_CASE(RoleBindingsRecheckTheCompletePlanOnEachPass)
+{
+  auto plan = buildSyncDpPlan(2);
+  const auto original = nativeTrainingRoleBindingFor(plan, 1);
+  auto legacy = plan.canonicalJson();
+  legacy["spec"] = nativeParseJson(plan.spec.canonicalJson());
+  BOOST_CHECK_EQUAL(original.planDigest, nativePlanningDigest(nativeCanonicalJson(legacy)));
+  BOOST_CHECK_THROW(validateNativeTrainingRoleBinding(plan, original, "trainer-0"),
+                    std::invalid_argument);
+
+  // A valid new plan with the same role positions must invalidate all old bindings.
+  plan.spec.optimizer.learningRate *= 0.5;
+  BOOST_CHECK_THROW(nativeTrainingRoleBindingFor(plan, 1), std::invalid_argument);
+  plan.specDigest = plan.spec.digest();
+  BOOST_CHECK_THROW(validateNativeTrainingRoleBinding(plan, original, "trainer-1"),
+                    std::invalid_argument);
+  const auto updated = nativeTrainingRoleBindingFor(plan, 1);
+  BOOST_CHECK_NE(original.planDigest, updated.planDigest);
+  BOOST_CHECK_NO_THROW(validateNativeTrainingRoleBinding(plan, updated, "trainer-1"));
+
+  // The step and its own role agree. The other role uses this id for different bytes.
+  auto& shard = plan.spec.roles[1].shard;
+  shard.id = plan.spec.roles[0].shard.id;
+  shard.digest = digestOf("conflicting-shard");
+  for (auto& step : plan.spec.steps) {
+    step.ranges[1].range.id = shard.id;
+    step.ranges[1].range.digest = shard.digest;
+  }
+  plan.specDigest = plan.spec.digest();
+  BOOST_REQUIRE_NO_THROW(plan.validate());
+  for (const auto index : {0U, 1U}) {
+    BOOST_CHECK_EXCEPTION(nativeTrainingRoleBindingFor(plan, index), std::invalid_argument,
+      [] (const auto& e) {
+        return std::string(e.what()) == "training shard id carries inconsistent version or digest";
+      });
+  }
+}
+
 BOOST_AUTO_TEST_CASE(TrainingDependenciesFollowSealedEdgeOrder)
 {
   const auto plan = buildSyncDpPlan(2);
@@ -1257,9 +1295,12 @@ BOOST_AUTO_TEST_CASE(RolePreparationRejectsDuplicateMissingAndTamperedRoles)
     return false;
   };
 
-  // A duplicate role name.
+  // Swapping bindings or duplicating a role must fail even with a valid plan.
   const auto valid = buildTrainingRoles(world.inspected, candidate);
   BOOST_REQUIRE_EQUAL(valid.size(), 2U);
+  auto swapped = valid;
+  std::swap(swapped[0].trainingBinding, swapped[1].trainingBinding);
+  BOOST_CHECK(rejects(swapped));
   auto duplicate = valid;
   duplicate[1] = duplicate[0];
   BOOST_CHECK(rejects(duplicate));

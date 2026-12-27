@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-step-template-json.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxAssemblyWorker.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/training-bindings.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
@@ -235,12 +236,13 @@ void validateCoreFields(const NativePlacementPlanCore& core, bool validateAssemb
       throw std::invalid_argument("training plan core cannot declare a step template, "
                                   "generation contract or automatic shape seed");
     }
+    const detail::TrainingRoleBindings bindings(*training);
     for (const auto& role : core.executionPlan.roles) {
       const auto contract = core.roleContracts().find(role);
       if (contract == core.roleContracts().end() || !contract->second.trainingBinding) {
         throw std::invalid_argument("training plan core role has no training binding: role=" + role);
       }
-      validateNativeTrainingRoleBinding(*training, *contract->second.trainingBinding, role);
+      bindings.validate(*contract->second.trainingBinding, role);
     }
   }
   if (core.automaticShapeSeed) {

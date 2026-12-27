@@ -1,6 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/training-bindings.hpp"
 
 #include <ndn-cxx/name.hpp>
 
@@ -527,14 +528,14 @@ TrainingSpec::validate() const
     throw std::invalid_argument("training checkpoint interval exceeds the total steps");
 }
 
-std::string
-TrainingSpec::canonicalJson() const
+NativeJson
+detail::trainingSpecValue(const TrainingSpec& input)
 {
   NativeJson roleRows = NativeJson::array();
-  for (const auto& role : roles)
+  for (const auto& role : input.roles)
     roleRows.push_back(NativeJson{{"role_index", role.roleIndex}, {"shard", shardJson(role.shard)}});
   NativeJson stepRows = NativeJson::array();
-  for (const auto& step : steps) {
+  for (const auto& step : input.steps) {
     NativeJson ranges = NativeJson::array();
     for (const auto& range : step.ranges)
       ranges.push_back(NativeJson{{"role_index", range.roleIndex},
@@ -543,29 +544,36 @@ TrainingSpec::canonicalJson() const
   }
   NativeJson spec{
     {"schema", "ndnsf-di-training-spec-v1"},
-    {"mode", mode == TrainingReplicaMode::SyncDp ? "sync-dp" : "fedavg"},
-    {"replicas", replicas},
+    {"mode", input.mode == TrainingReplicaMode::SyncDp ? "sync-dp" : "fedavg"},
+    {"replicas", input.replicas},
     {"roles", std::move(roleRows)},
     {"steps", std::move(stepRows)},
-    {"rounds", rounds},
-    {"accumulation", accumulation},
-    {"optimizer", NativeJson{{"kind", optimizer.kind == TrainingOptimizerKind::Sgd ? "SGD" : "AdamW"},
-      {"learning_rate", optimizer.learningRate}, {"beta1", optimizer.beta1},
-      {"beta2", optimizer.beta2}, {"epsilon", optimizer.epsilon},
-      {"weight_decay", optimizer.weightDecay}}},
-    {"checkpoint_every", checkpointEvery},
-    {"restore_reference", restoreReference},
-    {"max_result_bytes", maxResultBytes}};
+    {"rounds", input.rounds},
+    {"accumulation", input.accumulation},
+    {"optimizer", NativeJson{
+      {"kind", input.optimizer.kind == TrainingOptimizerKind::Sgd ? "SGD" : "AdamW"},
+      {"learning_rate", input.optimizer.learningRate}, {"beta1", input.optimizer.beta1},
+      {"beta2", input.optimizer.beta2}, {"epsilon", input.optimizer.epsilon},
+      {"weight_decay", input.optimizer.weightDecay}}},
+    {"checkpoint_every", input.checkpointEvery},
+    {"restore_reference", input.restoreReference},
+    {"max_result_bytes", input.maxResultBytes}};
   // Absent options retain their original canonical bytes and digest.
-  if (hierarchical)
+  if (input.hierarchical)
     spec["hierarchical"] = true;
-  if (binaryOptimizerDigest)
+  if (input.binaryOptimizerDigest)
     spec["binary_optimizer_digest"] = true;
-  if (checkpointOnce)
+  if (input.checkpointOnce)
     spec["checkpoint_once"] = true;
-  if (restore)
-    spec["restore_object"] = nativeParseJson(restore->canonicalJson());
-  return nativeCanonicalJson(spec);
+  if (input.restore)
+    spec["restore_object"] = nativeParseJson(input.restore->canonicalJson());
+  return spec;
+}
+
+std::string
+TrainingSpec::canonicalJson() const
+{
+  return nativeCanonicalJson(detail::trainingSpecValue(*this));
 }
 
 std::string
@@ -1045,7 +1053,7 @@ NativeTrainingRequestBinding::canonicalJson() const
       {"sample_capacity", geometry.sampleCapacity},
       {"feature_width", geometry.featureWidth}, {"label_width", geometry.labelWidth}}},
     {"parameter_byte_sizes", parameterByteSizes},
-    {"spec", nativeParseJson(spec.canonicalJson())}});
+    {"spec", detail::trainingSpecValue(spec)}});
 }
 
 NativeTrainingRequestBinding

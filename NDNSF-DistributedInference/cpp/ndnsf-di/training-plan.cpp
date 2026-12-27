@@ -1,6 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/training-bindings.hpp"
 
 #include <algorithm>
 #include <array>
@@ -334,7 +335,7 @@ NativeTrainingPlanV1::canonicalJson() const
     {"initializer_digest", initializerDigest}, {"frozen_base_digest", frozenBaseDigest},
     {"training_source_digest", trainingSourceDigest},
     {"training_graph_digest", trainingGraphDigest},
-    {"geometry", geometryJson(geometry)}, {"spec", nativeParseJson(spec.canonicalJson())},
+    {"geometry", geometryJson(geometry)}, {"spec", detail::trainingSpecValue(spec)},
     {"bucket_bytes", bucketBytes}, {"edges", std::move(edgesJson)}};
 }
 
@@ -462,62 +463,69 @@ buildNativeTrainingPlanV1(const TrainingSpec& spec,
   return plan;
 }
 
+detail::TrainingRoleBindings::TrainingRoleBindings(const NativeTrainingPlanV1& plan)
+{
+  plan.validate();
+  m_roles = plan.roles();
+  // Validation binds each step to the one shard of its role, in role-index order.
+  for (const auto& assignment : plan.spec.roles) {
+    const auto& shard = assignment.shard;
+    m_shards.push_back({shard.id, shard.version, shard.digest});
+  }
+  m_common.programDigest = plan.programDigest;
+  m_common.layoutDigest = plan.layoutDigest;
+  m_common.initializerDigest = plan.initializerDigest;
+  m_common.frozenBaseDigest = plan.frozenBaseDigest;
+  m_common.trainingSourceDigest = plan.trainingSourceDigest;
+  m_common.trainingGraphDigest = plan.trainingGraphDigest;
+  m_common.specDigest = plan.specDigest;
+  m_common.planDigest = nativePlanningDigest(nativeCanonicalJson(plan.canonicalJson()));
+  m_common.replicas = plan.spec.replicas;
+  m_common.hierarchical = plan.spec.hierarchical;
+  m_common.mode = plan.spec.mode == TrainingReplicaMode::SyncDp ? "sync-dp" : "fedavg";
+  m_common.accumulation = plan.spec.accumulation;
+  m_common.optimizer = plan.spec.optimizer.kind == TrainingOptimizerKind::Sgd ? "SGD" : "AdamW";
+  m_common.checkpointEvery = plan.spec.checkpointEvery;
+  m_common.restoreBytes = plan.spec.restore ? plan.spec.restore->protectedWireBytes : 0;
+  m_common.geometry = plan.geometry;
+  const auto increment = trainingResourceIncrement(plan.spec, plan.geometry);
+  m_common.trainingHostBytes = increment.trainingHostBytes;
+  m_common.trainingStagingBytes = increment.trainingStagingBytes;
+}
+
+NativeTrainingRoleBindingV1
+detail::TrainingRoleBindings::forRole(std::uint64_t index) const
+{
+  if (index >= m_roles.size())
+    throw std::invalid_argument("training role index exceeds the replica count");
+  const auto& shard = m_shards[index];
+  for (const auto& other : m_shards) {
+    if (other.id == shard.id && !(other == shard))
+      throw std::invalid_argument("training shard id carries inconsistent version or digest");
+  }
+  auto binding = m_common;
+  binding.roleIndex = index;
+  binding.shards.push_back(shard);
+  binding.validate();
+  return binding;
+}
+
+void
+detail::TrainingRoleBindings::validate(const NativeTrainingRoleBindingV1& binding,
+                                       const std::string& role) const
+{
+  binding.validate();
+  if (binding.roleIndex >= m_roles.size() || m_roles[binding.roleIndex] != role)
+    throw std::invalid_argument("training role name differs from its sealed role position");
+  const auto expected = forRole(binding.roleIndex);
+  if (expected.canonicalJson() != binding.canonicalJson())
+    throw std::invalid_argument("training role binding differs from its sealed plan contract");
+}
+
 NativeTrainingRoleBindingV1
 nativeTrainingRoleBindingFor(const NativeTrainingPlanV1& plan, std::uint64_t roleIndex)
 {
-  plan.validate();
-  if (roleIndex >= plan.spec.replicas)
-    throw std::invalid_argument("training role index exceeds the replica count");
-  const auto shardIds = plan.spec.roleShardIds();
-  const auto found = shardIds.find(roleIndex);
-  if (found == shardIds.end() || found->second.empty())
-    throw std::invalid_argument("training role has no authorized data shard");
-  NativeTrainingRoleBindingV1 binding;
-  binding.programDigest = plan.programDigest;
-  binding.layoutDigest = plan.layoutDigest;
-  binding.initializerDigest = plan.initializerDigest;
-  binding.frozenBaseDigest = plan.frozenBaseDigest;
-  binding.trainingSourceDigest = plan.trainingSourceDigest;
-  binding.trainingGraphDigest = plan.trainingGraphDigest;
-  binding.specDigest = plan.specDigest;
-  binding.planDigest = nativePlanningDigest(nativeCanonicalJson(plan.canonicalJson()));
-  binding.roleIndex = roleIndex;
-  binding.replicas = plan.spec.replicas;
-  binding.hierarchical = plan.spec.hierarchical;
-  binding.mode = plan.spec.mode == TrainingReplicaMode::SyncDp ? "sync-dp" : "fedavg";
-  binding.accumulation = plan.spec.accumulation;
-  binding.optimizer = plan.spec.optimizer.kind == TrainingOptimizerKind::Sgd ? "SGD" : "AdamW";
-  binding.checkpointEvery = plan.spec.checkpointEvery;
-  binding.restoreBytes = plan.spec.restore ? plan.spec.restore->protectedWireBytes : 0;
-  binding.geometry = plan.geometry;
-  // Bind each authorized shard id to the exact opaque version/digest the
-  // spec assigns to that id. TrainingSpec::validate already binds every step
-  // range to its role's shard identity, so any disagreement here would mean
-  // the spec and its shard map diverged.
-  for (const auto& id : found->second) {
-    std::optional<NativeTrainingShardIdentityV1> identity;
-    const auto bind = [&](const TrainingShardRange& shard) {
-      if (shard.id != id) return;
-      const NativeTrainingShardIdentityV1 candidate{shard.id, shard.version, shard.digest};
-      if (identity && !(*identity == candidate))
-        throw std::invalid_argument("training shard id carries inconsistent version or digest");
-      identity = candidate;
-    };
-    for (const auto& assignment : plan.spec.roles) bind(assignment.shard);
-    for (const auto& step : plan.spec.steps)
-      for (const auto& range : step.ranges) bind(range.range);
-    if (!identity)
-      throw std::invalid_argument("training role shard identity is unresolved");
-    binding.shards.push_back(*identity);
-  }
-  std::sort(binding.shards.begin(), binding.shards.end());
-  binding.shards.erase(std::unique(binding.shards.begin(), binding.shards.end()),
-                       binding.shards.end());
-  const auto increment = trainingResourceIncrement(plan.spec, plan.geometry);
-  binding.trainingHostBytes = increment.trainingHostBytes;
-  binding.trainingStagingBytes = increment.trainingStagingBytes;
-  binding.validate();
-  return binding;
+  return detail::TrainingRoleBindings(plan).forRole(roleIndex);
 }
 
 void
@@ -525,19 +533,7 @@ validateNativeTrainingRoleBinding(const NativeTrainingPlanV1& plan,
                                   const NativeTrainingRoleBindingV1& binding,
                                   const std::string& role)
 {
-  plan.validate();
-  binding.validate();
-  const auto roles = plan.roles();
-  const auto position = std::find(roles.begin(), roles.end(), role);
-  if (position == roles.end() || static_cast<std::uint64_t>(position - roles.begin()) !=
-      binding.roleIndex)
-    throw std::invalid_argument("training role name differs from its sealed role position");
-  if (binding.specDigest != plan.specDigest ||
-      binding.planDigest != nativePlanningDigest(nativeCanonicalJson(plan.canonicalJson())))
-    throw std::invalid_argument("training role binding differs from its sealed plan contract");
-  const auto expected = nativeTrainingRoleBindingFor(plan, binding.roleIndex);
-  if (expected.canonicalJson() != binding.canonicalJson())
-    throw std::invalid_argument("training role binding differs from its sealed plan contract");
+  detail::TrainingRoleBindings(plan).validate(binding, role);
 }
 
 std::vector<NativeDependencySpec>
