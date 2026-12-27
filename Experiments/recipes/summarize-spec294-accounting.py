@@ -993,6 +993,7 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
             "topologySha256": record.get("topology_sha256"),
             "sites": record.get("sites"),
             "slowProviderIndex": record.get("slow_provider_index"),
+            "lookaheadRoles": record.get("lookahead_roles", []),
             "hierarchical": record.get("hierarchical", False),
             "compactShards": record.get("compact_shards", False),
             "binaryOptimizerDigest": record.get("configuration", {}).get(

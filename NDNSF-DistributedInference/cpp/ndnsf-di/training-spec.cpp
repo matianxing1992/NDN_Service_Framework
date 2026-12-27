@@ -388,6 +388,17 @@ TrainingSpec::totalSteps() const
   return mode == TrainingReplicaMode::SyncDp ? steps.size() : rounds;
 }
 
+std::uint64_t
+TrainingSpec::fedAvgBaseVersion(std::uint64_t roleIndex, std::uint64_t parentVersion) const
+{
+  if (mode != TrainingReplicaMode::FedAvg || roleIndex >= replicas || parentVersion >= rounds)
+    throw std::invalid_argument("federated contribution is outside the role or round table");
+  if (parentVersion > 0 &&
+      std::binary_search(lookaheadRoles.begin(), lookaheadRoles.end(), roleIndex))
+    return parentVersion - 1;
+  return parentVersion;
+}
+
 std::map<std::uint64_t, std::vector<std::string>>
 TrainingSpec::roleShardIds() const
 {
@@ -418,6 +429,18 @@ TrainingSpec::validate() const
     throw std::invalid_argument("training replica count is out of range");
   if (roles.size() != replicas)
     throw std::invalid_argument("training role table does not match the replica count");
+  if (!lookaheadRoles.empty()) {
+    if (mode != TrainingReplicaMode::FedAvg || hierarchical || steps.empty() || rounds < 2 ||
+        checkpointEvery || checkpointOnce || restore || !restoreReference.empty())
+      throw std::invalid_argument(
+        "lookahead requires flat segmented FedAvg without checkpoints or restore");
+    std::uint64_t previous = 0;
+    for (const auto index : lookaheadRoles) {
+      if (index <= previous || index >= replicas)
+        throw std::invalid_argument("lookahead roles must be increasing member indexes");
+      previous = index;
+    }
+  }
   for (std::size_t index = 0; index < roles.size(); ++index) {
     const auto& role = roles[index];
     if (role.roleIndex != index)
@@ -571,6 +594,8 @@ detail::trainingSpecValue(const TrainingSpec& input)
     spec["hierarchical"] = true;
   if (input.binaryOptimizerDigest)
     spec["binary_optimizer_digest"] = true;
+  if (!input.lookaheadRoles.empty())
+    spec["lookahead_roles"] = input.lookaheadRoles;
   if (input.checkpointOnce)
     spec["checkpoint_once"] = true;
   if (input.restore)
@@ -601,6 +626,17 @@ TrainingSpec::fromCanonicalJson(const std::string& json)
   TrainingSpec spec;
   spec.hierarchical = readEnabledFlag(root, keys, "hierarchical");
   spec.binaryOptimizerDigest = readEnabledFlag(root, keys, "binary_optimizer_digest");
+  if (root.contains("lookahead_roles")) {
+    keys.insert("lookahead_roles");
+    const auto& members = root.at("lookahead_roles");
+    if (!members.is_array() || members.empty() || members.size() >= 64)
+      throw std::invalid_argument("lookahead roles must be a bounded nonempty array");
+    for (const auto& member : members) {
+      if (!member.is_number_unsigned())
+        throw std::invalid_argument("lookahead role index must be an unsigned integer");
+      spec.lookaheadRoles.push_back(member.get<std::uint64_t>());
+    }
+  }
   if (root.contains("checkpoint_once"))
     keys.insert("checkpoint_once");
   if (root.contains("restore_object"))

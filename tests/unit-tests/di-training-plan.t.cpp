@@ -971,28 +971,36 @@ BOOST_AUTO_TEST_CASE(ShardOwnershipCoversEachAssignedSampleExactlyOnce)
   });
 }
 
+TrainingSpec
+makeSegmentedFedAvgSpec(std::uint64_t k)
+{
+  auto spec = makeFedAvgSpec(4, 32 / k);
+  for (auto& role : spec.roles) {
+    role.shard.begin = 0;
+    role.shard.batchRows = 2;
+  }
+  for (std::uint64_t round = 0; round < spec.rounds; ++round) {
+    TrainingStepAssignment step{round, {}};
+    for (const auto& role : spec.roles) {
+      auto range = role.shard;
+      range.begin = round * 2 * k;
+      range.count = 2 * k;
+      step.ranges.push_back({role.roleIndex, range});
+    }
+    spec.steps.push_back(std::move(step));
+  }
+  return spec;
+}
+
 BOOST_AUTO_TEST_CASE(FedAvgExplicitRoundsSealOneOrderedPass)
 {
   for (const auto k : {1U, 2U, 4U, 8U, 16U, 32U}) {
-    auto spec = makeFedAvgSpec(4, 32 / k);
-    for (auto& role : spec.roles) {
-      role.shard.begin = 0;
-      role.shard.batchRows = 2;
-    }
-    const auto fullEpochs = spec.digest();
-    for (std::uint64_t round = 0; round < spec.rounds; ++round) {
-      TrainingStepAssignment step{round, {}};
-      for (const auto& role : spec.roles) {
-        auto range = role.shard;
-        range.begin = round * 2 * k;
-        range.count = 2 * k;
-        step.ranges.push_back({role.roleIndex, range});
-      }
-      spec.steps.push_back(std::move(step));
-    }
+    const auto spec = makeSegmentedFedAvgSpec(k);
+    auto fullEpochs = spec;
+    fullEpochs.steps.clear();
     const auto plan = buildPlan(spec, makeTrainingGeometry(PARAMETER_COUNT, 4),
                                 makeParameterByteSizes(PARAMETER_COUNT));
-    BOOST_CHECK_NE(plan.specDigest, fullEpochs);
+    BOOST_CHECK_NE(plan.specDigest, fullEpochs.digest());
     BOOST_CHECK_EQUAL(nativeTrainingPlanFromJson(plan.canonicalJson()).spec.digest(),
                       plan.specDigest);
     BOOST_CHECK_EQUAL(plan.totalSteps(), 32 / k);
@@ -1014,6 +1022,69 @@ BOOST_AUTO_TEST_CASE(FedAvgExplicitRoundsSealOneOrderedPass)
     rejects([] (auto& s) { --s.steps.back().ranges[0].range.count; });
     rejects([] (auto& s) { ++s.steps.back().ranges[0].range.count; });
     rejects([] (auto& s) { std::swap(s.steps[0].ranges, s.steps[1].ranges); });
+  }
+}
+
+BOOST_AUTO_TEST_CASE(FedAvgLookaheadSealsEachMembersBaseVersion)
+{
+  auto spec = makeSegmentedFedAvgSpec(8);
+  const auto geometry = makeTrainingGeometry(PARAMETER_COUNT, 4);
+  const auto sizes = makeParameterByteSizes(PARAMETER_COUNT);
+  const auto synchronous = buildPlan(spec, geometry, sizes);
+  BOOST_CHECK(!nativeParseJson(spec.canonicalJson()).contains("lookahead_roles"));
+  BOOST_CHECK_EQUAL(spec.fedAvgBaseVersion(1, 3), 3U);
+  spec.lookaheadRoles = {1, 3};
+  const auto plan = buildPlan(spec, geometry, sizes);
+  BOOST_CHECK_NE(synchronous.specDigest, plan.specDigest);
+  const auto wire = nativeTrainingPlanJson(plan);
+  const auto decoded = nativeTrainingPlanFromJson(wire);
+  BOOST_CHECK(decoded.spec.lookaheadRoles == spec.lookaheadRoles);
+  BOOST_CHECK_EQUAL(planDigestOf(decoded), planDigestOf(plan));
+  for (std::uint64_t role = 0; role < spec.replicas; ++role) {
+    BOOST_CHECK_EQUAL(decoded.spec.fedAvgBaseVersion(role, 0), 0U);
+    BOOST_CHECK_EQUAL(decoded.spec.fedAvgBaseVersion(role, 1), role % 2 == 1 ? 0U : 1U);
+    BOOST_CHECK_EQUAL(decoded.spec.fedAvgBaseVersion(role, 3), role % 2 == 1 ? 2U : 3U);
+  }
+  BOOST_CHECK_THROW(spec.fedAvgBaseVersion(4, 0), std::invalid_argument);
+  BOOST_CHECK_THROW(spec.fedAvgBaseVersion(1, 4), std::invalid_argument);
+  const auto binding = nativeTrainingRoleBindingFor(synchronous, 1);
+  BOOST_CHECK_THROW(validateNativeTrainingRoleBinding(plan, binding, "trainer-1"),
+                    std::invalid_argument);
+  auto altered = wire;
+  altered["spec"]["lookahead_roles"] = {1, 2};
+  std::istringstream input(selectionWireWithTemplate(altered, false));
+  BOOST_CHECK_EXCEPTION(nativeSelectionProjectionV3FromJson(input, "trainer-0"),
+    std::invalid_argument, [] (const auto& error) {
+      return std::string(error.what()) ==
+        "training plan spec digest differs from its computation table";
+    });
+}
+
+BOOST_AUTO_TEST_CASE(FedAvgLookaheadRejectsInvalidSchedulesAndMembers)
+{
+  for (auto invalid : {makeSyncDpSpec(4, 2, 1), makeFedAvgSpec(4, 4),
+                       makeSegmentedFedAvgSpec(32)}) {
+    invalid.lookaheadRoles = {1};
+    BOOST_CHECK_THROW(invalid.validate(), std::invalid_argument);
+  }
+  auto spec = makeSegmentedFedAvgSpec(16);
+  spec.lookaheadRoles = {1};
+  BOOST_CHECK_NO_THROW(spec.validate());
+  const auto rejects = [&](const auto& change) {
+    auto invalid = spec;
+    change(invalid);
+    BOOST_CHECK_THROW(invalid.validate(), std::invalid_argument);
+  };
+  rejects([] (auto& s) { s.hierarchical = true; });
+  rejects([] (auto& s) { s.checkpointEvery = 1; });
+  rejects([] (auto& s) { s.restoreReference = digestOf("snapshot"); });
+  rejects([] (auto& s) { s.optimizer.kind = TrainingOptimizerKind::AdamW; });
+  for (const auto& invalid : {"[]", "[0]", "[4]", "[2,2]", "[3,1]", "1",
+                              "[true]", "[-1]", "[1.0]", "[\"1\"]"}) {
+    auto wire = nativeParseJson(spec.canonicalJson());
+    wire["lookahead_roles"] = nativeParseJson(invalid);
+    BOOST_CHECK_THROW(TrainingSpec::fromCanonicalJson(nativeCanonicalJson(wire)),
+                      std::invalid_argument);
   }
 }
 

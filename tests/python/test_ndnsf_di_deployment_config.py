@@ -3268,6 +3268,14 @@ def test_qwen_fedavg_recipe_separates_local_steps_from_global_rounds(monkeypatch
         assert check(dict(fed, local_steps=k, rounds=r), 'fedavg', 4, r) == (0, r)
     sync = dict(fed, mode='sync-dp', rounds=0, local_steps=1)
     assert check(sync, 'sync-dp', 4, 3) == (32, 0)
+    ahead = dict(fed, local_steps=8, rounds=4, lookahead_roles=[1, 2])
+    assert check(ahead, 'fedavg', 4, 4) == (0, 4)
+    for roles in [None, 1, [], [0], [4], [2, 1], [1, 1], [True], [1.0]]:
+        with pytest.raises(SystemExit, match='lookahead'):
+            check(dict(ahead, lookahead_roles=roles), 'fedavg', 4, 4)
+    for base in [legacy, sync, fed]:
+        with pytest.raises(SystemExit, match='lookahead'):
+            check(dict(base, lookahead_roles=[1]), base.get('mode', 'sync-dp'), 4, 1)
     for partition in ('mild', 'severe', 'unequal'):
         widths = [1, 2, 2, 3] if partition == 'unequal' else [2] * 4
         layout = dict(partition=partition, role_batch_rows=widths)
@@ -3321,6 +3329,12 @@ def test_qwen_sgd_single_pass_ranges(monkeypatch):
     manifest = dict(roles=roles, geometry=dict(batch_rows=2))
     recipe = dict(local_steps=4)
     check(recipe, manifest)
+    ahead = dict(recipe, lookahead_roles=[1, 2])
+    check(ahead, dict(manifest, lookahead_roles=[1, 2]))
+    for changed in [manifest, dict(manifest, lookahead_roles=[1, 3]),
+                    dict(manifest, lookahead_roles=[True, 2])]:
+        with pytest.raises(SystemExit, match='lookahead'):
+            check(ahead, changed)
     for begin, count in [(0, 8), (9, 8), (8, 7), (8, 8.0)]:
         roles[2]['step_ranges'][1] = dict(begin=begin, count=count)
         with pytest.raises(SystemExit, match='ranges'):

@@ -1431,6 +1431,8 @@ runPrepare(const PrepareArguments& options)
   std::optional<qwen_probe::Recipe> recipe;
   if (isQwen) {
     recipe = qwen_probe::readRecipe(options.dataDirectory, replicas);
+    if (options.hierarchical && recipe->reference.count("lookahead_roles"))
+      throw std::invalid_argument("Qwen lookahead requires flat FedAvg");
     if ((recipe->sgd && recipe->reference.at("mode") != options.mode) ||
         (fedAvg && (!recipe->sgd || recipe->reference.at("rounds") != options.rounds)))
       throw std::invalid_argument("Qwen recipe and --mode or --rounds disagree");
@@ -1839,6 +1841,8 @@ runPrepare(const PrepareArguments& options)
     if (recipe->sgd) {
       manifest["optimizer"] = reference.at("optimizer");
       manifest["local_steps"] = reference.at("local_steps");
+      if (reference.count("lookahead_roles"))
+        manifest["lookahead_roles"] = reference.at("lookahead_roles");
       if (reference.count("partition")) {
         manifest["partition"] = reference.at("partition");
         manifest["role_batch_rows"] = reference.at("role_batch_rows");
@@ -2566,6 +2570,8 @@ runVerify(const VerifyArguments& options)
   if (fedAvg) {
     spec.rounds = options.rounds;
     spec.accumulation = 1;
+    if (isQwen)
+      spec.lookaheadRoles = qwen_probe::checkedLookaheadRoles(manifest);
   }
   else {
     // A partial microbatch still takes one masked graph execution.
@@ -2988,6 +2994,7 @@ runVerify(const VerifyArguments& options)
     report.check("fedavg-sealed-spec",
                  plan.spec.mode == TrainingReplicaMode::FedAvg && plan.spec.rounds == options.rounds &&
                  plan.spec.accumulation == 1 && plan.spec.hierarchical == options.hierarchical &&
+                 plan.spec.lookaheadRoles == spec.lookaheadRoles &&
                  plan.spec.steps.size() == (isQwen ? options.rounds : 0),
                  "the sealed plan is not a federated plan of " + std::to_string(options.rounds) +
                  " rounds without gradient accumulation");

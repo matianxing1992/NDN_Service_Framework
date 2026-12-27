@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -117,6 +118,8 @@ struct TrainingObjectFacts
   /** Hierarchical READY confirms the complete global sum and optimizer state. */
   std::string gradientDigest;
   std::string optimizerDigest;
+  /** Actual base version of a DELTA or its READY in bounded lookahead FedAvg. */
+  std::optional<std::uint64_t> deltaBaseVersion;
 };
 
 /** Canonical control payload of one training object. */

@@ -221,6 +221,19 @@ kindCarriesValues(const std::string& kind)
          kind == "DELTA" || kind == "CANDIDATE";
 }
 
+void
+validateDeltaBaseVersion(const TrainingObjectFacts& facts)
+{
+  if (!facts.deltaBaseVersion)
+    return;
+  if ((facts.kind != "DELTA" && facts.kind != "READY") ||
+      !facts.gradientDigest.empty() || !facts.optimizerDigest.empty())
+    throw std::invalid_argument("delta base version requires a federated DELTA or READY");
+  const auto base = *facts.deltaBaseVersion;
+  if (base > facts.parentVersion || facts.parentVersion - base > 1)
+    throw std::invalid_argument("delta base version is outside the one-version window");
+}
+
 /** The exact field set of one kind. An unknown or extra field is refused. */
 const std::set<std::string>&
 kindFields(const std::string& kind, bool hierarchicalReady)
@@ -379,6 +392,7 @@ deriveTrainingObjectEdge(const DependencyEdge& sealed, std::uint64_t step,
 NativeJson
 encodeTrainingObjectFacts(const TrainingObjectFacts& facts)
 {
+  validateDeltaBaseVersion(facts);
   const bool hierarchicalReady = facts.kind == "READY" &&
     (!facts.gradientDigest.empty() || !facts.optimizerDigest.empty());
   const auto& fields = kindFields(facts.kind, hierarchicalReady);
@@ -393,6 +407,7 @@ encodeTrainingObjectFacts(const TrainingObjectFacts& facts)
     {"bucket", facts.bucket},
     {"bucket_count", facts.bucketCount}};
   const auto has = [&fields] (const char* key) { return fields.count(key) != 0; };
+  if (facts.deltaBaseVersion) control["delta_base_version"] = *facts.deltaBaseVersion;
   if (has("state_digest")) control["state_digest"] = facts.stateDigest;
   if (has("parameter_count")) control["parameter_count"] = facts.parameterCount;
   if (has("members")) control["members"] = facts.members;
@@ -445,7 +460,8 @@ decodeTrainingObjectFacts(const NativeJson& control, const std::string& expected
   const auto& fields = kindFields(expectedKind, hierarchicalReady);
   std::set<std::string> present;
   for (const auto& item : control.items()) {
-    present.insert(item.key());
+    if (item.key() != "delta_base_version")
+      present.insert(item.key());
   }
   if (present != fields) {
     throw std::invalid_argument("training object control fields differ from kind " +
@@ -538,6 +554,10 @@ decodeTrainingObjectFacts(const NativeJson& control, const std::string& expected
   else {
     throw std::invalid_argument("training object kind is unsupported: " + expectedKind);
   }
+  if (control.contains("delta_base_version")) {
+    facts.deltaBaseVersion = unsignedField(control, "delta_base_version");
+    validateDeltaBaseVersion(facts);
+  }
   return facts;
 }
 
@@ -558,6 +578,10 @@ trainingContributionDigest(const TrainingObjectFacts& facts,
                            const std::vector<std::string>& buckets)
 {
   NativeJson commitment{{"parent_version", facts.parentVersion}, {"buckets", buckets}};
+  if (facts.deltaBaseVersion) {
+    validateDeltaBaseVersion(facts);
+    commitment["delta_base_version"] = *facts.deltaBaseVersion;
+  }
   if (facts.members.empty()) {
     commitment["writer"] = facts.writer;
     commitment["valid_samples"] = facts.validSamples;

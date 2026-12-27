@@ -1040,6 +1040,25 @@ Check the measured process affinities, the other three assignments and the
 per-role compute and wait times against the unmodified run. Keep the recipe,
 link profile, placement and number of commits identical.
 
+To test one-version lookahead, prepare another directory using the same
+`federate` command with `--local-steps 8 --lookahead-roles 1 2`. Run it with
+the same flat topology and `--slow-provider-index 3`. The recipe seals an
+ordered list of non-coordinator members. Each listed member can compute one
+future slice after publishing its current delta. It can publish the next
+delta only after admitting the matching START. The first update starts at
+version zero for everyone. Thereafter the listed members use the previous
+version and the other members use the current one. Each update subtracts
+its own starting parameters before weighting by its sample count. Every
+commit requires all members. Checkpoints and restore are disabled in this
+mode.
+
+Check the per-version `base_versions` in the FP64 validation curve against
+the schedule. Each listed member should record three `training-lookahead-calls`
+in four rounds. On a single MiniNDN host, intersect each first lookahead
+span (`training-first-lookahead`) with the slow member's first computation
+(`training-initial-local`) using the monotonic start and finish times.
+Compare the two runs' wall times and reloaded model quality separately.
+
 For synchronous DP, use the following procedure.
 Run the constrained profile twice with fresh work roots and `--verify-repeat 4`.
 For the second deployment also pass `--hierarchical`. This selects four synchronous

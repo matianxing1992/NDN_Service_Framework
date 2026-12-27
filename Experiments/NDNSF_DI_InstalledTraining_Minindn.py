@@ -323,11 +323,24 @@ def qwen_role_widths(record: dict, batch: int, providers: int) -> list[int]:
     return widths
 
 
+def qwen_lookahead_roles(record: dict) -> list[int]:
+    if "lookahead_roles" not in record:
+        return []
+    roles = record["lookahead_roles"]
+    if (not isinstance(roles, list) or not roles or
+            any(type(i) is not int or not 1 <= i < 4 for i in roles) or
+            roles != sorted(set(roles))):
+        raise SystemExit("invalid Qwen lookahead roles")
+    return roles
+
+
 def check_qwen_recipe(recipe: dict, mode: str, providers: int, rounds: int) -> tuple[int, int]:
     """Resolve the number of DP commits or federated rounds before staging any inputs."""
     steps = recipe.get("steps")
     if type(steps) is not int or steps < 2:
         raise SystemExit("Qwen recipe.json must specify at least two integer steps")
+    if qwen_lookahead_roles(recipe) and (mode != "fedavg" or type(rounds) is not int or rounds < 2):
+        raise SystemExit("Qwen lookahead requires multiple FedAvg rounds")
     if "partition" in recipe or "role_batch_rows" in recipe:
         if mode != "fedavg" or recipe.get("local_steps") != 32:
             raise SystemExit("Qwen partition study requires one federated round")
@@ -361,6 +374,8 @@ def check_qwen_sgd_ranges(recipe: dict, manifest: dict) -> None:
     if len(manifest["roles"]) != 4 or type(default_width) is not int or default_width != 2:
         raise SystemExit("wrong Qwen SGD role count or batch width")
     widths = qwen_role_widths(recipe, 8, 4)
+    if qwen_lookahead_roles(manifest) != qwen_lookahead_roles(recipe):
+        raise SystemExit("prepared Qwen lookahead roles differ from recipe")
     if (manifest.get("partition") != recipe.get("partition") or
             qwen_role_widths(manifest, 8, 4) != widths):
         raise SystemExit("prepared Qwen partition differs from recipe")
@@ -712,6 +727,8 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(recipe, dict):
             raise SystemExit("invalid Qwen recipe.json")
         steps, args.rounds = check_qwen_recipe(recipe, args.mode, args.providers, args.rounds)
+        if args.hierarchical and "lookahead_roles" in recipe:
+            raise SystemExit("Qwen lookahead requires flat FedAvg")
         if args.binary_optimizer_digest and recipe.get("optimizer") == "sgd":
             raise SystemExit("stateless Qwen SGD cannot use --binary-optimizer-digest")
         if args.compact_shards and recipe.get("schema") != "qwen-two-block-lora-v1":
@@ -910,6 +927,8 @@ def main(argv: list[str] | None = None) -> int:
         if "local_steps" in recipe:
             check_qwen_sgd_ranges(recipe, manifest)
             record["local_steps"] = recipe["local_steps"]
+            if "lookahead_roles" in recipe:
+                record["lookahead_roles"] = recipe["lookahead_roles"]
             if "partition" in recipe:
                 record["partition"] = recipe["partition"]
                 record["role_batch_rows"] = recipe["role_batch_rows"]

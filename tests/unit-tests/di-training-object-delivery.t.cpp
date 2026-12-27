@@ -846,6 +846,58 @@ BOOST_AUTO_TEST_CASE(DeltaGroupBindsBothOriginalContributionsToItsOwnKind)
   BOOST_CHECK_THROW(encodeTrainingObjectFacts(altered), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(LookaheadBindsTheDeltaBaseWithoutChangingLegacyContributions)
+{
+  auto delta = gradientFacts(0);
+  delta.kind = "DELTA";
+  const std::vector<std::string> buckets{delta.bucketDigest, digestOf("other-bucket")};
+  NativeJson commitment{{"parent_version", delta.parentVersion}, {"buckets", buckets},
+                        {"writer", delta.writer}, {"valid_samples", delta.validSamples},
+                        {"loss_sum", delta.lossSum}};
+  BOOST_CHECK(!encodeTrainingObjectFacts(delta).contains("delta_base_version"));
+  BOOST_CHECK_EQUAL(trainingContributionDigest(delta, buckets),
+                    digestOf(nativeCanonicalJson(commitment)));
+  auto ready = readyFacts();
+  for (const auto base : {3U, 4U}) {
+    delta.deltaBaseVersion = base;
+    commitment["delta_base_version"] = base;
+    delta.contributionDigest = trainingContributionDigest(delta, buckets);
+    BOOST_CHECK_EQUAL(delta.contributionDigest, digestOf(nativeCanonicalJson(commitment)));
+    ready.deltaBaseVersion = base;
+    ready.contributionDigest = delta.contributionDigest;
+    checkFactsRoundTrip(delta, {"element_offset", "element_count", "contribution_digest",
+                                "bucket_digest", "valid_samples", "loss_sum",
+                                "delta_base_version"});
+    checkFactsRoundTrip(ready, {"candidate_digest", "contribution_digest", "valid_samples",
+                                "loss_sum", "previous_advance_digest", "delta_base_version"});
+  }
+  for (auto facts : {delta, ready}) {
+    const auto control = encodeTrainingObjectFacts(facts);
+    for (const auto& invalid : {"2", "5", "3.0", "true", "-1", "\"3\"", "null"}) {
+      auto wrong = control;
+      wrong["delta_base_version"] = nativeParseJson(invalid);
+      BOOST_CHECK_THROW(decodeTrainingObjectFacts(wrong, facts.kind), std::invalid_argument);
+    }
+    facts.deltaBaseVersion = 2;
+    BOOST_CHECK_THROW(encodeTrainingObjectFacts(facts), std::invalid_argument);
+    facts.parentVersion = 0;
+    facts.deltaBaseVersion = 0;
+    const auto first = decodeTrainingObjectFacts(encodeTrainingObjectFacts(facts), facts.kind);
+    BOOST_REQUIRE(first.deltaBaseVersion);
+    BOOST_CHECK_EQUAL(*first.deltaBaseVersion, 0U);
+  }
+  auto gradientReady = readyFacts();
+  gradientReady.gradientDigest = digestOf("gradient");
+  gradientReady.optimizerDigest = digestOf("optimizer");
+  for (auto facts : {gradientFacts(0), gradientReady, startFacts(), decisionFacts()}) {
+    auto wire = encodeTrainingObjectFacts(facts);
+    wire["delta_base_version"] = facts.parentVersion;
+    BOOST_CHECK_THROW(decodeTrainingObjectFacts(wire, facts.kind), std::invalid_argument);
+    facts.deltaBaseVersion = facts.parentVersion;
+    BOOST_CHECK_THROW(encodeTrainingObjectFacts(facts), std::invalid_argument);
+  }
+}
+
 BOOST_AUTO_TEST_CASE(ControlFactsRejectUnknownMissingExtraMistypedAndNonFiniteFields)
 {
   // An unknown kind is refused on both sides of the wire.

@@ -142,6 +142,8 @@ struct TrainingSpec
   /** Hash the ordered FP32 moments in hierarchical AdamW READY messages.
    *  Checkpoints and the public result keep their canonical JSON encoding. */
   bool binaryOptimizerDigest = false;
+  /** Ordered non-coordinator roles computing the next FedAvg slice one version early. */
+  std::vector<std::uint64_t> lookaheadRoles;
 
   /** Reject zero members, overlapping work, incompatible optimizers,
    * non-finite hyperparameters and integer overflow. */
@@ -152,6 +154,9 @@ struct TrainingSpec
   static TrainingSpec fromCanonicalJson(const std::string& json);
   /** Extended global steps: `steps.size()` for DP, `rounds` for FedAvg. */
   std::uint64_t totalSteps() const;
+  /** Base model for a sealed FedAvg contribution targeting parentVersion + 1. */
+  std::uint64_t
+  fedAvgBaseVersion(std::uint64_t roleIndex, std::uint64_t parentVersion) const;
   /** Unique shard identifiers each role may read, sorted per role. */
   std::map<std::uint64_t, std::vector<std::string>> roleShardIds() const;
 };

@@ -53,6 +53,13 @@ roundRange(const TrainingSpec& spec, std::uint64_t version, std::uint64_t role)
                             : spec.steps.at(version).ranges.at(role).range;
 }
 
+bool
+sameRange(const TrainingShardRange& a, const TrainingShardRange& b)
+{
+  return a.id == b.id && a.version == b.version && a.digest == b.digest &&
+         a.begin == b.begin && a.count == b.count && a.batchRows == b.batchRows;
+}
+
 std::string
 optimizerDigest(const AdamWState& adam)
 {
@@ -427,6 +434,8 @@ NativeTrainingSession::releaseTrainingState()
   m_executor.reset();
   m_store.reset();
   m_state = TrainingLocalState{};
+  m_lookahead.reset();
+  std::vector<float>().swap(m_localDelta);
   m_admission.checkpointing = NativeTrainingCheckpointing{};
 }
 
@@ -562,11 +571,7 @@ NativeTrainingSession::restoreCheckpoint(const std::vector<std::uint8_t>& wire)
     throw std::invalid_argument("training snapshot next ranges differ from the sealed plan");
   }
   for (std::size_t index = 0; index < expectedRanges.size(); ++index) {
-    const auto& actual = snapshot.nextRanges[index];
-    const auto& expected = expectedRanges[index];
-    if (actual.id != expected.id || actual.version != expected.version ||
-        actual.digest != expected.digest || actual.begin != expected.begin ||
-        actual.count != expected.count || actual.batchRows != expected.batchRows) {
+    if (!sameRange(snapshot.nextRanges[index], expectedRanges[index])) {
       throw std::invalid_argument("training snapshot next ranges differ from the sealed plan");
     }
   }
@@ -816,6 +821,8 @@ NativeTrainingSession::baseFacts(const std::string& kind, std::uint64_t bucket) 
   facts.requestId = m_admission.requestId;
   facts.attemptEpoch = m_admission.attemptEpoch;
   facts.parentVersion = m_roundVersion;
+  if (kind == "DELTA" || kind == "READY")
+    facts.deltaBaseVersion = m_localDeltaBase;
   facts.writer = m_admission.role;
   facts.bucket = bucket;
   facts.bucketCount = m_buckets.bucketCount();
@@ -873,6 +880,14 @@ NativeTrainingSession::requireRoundFacts(const TrainingObjectFacts& facts,
     throw std::invalid_argument("training object source differs from its sealed edge");
   if (facts.parentVersion != m_roundVersion)
     throw std::invalid_argument("training object parent version differs from this round");
+  if (kind == "DELTA" || kind == "READY") {
+    const auto& spec = m_admission.plan->spec;
+    std::optional<std::uint64_t> expected;
+    if (!spec.lookaheadRoles.empty())
+      expected = spec.fedAvgBaseVersion(sealedRoleIndex(writer), m_roundVersion);
+    if (facts.deltaBaseVersion != expected)
+      throw std::invalid_argument("training delta base version differs from the sealed schedule");
+  }
   if (facts.bucketCount != m_buckets.bucketCount() || facts.bucket >= m_buckets.bucketCount())
     throw std::invalid_argument("training object bucket differs from the sealed bucket table");
 }
@@ -930,16 +945,21 @@ NativeTrainingSession::admitObject(const ObjectRequest& request, const TensorBun
   return admission;
 }
 
-void
-NativeTrainingSession::requireSealedSampleCount(const std::string& writer,
-                                               std::uint64_t samples) const
+std::size_t
+NativeTrainingSession::sealedRoleIndex(const std::string& writer) const
 {
   const auto position = std::find(m_roles.begin(), m_roles.end(), writer);
   if (position == m_roles.end())
     throw std::invalid_argument("training contribution names an unknown sealed role");
-  const auto index = static_cast<std::size_t>(std::distance(m_roles.begin(), position));
+  return static_cast<std::size_t>(std::distance(m_roles.begin(), position));
+}
+
+void
+NativeTrainingSession::requireSealedSampleCount(const std::string& writer,
+                                               std::uint64_t samples) const
+{
   const auto& spec = m_admission.plan->spec;
-  const auto expected = roundRange(spec, m_roundVersion, index).count;
+  const auto expected = roundRange(spec, m_roundVersion, sealedRoleIndex(writer)).count;
   if (samples != expected)
     throw std::invalid_argument("training contribution count differs from the sealed shard");
 }
@@ -1025,7 +1045,8 @@ NativeTrainingSession::publishBuckets(const std::string& kind, const std::vector
   NativeWorkScope work(m_statistics, "training-publish", NativeWorkKind::LOCAL);
   // Coordinators and group leaders add their own input locally under the
   // same tensor name as the received input. No self-edge is created.
-  const bool leader = m_admission.plan->spec.hierarchical && m_admission.binding.roleIndex % 2 == 0;
+  const auto& spec = m_admission.plan->spec;
+  const bool leader = spec.hierarchical && m_admission.binding.roleIndex % 2 == 0;
   const bool publish = !(kind == "DELTA" && (m_coordinator || leader)) &&
                        !(kind == "GRADIENT_UP" && leader);
   std::string localBundleName;
@@ -1057,7 +1078,7 @@ NativeTrainingSession::publishBuckets(const std::string& kind, const std::vector
   }
   facts.contributionDigest = trainingContributionDigest(facts, bucketDigests);
   for (std::size_t bucket = 0; bucket < bucketCount; ++bucket) {
-    if (m_admission.plan->spec.hierarchical && m_admission.executionGuard)
+    if ((spec.hierarchical || !spec.lookaheadRoles.empty()) && m_admission.executionGuard)
       m_admission.executionGuard();
     facts.bucket = bucket;
     facts.elementOffset = m_buckets.offsets[bucket];
@@ -1244,8 +1265,9 @@ void
 NativeTrainingSession::addDeltas(std::vector<double>& total, const std::string& kind,
                                  const std::vector<std::string>& writers)
 {
+  const auto& spec = m_admission.plan->spec;
   for (std::size_t bucket = 0; bucket < m_buckets.bucketCount(); ++bucket) {
-    if (m_admission.plan->spec.hierarchical && m_admission.executionGuard)
+    if ((spec.hierarchical || !spec.lookaheadRoles.empty()) && m_admission.executionGuard)
       m_admission.executionGuard();
     std::vector<TrainingObjectAdmission> ordered;
     ordered.reserve(writers.size());
@@ -1452,7 +1474,9 @@ NativeTrainingSession::clearRound()
   m_retained.clear();
   m_contributions.clear();
   m_localGradient.clear();
-  m_localDelta.clear();
+  if (!m_lookahead)
+    m_localDelta.clear();
+  m_localDeltaBase.reset();
   m_localLossSum = 0.0;
   m_localRoundSamples = 0;
   m_localContributionDigest.clear();
@@ -1475,7 +1499,9 @@ NativeTrainingSession::advanceMulti()
   const auto& layout = m_admission.program.layout();
   const auto coordinator = m_admission.plan->coordinatorRole();
   const auto roleIndex = m_admission.binding.roleIndex;
-  const bool hierarchical = m_admission.plan->spec.hierarchical;
+  const auto& spec = m_admission.plan->spec;
+  const bool hierarchical = spec.hierarchical;
+  const bool lookahead = !spec.lookaheadRoles.empty();
   const auto memberRequests = [this] (const std::string& kind, bool refetchable) {
     std::vector<ObjectRequest> requests;
     for (const auto& role : m_roles) {
@@ -1529,8 +1555,8 @@ NativeTrainingSession::advanceMulti()
           m_phase = RoundPhase::Compute;
           break;
         }
-        // A member reads START before it computes. It never waits at startup on
-        // this round's Decision or Advance.
+        // START must match the committed parent before a member can use a
+        // private lookahead delta or compute this round from scratch.
         const ObjectRequest request{objectKey("START", coordinator, 0), "START", coordinator, 0,
                                     false};
         if (const auto wait = awaitObjects({request})) return *wait;
@@ -1544,8 +1570,33 @@ NativeTrainingSession::advanceMulti()
         m_phase = RoundPhase::Compute;
         break;
       }
-      case RoundPhase::Compute: {
-        auto step = loadStepShard(m_roundVersion);
+      case RoundPhase::Compute:
+      case RoundPhase::Lookahead: {
+        const bool ahead = m_phase == RoundPhase::Lookahead;
+        const auto target = m_roundVersion + (ahead ? 1 : 0);
+        if (lookahead) {
+          requireWaitNotExpired();
+          if (m_admission.executionGuard) m_admission.executionGuard();
+          const auto base = spec.fedAvgBaseVersion(roleIndex, target);
+          if (base != m_committedVersion) {
+            if (ahead || !m_lookahead || m_lookahead->parentVersion != target ||
+                m_lookahead->baseVersion != base ||
+                !sameRange(m_lookahead->range, roundRange(spec, target, roleIndex)) ||
+                m_localDelta.size() != m_state.parameters.size()) {
+              throw std::logic_error("training lookahead delta differs from its sealed round");
+            }
+            // The executor already counted this range when it ran on the prior base.
+            m_localDeltaBase = m_lookahead->baseVersion;
+            m_localLossSum = m_lookahead->lossSum;
+            m_localRoundSamples = m_lookahead->range.count;
+            m_lookahead.reset();
+            m_phase = RoundPhase::Publish;
+            break;
+          }
+          if (m_lookahead)
+            throw std::logic_error("training lookahead delta would be overwritten");
+        }
+        auto step = loadStepShard(target);
         if (!step.load.reader) {
           if (!step.load.pending.valid()) {
             throw std::runtime_error(
@@ -1558,12 +1609,15 @@ NativeTrainingSession::advanceMulti()
         report("computing");
         const auto& range = step.range;
         if (m_fedAvg) {
-          // Start from committed theta_t and apply each local batch immediately.
-          // Only the final delta leaves the role.
+          // The committed state stays unchanged while a member computes ahead.
           TrainingStepStats stats;
+          NativeWorkScope timing(lookahead && m_roundVersion == 0 ? m_statistics : nullptr,
+                                 ahead ? "training-first-lookahead" : "training-initial-local",
+                                 NativeWorkKind::LOCAL);
           const auto local = m_executor->runFedAvgRange(
             m_state, *step.load.reader, range.begin, range.count, range.batchRows,
             &stats, m_admission.executionGuard);
+          timing.finish();
           if (local.parameters.size() != m_state.parameters.size())
             throw std::logic_error("training local epoch changed the parameter count");
           // Delta_i = theta_i,local - theta_t, computed once per round.
@@ -1573,10 +1627,19 @@ NativeTrainingSession::advanceMulti()
                                static_cast<double>(m_state.parameters[index]);
             m_localDelta[index] = checkedFedAvgValue(delta, "training local delta is non-finite");
           }
-          m_localLossSum = stats.lossSum;
-          m_localRoundSamples = stats.validSamples;
           m_localBatches += stats.batches;
           m_localValidSamples += stats.validSamples;
+          if (ahead) {
+            m_lookahead = PendingDelta{target, m_committedVersion, std::move(step.range),
+                                       stats.lossSum};
+            if (m_statistics) m_statistics->addCount("training-lookahead-calls", 1);
+            m_phase = RoundPhase::Collect;
+            break;
+          }
+          if (lookahead)
+            m_localDeltaBase = m_committedVersion;
+          m_localLossSum = stats.lossSum;
+          m_localRoundSamples = stats.validSamples;
           m_phase = RoundPhase::Publish;
           break;
         }
@@ -1595,6 +1658,13 @@ NativeTrainingSession::advanceMulti()
         const auto kind = m_fedAvg ? "DELTA" : hierarchical ? "GRADIENT_UP" : "GRADIENT";
         m_localContributionDigest = publishBuckets(kind, m_fedAvg ? m_localDelta : m_localGradient);
         m_phase = RoundPhase::Collect;
+        if (lookahead && !m_coordinator) {
+          // Keep only the current contribution's evidence for Candidate and Ready.
+          releaseBuckets("DELTA", {m_admission.role});
+          const auto next = m_roundVersion + 1;
+          if (next < m_totalSteps && spec.fedAvgBaseVersion(roleIndex, next) == m_roundVersion)
+            m_phase = RoundPhase::Lookahead;
+        }
         break;
       }
       case RoundPhase::Collect: {
@@ -1615,6 +1685,10 @@ NativeTrainingSession::advanceMulti()
               verifyContribution("DELTA", roleIndex + 1);
               if (m_coordinator)
                 verifyContribution("DELTA_GROUP", 2);
+            }
+            else if (lookahead) {
+              for (std::size_t index = 1; index < m_roles.size(); ++index)
+                verifyContribution("DELTA", index);
             }
             aggregateDeltas();
           }

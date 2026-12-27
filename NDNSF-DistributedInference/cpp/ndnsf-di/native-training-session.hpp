@@ -261,6 +261,15 @@ private:
     NativeTrainingShardLoad load;
   };
 
+  /** The next round's private delta uses m_localDelta after publication. */
+  struct PendingDelta
+  {
+    std::uint64_t parentVersion;
+    std::uint64_t baseVersion;
+    TrainingShardRange range;
+    double lossSum;
+  };
+
   /** One sealed object this round still has to read. */
   struct ObjectRequest
   {
@@ -295,6 +304,7 @@ private:
     Start,
     Compute,
     Publish,
+    Lookahead,
     Collect,
     /** Both group leaders have published their local sum before reading the other. */
     Exchange,
@@ -471,6 +481,9 @@ private:
   void
   verifyCandidate();
 
+  std::size_t
+  sealedRoleIndex(const std::string& writer) const;
+
   /** Require one contribution's valid sample count to be exactly the
    *  sample count the sealed plan assigns to that writer's shard. */
   void
@@ -530,8 +543,11 @@ private:
   std::map<std::string, TrainingObjectFacts> m_contributions;
   /** This role's own accumulated gradient sum, loss sum and valid samples. */
   std::vector<float> m_localGradient;
-  /** FedAvg: this role's own delta theta_local - theta_t, in parameter order. */
+  /** FedAvg: one delta buffer, reused after publishing the current contribution. */
   std::vector<float> m_localDelta;
+  std::optional<PendingDelta> m_lookahead;
+  /** The current round's evidence stays valid through Ready, even during lookahead. */
+  std::optional<std::uint64_t> m_localDeltaBase;
   double m_localLossSum = 0.0;
   std::uint64_t m_localRoundSamples = 0;
   std::string m_localContributionDigest;

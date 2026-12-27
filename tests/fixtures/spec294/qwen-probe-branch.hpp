@@ -320,6 +320,26 @@ roleBatchRows(const NativeJson& document, std::size_t role, std::uint64_t defaul
            ? document.at("role_batch_rows").at(role).get<std::uint64_t>() : defaultRows;
 }
 
+std::vector<std::uint64_t>
+checkedLookaheadRoles(const NativeJson& document)
+{
+  if (!document.count("lookahead_roles"))
+    return {};
+  const auto& roles = document.at("lookahead_roles");
+  if (!roles.is_array() || roles.empty() || document.at("optimizer") != "sgd" ||
+      document.at("mode") != "fedavg" || document.at("local_steps") == SGD_STEPS ||
+      document.value("hierarchical", false))
+    throw std::runtime_error("Qwen lookahead requires multiple flat FedAvg rounds");
+  std::vector<std::uint64_t> result;
+  for (const auto& role : roles) {
+    if (!role.is_number_unsigned() || role == 0 || role >= 4 ||
+        (!result.empty() && role <= result.back()))
+      throw std::runtime_error("Qwen lookahead requires ordered distinct roles in 1..3");
+    result.push_back(role.get<std::uint64_t>());
+  }
+  return result;
+}
+
 std::uint64_t
 sgdInterval(const NativeJson& document)
 {
@@ -359,6 +379,7 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
   recipe.programLayout = trainingLayout(recipe.schema);
   const bool twoBlocks = recipe.schema == TWO_BLOCK_SCHEMA;
   const auto partition = checkedPartition(document);
+  const auto lookahead = checkedLookaheadRoles(document);
   recipe.sgd = document.count("optimizer") || document.count("mode") ||
                document.count("local_steps") || document.count("rounds");
   std::uint64_t interval = 1;
@@ -370,6 +391,7 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
     const auto& selected = selection.at("selected");
     if (checkSgdSchedule(selection) != interval || selection.at("mode") != document.at("mode") ||
         checkedPartition(selection) != partition ||
+        checkedLookaheadRoles(selection) != lookahead ||
         selection.at("pair_schedule") != "grouped" ||
         !selected.at("steps").is_number_unsigned() || selected.at("steps") != SGD_STEPS ||
         !selected.at("rate").is_number() || selected.at("rate") != document.at("learning_rate"))
@@ -456,6 +478,8 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
                               "learning_rate"})
       recipe.reference[field] = document.at(field);
     recipe.reference["recipe_digest"] = recipe.digest;
+    if (!lookahead.empty())
+      recipe.reference["lookahead_roles"] = lookahead;
     if (!partition.empty()) {
       recipe.reference["partition"] = partition;
       recipe.reference["role_batch_rows"] = document.at("role_batch_rows");
@@ -501,6 +525,8 @@ checkedJson(const NativeJson& manifest, const std::string& key)
     throw std::runtime_error("Qwen " + key + " digest mismatch");
   auto document = nativeParseJson(wire);
   if (key == "reference") {
+    if (checkedLookaheadRoles(document) != checkedLookaheadRoles(manifest))
+      throw std::runtime_error("Qwen lookahead roles differ from the numerical reference");
     if (checkedPartition(document) != checkedPartition(manifest))
       throw std::runtime_error("Qwen partition differs from the numerical reference");
     if (globalBatch(document) != globalBatch(manifest))

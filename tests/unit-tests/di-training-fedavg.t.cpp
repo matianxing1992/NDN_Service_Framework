@@ -26,6 +26,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-training-session.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-decision-log.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-local.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-object-delivery.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
@@ -263,6 +264,7 @@ struct FedAvgShape
   /** Optional successive row counts by round and role for a single pass. */
   std::vector<std::vector<std::uint64_t>> roundCounts;
   bool hierarchical = false;
+  std::vector<std::uint64_t> lookaheadRoles;
 };
 
 std::size_t
@@ -392,6 +394,7 @@ makeFedAvgFixture(const FixtureDirectory& fixture, const std::string& stem, bool
   TrainingSpec spec;
   spec.mode = TrainingReplicaMode::FedAvg;
   spec.hierarchical = shape.hierarchical;
+  spec.lookaheadRoles = shape.lookaheadRoles;
   spec.replicas = shape.members;
   spec.rounds = shape.rounds;
   spec.accumulation = 1;
@@ -1014,7 +1017,8 @@ struct FedAvgSessions
 };
 
 std::shared_ptr<NativeTrainingSession>
-makeSession(const FedAvgFixture& fixture, std::uint64_t roleIndex, FedAvgSessions& owner)
+makeSession(const FedAvgFixture& fixture, std::uint64_t roleIndex, FedAvgSessions& owner,
+            std::shared_ptr<TrainingDecisionLog> decisions = {})
 {
   const auto index = static_cast<std::size_t>(roleIndex);
   if (owner.reports->size() <= index)
@@ -1026,6 +1030,7 @@ makeSession(const FedAvgFixture& fixture, std::uint64_t roleIndex, FedAvgSession
   admission.role = fixture.plan->roles()[index];
   admission.requestId = fixture.requestId;
   admission.attemptEpoch = ATTEMPT_EPOCH;
+  admission.checkpointing.decisions = std::move(decisions);
   admission.adapterId = "onnxruntime-cpu";
   admission.trainingRunner = fixture.trainingRunner;
   admission.shards = fixture.shards.at(index);
@@ -1546,6 +1551,20 @@ twoSiteShape()
   return shape;
 }
 
+FedAvgShape
+lookaheadShape()
+{
+  FedAvgShape shape;
+  shape.members = 4;
+  shape.rounds = 3;
+  shape.shardSizes = {7, 7, 6, 5};
+  shape.roundCounts = {{2, 1, 3, 1}, {3, 4, 2, 1}, {2, 2, 1, 3}};
+  shape.lookaheadRoles = {1, 3};
+  shape.learningRate = 0.15;
+  shape.alternateLabelSign = true;
+  return shape;
+}
+
 std::vector<double>
 oracleProbeFeatures(const FedAvgFixture& fixture, std::size_t rows)
 {
@@ -1559,6 +1578,253 @@ oracleProbeFeatures(const FedAvgFixture& fixture, std::size_t rows)
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(DiTrainingFedAvg)
+
+BOOST_AUTO_TEST_CASE(LookaheadComputesOneSliceEarlyButRequiresStartBeforePublication)
+{
+  FixtureDirectory directory;
+  const auto shape = lookaheadShape();
+  const auto fixture = makeFullMlpFixture(directory, "lookahead", shape);
+  const auto roles = fixture.plan->roles();
+  TrainingDecisionLog::Options options;
+  options.directory = directory.root() / "member-decisions";
+  options.retention = {1000, 500};
+  options.maxRecords = 4;
+  options.nowMs = [] { return 10000ULL; };
+  FedAvgSessions owner;
+  owner.reports->resize(roles.size());
+  std::vector<std::shared_ptr<NativeWorkStatistics>> work;
+  for (std::size_t i = 0; i < roles.size(); ++i) {
+    auto log = i == 1 ? std::make_shared<TrainingDecisionLog>(options) : nullptr;
+    owner.sessions.push_back(makeSession(fixture, i, owner, std::move(log)));
+    work.push_back(std::make_shared<NativeWorkStatistics>());
+    owner.sessions.back()->setWorkStatistics(work.back());
+  }
+
+  // No member can acknowledge the first candidate. Only roles 1 and 3 have
+  // already computed a second local slice, both from authenticated version 0.
+  const auto first = derivedObjectName(sealedOutputEdge(fixture, roles[0], "CANDIDATE"), 0, 0);
+  const auto next = derivedObjectName(sealedOutputEdge(fixture, roles[0], "START"), 1, 0);
+  owner.io->hold(first);
+  owner.io->hold(next);
+  const auto blocked = driveSessions(owner, 16);
+  BOOST_REQUIRE_MESSAGE(!blocked.failed && !blocked.completed, blocked.failure);
+  BOOST_REQUIRE_EQUAL(owner.io->publishes(first), 1U);
+  BOOST_CHECK(!owner.io->publishedAny("READY"));
+  for (std::size_t i = 0; i < roles.size(); ++i) {
+    const bool early = i == 1 || i == 3;
+    BOOST_CHECK_EQUAL(fixture.shards[i]->loadedIds().size(), early ? 2U : 1U);
+    BOOST_CHECK_EQUAL(work[i]->snapshot().phases.at("training-initial-local").calls, 1U);
+    if (early)
+      BOOST_CHECK_EQUAL(work[i]->snapshot().phases.at("training-first-lookahead").calls, 1U);
+  }
+  owner.io->release(first);
+  const auto waiting = driveSessions(owner, 16);
+  BOOST_REQUIRE_MESSAGE(!waiting.failed && !waiting.completed, waiting.failure);
+  BOOST_REQUIRE_EQUAL(owner.io->publishes(next), 1U);
+  for (std::size_t i = 1; i < roles.size(); ++i) {
+    BOOST_CHECK_EQUAL(owner.sessions[i]->committedVersion(), 1U);
+    BOOST_CHECK_EQUAL(owner.io->readerFetches(next, roles[i]), 1U);
+    for (std::size_t b = 0; b < fixture.bucketBytes.size(); ++b)
+      BOOST_CHECK_EQUAL(owner.io->publishedOf("DELTA", roles[i], b).size(), 1U);
+  }
+  owner.io->release(next);
+  const auto drive = driveSessions(owner);
+  BOOST_REQUIRE_MESSAGE(drive.completed, drive.failure);
+
+  // The local delta is relative to its actual base. Add the weighted deltas
+  // to the current parent, never to the older model or the local endpoint.
+  std::vector<std::vector<double>> versions{flattenInitial(mlpInitialValues(false))};
+  auto synchronous = versions.front();
+  std::vector<std::size_t> cursors(roles.size());
+  for (std::size_t r = 0; r < shape.rounds; ++r) {
+    std::vector<std::vector<TrainingSample>> slices;
+    std::vector<double> sum(versions.back().size());
+    std::uint64_t total = 0;
+    for (std::size_t i = 0; i < roles.size(); ++i) {
+      const auto n = shape.roundCounts[r][i];
+      const auto begin = fixture.roleSamples[i].begin() + cursors[i];
+      slices.emplace_back(begin, begin + n);
+      cursors[i] += n;
+      const auto base = r > 0 && (i == 1 || i == 3) ? r - 1 : r;
+      const auto epoch = localEpoch(false, versions[base], slices.back(), shape.batchRows,
+                                    shape.learningRate);
+      std::vector<double> delta(sum.size());
+      for (std::size_t j = 0; j < sum.size(); ++j) {
+        delta[j] = epoch.theta[j] - versions[base][j];
+        sum[j] += n * delta[j];
+      }
+      total += n;
+      if (i == 0) continue;
+      std::vector<float> delivered;
+      const auto ready = objectControl(owner.io->publishedOf("READY", roles[i]).at(r).bundle);
+      BOOST_CHECK_EQUAL(ready.at("delta_base_version").get<std::uint64_t>(), base);
+      BOOST_CHECK_EQUAL(ready.at("valid_samples").get<std::uint64_t>(), n);
+      BOOST_CHECK_CLOSE(ready.at("loss_sum").get<double>(), epoch.lossSum, 1e-2);
+      for (std::size_t b = 0; b < fixture.bucketBytes.size(); ++b) {
+        const auto objects = owner.io->publishedOf("DELTA", roles[i], b);
+        BOOST_REQUIRE_EQUAL(objects.size(), shape.rounds);
+        const auto control = objectControl(objects[r].bundle);
+        BOOST_CHECK_EQUAL(control.at("parent_version").get<std::uint64_t>(), r);
+        BOOST_CHECK_EQUAL(control.at("delta_base_version").get<std::uint64_t>(), base);
+        BOOST_CHECK(control.at("contribution_digest") == ready.at("contribution_digest"));
+        const auto values = objectValues(objects[r].bundle);
+        delivered.insert(delivered.end(), values.begin(), values.end());
+      }
+      BOOST_CHECK_SMALL(maxViolation(delivered, delta, 5e-5, 5e-4), 1e-9);
+    }
+    synchronous = fedAvgOracle(false, synchronous, slices, shape.batchRows, 1,
+                               shape.learningRate).versions.back();
+    auto candidate = versions.back();
+    for (std::size_t j = 0; j < sum.size(); ++j)
+      candidate[j] += sum[j] / total;
+    std::vector<float> staged;
+    for (std::size_t b = 0; b < fixture.bucketBytes.size(); ++b) {
+      const auto objects = owner.io->publishedOf("CANDIDATE", roles[0], b);
+      BOOST_REQUIRE_EQUAL(objects.size(), shape.rounds);
+      const auto values = objectValues(objects[r].bundle);
+      staged.insert(staged.end(), values.begin(), values.end());
+    }
+    BOOST_CHECK_SMALL(maxViolation(staged, candidate, 5e-5, 5e-4), 1e-9);
+    versions.push_back(std::move(candidate));
+  }
+  BOOST_CHECK_GT(maxViolation(versions.back(), synchronous, 5e-5, 5e-4), 1.0);
+  for (std::size_t i = 0; i < roles.size(); ++i) {
+    BOOST_CHECK_EQUAL(fixture.shards[i]->loadedIds().size(), shape.rounds);
+    BOOST_CHECK_EQUAL(owner.sessions[i]->committedVersion(), shape.rounds);
+    BOOST_CHECK_SMALL(maxViolation(resultParameters(*owner.sessions[i]), versions.back(),
+                                   5e-5, 5e-4), 1e-9);
+    auto stats = work[i]->snapshot();
+    BOOST_CHECK_EQUAL(stats.counts["training-lookahead-calls"], (i == 1 || i == 3) ? 2U : 0U);
+    const auto details = nativeParseJson(owner.reports->at(i).back().details);
+    BOOST_CHECK_EQUAL(details.at("local_valid_samples").get<std::uint64_t>(), shape.shardSizes[i]);
+  }
+
+  // A fresh member session must not restart from theta_0 after a durable commit.
+  FedAvgSessions reopened;
+  reopened.reports->resize(roles.size());
+  auto restarted = makeSession(fixture, 1, reopened,
+                               std::make_shared<TrainingDecisionLog>(options));
+  BOOST_CHECK_EXCEPTION(restarted->advance(), std::runtime_error, [] (const auto& error) {
+    return contains(error.what(), "already holds committed decisions");
+  });
+  BOOST_CHECK(!restarted->started());
+  BOOST_CHECK(reopened.io->publishedAll().empty());
+  BOOST_CHECK_EQUAL(fixture.shards[1]->loadedIds().size(), shape.rounds);
+}
+
+BOOST_AUTO_TEST_CASE(LookaheadRejectsMisstatedBasesReplaysAndMissingDeltas)
+{
+  FixtureDirectory directory;
+  auto shape = lookaheadShape();
+  const auto fixture = makeFullMlpFixture(directory, "lookahead-faults", shape);
+  const auto roles = fixture.plan->roles();
+  const auto reject = [&] (const FedAvgFixture& run, const std::string& kind, std::size_t member,
+                            std::uint64_t parent, const std::string& reason,
+                            const MemoryDependencyIo::Rewrite& edit) {
+    FedAvgSessions owner;
+    makeSessions(run, owner);
+    const auto edge = sealedInputEdge(run, roles[0], kind, roles[member]);
+    const auto name = derivedObjectName(edge, parent, 0);
+    if (edit)
+      owner.io->rewrite(name, roles[0], edit);
+    else
+      owner.io->drop(name);
+    const auto drive = driveSessions(owner);
+    BOOST_REQUIRE_MESSAGE(drive.failed, kind + " accepted: " + reason);
+    BOOST_CHECK_EQUAL(drive.failedRole, roles[0]);
+    BOOST_CHECK_MESSAGE(contains(drive.failure, reason), drive.failure);
+    BOOST_CHECK_EQUAL(owner.io->publishedOf("DECISION", roles[0]).size(), parent);
+    BOOST_CHECK_EQUAL(owner.io->publishedOf("ADVANCE", roles[0]).size(), parent);
+    for (const auto& session : owner.sessions)
+      BOOST_CHECK_EQUAL(session->committedVersion(), parent);
+  };
+  const auto setBase = [] (std::optional<std::uint64_t> base) {
+    return [base] (const TensorBundle& input) {
+      return rewriteControl(input, [base] (NativeJson& control) {
+        if (base)
+          control["delta_base_version"] = *base;
+        else
+          control.erase("delta_base_version");
+      });
+    };
+  };
+
+  // Age two, a stale delta disguised as fresh, and a non-selected member
+  // claiming the one-version allowance all violate the sealed role schedule.
+  reject(fixture, "DELTA", 1, 2, "delta base version", setBase(0));
+  reject(fixture, "DELTA", 1, 1, "delta base version", setBase(1));
+  reject(fixture, "DELTA", 2, 1, "delta base version", setBase(0));
+  reject(fixture, "READY", 3, 1, "delta base version", setBase(1));
+  reject(fixture, "DELTA", 3, 0, "delta base version", setBase(std::nullopt));
+  reject(fixture, "READY", 2, 0, "delta base version", setBase(std::nullopt));
+  reject(fixture, "DELTA", 1, 1, "attempt", [] (const auto& input) {
+    return rewriteControl(input, [] (NativeJson& control) {
+      control["attempt_epoch"] = ATTEMPT_EPOCH + 1;
+    });
+  });
+  reject(fixture, "DELTA", 1, 1, "digest differs from the complete buckets",
+         [] (const TensorBundle& input) {
+    auto control = objectControl(input);
+    auto values = objectValues(input);
+    values.at(0) += 1.0f;
+    control["bucket_digest"] = trainingValueDigest(values);
+    return rebuildObject(input, control, values);
+  });
+  // Both first contributions use base 0. Serving the previous target's
+  // actual object under the next name must still fail at the parent check.
+  FedAvgSessions prior;
+  makeSessions(fixture, prior);
+  prior.io->hold(derivedObjectName(sealedOutputEdge(fixture, roles[0], "CANDIDATE"), 0, 0));
+  const auto blocked = driveSessions(prior, 16);
+  BOOST_REQUIRE_MESSAGE(!blocked.failed && !blocked.completed, blocked.failure);
+  const auto replay = prior.io->publishedObject("DELTA", roles[1]).bundle;
+  reject(fixture, "DELTA", 1, 1, "parent version",
+         [replay] (const TensorBundle&) { return replay; });
+  reject(fixture, "DELTA", 3, 1, "not available", {});
+
+  shape.lookaheadRoles.clear();
+  const auto ordinary = makeFullMlpFixture(directory, "ordinary", shape);
+  reject(ordinary, "DELTA", 1, 0, "delta base version", setBase(0));
+  reject(ordinary, "READY", 2, 0, "delta base version", setBase(0));
+}
+
+BOOST_AUTO_TEST_CASE(LookaheadCancellationDiscardsTheComputedSlice)
+{
+  FixtureDirectory directory;
+  const auto fixture = makeFullMlpFixture(directory, "lookahead-cancel", lookaheadShape());
+  const auto roles = fixture.plan->roles();
+  FedAvgSessions owner;
+  makeSessions(fixture, owner);
+  const auto stats = std::make_shared<NativeWorkStatistics>();
+  auto& session = *owner.sessions[1];
+  session.setWorkStatistics(stats);
+  const auto cancelled = std::make_shared<std::atomic<bool>>(false);
+  session.setExecutionGuard([cancelled] {
+    if (cancelled->load())
+      throw std::runtime_error("cancelled after lookahead");
+  });
+  const auto name = derivedObjectName(sealedOutputEdge(fixture, roles[0], "CANDIDATE"), 0, 0);
+  owner.io->hold(name);
+  const auto blocked = driveSessions(owner, 16);
+  BOOST_REQUIRE_MESSAGE(!blocked.failed && !blocked.completed, blocked.failure);
+  BOOST_REQUIRE_EQUAL(stats->snapshot().counts.at("training-lookahead-calls"), 1U);
+  BOOST_REQUIRE_EQUAL(fixture.shards[1]->loadedIds().size(), 2U);
+  cancelled->store(true);
+  owner.io->release(name);
+  for (int i = 0; i < 2; ++i)
+    BOOST_CHECK_THROW(session.advance(), std::runtime_error);
+  BOOST_CHECK_EQUAL(session.failureBoundary(), "cancelled after lookahead");
+  BOOST_CHECK(session.releaseFailure().empty());
+  BOOST_CHECK_EQUAL(session.committedVersion(), 0U);
+  BOOST_CHECK_THROW(session.terminalResult(), std::logic_error);
+  session.release();
+  BOOST_CHECK(session.advance().state == NativeTrainingAdvance::Terminal);
+  BOOST_CHECK_EQUAL(stats->snapshot().phases.at("training-release").calls, 1U);
+  BOOST_CHECK_EQUAL(fixture.shards[1]->loadedIds().size(), 2U);
+  BOOST_CHECK_EQUAL(owner.io->publishedOf("DELTA", roles[1]).size(), 1U);
+  BOOST_CHECK(!owner.io->publishedAny("READY"));
+  BOOST_CHECK(!owner.io->publishedAny("DECISION"));
+}
 
 BOOST_AUTO_TEST_CASE(TwoSitesSendOneWeightedSumAndMatchFlatLoraOnEveryRound)
 {
