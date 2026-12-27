@@ -46,6 +46,19 @@ ndnsf-di-gguf-index --pipeline-material <requester.json> Stage0 <stage0>
 ndnsf-di-gguf-index --pipeline-material <requester.json> Stage1 <stage1>
 ```
 
+With just the requester file, `--pipeline-material` plans both roles. It
+checks the material index against its pinned digest, verifies the role index
+and reads the metadata shard in `gguf_metadata_directory`. It needs no stage
+directories and reports `stagedMaterialVerified: false`. Append
+`ROLE STAGED_SHARD_DIRECTORY` to check the planned artifact digest, the
+headers of that role's shards and the layer dependencies within its range.
+Success reports `stagedMaterialVerified: true`. Verify the full shard hashes
+separately against the source table above.
+
+The Provider's offline `--check-only` path attempts to create runners from
+the local manifest. To check how a Provider prepares the assigned GGUF
+material, run `--serve` and follow a request through an accepted Selection.
+
 Keep the sealed indexes, metadata, stage directories, tokenizer, configuration,
 source manifest and preparation receipt. Retain access to a complete set of
 all five original shards in a single directory until the independent reference
@@ -55,8 +68,13 @@ runs are complete. The two prepared stage directories each hold only a subset.
 
 - 5 GGUF shards total 250,404,355,421 B; Q1_M Engram table is expected to be
   IQ4_NL (110.6 GB), but the actual tensor types must be checked by T02 census.
-- Q1_M source + prepared cache is about 500.8 GB; ensure the destination has
-  at least 2 GiB reserve beyond that.
+- The eight files listed in the source manifest total 250,410,726,790 B.
+  The 16 prepared files total 349,440,568,125 B because some shards appear
+  in both stage directories. Allow 599,851,294,915 B for independent copies
+  of the source and cache. Shared disk blocks can reduce physical usage.
+- Each stage also needs free space for `NDNSF_DISK_RESERVE_BYTES` (default
+  2 GiB) beyond its remaining payload. The indexer renames the temporary
+  directory into place on success and attempts cleanup on error.
 - Local CPU path uses the native `deepseek-v41-gguf-cpu` stage runner. The
   expert matrix mapping supports `IQ1_M`; non-expert tensor types and Engram
   projection types must pass T02 before claiming support.
@@ -80,10 +98,11 @@ and `layers/epoch-0.json` under `REFERENCE_DIR/prefix-i/`.
 
 ### Crossing the 128-position window
 
-Use `render-deepseek-v41-flash-1214-q1m-profile.py` with `--prompt-tokens 127`, `--prompt-token-ids`
-followed by the 127 integer IDs, `--context-tokens 256`, and
-`--block-position-policy-digest` followed by the independently pinned
-`sha256:` digest for the plan. Freeze this value before collecting results.
+Use `render-deepseek-v41-flash-1214-q1m-profile.py` with `--requester`,
+`--prompt-tokens 127`, `--prompt-token-ids` followed by the 127 integer IDs,
+`--context-tokens 256`, and `--block-position-policy-digest` followed by the
+independently pinned `sha256:` digest for the plan. Freeze this value before
+collecting results.
 Start with the ASCII text `NDNSF-DI-POSITION-POLICY-V1`. Append three fields
 in order, the canonical adapter descriptor digest, `input_ids`, and the graph
 digest. Prefix each field with a newline, its decimal byte length and a colon.
@@ -93,6 +112,16 @@ planned model descriptor for these inputs, independently of the captured output.
 The renderer checks the format. The native comparator checks each position.
 Build both the GGML CPU stage and the matching reference runner. Check the
 actual Provider binary for block support before preparing a long request.
+
+The renderer uses `--pipeline-material` on the input requester to obtain
+each stage's `sourceBytes` budget. The alternative `--material-index`,
+`--role-index`, `--metadata` form assigns the total shard size to each stage.
+Changing the budgets or raising both context limits from 64 to 256 changes
+`artifact_profile_digest`, the catalog recipe and both role artifact digests.
+Preserve the original index bytes, including the paths recorded in the index.
+Check the new requester's recipe and profile digest against independently
+computed values. Run `ndnsf-di-gguf-index --pipeline-material <long-requester.json>`
+and check both returned role digests before staging.
 
 Use the same IDs in the input bundle. The pipeline preparation script checks
 the encoded input, enables `capture-gguf-blocks` on both providers and assigns
