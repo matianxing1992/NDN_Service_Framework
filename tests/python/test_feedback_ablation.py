@@ -660,3 +660,99 @@ def test_shortage_arrival_eligibility_requires_full_state():
     assert single.arrival_eligibility(memory, changes, False)
     assert single.arrival_eligibility({"arrival_ms": 0, "class": "compute"},
                                       changes, True)
+
+
+def test_reserve_last_retry_is_window_only():
+    import argparse
+    import run_dynamic as actor
+
+    parser = argparse.ArgumentParser()
+    with pytest.raises(SystemExit):
+        actor.validate_retry_policy(
+            argparse.Namespace(reserve_last_retry=True, feedback_window=False), parser)
+    actor.validate_retry_policy(
+        argparse.Namespace(reserve_last_retry=True, feedback_window=True), parser)
+    actor.validate_retry_policy(
+        argparse.Namespace(reserve_last_retry=False, feedback_window=False), parser)
+
+
+def test_retry_policy_binds_schema_strategy_and_user_flags():
+    import analyze_spec206 as single
+    import run_dynamic as actor
+
+    reserve = actor.RESERVE_RETRY_POLICY
+    default = actor.RETRY_POLICY
+    assert single.feedback_retry_policy(
+        {"schema": actor.WINDOW_SCHEMA, "retry_policy": reserve}) == reserve
+    assert single.feedback_retry_policy(
+        {"schema": actor.WINDOW_SCHEMA, "retry_policy": default}) == default
+    assert single.feedback_retry_policy(
+        {"schema": actor.FEEDBACK_SCHEMA, "retry_policy": default}) == default
+    with pytest.raises(ValueError, match="outside feedback window"):
+        single.feedback_retry_policy(
+            {"schema": actor.FEEDBACK_SCHEMA, "retry_policy": reserve})
+    with pytest.raises(ValueError, match="wrong feedback retry policy"):
+        single.feedback_retry_policy(
+            {"schema": actor.WINDOW_SCHEMA, "retry_policy": "legacy"})
+    single.validate_user_retry_flags({"--reserve-last-retry": "1"}, reserve)
+    single.validate_user_retry_flags({}, default)
+    with pytest.raises(ValueError, match="option mismatch"):
+        single.validate_user_retry_flags({}, reserve)
+    with pytest.raises(ValueError, match="option mismatch"):
+        single.validate_user_retry_flags({"--reserve-last-retry": "1"}, default)
+
+
+def reserved_retry_records(third_begin, second_settled):
+    records = []
+    for i, (begin, end) in enumerate(((100_000_000, 700_000_000),
+                                      (second_settled - 600_000_000, second_settled),
+                                      (third_begin, third_begin + 50_000_000)), 1):
+        key = dict(sequence=1, attempt=i, request_id=f"/request/{i}")
+        records.append(dict(key, event="attempt_submitted", begin_ns=begin))
+        records.append(dict(key, event="ack_selection", selected="" if i < 3 else "/A"))
+        records.append(dict(key, event="attempt_settled", settled_ns=end,
+                            reason="empty" if i < 3 else "success"))
+    return records
+
+
+def test_reserved_retry_waits_half_the_remaining_hold():
+    import analyze_spec206 as single
+
+    tasks = [{"task": 1, "arrival_ms": 0}]
+    # The second empty settlement at 1.3 s leaves 700 ms; waiting 350 ms still
+    # leaves a full 250 ms ACK window for the reserved third attempt.
+    single.validate_reserve_retry(
+        reserved_retry_records(1_650_000_000, 1_300_000_000), tasks, 0, 250)
+    with pytest.raises(ValueError, match="half remaining hold"):
+        single.validate_reserve_retry(
+            reserved_retry_records(1_649_999_999, 1_300_000_000), tasks, 0, 250)
+    # Fewer than two full windows remain: the old immediate retry is correct.
+    single.validate_reserve_retry(
+        reserved_retry_records(1_900_000_000, 1_900_000_000), tasks, 0, 250)
+    # A prior explicit decline is not an empty settlement, so no hold applies.
+    after_decline = reserved_retry_records(1_300_000_000, 1_300_000_000)
+    for row in after_decline:
+        if row["event"] == "attempt_settled" and row["attempt"] == 1:
+            row["reason"] = "declined"
+        if row["event"] == "ack_selection" and row["attempt"] == 1:
+            row["selected"] = "/B"
+    single.validate_reserve_retry(after_decline, tasks, 0, 250)
+
+
+@pytest.mark.parametrize("fault", ["early", "missing", "duplicate", "identity", "selected"])
+def test_reserved_retry_requires_both_original_empty_decisions(fault):
+    import analyze_spec206 as single
+
+    records = reserved_retry_records(1_650_000_000, 1_300_000_000)
+    if fault == "early":
+        records[5]["settled_ns"] -= 1
+    elif fault == "missing":
+        records.pop(1)
+    elif fault == "duplicate":
+        records.append(records[2])
+    elif fault == "identity":
+        records[5]["request_id"] = "/other"
+    else:
+        records[1]["selected"] = "/B"
+    with pytest.raises(ValueError):
+        single.validate_reserve_retry(records, [{"task": 1, "arrival_ms": 0}], 0, 250)

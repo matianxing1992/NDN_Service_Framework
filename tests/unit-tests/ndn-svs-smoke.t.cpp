@@ -9,39 +9,86 @@
 #include <ndn-cxx/security/key-chain.hpp>
 #include <ndn-cxx/security/key-params.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
+#include <ndn-cxx/security/verification-helpers.hpp>
 #include <ndn-cxx/util/dummy-client-face.hpp>
 #include <ndn-svs/security-options.hpp>
 #include <ndn-svs/svspubsub.hpp>
 
 #include <boost/asio/io_context.hpp>
 
+#include <atomic>
 #include <string>
 #include <vector>
 
 namespace ndn_service_framework::test {
 namespace {
 
+// The in-memory transport uses digest signatures. Check the original
+// packets at both SVS layers. This fixture makes no claim about signer identity.
+class DigestValidator final : public ndn::svs::BaseValidator
+{
+public:
+  using ndn::svs::BaseValidator::validate;
+
+  void
+  validate(const ndn::Data& data,
+           const ndn::security::DataValidationSuccessCallback& accept,
+           const ndn::security::DataValidationFailureCallback& reject) override
+  {
+    if (data.getSignatureType() == ndn::tlv::DigestSha256 &&
+        ndn::security::verifySignature(data, std::nullopt)) {
+      m_verified = true;
+      accept(data);
+    }
+    else {
+      reject(data, ndn::security::ValidationError(
+                     ndn::security::ValidationError::INVALID_SIGNATURE, "bad SVS digest"));
+    }
+  }
+
+  bool
+  hasVerifiedData() const
+  {
+    return m_verified;
+  }
+
+private:
+  std::atomic_bool m_verified{false};
+};
+
 ndn::svs::SecurityOptions
-makeTestSecurityOptions(ndn::KeyChain& keyChain)
+makeTestSecurityOptions(ndn::KeyChain& keyChain, const std::shared_ptr<DigestValidator>& validator)
 {
   ndn::svs::SecurityOptions options(keyChain);
   options.interestSigner = std::make_shared<ndn::svs::BaseSigner>();
   options.dataSigner->signingInfo = ndn::security::signingWithSha256();
   options.pubSigner->signingInfo = ndn::security::signingWithSha256();
-  options.validator = std::make_shared<ndn::svs::BaseValidator>();
-  options.encapsulatedDataValidator = std::make_shared<ndn::svs::BaseValidator>();
+  options.validator = validator;
+  options.encapsulatedDataValidator = options.validator;
   return options;
 }
 
 void
-pumpFaces(ndn::DummyClientFace& faceA, ndn::DummyClientFace& faceB, const std::function<bool()>& done)
+pumpFaces(ndn::DummyClientFace& faceA, ndn::DummyClientFace& faceB,
+          int& remaining, const std::function<bool()>& done)
 {
-  for (int i = 0; i < 200 && !done(); ++i) {
+  while (remaining > 0 && !done()) {
+    --remaining;
     faceA.processEvents(ndn::time::milliseconds(5));
     faceB.processEvents(ndn::time::milliseconds(5));
     faceA.getIoContext().restart();
     faceB.getIoContext().restart();
   }
+}
+
+// A peer can suppress its own first announcement after processing the
+// other peer's sync vector. Wait for receipt before publishing the request.
+bool
+syncReady(ndn::DummyClientFace& a, ndn::DummyClientFace& b, const DigestValidator& validator,
+          int& remaining)
+{
+  pumpFaces(a, b, remaining, [&] { return validator.hasVerifiedData(); });
+  return validator.hasVerifiedData();
 }
 
 } // namespace
@@ -211,7 +258,8 @@ BOOST_AUTO_TEST_CASE(DummyFacesDeliverV2RequestPublication)
   ndn::DummyClientFace faceA(ioA, keyChain, faceOptions);
   ndn::DummyClientFace faceB(ioB, keyChain, faceOptions);
 
-  auto securityOptions = makeTestSecurityOptions(keyChain);
+  auto validator = std::make_shared<DigestValidator>();
+  auto securityOptions = makeTestSecurityOptions(keyChain, validator);
   ndn::svs::SVSPubSubOptions svsOptions;
   svsOptions.useTimestamp = false;
 
@@ -273,10 +321,12 @@ BOOST_AUTO_TEST_CASE(DummyFacesDeliverV2RequestPublication)
     },
     false);
 
+  int remaining = 200;
+  BOOST_REQUIRE(syncReady(faceA, faceB, *validator, remaining));
   userPubSub.publish(requestName,
                      ndn::span<const uint8_t>(expectedPayload.data(), expectedPayload.size()));
 
-  pumpFaces(faceA, faceB, [&] { return received; });
+  pumpFaces(faceA, faceB, remaining, [&] { return received; });
 
   if (!received) {
     BOOST_TEST_MESSAGE("faceA sent Interests: " << faceA.sentInterests.size());
@@ -317,7 +367,8 @@ BOOST_AUTO_TEST_CASE(ServiceUserRequestServiceReachesProviderAndReturnsResponse)
   ndn::DummyClientFace userFace(ioA, keyChain, faceOptions);
   ndn::DummyClientFace providerFace(ioB, keyChain, faceOptions);
 
-  auto securityOptions = makeTestSecurityOptions(keyChain);
+  auto validator = std::make_shared<DigestValidator>();
+  auto securityOptions = makeTestSecurityOptions(keyChain, validator);
   ndn::svs::SVSPubSubOptions svsOptions;
   svsOptions.useTimestamp = false;
 
@@ -503,6 +554,8 @@ BOOST_AUTO_TEST_CASE(ServiceUserRequestServiceReachesProviderAndReturnsResponse)
   DynamicRequest request;
   request.setPayload("frame-bytes");
 
+  int remaining = 200;
+  BOOST_REQUIRE(syncReady(userFace, providerFace, *validator, remaining));
   const auto requestId = user.RequestService<DynamicRequest, DynamicResponse>(
     {provider.getName()},
     serviceName,
@@ -519,7 +572,7 @@ BOOST_AUTO_TEST_CASE(ServiceUserRequestServiceReachesProviderAndReturnsResponse)
     tlv::FirstResponding);
 
   BOOST_CHECK(!requestId.empty());
-  pumpFaces(userFace, providerFace, [&] { return typedCallbackCalled; });
+  pumpFaces(userFace, providerFace, remaining, [&] { return typedCallbackCalled; });
 
   BOOST_CHECK(requestPublished);
   BOOST_CHECK(providerReceived);

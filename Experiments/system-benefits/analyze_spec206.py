@@ -198,15 +198,76 @@ def grpc_outcomes(directory, manifest, run, tasks, window_ms):
     return outcomes, health_checks, attempts
 
 
+def feedback_retry_policy(manifest):
+    """Bind the policy name to the archive schema this analyzer accepts."""
+    from run_dynamic import RESERVE_RETRY_POLICY, RETRY_POLICY, WINDOW_SCHEMA
+    policy = manifest.get("retry_policy")
+    require(policy in (RETRY_POLICY, RESERVE_RETRY_POLICY),
+            "wrong feedback retry policy")
+    require(policy != RESERVE_RETRY_POLICY or manifest.get("schema") == WINDOW_SCHEMA,
+            "reserve-last-empty policy outside feedback window")
+    return policy
+
+
+def validate_user_retry_flags(flags, policy):
+    """The User argv must declare exactly the policy recorded in the archive."""
+    from run_dynamic import RESERVE_RETRY_POLICY
+    expected = "1" if policy == RESERVE_RETRY_POLICY else None
+    require(flags.get("--reserve-last-retry") == expected,
+            "retry policy option mismatch")
+
+
+def validate_reserve_retry(records, tasks, origin, window_ack_ms):
+    """Independently replay when two empty settlements must postpone attempt 3."""
+    submitted, settled, selected = {}, {}, {}
+    indices = {"attempt_submitted": submitted, "attempt_settled": settled,
+               "ack_selection": selected}
+    for row in records:
+        table = indices.get(row.get("event"))
+        if table is None:
+            continue
+        key = row["sequence"], row["attempt"]
+        require(key not in table, "duplicate attempt record")
+        table[key] = row
+
+    for task in tasks:
+        sequence = task["task"]
+        deadline = origin + task["arrival_ms"] * 1_000_000 + 2_000_000_000
+        empty_count = 0
+        for number in (1, 2):
+            following = submitted.get((sequence, number + 1))
+            if following is None:
+                continue
+            key = sequence, number
+            require(key in submitted and key in settled and key in selected,
+                    "missing retry evidence")
+            attempt, end = submitted[key], settled[key]
+            require(attempt["request_id"] == end["request_id"], "retry identity mismatch")
+            require(end["reason"] in ("empty", "declined") and
+                    (end["reason"] == "empty") == (selected[key]["selected"] == ""),
+                    "unsafe retry decision")
+            begin, stop = attempt["begin_ns"], end["settled_ns"]
+            require(begin <= stop <= following["begin_ns"] < deadline, "retry order")
+            if end["reason"] == "empty":
+                local_ms = min(600, (deadline - begin) // 1_000_000)
+                require(stop >= begin + local_ms * 1_000_000, "premature empty settlement")
+                empty_count += 1
+            window_ns = (250 if sequence == 1 else window_ack_ms) * 1_000_000
+            if empty_count == 2 and deadline - stop >= 2 * window_ns:
+                require(following["begin_ns"] >= stop + (deadline - stop) // 2,
+                        "reserved retry before half remaining hold")
+
+
 def validate_feedback_archive(directory, manifest, tasks):
     """Validate the whole block only after the runner has released its resources."""
-    from run_dynamic import (FEEDBACK_ARMS, RETRY_POLICY, WINDOW_CELLS, WINDOW_SCHEMA,
+    from run_dynamic import (FEEDBACK_ARMS, RESERVE_RETRY_POLICY, WINDOW_CELLS, WINDOW_SCHEMA,
                              availability_traces, feedback_context)
     window = manifest["schema"] == WINDOW_SCHEMA
+    policy = feedback_retry_policy(manifest)
     require(("ack_ms" not in manifest) if window else manifest.get("ack_ms") == 250,
             "wrong scope or value for ACK window")
 
-    require(manifest["condition"] == "task-busy" and manifest["retry_policy"] == RETRY_POLICY
+    require(manifest["condition"] == "task-busy"
             and manifest["post_selection_wait"] is True and manifest["recovery_condition"] == "prepared"
             and manifest["record_oracle"]["qualified"] is True
             and manifest["force_unavailable"] is False and not manifest.get("first_failure")
@@ -289,6 +350,16 @@ def validate_feedback_archive(directory, manifest, tasks):
                         and flags["--participation-study"] == flags["--exclude-declined"] == "1"
                         and flags["--filter-resources"] == str(int(run["filter_resources"])),
                         "user flags mismatch")
+                validate_user_retry_flags(flags, policy)
+                user_records = read_jsonl(directory / (label + "-user.jsonl"))
+                strategies = [row for row in user_records
+                              if row.get("event") == "strategy"]
+                require(len(strategies) == 1
+                        and strategies[0].get("retry_policy") == policy,
+                        "retry policy strategy mismatch")
+                if policy == RESERVE_RETRY_POLICY:
+                    validate_reserve_retry(user_records, tasks, run["origin_ns"],
+                                           run["ack_ms"])
             else:
                 trace = traces[0 if suffix == "-drone1" else 1]
                 require(flags["--identity"] == trace["producer"]
@@ -449,6 +520,7 @@ def analyze(directory, oracle, *, ndnsf_only=False):
                     "native oracle incomplete")
             if audited:
                 require(native == run["record_oracle"]["result"] and native["run_id"] == run["id"]
+                        and native.get("retry_policy") == manifest.get("retry_policy")
                         and digest(oracle) == run["record_oracle"]["binary_sha256"],
                         "feedback native replay differs from original receipt")
             incorrect = set(native["incorrect_tasks"])
@@ -594,7 +666,8 @@ def analyze(directory, oracle, *, ndnsf_only=False):
                      "native_receipt": native, "traffic": traffic})
         if window:
             runs[-1].update(cell=run["cell"], ack_ms=run["ack_ms"])
-    return {"schema": "ndnsf-feedback-window-reanalysis-v1" if window else
+    result = {
+            "schema": "ndnsf-feedback-window-reanalysis-v1" if window else
             "ndnsf-feedback-reanalysis-v2" if audited else
             "ndnsf-feedback-reanalysis-v1" if feedback else
             "ndnsf-spec207-reanalysis-v1" if coarse else "ndnsf-spec206-reanalysis-v1",
@@ -602,6 +675,9 @@ def analyze(directory, oracle, *, ndnsf_only=False):
             "purpose": "qualification" if plan["window_ms"] == 60000 else "wiring",
             "manifest_sha256": digest(manifest_path), "plan_sha256": digest(plan_path),
             "analyzer_sha256": digest(__file__), "runs": runs}
+    if audited and manifest["retry_policy"] == "reserve-last-empty-v1":
+        result["retry_policy"] = manifest["retry_policy"]
+    return result
 
 
 if __name__ == "__main__":

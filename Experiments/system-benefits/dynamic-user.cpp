@@ -49,6 +49,13 @@ int main(int argc,char** argv) try {
   if (studyAckMs && (!participationStudy || mode != "SOLICIT"
                      || !excludeDeclined || !filterResources))
     throw std::invalid_argument("window study requires SOLICIT F/U policy");
+  // Opt-in last-attempt timing policy.  It only applies to the paired ACK
+  // window study and is never enabled by an older profile or matrix.
+  const bool reserveLastRetry = flag("--reserve-last-retry");
+  if (reserveLastRetry && (!studyAckMs || !participationStudy
+                           || mode != "SOLICIT" || !excludeDeclined
+                           || !filterResources))
+    throw std::invalid_argument("reserve-last-retry requires SOLICIT F/U window study");
   if(mode!="SOLICIT" && mode!="ADS100" && mode!="ADS1000" && mode!="ADS_EVENT"
       && mode!="ADS_COARSE")
     throw std::invalid_argument("mode");
@@ -76,7 +83,8 @@ int main(int argc,char** argv) try {
     records.write({{"event","strategy"},{"mode",mode},
       {"participation_study",participationStudy},{"filter_resources",filterResources},
       {"exclude_declined",excludeDeclined},
-      {"retry_policy","exclude-confirmed-decline-v1"},
+      {"retry_policy",reserveLastRetry ? "reserve-last-empty-v1"
+                                       : "exclude-confirmed-decline-v1"},
       {"attempt_ms",600},{"ack_ms",studyAckMs ? studyAckMs : 250},
       {"max_attempts",3},{"mono_ns",nowNs()}});
   // Bounded window-study observations; the callback performs no I/O.
@@ -173,6 +181,10 @@ int main(int argc,char** argv) try {
     std::set<ndn::Name> declinedProviders;
     int successAttempt=0;std::string successProvider,successRequestId;uint64_t successResponseNs=0;
     bool terminal=false;ndn::scheduler::ScopedEventId timer;
+    // Consecutive actual empty settlements; any other outcome resets it.
+    size_t emptyStreak=0;
+    // Owned last-attempt reservation timer; finish() and teardown cancel it.
+    ndn::scheduler::ScopedEventId reserveTimer;
     std::shared_ptr<Refresh> refreshOwner;
   };
   struct Attempt {
@@ -180,6 +192,8 @@ int main(int argc,char** argv) try {
     bool settled=false;ndn::Name target;ndn::scheduler::EventId timer;
     std::mutex selectionMutex;ndn::Name selected;bool ackDecisionComplete=false;
     ndn::Name requestId;
+    // Effective ACK collection window actually handed to the Core.
+    uint64_t ackWindowNs=0;
     // Value snapshot at submission; the ACK worker never reads mutable Task state.
     std::set<ndn::Name> excluded;
   };
@@ -200,6 +214,7 @@ int main(int argc,char** argv) try {
       const auto now=nowNs();
       if(outcome=="success" && now>=task->deadline)outcome="timeout";
       task->terminal=true;task->timer.cancel();++terminals;
+      task->reserveTimer.cancel();
       task->refreshOwner.reset();
       if (activeTask == task) activeTask.reset();
       records.write({{"event","terminal"},{"sequence",task->sequence},{"command",task->command},
@@ -326,6 +341,7 @@ int main(int argc,char** argv) try {
       else reason="uncertain";
       if(excludeDeclined && reason=="declined" && !selected.empty())
         task->declinedProviders.insert(selected);
+      task->emptyStreak = reason=="empty" ? task->emptyStreak + 1 : 0;
       // v2 only; v1 archives keep their original event set.
       if (excludeDeclined)
         records.write({{"event","attempt_settled"},{"sequence",task->sequence},
@@ -347,6 +363,21 @@ int main(int argc,char** argv) try {
       }
       if(now>=task->deadline){finish(task,"timeout");return;}
       if(task->attempts>=maxAttempts){finish(task,"attempts_exhausted");return;}
+      if (reserveLastRetry && reason=="empty" && task->attempts==2
+          && task->emptyStreak>=2 && attempt->ackWindowNs) {
+        // Only two known empty settlements reserve the last attempt.  Preserve
+        // one full ACK window inside the remaining hold and otherwise retry now.
+        const auto remaining = task->deadline - now;
+        if (remaining >= 2 * attempt->ackWindowNs) {
+          const std::weak_ptr<Task> weakTask = task;
+          task->reserveTimer = scheduler.schedule(
+            ndn::time::nanoseconds(remaining / 2), [&,weakTask] {
+              if (const auto task = weakTask.lock(); task && !task->terminal)
+                submit(task);
+            });
+          return;
+        }
+      }
       if(mode=="SOLICIT")submit(task);else refresh(task);
     };
     submit=[&](const std::shared_ptr<Task>& task) {
@@ -393,6 +424,7 @@ int main(int argc,char** argv) try {
       const int effectiveAckMs = studyAckMs
         ? std::min<int>(task->sequence == 1 ? 250 : studyAckMs, budget)
         : std::min(250, budget);
+      attempt->ackWindowNs = static_cast<uint64_t>(effectiveAckMs) * 1000000ULL;
       ++task->attempts;
       attempt->timer=scheduler.schedule(ndn::time::milliseconds(budget),[&,attempt]{settle(attempt,nullptr);});
       nsf::RequestMessage request;
@@ -597,6 +629,7 @@ int main(int argc,char** argv) try {
     drainTimer.cancel();
     if (activeTask) {
       activeTask->timer.cancel();
+      activeTask->reserveTimer.cancel();
       activeTask->refreshOwner.reset();
       activeTask->terminal = true;
     }

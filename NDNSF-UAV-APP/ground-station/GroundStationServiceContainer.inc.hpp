@@ -2033,6 +2033,11 @@ public:
                                  m_config.serviceTelemetryStatus, timeout)) {
       return {};
     }
+    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+      deadline - std::chrono::steady_clock::now());
+    if (remaining.count() <= 0) {
+      return {};
+    }
     struct RequestState
     {
       std::mutex mutex;
@@ -2073,6 +2078,7 @@ public:
           }
         }
         catch (const std::exception& error) {
+          decoded.clear();
           NDN_LOG_ERROR("GS_TELEMETRY_CALLBACK stage=state-update drone=" << droneId
                         << " error=" << error.what());
         }
@@ -2087,7 +2093,7 @@ public:
         std::lock_guard<std::mutex> guard(state->mutex);
         state->done = true;
         state->cv.notify_all();
-      });
+      }, static_cast<int>(std::min<int64_t>(remaining.count(), m_timeoutMs)));
     std::unique_lock<std::mutex> lock(state->mutex);
     state->cv.wait_until(lock, deadline, [&] { return state->done; });
     return state->fields;
@@ -4724,6 +4730,7 @@ public:
       std::condition_variable cv;
       std::map<std::string, MissionPart> parts;
       std::set<std::string> timedOut;
+      std::set<std::string> notDispatched;
       bool cancelled = false;
     };
 
@@ -4971,7 +4978,7 @@ public:
         }
       }
       std::lock_guard<std::mutex> guard(m_patrolTaskMutex);
-      return m_patrolCancelRequested && m_activePatrolTaskId == taskId;
+      return m_activePatrolTaskId != taskId || m_patrolCancelRequested;
     };
 
     // The wait predicates below execute while state->mutex is already held.
@@ -4982,7 +4989,7 @@ public:
         return true;
       }
       std::lock_guard<std::mutex> guard(m_patrolTaskMutex);
-      return m_patrolCancelRequested && m_activePatrolTaskId == taskId;
+      return m_activePatrolTaskId != taskId || m_patrolCancelRequested;
     };
 
     auto parseDroneIds = [] (const std::string& droneIds) {
@@ -5129,19 +5136,30 @@ public:
                                   providerNames = std::move(providerNames),
                                   taskId, partId, candidateText,
                                   attempt, state, isTaskCancelled, simulateNoResponse,
-                                  patrolRequestTimeoutMs,
-                                  logLedger, emitProgress] () mutable {
+                                  patrolRequestTimeoutMs, initialDeadline, overallDeadline,
+                                  logLedger, emitProgress, isTaskCancelledWhileLocked] () mutable {
         if (isTaskCancelled()) {
           logLedger("PATROL_DISPATCH_SKIPPED task=" + taskId +
                     " attempt=" + std::to_string(attempt) +
                     " part=" + partId + " reason=cancelled");
           return;
         }
+        const auto limit = attempt == 1 ? initialDeadline : overallDeadline;
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+          limit - std::chrono::steady_clock::now());
+        if (remaining.count() <= 0) {
+          return;
+        }
+        const int requestBudget = static_cast<int>(
+          std::min<int64_t>(remaining.count(), patrolRequestTimeoutMs));
         if (!m_containerReady.load() || !m_user) {
           logLedger("PATROL_RUNTIME_NOT_READY task=" + taskId +
                     " part=" + partId);
           {
             std::lock_guard<std::mutex> guard(state->mutex);
+            if (attempt == 1 && state->parts.at(partId).attempt == 1) {
+              state->notDispatched.insert(partId);
+            }
             state->timedOut.insert(partId);
           }
           state->cv.notify_all();
@@ -5150,9 +5168,16 @@ public:
         }
         const auto selected = std::make_shared<ndn::Name>();
         auto selectIdleCandidate =
-          [providerNames, taskId, partId, attempt, logLedger, selectedProvider = selected](
+          [providerNames, taskId, partId, attempt, logLedger, selectedProvider = selected,
+           state, limit, isTaskCancelledWhileLocked](
             const std::vector<ndn_service_framework::AckSelectionCandidate>& candidates) {
             std::vector<ndn_service_framework::AckSelectionCandidate> selected;
+            std::lock_guard<std::mutex> guard(state->mutex);
+            if (isTaskCancelledWhileLocked() || state->parts.at(partId).attempt != attempt ||
+                (attempt == 1 && state->timedOut.count(partId)) ||
+                std::chrono::steady_clock::now() >= limit) {
+              return selected;
+            }
             for (const auto& candidate : candidates) {
               bool inCandidateSet = false;
               for (const auto& providerName : providerNames) {
@@ -5190,31 +5215,30 @@ public:
               selected.push_back(candidate);
               break;
             }
+            if (attempt == 1 && selected.empty()) {
+              state->notDispatched.insert(partId);
+            }
             return selected;
           };
-        auto onTimeout = [taskId, partId, candidateText, attempt, state, isTaskCancelled,
-                          logLedger, emitProgress](const ndn::Name&) {
-            if (isTaskCancelled()) {
-              logLedger("PATROL_PART_TIMEOUT_IGNORED task=" + taskId +
-                        " attempt=" + std::to_string(attempt) +
-                        " part=" + partId + " reason=cancelled");
-              return;
+        auto onTimeout = [taskId, partId, candidateText, attempt, state,
+                          isTaskCancelledWhileLocked, logLedger, emitProgress](const ndn::Name&) {
+            {
+              std::lock_guard<std::mutex> guard(state->mutex);
+              const auto& part = state->parts.at(partId);
+              if (isTaskCancelledWhileLocked() || part.done || part.attempt != attempt) {
+                return;
+              }
+              state->timedOut.insert(partId);
             }
             logLedger("PATROL_PART_MISSING task=" + taskId +
                       " attempt=" + std::to_string(attempt) +
                       " part=" + partId +
                       " candidates=" + candidateText);
-            {
-              std::lock_guard<std::mutex> guard(state->mutex);
-              if (!state->parts[partId].done) {
-                state->timedOut.insert(partId);
-              }
-            }
             state->cv.notify_all();
             emitProgress("waiting-compensation", attempt);
           };
         auto onResponse = [this, taskId, partId, selected, attempt, state, isTaskCancelled,
-                           logLedger, emitProgress](
+                           limit, logLedger, emitProgress, isTaskCancelledWhileLocked](
             const ndn_service_framework::ResponseMessage& response) {
             if (isTaskCancelled()) {
               logLedger("PATROL_PART_DONE_IGNORED task=" + taskId +
@@ -5232,8 +5256,22 @@ public:
               auto& part = state->parts[partId];
               const bool lateFirstAttempt = attempt == 1 &&
                 state->timedOut.find(partId) != state->timedOut.end();
-              if (!part.done && !lateFirstAttempt && part.attempt == attempt &&
-                  response.getStatus() && matchesAssignment(
+              if (isTaskCancelledWhileLocked() || part.done || lateFirstAttempt ||
+                  part.attempt != attempt ||
+                  std::chrono::steady_clock::now() >= limit) {
+                logLedger("PATROL_LATE_RESPONSE_IGNORED task=" + taskId +
+                          " attempt=" + std::to_string(attempt) + " part=" + partId);
+                return;
+              }
+              if (attempt == 1 && !response.getStatus() &&
+                  response.getProviderIdentity() == selected->toUri() &&
+                  isPreUploadRefusal(fields, taskId, part)) {
+                state->notDispatched.insert(partId);
+                state->timedOut.insert(partId);
+                state->cv.notify_all();
+                return;
+              }
+              if (response.getStatus() && matchesAssignment(
                     mission, *selected, taskId, partId, std::to_string(attempt))) {
                 part.done = true;
                 part.completedBy = responder;
@@ -5271,10 +5309,18 @@ public:
         // use the registered Targeted handler and cannot execute on peers.
         if (providerNames.size() == 1 && !simulateNoResponse) {
           *selected = providerNames.front();
-          m_user->RequestServiceTargeted(
+          const auto id = m_user->RequestServiceTargeted(
             providerNames.front(), m_config.serviceMissionAssign,
-            std::move(requestMessage), patrolRequestTimeoutMs,
+            std::move(requestMessage), requestBudget,
             std::move(onTimeout), std::move(onResponse));
+          if (id.empty()) {
+            std::lock_guard<std::mutex> guard(state->mutex);
+            if (attempt == 1 && state->parts.at(partId).attempt == 1) {
+              state->notDispatched.insert(partId);
+            }
+            state->timedOut.insert(partId);
+            state->cv.notify_all();
+          }
         }
         else {
           m_user->RequestService(
@@ -5283,7 +5329,7 @@ public:
             std::move(requestMessage),
             m_ackTimeoutMs,
             std::move(selectIdleCandidate),
-            patrolRequestTimeoutMs,
+            requestBudget,
             std::move(onTimeout), std::move(onResponse));
         }
       });
@@ -5319,15 +5365,12 @@ public:
         if (state->cancelled || isTaskCancelledWhileLocked()) {
           return true;
         }
-        if (allDone()) {
-          return true;
-        }
         for (const auto& item : state->parts) {
-          if (state->timedOut.find(item.first) != state->timedOut.end()) {
-            return true;
+          if (!item.second.done && !state->timedOut.count(item.first)) {
+            return false;
           }
         }
-        return false;
+        return true;
       });
       if (allDone() && !isTaskCancelledWhileLocked()) {
         completedInFirstAttempt = confirmAssignments(taskId, state->parts);
@@ -5344,10 +5387,75 @@ public:
         }
       }
     }
-    if (completedInFirstAttempt || conflictingAssignments) {
+    // A lost response may follow a successful upload. Freeze the original
+    // attempt before querying it, and never use a cached or unrelated report.
+    bool unresolved = false;
+    std::vector<std::string> retryParts;
+    for (const auto& partId : missingParts) {
+      if (isTaskCancelled()) {
+        break;
+      }
+      MissionPart original;
+      {
+        std::lock_guard<std::mutex> guard(state->mutex);
+        if (state->notDispatched.count(partId)) {
+          retryParts.push_back(partId);
+          continue;
+        }
+        original = state->parts.at(partId);
+      }
+      const auto queryDeadline = std::min(
+        overallDeadline, std::chrono::steady_clock::now() +
+                         std::chrono::milliseconds(std::max(1, m_timeoutMs)));
+      const auto budget = std::chrono::duration_cast<std::chrono::milliseconds>(
+        queryDeadline - std::chrono::steady_clock::now());
+      Fields observed;
+      if (budget.count() > 0) {
+        observed = requestTelemetryStatusForDroneSync(original.assignedDrone, budget);
+      }
+      const auto mission = MissionState::fromFields(observed);
+      const std::string detail = " task=" + taskId + " attempt=1 part=" + partId +
+                                 " provider=" + original.assignedDrone;
+      bool confirmed = false;
+      {
+        std::lock_guard<std::mutex> guard(state->mutex);
+        auto& current = state->parts.at(partId);
+        if (isTaskCancelledWhileLocked()) {
+          break;
+        }
+        if (std::chrono::steady_clock::now() < queryDeadline && !current.done &&
+            current.assignedDrone == original.assignedDrone &&
+            confirmsOriginalUpload(mission, taskId, current)) {
+          current.done = true;
+          current.completedBy = mission.droneId;
+          confirmed = true;
+        }
+      }
+      if (!confirmed) {
+        unresolved = true;
+        logLedger("PATROL_PART_UNRESOLVED" + detail);
+        continue;
+      }
+      logLedger("PATROL_RECONCILED" + detail);
+      logLedger("PATROL_PART_DONE" + detail + " status=true phase=" + mission.phase +
+                " detail=" + mission.detail + " mission_transport=" + mission.transport +
+                " waypoints_forwarded=" + mission.waypointsForwarded +
+                " waypoint_acks_accepted=" + mission.waypointAcksAccepted +
+                " mission_ack=" + mission.ack + " source=telemetry");
+    }
+    if (!missingParts.empty() && !isTaskCancelled()) {
+      std::lock_guard<std::mutex> guard(state->mutex);
+      if (allDone() && !isTaskCancelledWhileLocked()) {
+        completedInFirstAttempt = confirmAssignments(taskId, state->parts);
+        conflictingAssignments = !completedInFirstAttempt;
+      }
+      missingParts = std::move(retryParts);
+    }
+    if (completedInFirstAttempt || conflictingAssignments ||
+        (unresolved && !isTaskCancelled())) {
       emitProgress(completedInFirstAttempt ? "completed" : "failed", 1);
       logLedger(std::string(completedInFirstAttempt ? "PATROL_TASK_DONE" : "PATROL_TASK_FAILED") +
-                " task=" + taskId + " attempts=1");
+                " task=" + taskId + " attempts=1" + (unresolved ? " reason=unresolved" : ""));
       markCancel();
       std::lock_guard<std::mutex> guard(m_patrolTaskMutex);
       if (m_activePatrolTaskId == taskId) {
@@ -5490,6 +5598,31 @@ public:
   }
 
 private:
+  // Only this pre-admission failure guarantees the backend was never called.
+  static bool
+  isPreUploadRefusal(const Fields& fields, const std::string& task, const MissionPart& part)
+  {
+    return part.attempt == 1 && fieldOr(fields, "accepted", "") == "false" &&
+           fieldOr(fields, "reason", "") == "mission-slot-busy" &&
+           fieldOr(fields, "drone_id", "") == part.assignedDrone &&
+           fieldOr(fields, "mission_id", "") == task && fieldOr(fields, "part_id", "") == part.id &&
+           fieldOr(fields, "attempt_id", "") == "1";
+  }
+
+  bool
+  confirmsOriginalUpload(const MissionState& mission, const std::string& task,
+                         const MissionPart& part) const
+  {
+    const auto count = std::to_string(part.waypoints.size());
+    return part.attempt == 1 && !part.waypoints.empty() && !part.assignedDrone.empty() &&
+           mission.droneId == part.assignedDrone &&
+           matchesAssignment(mission, droneIdentity(m_config, part.assignedDrone),
+                             task, part.id, "1") &&
+           mission.phase == "uploaded" && mission.transport == "mavlink-mission-upload" &&
+           mission.ack == "accepted" && mission.waypointsForwarded == count &&
+           mission.waypointAcksAccepted == count;
+  }
+
   bool
   matchesAssignment(const MissionState& mission, const ndn::Name& selected,
                     const std::string& task, const std::string& part,
@@ -8633,7 +8766,7 @@ private:
             publishStatus("Timeout waiting for targeted " + service.toUri());
           }
         },
-        [this, onSuccess, service, provider, requestStartMs, requestId](
+        [this, onSuccess, failure, service, provider, requestStartMs, requestId](
           const ndn_service_framework::ResponseMessage& response) {
           const auto responseMs = nowMilliseconds();
           NDN_LOG_INFO("GS_TARGETED_PHASE phase=response provider=" << provider.toUri()
@@ -8642,6 +8775,12 @@ private:
                        << " timestamp_ms=" << responseMs
                        << " elapsed_ms=" << (responseMs - requestStartMs)
                        << " status=" << (response.getStatus() ? "success" : "failure"));
+          if (service == m_config.serviceTelemetryStatus && !response.getStatus()) {
+            if (failure) {
+              failure();
+            }
+            return;
+          }
           const auto payloadText = responsePayload(response);
           NDN_LOG_INFO("GS_TARGETED_RESPONSE service=" << service
                        << " payload_bytes=" << payloadText.size());

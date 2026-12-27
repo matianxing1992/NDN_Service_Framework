@@ -36,6 +36,7 @@ WINDOW_SCHEMA = "ndnsf-feedback-window-v1"
 WINDOW_CELLS = {"F250": ("FEEDBACK", 250), "U250": ("ACK_ALL_USER_FILTER", 250),
                 "F175": ("FEEDBACK", 175), "U175": ("ACK_ALL_USER_FILTER", 175)}
 RETRY_POLICY = "exclude-confirmed-decline-v1"
+RESERVE_RETRY_POLICY = "reserve-last-empty-v1"
 
 
 def git_argv(*args):
@@ -113,6 +114,12 @@ def validate_equal_attempts(args, parser):
             or args.feedback_window or args.feedback_v2 or args.participation_study
             or args.spec207_coarse or args.force_unavailable):
         parser.error("--equal-attempts requires the full three-arm offline fast control")
+
+
+def validate_retry_policy(args, parser):
+    """The last-attempt timing policy is only part of the ACK-window study."""
+    if args.reserve_last_retry and not args.feedback_window:
+        parser.error("--reserve-last-retry requires --feedback-window")
 
 
 def feedback_context(manifest, run):
@@ -285,10 +292,13 @@ def run(args, parser):
         except BaseException as error:
             if study and not lock.closed:
                 fcntl.flock(lock, fcntl.LOCK_UN)
-                save(output / "manifest.json", {"schema": WINDOW_SCHEMA if args.feedback_window else FEEDBACK_SCHEMA,
+                partial = {"schema": WINDOW_SCHEMA if args.feedback_window else FEEDBACK_SCHEMA,
                      "status": "PARTIAL",
                      "seed": args.seed, "first_failure": str(error), "workspace_unlocked": True,
-                     "started": started, "ended": usage()})
+                     "started": started, "ended": usage()}
+                if args.reserve_last_retry:
+                    partial["retry_policy"] = RESERVE_RETRY_POLICY
+                save(output / "manifest.json", partial)
             raise
 
 
@@ -403,7 +413,9 @@ def run_locked(args, parser, root, output, lock, started):
     sources.extend([HERE.parent/"targeted-invocation/common.hpp",HERE.parent/"targeted-invocation/run_minindn.py"])
     if study:
         sources.append(REPO / "scripts/analyze-spec206-matrix.py")
-        manifest.update(schema=FEEDBACK_SCHEMA, retry_policy=RETRY_POLICY,
+        retry_policy = (RESERVE_RETRY_POLICY if args.reserve_last_retry
+                        else RETRY_POLICY)
+        manifest.update(schema=FEEDBACK_SCHEMA, retry_policy=retry_policy,
                         arm_order=feedback_order(args.seed), started=started,
                         topology={"links": [["gs", "relay"], ["relay", "drone1"],
                                             ["relay", "drone2"]], "mbps": 1000,
@@ -773,7 +785,8 @@ def run_locked(args, parser, root, output, lock, started):
                     + (["--exclude-declined", "1", "--filter-resources", str(int(filter_resources))]
                        if study else [])
                     + (["--equal-attempts", "1"] if args.equal_attempts else [])
-                    + (["--study-ack-ms", str(study_ms)] if args.feedback_window else []))
+                    + (["--study-ack-ms", str(study_ms)] if args.feedback_window else [])
+                    + (["--reserve-last-retry", "1"] if args.reserve_last_retry else []))
                 wait_marker(user, log, "SPEC204_USER_WARM_READY")
                 if args.recovery_condition != "none":
                     for provider in providers:
@@ -966,6 +979,8 @@ if __name__ == "__main__":
                         help="paired 2-second task-feedback/ACK-all ablation")
     parser.add_argument("--feedback-window", action="store_true",
                         help="paired 250/175 ms F and U runs, first task at 250 ms")
+    parser.add_argument("--reserve-last-retry", action="store_true",
+                        help="hold the last attempt after two empty ACK windows")
     parser.add_argument("--feedback-v2", action="store_true",
                         help="matched provider filtering, user filtering and ACK-all study")
     parser.add_argument("--spec207-coarse", action="store_true",
@@ -984,6 +999,7 @@ if __name__ == "__main__":
     if any(option.split("=")[0] == "--result-dir" for option in extra):
         parser.error("--result-dir would move reusable state")
     validate_equal_attempts(args, parser)
+    validate_retry_policy(args, parser)
     if args.feedback_window:
         if args.feedback_v2:
             parser.error("choose one feedback study")

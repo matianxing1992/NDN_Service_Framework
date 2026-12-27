@@ -8591,8 +8591,13 @@ namespace ndn_service_framework
             wrappedKeyReferenceHeld = true;
             const auto requirePublicationAuthority = [&] {
                 onIo([&] {
-                    if (getControllerVersion(ctx.serviceName) != wrappingVersion ||
-                        !authorizeControllerTransition(ctx.serviceName,
+                    if (getControllerVersion(ctx.serviceName) != wrappingVersion) {
+                        if (durable && !durableVersionMatches()) {
+                            throw std::runtime_error("DURABLE_STALE_CONTROLLER_VERSION");
+                        }
+                        throw std::runtime_error("NAC_PRODUCER_AUTHORITY_NOT_READY");
+                    }
+                    if (!authorizeControllerTransition(ctx.serviceName,
                                                        ProtectedTransition::DISCOVERY, true))
                         throw std::runtime_error("NAC_PRODUCER_AUTHORITY_NOT_READY");
                 });

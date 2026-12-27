@@ -11,6 +11,7 @@
 #include "ndn-service-framework/PolicyStatus.hpp"
 #include "ndn-service-framework/utils.hpp"
 #include "ndn-service-framework/PeerProbeNaming.hpp"
+#include <boost/asio/post.hpp>
 #include <ndn-cxx/encoding/block-helpers.hpp>
 #include <ndn-cxx/util/io.hpp>
 
@@ -2063,13 +2064,13 @@ BOOST_AUTO_TEST_CASE(Spec197CollectorRejectsMalformedSignedTrainReports)
   const std::vector<ndn::Name> candidates{source.getName(), receiver.getName()};
   const std::vector<NetworkTelemetryDataEdge> edges{{source.getName(), receiver.getName()}};
   auto interests = receiverFace.onSendInterest.connect([&] (const ndn::Interest& packet) {
-    sourceFace.getIoContext().post([&, packet] { sourceFace.receive(packet); });
+    boost::asio::post(sourceFace.getIoContext(), [&, packet] { sourceFace.receive(packet); });
   });
   auto reverseInterests = sourceFace.onSendInterest.connect([&] (const ndn::Interest& packet) {
-    receiverFace.getIoContext().post([&, packet] { receiverFace.receive(packet); });
+    boost::asio::post(receiverFace.getIoContext(), [&, packet] { receiverFace.receive(packet); });
   });
   auto reverseData = receiverFace.onSendData.connect([&] (const ndn::Data& packet) {
-    sourceFace.getIoContext().post([&, packet] { sourceFace.receive(packet); });
+    boost::asio::post(sourceFace.getIoContext(), [&, packet] { sourceFace.receive(packet); });
   });
   std::string fault;
   size_t reports = 0;
@@ -2135,10 +2136,10 @@ BOOST_AUTO_TEST_CASE(Spec197CollectorRejectsMalformedSignedTrainReports)
       }
       if (fault == "reorder" && decoded.getField("segment") == "1") {
         BOOST_REQUIRE(heldFirst);
-        receiverFace.getIoContext().post([&, packet] { receiverFace.receive(packet); });
+        boost::asio::post(receiverFace.getIoContext(), [&, packet] { receiverFace.receive(packet); });
         const auto first = *heldFirst;
         heldFirst.reset();
-        receiverFace.getIoContext().post([&, first] { receiverFace.receive(first); });
+        boost::asio::post(receiverFace.getIoContext(), [&, first] { receiverFace.receive(first); });
         return;
       }
       if (decoded.getField("segment") == std::to_string(NETWORK_PROBE_WARMED_SEGMENTS - 1)) {
@@ -2182,7 +2183,7 @@ BOOST_AUTO_TEST_CASE(Spec197CollectorRejectsMalformedSignedTrainReports)
         }
       }
     }
-    receiverFace.getIoContext().post([&, packet] { receiverFace.receive(packet); });
+    boost::asio::post(receiverFace.getIoContext(), [&, packet] { receiverFace.receive(packet); });
   });
   const std::vector<std::string> faults{
     "missing", "", "-1", "0.1", "nan", "500000001", "9999999999999999999999",

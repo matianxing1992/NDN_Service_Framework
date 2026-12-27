@@ -1,5 +1,6 @@
 #include "tests/boost-test.hpp"
 #include "tests/integration-tests/ndnsf-integration-fixture.hpp"
+#include "tests/integration-tests/fixture-controller-status.hpp"
 #include "ndn-service-framework/PublishedContentName.hpp"
 #include "ndn-service-framework/dependency-transfer.hpp"
 #include "ndn-service-framework/detail/finite-packet-layout.hpp"
@@ -67,6 +68,7 @@ struct AdmissionObservations
   std::atomic<size_t> keyControlInterests{0};
   std::atomic<bool> trackKeyReads{false};
   std::atomic<bool> completed{false};
+  std::atomic<bool> handlerFinished{false};
   std::atomic<bool> successful{false};
   std::atomic<bool> timedOut{false};
   std::atomic<bool> committed{false};
@@ -112,6 +114,9 @@ void runAuthorizedLocationRotationCase(bool authorizedObject = false)
   NdnsfIntegrationEnvironment environment(profile);
   environment.bootstrap();
   BOOST_REQUIRE(environment.status() == EnvironmentStatus::Ready);
+  if (!environment.user().getControllerVersion(profile.serviceName)) {
+    installSignedFixtureStatus(environment);
+  }
   environment.enableProductionIngressForTest();
   environment.disconnectProviderPeerTransportForTest();
 
@@ -355,6 +360,9 @@ void runAdmissionCase(AdmissionCase mode, bool inBandXor = false, bool advertise
   NdnsfIntegrationEnvironment environment(profile);
   environment.bootstrap();
   BOOST_REQUIRE(environment.status() == EnvironmentStatus::Ready);
+  if (!environment.user().getControllerVersion(profile.serviceName)) {
+    installSignedFixtureStatus(environment);
+  }
   environment.enableProductionIngressForTest();
   const bool notificationCase = mode == AdmissionCase::InboxOverload || mode == AdmissionCase::ReplayQuota ||
     mode == AdmissionCase::ImmutableGeneric || mode == AdmissionCase::CanonicalManifest || mode == AdmissionCase::LegacyReplay;
@@ -980,6 +988,7 @@ void runAdmissionCase(AdmissionCase mode, bool inBandXor = false, bool advertise
         context.publishFinalResponse(ndn::Buffer{10});
       }
       else context.publishFinalFailureResponse(ndn::Buffer{}, result.reasonCode);
+      observed->handlerFinished = true;
     }, limits);
   auto selector = std::make_shared<AdmissionSelector>();
   selector->source = source.getName();
@@ -1032,8 +1041,18 @@ void runAdmissionCase(AdmissionCase mode, bool inBandXor = false, bool advertise
     environment.pumpUntil([&] { return observed->completed || observed->timedOut; });
   } while (!observed->completed && !observed->timedOut && std::chrono::steady_clock::now() < terminalDeadline);
   BOOST_REQUIRE_MESSAGE(observed->committed, "ACK_CLOSED candidates=" << observed->closedCandidates.load());
-  BOOST_REQUIRE_MESSAGE(observed->completed, "no terminal response; reason=" << observed->terminalReason);
-  BOOST_CHECK(!observed->timedOut);
+  if (mode == AdmissionCase::RegistrationClosedDuringValidation) {
+    // V3 also fences failure responses once the registration closes.
+    // Check the local rejection below, independently of the caller's deadline.
+    BOOST_REQUIRE(observed->handlerFinished.load());
+    BOOST_REQUIRE(observed->timedOut.load());
+    BOOST_CHECK(!observed->completed.load());
+    BOOST_CHECK_EQUAL(environment.user().getPendingCallCount(), 0U);
+  }
+  else {
+    BOOST_REQUIRE_MESSAGE(observed->completed, "no terminal response; reason=" << observed->terminalReason);
+    BOOST_CHECK(!observed->timedOut);
+  }
   if (signedInput) {
     BOOST_CHECK_EQUAL(observed->signedInputRoots.load(), 2);
     // The pinned 7,000-byte publication framing gives 3 or 150 sources.
@@ -1131,6 +1150,9 @@ void runTwoSourceAdmissionCase(bool omitSecondSource, bool useRequireInputs = fa
   NdnsfIntegrationEnvironment environment(profile);
   environment.bootstrap();
   BOOST_REQUIRE(environment.status() == EnvironmentStatus::Ready);
+  if (!environment.user().getControllerVersion(profile.serviceName)) {
+    installSignedFixtureStatus(environment);
+  }
   environment.enableProductionIngressForTest();
   environment.disconnectProviderPeerTransportForTest();
 

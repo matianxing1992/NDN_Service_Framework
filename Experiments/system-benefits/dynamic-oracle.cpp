@@ -182,6 +182,11 @@ checkFeedbackV2(const FeedbackV2View& view)
   const bool windowStudy = schema == "ndnsf-feedback-window-v1";
   check(schema == "ndnsf-feedback-ablation-v2" || windowStudy,
         "feedback-v2 schema");
+  const auto retryPolicy = view.manifest.value("retry_policy", std::string{});
+  const bool reserveLastRetry = retryPolicy == "reserve-last-empty-v1";
+  check(retryPolicy == "exclude-confirmed-decline-v1"
+        || (windowStudy && reserveLastRetry),
+        "feedback-v2 retry policy");
   const auto arm = view.run.at("arm").get<std::string>();
   check(arm == "FEEDBACK" || arm == "ACK_ALL_USER_FILTER"
         || (!windowStudy && arm == "ACK_ALL"),
@@ -209,9 +214,6 @@ checkFeedbackV2(const FeedbackV2View& view)
           || reference.at("profile") == "shortage",
           "feedback-window availability profile");
   }
-  check(view.manifest.contains("retry_policy")
-        && view.manifest.at("retry_policy") == "exclude-confirmed-decline-v1",
-        "feedback-v2 retry policy");
   check(view.manifest.contains("post_selection_wait")
         && view.manifest.at("post_selection_wait") == true,
         "feedback-v2 post-selection wait");
@@ -223,6 +225,10 @@ checkFeedbackV2(const FeedbackV2View& view)
         && view.run.contains("exclude_declined")
         && view.run.at("exclude_declined") == true,
         "feedback-v2 arm configuration");
+  check(!reserveLastRetry
+        || (view.run.at("filter_resources") == true
+            && view.run.at("exclude_declined") == true),
+        "reserve-last-empty retry policy flags");
 
   std::vector<Json> strategies;
   for (const auto& row : view.users)
@@ -235,7 +241,7 @@ checkFeedbackV2(const FeedbackV2View& view)
         && strategy.at("attempt_ms") == 600
         && strategy.at("ack_ms") == (windowStudy ? windowAckMs : 250)
         && strategy.at("max_attempts") == 3 && unsignedField(strategy,"mono_ns") < view.origin
-        && strategy.at("retry_policy") == "exclude-confirmed-decline-v1",
+        && strategy.at("retry_policy") == retryPolicy,
         "feedback-v2 startup strategy");
 
   std::map<std::string,std::vector<const Json*>> lifecycles;
@@ -363,6 +369,7 @@ checkFeedbackV2(const FeedbackV2View& view)
       check(request != "/" && !request.empty(), "feedback-v2 attempt request identity");
       check(unsignedField(attempt,"deadline_ns") == std::min<uint64_t>(deadline,begin+600000000),
             "feedback-v2 attempt deadline");
+      uint64_t plannedAckNs = 0;
       if (windowStudy) {
         check(attempt.contains("effective_ack_ms")
               && attempt.at("effective_ack_ms").is_number_unsigned(),
@@ -374,6 +381,7 @@ checkFeedbackV2(const FeedbackV2View& view)
           : static_cast<int>(windowAckMs),std::max(1,budget));
         check(attempt.at("effective_ack_ms") == plannedAck,
               "feedback-window effective ACK");
+        plannedAckNs = static_cast<uint64_t>(plannedAck) * 1000000ULL;
         const bool hasSelection = view.selections.count(key) != 0;
         const uint64_t decision = hasSelection
           ? unsignedField(view.selections.at(key),"mono_ns") : deadline;
@@ -550,6 +558,12 @@ checkFeedbackV2(const FeedbackV2View& view)
       }
       else if (expected == "empty") {
         check(!response, "feedback-v2 empty settlement with response");
+        if (reserveLastRetry && number < attemptCount) {
+          // Submission uses a whole-millisecond timer, clipped at the task deadline.
+          const auto local = unsignedField(attempt, "deadline_ns");
+          check(local >= begin && settled >= begin + (local - begin) / 1000000 * 1000000,
+                "feedback-v2 premature empty settlement");
+        }
         const auto evidence = view.executions.find(request);
         check(evidence == view.executions.end() || evidence->second.empty(),
               "feedback-v2 empty settlement with execution");
@@ -589,6 +603,17 @@ checkFeedbackV2(const FeedbackV2View& view)
               "feedback-v2 retry after unsafe settlement");
         const auto next = unsignedField(view.attempts.at({id,number + 1}),"begin_ns");
         check(next >= settled && next < deadline, "feedback-v2 retry timing");
+        if (reserveLastRetry && number == 2 && emptyCount == 2) {
+          // Independent lower bound: only two consecutive known empty
+          // settlements reserve attempt three, and the reservation must leave
+          // at least the full ACK window in the remaining hold.
+          check(plannedAckNs > 0, "reserve-last-empty retry ACK window");
+          const auto remaining = deadline > settled ? deadline - settled : 0;
+          if (remaining >= 2 * plannedAckNs) {
+            const auto wait = remaining / 2;
+            check(next >= settled + wait, "feedback-v2 reserved retry wait");
+          }
+        }
         retryEdges.push_back({{"sequence",id},{"from_attempt",number},
           {"to_attempt",number + 1},{"reason",expected},{"gap_ns",next - settled}});
       }
@@ -624,7 +649,7 @@ checkFeedbackV2(const FeedbackV2View& view)
   }
   return {{"feedback_v2",true},{"arm",arm},{"filter_resources",filterResources},
           {"exclude_declined",true},
-          {"retry_policy","exclude-confirmed-decline-v1"},
+          {"retry_policy",retryPolicy},
           {"post_selection_wait",true},
           {"confirmed_declines",confirmedDeclines},
           {"empty_settlements",emptySettlements},
@@ -2119,6 +2144,61 @@ checkRecordFixtures()
     brokenWindow.users.insert(duplicate + 1,*duplicate);
   }
   denyV2(brokenWindow,"feedback-window duplicate publish");
+  // Reserved last attempt: two consecutive known empty settlements postpone
+  // attempt three by half of the remaining task hold, never sooner.
+  auto withReserve = [&](V2Archive archive) {
+    archive.manifest["retry_policy"] = "reserve-last-empty-v1";
+    for (auto& row : archive.users)
+      if (row.at("event") == "strategy")
+        row["retry_policy"] = "reserve-last-empty-v1";
+    return archive;
+  };
+  const auto reserveArchive = withReserve(windowBuild("U250",3000,{{v2Compute,0,{
+    {100000000,{a},"","","",0,700000000,"empty"},
+    {700000000,{a},"","","",0,1300000000,"empty"},
+    {1650000000,{a,b},b,"",b,1690000000,1700000000,"success"}}}}));
+  v2Require(reserveArchive,0,1,2);
+  auto prematureEmpty = reserveArchive;
+  v2FindUser(prematureEmpty.users, "attempt_settled", 1, 2)["settled_ns"] =
+    v2Origin + 1299999999ULL;
+  denyV2(prematureEmpty, "feedback-v2 premature empty settlement");
+  auto earlyReserve = reserveArchive;
+  {
+    auto& retry = v2FindUser(earlyReserve.users,"attempt_submitted",1,3);
+    retry["begin_ns"] = v2Origin + 1500000000ULL;
+    retry["deadline_ns"] = v2Origin + 2000000000ULL;
+  }
+  denyV2(earlyReserve,"feedback-v2 reserved retry wait");
+  auto immediateReserve = reserveArchive;
+  {
+    auto& retry = v2FindUser(immediateReserve.users,"attempt_submitted",1,3);
+    retry["begin_ns"] = v2Origin + 1300000000ULL;
+    retry["deadline_ns"] = v2Origin + 1900000000ULL;
+  }
+  denyV2(immediateReserve,"feedback-v2 reserved retry wait");
+  auto mislabelledReserve = reserveArchive;
+  for (auto& row : mislabelledReserve.users)
+    if (row.at("event") == "strategy")
+      row["retry_policy"] = "exclude-confirmed-decline-v1";
+  denyV2(mislabelledReserve,"feedback-v2 startup strategy");
+  auto wrongSchemaReserve = xArchive;
+  wrongSchemaReserve.manifest["retry_policy"] = "reserve-last-empty-v1";
+  for (auto& row : wrongSchemaReserve.users)
+    if (row.at("event") == "strategy")
+      row["retry_policy"] = "reserve-last-empty-v1";
+  denyV2(wrongSchemaReserve,"feedback-v2 retry policy");
+  // A selected provider with no settlement yet cannot be replaced early.
+  auto unknownRetry = windowBuild("U250",3000,{{v2Compute,0,{
+    {100000000,{a,b},b,"","",0,700000000,""},
+    {750000000,{a,b},b,"",b,790000000,800000000,"success"}}}});
+  unknownRetry.users.erase(std::remove_if(unknownRetry.users.begin(),
+    unknownRetry.users.end(),[](const Json& row) {
+      return row.at("event") == "attempt_settled"
+        && unsignedField(row,"sequence") == 1
+        && unsignedField(row,"attempt") == 1;
+    }),unknownRetry.users.end());
+  denyV2(unknownRetry,"feedback-v2 missing settlement");
+  denyV2(withReserve(unknownRetry), "feedback-v2 missing settlement");
   return rejected;
 }
 
@@ -2294,8 +2374,9 @@ checkArchive(const std::string& manifestPath, const std::string& runId)
         || archiveSchema == "ndnsf-feedback-ablation-v1"
         || feedbackV2, "wrong archive schema");
   if (feedbackV2) {
-    check(manifest.contains("retry_policy")
-          && manifest.at("retry_policy") == "exclude-confirmed-decline-v1",
+    const auto retryPolicy = manifest.value("retry_policy", std::string{});
+    check(retryPolicy == "exclude-confirmed-decline-v1"
+          || (feedbackWindow && retryPolicy == "reserve-last-empty-v1"),
           "feedback-v2 archive retry policy");
     check(manifest.contains("post_selection_wait")
           && manifest.at("post_selection_wait") == true,

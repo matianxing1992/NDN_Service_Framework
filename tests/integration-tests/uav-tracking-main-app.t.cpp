@@ -98,6 +98,18 @@ struct GroundStationTrackingTestAccess
   }
 
   static bool
+  recovered(GroundStationServiceContainer& runtime, const Fields& fields, const MissionPart& part)
+  {
+    return runtime.confirmsOriginalUpload(MissionState::fromFields(fields), "patrol", part);
+  }
+
+  static bool
+  canReassign(const Fields& fields, const MissionPart& part)
+  {
+    return GroundStationServiceContainer::isPreUploadRefusal(fields, "patrol", part);
+  }
+
+  static bool
   confirmPatrol(GroundStationServiceContainer& runtime, const std::string& second)
   {
     std::map<std::string, MissionPart> parts;
@@ -848,6 +860,56 @@ BOOST_FIXTURE_TEST_CASE(ActualGtkCancelButtonUsesFacadeAndWaitsForNativeDrain,
     }
     pumpTrackingGtk();
   }
+}
+
+BOOST_FIXTURE_TEST_CASE(ReconcileOnlyTheOriginalUpload, MainAppTrackingFixture)
+{
+  using Access = GroundStationTrackingTestAccess;
+  MissionPart part;
+  part.id = "p1";
+  part.assignedDrone = "UAV1";
+  part.attempt = 1;
+  part.waypoints.resize(2);
+  MissionState mission;
+  mission.droneId = part.assignedDrone;
+  mission.partId = part.id;
+  mission.missionId = "patrol";
+  mission.attemptId = "1";
+  mission.phase = "uploaded";
+  mission.transport = "mavlink-mission-upload";
+  mission.ack = "accepted";
+  mission.waypointsForwarded = "2";
+  mission.waypointAcksAccepted = "2";
+  const auto valid = mission.toFields();
+  BOOST_REQUIRE(Access::recovered(*runtime, valid, part));
+  BOOST_CHECK(!Access::canReassign(valid, part));
+  for (const auto& [key, value] : Fields{
+         {"mission_id", "old"}, {"part_id", "p2"}, {"mission_attempt_id", "2"},
+         {"drone_id", "UAV2"}, {"mission_phase", "uploading"}, {"mission_ack", "unknown"},
+         {"mission_transport", "mock"}, {"waypoints_forwarded", "1"},
+         {"waypoint_acks_accepted", "0"}}) {
+    auto fields = valid;
+    fields[key] = value;
+    BOOST_CHECK_MESSAGE(!Access::recovered(*runtime, fields, part), key);
+    fields.erase(key);
+    BOOST_CHECK_MESSAGE(!Access::recovered(*runtime, fields, part), key);
+  }
+  const Fields refused{{"drone_id", "UAV1"}, {"mission_id", "patrol"}, {"part_id", "p1"},
+                       {"attempt_id", "1"}, {"accepted", "false"}, {"reason", "mission-slot-busy"}};
+  BOOST_REQUIRE(Access::canReassign(refused, part));
+  BOOST_CHECK(!Access::recovered(*runtime, refused, part));
+  for (const auto& [key, value] : refused) {
+    auto fields = refused;
+    fields.erase(key);
+    BOOST_CHECK_MESSAGE(!Access::canReassign(fields, part), key);
+    fields[key] = value + "x";
+    BOOST_CHECK_MESSAGE(!Access::canReassign(fields, part), key);
+  }
+  part.attempt = 2;
+  BOOST_CHECK(!Access::recovered(*runtime, valid, part));
+  BOOST_CHECK(!Access::canReassign(refused, part));
+  part.attempt = 1;
+  BOOST_CHECK(Access::recovered(*runtime, valid, part));
 }
 
 BOOST_FIXTURE_TEST_CASE(OnlyConfirmedPatrolHoldersCanStart, MainAppTrackingFixture)

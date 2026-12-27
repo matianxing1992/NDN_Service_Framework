@@ -5235,6 +5235,7 @@ private:
             return makeResponse(false, encodeFields({
               {"accepted", "false"},
               {"reason", "mission-slot-busy"},
+              {"mission_id", missionId},
               {"drone_id", m_droneId},
               {"part_id", partId},
               {"attempt_id", attemptId},

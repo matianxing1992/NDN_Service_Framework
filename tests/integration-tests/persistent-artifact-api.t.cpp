@@ -23,6 +23,7 @@
 #include "ndn-service-framework/NDNSFMessages.hpp"
 #include "ndn-service-framework/utils.hpp"
 
+#include <boost/asio/post.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/security/verification-helpers.hpp>
 #include <ndn-cxx/util/signal/scoped-connection.hpp>
@@ -174,7 +175,7 @@ queueSyntheticResponse(NdnsfIntegrationEnvironment& environment,
   ndn::Buffer content(responseWire.data(),
                       responseWire.data() + responseWire.size());
   auto* pubSub = &environment.providerPubSub(signerIndex);
-  environment.providerFace(signerIndex).getIoContext().post(
+  boost::asio::post(environment.providerFace(signerIndex).getIoContext(),
     [pubSub, responseName, content = std::move(content)] {
       pubSub->publish(responseName,
         ndn::span<const uint8_t>(content.data(), content.size()));
@@ -201,7 +202,7 @@ queueAuthenticatedResponseForApiTest(
     environment.provider(signerIndex).getSigningCertificateName().toUri(ndn::name::UriFormat::ALTERNATE),
     "spec192-api-callback-fixture", providerIdentity.toUri(ndn::name::UriFormat::ALTERNATE));
   auto* user = &environment.user();
-  environment.userFace().getIoContext().post(
+  boost::asio::post(environment.userFace().getIoContext(),
     [user, providerIdentity, requestId, response = std::move(response)] {
       user->handleResponse(requestId, providerIdentity, response);
     });
