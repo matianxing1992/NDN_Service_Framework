@@ -4,15 +4,19 @@
 #include "ndn-service-framework/utils.hpp"
 #include "ndn-service-framework/detail/TargetedRequestRouting.hpp"
 
+#include <boost/asio/post.hpp>
 #include <boost/test/unit_test.hpp>
 #include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/security/verification-helpers.hpp>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <thread>
-#include <cstdlib>
 
 namespace {
 ndn::Buffer makeFilledBuffer(size_t size, uint8_t value)
@@ -392,6 +396,61 @@ struct InvocationNamesOracle
     }
     user.PublishCompactServiceSelectionMessageV2(acks);
   }
+
+  // Evaluate the membership predicate after authentication. The observation
+  // stays in memory and is never passed to the transport or delivery callback.
+  static ResponseMessage
+  memberReply(ServiceUser& user, const ndn::Name& id, const ndn::Name& provider)
+  {
+    const auto& call = user.m_pendingCalls.at(id);
+    const auto& request = call.requestMessage;
+    ResponseMessage result;
+    result.setStatus(true);
+    result.setAttempt(1);
+    result.setControllerVersion(request.getControllerVersion());
+    result.setPolicyEpoch(request.getPolicyEpoch());
+    result.setUserToken(request.getUserToken());
+    result.setAuthenticatedTransportEvidence(
+      makeResponseNameV2(provider, user.getName(), call.serviceName, id).toUri(),
+      "fixture", "fixture", provider.toUri());
+    return result;
+  }
+
+  static ResponseMessage
+  checkMembers(ServiceUser& user, const ndn::Name& id, const ndn::Name& selected,
+               const ndn::Name& other)
+  {
+    const auto& call = user.m_pendingCalls.at(id);
+    BOOST_REQUIRE_EQUAL(call.requestMessage.getRequestMode(), tlv::NormalRequest);
+    BOOST_REQUIRE_EQUAL(call.expectedResponseProviders.size(), 1U);
+    BOOST_REQUIRE_EQUAL(call.expectedResponseProviders.front(), selected);
+    BOOST_REQUIRE_EQUAL(call.selectionPublishedProviders.size(), 1U);
+    BOOST_REQUIRE_EQUAL(call.selectionPublishedProviders.front(), selected);
+    auto result = memberReply(user, id, selected);
+    BOOST_REQUIRE(user.acceptsInvocationResponse(id, selected, result));
+    BOOST_CHECK(!user.acceptsInvocationResponse(id, other, memberReply(user, id, other)));
+
+    // Isolate the second membership check on a separate in-memory call.
+    // This provider is expected but has no published Selection.
+    const ndn::Name unpublished("/before-selection");
+    BOOST_REQUIRE(!user.m_pendingCalls.count(unpublished));
+    seed(user, unpublished, call.serviceName, {selected}, call.requestMessage);
+    const auto& pending = user.m_pendingCalls.at(unpublished);
+    BOOST_REQUIRE_EQUAL(pending.expectedResponseProviders.front(), selected);
+    BOOST_REQUIRE(pending.selectionPublishedProviders.empty());
+    auto early = memberReply(user, unpublished, selected);
+    BOOST_CHECK(!user.acceptsInvocationResponse(unpublished, selected, early));
+    user.m_pendingCalls.erase(unpublished);
+    return result;
+  }
+
+  static bool
+  acceptsAfterCompletion(ServiceUser& user, const ndn::Name& id, const ndn::Name& provider,
+                         const ResponseMessage& result)
+  {
+    return user.acceptsInvocationResponse(id, provider, result);
+  }
+
   static uint64_t committed(ServiceUser& user, const ndn::Name& id)
   { return user.m_pendingCalls.at(id).selectionPublishedAtUs; }
   static auto publisher(ServiceUser& user) { return user.m_svsps; }
@@ -1759,7 +1818,7 @@ BOOST_AUTO_TEST_CASE(SegmentedAckOnlyCompleteAuthenticatedPublicationSelects)
           environment.keyChain().sign(inner, ndn::security::signingByIdentity(config.userIdentity));
           changed.setContent(inner.wireEncode());
           environment.keyChain().sign(changed, ndn::security::signingByIdentity(config.providerIdentity));
-          environment.userFace().getIoContext().post([&environment, changed] {
+          boost::asio::post(environment.userFace().getIoContext(), [&environment, changed] {
             environment.userFace().receive(changed);
           });
           return true;
@@ -1801,6 +1860,69 @@ BOOST_AUTO_TEST_CASE(SegmentedAckOnlyCompleteAuthenticatedPublicationSelects)
       environment.resetRequest(scope);
     }
   }
+}
+
+BOOST_AUTO_TEST_CASE(OrdinaryResponseRequiresPublishedSelection)
+{
+  auto config = profile();
+  config.providerCount = 2;
+  config.deferBridgeDelivery = true;
+  std::promise<void> release;
+  auto ready = release.get_future().share();
+  std::array<std::atomic<size_t>, 2> executions{};
+  size_t deliveries = 0;
+  size_t timeouts = 0;
+  std::vector<ndn::Name> candidates;
+  test::NdnsfIntegrationEnvironment environment(config);
+  environment.bootstrap();
+  auto& user = environment.user();
+  user.setHandlerThreads(0);
+  for (size_t i = 0; i < 2; ++i) {
+    auto& provider = environment.provider(i);
+    candidates.push_back(provider.getName());
+    InvocationNamesOracle::authorize(user, provider);
+    provider.setAckThreads(0);
+    provider.setHandlerThreads(1);
+    provider.addService(config.serviceName, ServiceProvider::RequestHandler(
+      [&, i](const auto&, const auto&, const auto&, const auto&, const RequestMessage&) {
+        ++executions[i];
+        ResponseMessage result;
+        result.setStatus(ready.wait_for(std::chrono::seconds(4)) == std::future_status::ready);
+        result.setPayload(ndn::Buffer{'o', 'k'});
+        return result;
+      }));
+  }
+  environment.enableProductionIngressForTest();
+  RequestMessage request;
+  ndn::Buffer input{'i'};
+  request.setPayload(input, input.size());
+  const auto id = user.RequestService(candidates, config.serviceName, request, 5000,
+    [&](const auto&) { ++timeouts; },
+    [&](const ResponseMessage& result) {
+      BOOST_CHECK(result.getStatus());
+      BOOST_CHECK(result.getPayload() == ndn::Buffer({'o', 'k'}));
+      ++deliveries;
+    }, tlv::FirstResponding);
+  BOOST_REQUIRE(!id.empty());
+  environment.pumpUntilWithAttributeAuthority([&] {
+    return executions[0].load() || executions[1].load() || timeouts;
+  });
+  BOOST_REQUIRE_EQUAL(executions[0].load() + executions[1].load(), 1U);
+  const size_t chosen = executions[0].load() ? 0 : 1;
+  BOOST_REQUIRE_GT(InvocationNamesOracle::committed(user, id), 0U);
+  const auto duplicate = InvocationNamesOracle::checkMembers(user, id, candidates[chosen],
+                                                           candidates[1 - chosen]);
+  BOOST_CHECK_EQUAL(user.getPendingCallCount(), 1U);
+  BOOST_CHECK_EQUAL(deliveries, 0U);
+  release.set_value();
+  environment.pumpUntilWithAttributeAuthority([&] { return deliveries || timeouts; });
+  BOOST_CHECK_EQUAL(timeouts, 0U);
+  BOOST_CHECK_EQUAL(deliveries, 1U);
+  BOOST_CHECK_EQUAL(executions[chosen].load(), 1U);
+  BOOST_CHECK_EQUAL(executions[1 - chosen].load(), 0U);
+  BOOST_CHECK_EQUAL(user.getPendingCallCount(), 0U);
+  BOOST_CHECK(!InvocationNamesOracle::acceptsAfterCompletion(user, id, candidates[chosen],
+                                                            duplicate));
 }
 
 BOOST_AUTO_TEST_CASE(ReselectionReusesInputAndIgnoresFirstAttemptAfterTimeout)

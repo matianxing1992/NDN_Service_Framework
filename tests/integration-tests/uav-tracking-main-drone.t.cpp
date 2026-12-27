@@ -39,6 +39,19 @@ struct DroneTrackingTestAccess
     return runtime.guardRequest(std::move(handler));
   }
 
+  static std::optional<std::string>
+  parseMissionUploadAck(UdpFlightControllerBackend& backend,
+                        const std::vector<uint8_t>& frame,
+                        uint8_t target = 1, uint8_t component = 1)
+  {
+    const auto event = backend.parseMissionUploadFrames(frame.data(), frame.size(),
+                                                        target, component);
+    if (event.type != UdpFlightControllerBackend::MissionUploadEvent::Type::Ack) {
+      return std::nullopt;
+    }
+    return event.ackResult;
+  }
+
   static auto queuedFace(DroneServiceContainer& runtime, std::function<void()> body)
   {
     return runtime.guardFace(std::move(body));
@@ -1018,6 +1031,255 @@ BOOST_FIXTURE_TEST_CASE(PermissionLossWhileWaitingCannotStartBackend, NativeAdmi
   BOOST_CHECK(!response || !response->getStatus());
   BOOST_CHECK_EQUAL(backendCalls(), 0U);
   BOOST_CHECK(!committed());
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_SUITE(MissionUploadSequences)
+
+BOOST_AUTO_TEST_CASE(DuplicateSeqZeroAndPrematureSuccessCannotComplete)
+{
+  MissionUploadProgress progress(2);
+  BOOST_CHECK(progress.noteSend(0, true));
+  BOOST_CHECK(!progress.noteSend(0, true));
+  BOOST_CHECK_EQUAL(progress.distinctSent(), 1U);
+  BOOST_CHECK_EQUAL(progress.totalTransmissions(), 2U);
+  BOOST_CHECK(!progress.allDistinctSent());
+
+  BOOST_CHECK(!progress.noteAck("accepted"));
+  BOOST_CHECK(!progress.accepted());
+  BOOST_CHECK_EQUAL(progress.missionAck(), "no-mission-ack");
+}
+
+BOOST_AUTO_TEST_CASE(MissingSequenceStillCannotAcceptSuccess)
+{
+  MissionUploadProgress progress(3);
+  BOOST_CHECK(progress.noteSend(0, true));
+  BOOST_CHECK(progress.noteSend(2, true));
+  BOOST_CHECK(!progress.allDistinctSent());
+
+  BOOST_CHECK(!progress.noteAck("accepted"));
+  BOOST_CHECK(!progress.accepted());
+  BOOST_CHECK_EQUAL(progress.missionAck(), "no-mission-ack");
+}
+
+BOOST_AUTO_TEST_CASE(OutOfOrderDistinctItemsAcceptOnlyAfterAllAreSent)
+{
+  MissionUploadProgress progress(3);
+  BOOST_CHECK(progress.noteSend(2, true));
+  BOOST_CHECK(progress.noteSend(0, true));
+  BOOST_CHECK(!progress.noteAck("accepted"));
+
+  BOOST_CHECK(progress.noteSend(1, true));
+  BOOST_CHECK(progress.allDistinctSent());
+  BOOST_CHECK(progress.noteAck("accepted"));
+  BOOST_CHECK(progress.accepted());
+  BOOST_CHECK_EQUAL(progress.missionAck(), "accepted");
+}
+
+BOOST_AUTO_TEST_CASE(NegativeAckClosesUploadAsFailure)
+{
+  MissionUploadProgress progress(2);
+  BOOST_CHECK(progress.noteSend(0, true));
+  BOOST_CHECK(progress.noteAck("denied"));
+  BOOST_CHECK(!progress.accepted());
+  BOOST_CHECK_EQUAL(progress.missionAck(), "denied");
+
+  // A terminal failure cannot be reopened by later sends or ACKs.
+  BOOST_CHECK(!progress.noteSend(1, true));
+  BOOST_CHECK(progress.noteAck("accepted"));
+  BOOST_CHECK(!progress.accepted());
+  BOOST_CHECK_EQUAL(progress.missionAck(), "denied");
+}
+
+BOOST_AUTO_TEST_CASE(TimeoutWithoutAcceptedAckRemainsNoMissionAck)
+{
+  MissionUploadProgress progress(1);
+  BOOST_CHECK(progress.noteSend(0, true));
+  BOOST_CHECK(progress.allDistinctSent());
+  BOOST_CHECK(!progress.accepted());
+  BOOST_CHECK_EQUAL(progress.missionAck(), "no-mission-ack");
+}
+
+BOOST_AUTO_TEST_CASE(OutOfRangeAndFailedSendsAreNotCounted)
+{
+  MissionUploadProgress progress(2);
+
+  BOOST_CHECK(!progress.noteSend(2, true));
+  BOOST_CHECK(!progress.noteSend(0, false));
+  BOOST_CHECK_EQUAL(progress.distinctSent(), 0U);
+  BOOST_CHECK_EQUAL(progress.totalTransmissions(), 0U);
+
+  BOOST_CHECK(progress.noteSend(0, true));
+  BOOST_CHECK_EQUAL(progress.distinctSent(), 1U);
+  BOOST_CHECK_EQUAL(progress.totalTransmissions(), 1U);
+}
+
+BOOST_AUTO_TEST_CASE(EmptyAndOverflowMissionsAreRejectedBeforeConnect)
+{
+  BOOST_CHECK(MissionUploadProgress::validExpectedCount(1));
+  BOOST_CHECK(MissionUploadProgress::validExpectedCount(UINT16_MAX));
+  BOOST_CHECK(!MissionUploadProgress::validExpectedCount(UINT16_MAX + 1U));
+
+  UdpFlightControllerBackend backend("mission-test", "127.0.0.1", "9", "", false);
+
+  const auto empty = backend.executeMissionWaypoints({}, {});
+  BOOST_CHECK_EQUAL(empty.at("accepted"), "false");
+  BOOST_CHECK_EQUAL(empty.at("mission_ack"), "empty-waypoint-list");
+  BOOST_CHECK_EQUAL(empty.at("waypoints_forwarded"), "0");
+  BOOST_CHECK_EQUAL(empty.at("mission_item_requests"), "0");
+
+  const std::vector<std::pair<std::string, std::string>> oversized(
+    static_cast<size_t>(UINT16_MAX) + 1, {"0", "0"});
+  const auto overflow = backend.executeMissionWaypoints(oversized, {});
+  BOOST_CHECK_EQUAL(overflow.at("accepted"), "false");
+  BOOST_CHECK_EQUAL(overflow.at("mission_ack"), "too-many-waypoints");
+  BOOST_CHECK_EQUAL(overflow.at("waypoints_forwarded"), "0");
+  BOOST_CHECK_EQUAL(overflow.at("mission_item_requests"), "0");
+}
+
+BOOST_AUTO_TEST_CASE(Mavlink1MissionAckRequiresThreeBytePayload)
+{
+  UdpFlightControllerBackend backend("mission-test", "127.0.0.1", "9", "", false);
+  const std::vector<uint8_t> accepted = {
+    0xfe, 0x03, 0x07, 0x01, 0x01, 0x2f, 0xff, 0xbe, 0x00, 0x41, 0xc3,
+  };
+  const std::vector<uint8_t> omittedResult = {
+    0xfe, 0x02, 0x07, 0x01, 0x01, 0x2f, 0xff, 0xbe, 0xfb, 0xed,
+  };
+  BOOST_REQUIRE(hasValidMavlinkCrc(accepted.data(), accepted.size(), 153));
+  BOOST_REQUIRE(hasValidMavlinkCrc(omittedResult.data(), omittedResult.size(), 153));
+
+  const auto acceptedAck = DroneTrackingTestAccess::parseMissionUploadAck(backend, accepted);
+  BOOST_REQUIRE(acceptedAck.has_value());
+  BOOST_CHECK_EQUAL(*acceptedAck, "accepted");
+
+  const auto omittedAck = DroneTrackingTestAccess::parseMissionUploadAck(backend, omittedResult);
+  BOOST_CHECK(!omittedAck.has_value());
+}
+
+BOOST_AUTO_TEST_CASE(Mavlink2MissionAckAllowsOmittedZeroResult)
+{
+  UdpFlightControllerBackend backend("mission-test", "127.0.0.1", "9", "", false);
+  const std::vector<uint8_t> twoByte = {
+    0xfd, 0x02, 0x00, 0x00, 0x07, 0x01, 0x01,
+    0x2f, 0x00, 0x00, 0xff, 0xbe, 0x3e, 0xbd,
+  };
+  const std::vector<uint8_t> threeByte = {
+    0xfd, 0x03, 0x00, 0x00, 0x07, 0x01, 0x01,
+    0x2f, 0x00, 0x00, 0xff, 0xbe, 0x00, 0xe0, 0x1a,
+  };
+  BOOST_REQUIRE(hasValidMavlinkCrc(twoByte.data(), twoByte.size(), 153));
+  BOOST_REQUIRE(hasValidMavlinkCrc(threeByte.data(), threeByte.size(), 153));
+
+  const auto twoByteAck = DroneTrackingTestAccess::parseMissionUploadAck(backend, twoByte);
+  BOOST_REQUIRE(twoByteAck.has_value());
+  BOOST_CHECK_EQUAL(*twoByteAck, "accepted");
+
+  const auto threeByteAck = DroneTrackingTestAccess::parseMissionUploadAck(backend, threeByte);
+  BOOST_REQUIRE(threeByteAck.has_value());
+  BOOST_CHECK_EQUAL(*threeByteAck, "accepted");
+}
+
+BOOST_AUTO_TEST_CASE(TruncatedSuccessMatchesOnlyTheSendingController)
+{
+  UdpFlightControllerBackend backend("mission-test", "127.0.0.1", "9", "", false);
+  // Canonical MAVLink 2 encodings with source systems 1, 2 and 3 and sequence 0.
+  uint8_t sysid = 0;
+  for (const auto* encoded : {"fd0200000001012f0000ffbedc54",
+                              "fd0200000002012f0000ffbe0cde",
+                              "fd0200000003012f0000ffbeb35f"}) {
+    ++sysid;
+    const auto frame = hexDecode(encoded);
+    BOOST_REQUIRE(hasValidMavlinkCrc(frame.data(), frame.size(), 153));
+    const auto event = DroneTrackingTestAccess::parseMissionUploadAck(backend, frame, sysid);
+    BOOST_REQUIRE(event.has_value());
+    BOOST_CHECK_EQUAL(*event, "accepted");
+    const auto wrong = DroneTrackingTestAccess::parseMissionUploadAck(backend, frame, sysid + 1);
+    BOOST_CHECK(!wrong.has_value());
+  }
+}
+
+BOOST_AUTO_TEST_CASE(ValidChecksumDoesNotOverrideMissionAckConstraints)
+{
+  UdpFlightControllerBackend backend("mission-test", "127.0.0.1", "9", "", false);
+  // Extra MAVLink 1 byte, other target system or component, other sender component,
+  // and non-default mission type, respectively. All frames have valid CRCs.
+  for (const auto* encoded : {"fe040701012fffbe0000b650",
+                              "fd0200000701012f000001be1121",
+                              "fd0200000701012f0000ff019804",
+                              "fd0200000701022f0000ffbe5015",
+                              "fd0400000701012f0000ffbe00014649"}) {
+    const auto frame = hexDecode(encoded);
+    BOOST_REQUIRE(hasValidMavlinkCrc(frame.data(), frame.size(), 153));
+    BOOST_CHECK(!DroneTrackingTestAccess::parseMissionUploadAck(backend, frame).has_value());
+  }
+}
+
+BOOST_AUTO_TEST_CASE(MissionAckNonzeroResultIsRejection)
+{
+  UdpFlightControllerBackend backend("mission-test", "127.0.0.1", "9", "", false);
+  const std::vector<uint8_t> rejected = {
+    0xfd, 0x03, 0x00, 0x00, 0x07, 0x01, 0x01,
+    0x2f, 0x00, 0x00, 0xff, 0xbe, 0x02, 0x50, 0x29,
+  };
+  BOOST_REQUIRE(hasValidMavlinkCrc(rejected.data(), rejected.size(), 153));
+
+  const auto rejectedAck = DroneTrackingTestAccess::parseMissionUploadAck(backend, rejected);
+  BOOST_REQUIRE(rejectedAck.has_value());
+  BOOST_CHECK_EQUAL(*rejectedAck, "mission-result-2");
+  MissionUploadProgress upload(1);
+  BOOST_REQUIRE(upload.noteSend(0, true));
+  BOOST_CHECK(upload.noteAck(*rejectedAck));
+  BOOST_CHECK(!upload.accepted());
+  BOOST_CHECK_EQUAL(upload.missionAck(), "mission-result-2");
+}
+
+BOOST_AUTO_TEST_CASE(MissionAckWithBadCrcIsIgnored)
+{
+  UdpFlightControllerBackend backend("mission-test", "127.0.0.1", "9", "", false);
+  std::vector<uint8_t> corrupt = {
+    0xfd, 0x03, 0x00, 0x00, 0x07, 0x01, 0x01,
+    0x2f, 0x00, 0x00, 0xff, 0xbe, 0x00, 0xe0, 0x1a,
+  };
+  corrupt.back() ^= 0xff;
+  BOOST_REQUIRE(!hasValidMavlinkCrc(corrupt.data(), corrupt.size(), 153));
+
+  const auto corruptAck = DroneTrackingTestAccess::parseMissionUploadAck(backend, corrupt);
+  BOOST_CHECK(!corruptAck.has_value());
+}
+
+BOOST_AUTO_TEST_CASE(MissionUploadDetailReportsActualFailure)
+{
+  for (const auto* reason : {"controller-slot-busy", "controller-slot-unknown",
+                             "count-send-failed", "mission-result-2"}) {
+    const Fields result{{"accepted", "false"}, {"mission_ack", reason},
+                        {"waypoints_forwarded", "0"}};
+    BOOST_CHECK_EQUAL(missionUploadDetail(false, result, "udp://127.0.0.1:14540"), reason);
+  }
+
+  const Fields missingReason{{"accepted", "false"}, {"waypoints_forwarded", "0"}};
+  BOOST_CHECK_EQUAL(missionUploadDetail(false, missingReason, "udp://127.0.0.1:14540"),
+                    "mission-upload-failed");
+}
+
+BOOST_AUTO_TEST_CASE(MissionUploadDetailPreservesRealSuccess)
+{
+  const Fields result{{"accepted", "true"}, {"mission_ack", "accepted"},
+                      {"waypoints_forwarded", "2"}};
+  BOOST_CHECK_EQUAL(missionUploadDetail(true, result, "udp://127.0.0.1:14540"),
+                    "mission-waypoints-forwarded-to-fc");
+}
+
+BOOST_AUTO_TEST_CASE(MissionUploadDetailReportsMockSuccessWithWaypoints)
+{
+  MockFlightControllerBackend backend("mock-drone");
+  const auto result = backend.executeMissionWaypoints({{"35.0", "-90.0"}}, {});
+  BOOST_REQUIRE_EQUAL(fieldOr(result, "accepted", ""), "true");
+  BOOST_REQUIRE_EQUAL(fieldOr(result, "waypoints_forwarded", "0"), "1");
+
+  BOOST_CHECK_EQUAL(missionUploadDetail(true, result, backend.description()),
+                    "mission-executed-with-mock-fc");
 }
 
 BOOST_AUTO_TEST_SUITE_END()

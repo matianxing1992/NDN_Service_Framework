@@ -106,8 +106,17 @@ checkRecoveryRecords(const Json& manifest, const Json& run,
     check(unsignedField(warmExecutions.at(name), "end_ns") <= unsignedField(response, "mono_ns")
           && unsignedField(response, "mono_ns") < unsignedField(prepared, "mono_ns")
           && unsignedField(prepared, "mono_ns") < origin, "recovery preparation order");
+    const bool isB = std::string(name).back() == 'B';
+    const bool crossing = schema == "ndnsf-feedback-window-v1"
+                          && manifest.at("availability_trace").at("profile") == "window-crossing";
     const auto first = std::find_if(tasks.begin(), tasks.end(), [&](const PlannedTask& task) {
-      return task.description.memory == (std::string(name).back() == 'B');
+      if (crossing) {
+        // A compute-only plan alternates sole eligibility after the common first task.
+        const auto seed = unsignedField(manifest, "seed");
+        const bool bFirst = seed != 30399 && seed % 2 == 1;
+        return task.description.id == (bFirst == isB ? 2U : 3U);
+      }
+      return task.description.memory == isB;
     });
     check(first != tasks.end() || unsignedField(manifest, "window_ms") == 3000,
           "missing recovery-sensitive planned visit");
@@ -194,6 +203,7 @@ checkFeedbackV2(const FeedbackV2View& view)
   const bool ackAll = arm != "FEEDBACK";
   const bool filterResources = windowStudy || arm != "ACK_ALL";
   uint64_t windowAckMs = 250;
+  bool crossing = false;
   if (windowStudy) {
     // The per-run cell is authoritative; there is no manifest-wide window.
     check(!view.manifest.contains("ack_ms"), "feedback-window manifest ack_ms");
@@ -209,8 +219,10 @@ checkFeedbackV2(const FeedbackV2View& view)
           && view.run.at("ack_ms").get<uint64_t>() == windowAckMs,
           "feedback-window cell window");
     const auto& reference = view.manifest.at("availability_trace");
+    crossing = reference.at("profile") == "window-crossing";
     check(reference.at("profile") == "window-paired"
           || reference.at("profile") == "fast"
+          || crossing
           || reference.at("profile") == "shortage",
           "feedback-window availability profile");
   }
@@ -278,6 +290,19 @@ checkFeedbackV2(const FeedbackV2View& view)
     const auto task = decodeTask(state.at("task").dump());
     const auto observed = unsignedField(state,"observed_ns");
     check(observed == unsignedField(ack,"mono_ns"), "feedback-v2 Provider clock");
+    if (crossing && ack.at("provider") == "/example/hello/provider/B") {
+      const auto seed = unsignedField(view.manifest, "seed");
+      const auto rotation = seed == 30399 ? 0 : seed - 30400;
+      constexpr uint64_t delays[] = {0, 0, 165, 165, 230, 230};
+      const auto delay = task.warmup || task.id == 1 ? 0 : delays[(rotation + task.id - 2) % 6];
+      const auto ready = unsignedField(ack, "ready_ns");
+      check(unsignedField(ack, "delay_ms") == delay && ready >= observed
+            && ready - observed >= delay * 1000000, "crossing ACK preparation time");
+    }
+    else {
+      check(!ack.contains("delay_ms") && !ack.contains("ready_ns"),
+            "unexpected ACK preparation delay");
+    }
     if (task.warmup) {
       check(observed < view.origin, "feedback-v2 warmup decision time");
     }
@@ -671,9 +696,10 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
                                    unsignedField(manifest,"period_ms"));
   const auto schema = manifest.value("schema", std::string{});
   const bool feedbackWindow = schema == "ndnsf-feedback-window-v1";
-  const bool shortage = feedbackWindow
-    && manifest.value("availability_trace", Json::object())
-         .value("profile", std::string{}) == "shortage";
+  const auto profile = feedbackWindow ? manifest.at("availability_trace").at("profile")
+                                     : Json(nullptr);
+  const bool crossing = feedbackWindow && profile == "window-crossing";
+  const bool shortage = feedbackWindow && (profile == "shortage" || crossing);
   const bool feedbackV2 = schema == "ndnsf-feedback-ablation-v2" || feedbackWindow;
   // The opt-in equal-budget control declares and records its own two-attempt cap.
   const bool equalAttempts = manifest.value("equal_attempts", false);
@@ -730,6 +756,31 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
   const auto dwell = unsignedField(manifest,"dwell_ms") * 1000000;
   const bool forced = manifest.at("force_unavailable").get<bool>();
   const std::vector<std::string> names{"/example/hello/provider/A","/example/hello/provider/B"};
+  if (crossing) {
+    const auto seed = unsignedField(manifest, "seed");
+    check(seed >= 30399 && seed <= 30411 && taskBusy && tasks.size() == 13
+          && manifest.at("window_ms") == 60000 && manifest.at("period_ms") == 4700
+          && manifest.at("retry_policy") == "exclude-confirmed-decline-v1"
+          && traces.size() == 2, "crossing schedule or retry policy");
+    // First arrival uses both full capacities. Then only one Provider meets
+    // the four-unit demand. Rebuild the trace independently of the launcher.
+    const size_t rotation = seed == 30399 ? 0 : seed - 30400;
+    for (size_t actor = 0; actor < 2; ++actor) {
+      bool previous = true;
+      auto expected = Json::array({{{"offset_ms", 0}, {"available", true}}});
+      for (const auto& task : tasks) {
+        check(!task.description.memory, "crossing task class");
+        if (task.description.id == 1)
+          continue;
+        const bool full = (task.description.id + rotation) % 2 == actor;
+        if (full != previous) {
+          expected.push_back({{"offset_ms", task.arrivalMs - 1000}, {"available", full}});
+          previous = full;
+        }
+      }
+      check(traces.at(actor).at("changes") == expected, "crossing capacity trace");
+    }
+  }
   if (irregular) {
     check(traces.size() == 2 && dwell == 0 && !forced
           && manifest.at("recovery_condition") == "prepared", "E3 trace/mode binding");
@@ -907,6 +958,7 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
           "successful response failed native admission");
   }
   for (const auto& row : providers) {
+    check(row.at("event") != "crossing_owner_thread", "ACK delay on owner thread");
     if (row.at("event") == "ack_handler") acknowledgments.push_back(row);
     if (row.at("event") != "execution") continue;
     const auto name = row.at("provider").get<std::string>();
@@ -2459,6 +2511,7 @@ checkArchive(const std::string& manifestPath, const std::string& runId)
           && (reference.at("profile") == "stable" || reference.at("profile") == "slow"
               || reference.at("profile") == "fast"
               || (feedbackWindow && (reference.at("profile") == "window-paired"
+                                     || reference.at("profile") == "window-crossing"
                                      || reference.at("profile") == "shortage")))
           && reference.at("files").is_array() && reference.at("files").size() == 2,
           "archive trace references");

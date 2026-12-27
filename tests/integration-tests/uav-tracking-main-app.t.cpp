@@ -104,20 +104,42 @@ struct GroundStationTrackingTestAccess
   }
 
   static bool
-  canReassign(const Fields& fields, const MissionPart& part)
+  preUploadRefusal(const Fields& fields, const MissionPart& part)
   {
     return GroundStationServiceContainer::isPreUploadRefusal(fields, "patrol", part);
   }
 
-  static bool
-  confirmPatrol(GroundStationServiceContainer& runtime, const std::string& second)
+  static void
+  checkPatrolCancellation(GroundStationServiceContainer& runtime)
   {
+    BOOST_REQUIRE(runtime.reservePatrolTask("pending"));
+    BOOST_CHECK(!runtime.reservePatrolTask("overlap"));
+    BOOST_CHECK(runtime.stopPatrol().empty());
+    BOOST_CHECK(runtime.m_patrolCancelRequested);
+    runtime.releasePatrolTask();
+    BOOST_CHECK(!runtime.activePatrolMissionId());
+    BOOST_REQUIRE(runtime.reservePatrolTask("next"));
+    BOOST_CHECK(!runtime.m_patrolCancelRequested);
+    BOOST_CHECK(!runtime.cancelPatrolMission("pending"));
+    runtime.releasePatrolTask();
+  }
+
+  static bool
+  confirmPatrol(GroundStationServiceContainer& runtime, const std::string& second,
+                bool cancelBeforeConfirmation = false)
+  {
+    BOOST_REQUIRE(runtime.reservePatrolTask("patrol"));
+    auto release = ndn::make_scope_exit([&runtime] { runtime.releasePatrolTask(); });
+    if (cancelBeforeConfirmation) {
+      BOOST_CHECK(runtime.stopPatrol().empty());
+    }
     std::map<std::string, MissionPart> parts;
     parts["p1"].completedBy = "UAV1";
     parts["p1"].attempt = 2;
     parts["p2"].completedBy = second;
     parts["p2"].attempt = 1;
     parts["p1"].done = parts["p2"].done = true;
+    BOOST_CHECK(!runtime.confirmAssignments("previous", parts));
     return runtime.confirmAssignments("patrol", parts);
   }
 
@@ -882,7 +904,7 @@ BOOST_FIXTURE_TEST_CASE(ReconcileOnlyTheOriginalUpload, MainAppTrackingFixture)
   mission.waypointAcksAccepted = "2";
   const auto valid = mission.toFields();
   BOOST_REQUIRE(Access::recovered(*runtime, valid, part));
-  BOOST_CHECK(!Access::canReassign(valid, part));
+  BOOST_CHECK(!Access::preUploadRefusal(valid, part));
   for (const auto& [key, value] : Fields{
          {"mission_id", "old"}, {"part_id", "p2"}, {"mission_attempt_id", "2"},
          {"drone_id", "UAV2"}, {"mission_phase", "uploading"}, {"mission_ack", "unknown"},
@@ -894,22 +916,69 @@ BOOST_FIXTURE_TEST_CASE(ReconcileOnlyTheOriginalUpload, MainAppTrackingFixture)
     fields.erase(key);
     BOOST_CHECK_MESSAGE(!Access::recovered(*runtime, fields, part), key);
   }
-  const Fields refused{{"drone_id", "UAV1"}, {"mission_id", "patrol"}, {"part_id", "p1"},
-                       {"attempt_id", "1"}, {"accepted", "false"}, {"reason", "mission-slot-busy"}};
-  BOOST_REQUIRE(Access::canReassign(refused, part));
-  BOOST_CHECK(!Access::recovered(*runtime, refused, part));
-  for (const auto& [key, value] : refused) {
-    auto fields = refused;
-    fields.erase(key);
-    BOOST_CHECK_MESSAGE(!Access::canReassign(fields, part), key);
-    fields[key] = value + "x";
-    BOOST_CHECK_MESSAGE(!Access::canReassign(fields, part), key);
+  Fields refused{{"drone_id", "UAV1"}, {"mission_id", "patrol"}, {"part_id", "p1"},
+                 {"accepted", "false"}, {"reason", "mission-slot-busy"}};
+  for (int attempt : {1, 2}) {
+    part.attempt = attempt;
+    refused["attempt_id"] = std::to_string(attempt);
+    BOOST_REQUIRE(Access::preUploadRefusal(refused, part));
+    BOOST_CHECK(!Access::recovered(*runtime, refused, part));
+    for (const auto& [key, value] : refused) {
+      auto fields = refused;
+      fields.erase(key);
+      BOOST_CHECK_MESSAGE(!Access::preUploadRefusal(fields, part), key);
+      fields[key] = value + "x";
+      BOOST_CHECK_MESSAGE(!Access::preUploadRefusal(fields, part), key);
+    }
+    refused["attempt_id"] = attempt == 1 ? "2" : "1";
+    BOOST_CHECK(!Access::preUploadRefusal(refused, part));
   }
-  part.attempt = 2;
   BOOST_CHECK(!Access::recovered(*runtime, valid, part));
-  BOOST_CHECK(!Access::canReassign(refused, part));
+  for (int attempt : {0, 3}) {
+    part.attempt = attempt;
+    refused["attempt_id"] = std::to_string(attempt);
+    BOOST_CHECK(!Access::preUploadRefusal(refused, part));
+  }
   part.attempt = 1;
   BOOST_CHECK(Access::recovered(*runtime, valid, part));
+}
+
+BOOST_FIXTURE_TEST_CASE(PatrolCancellationIsBoundToCurrentOwners, MainAppTrackingFixture)
+{
+  using Access = GroundStationTrackingTestAccess;
+  Access::checkPatrolCancellation(*runtime);
+  BOOST_CHECK(!Access::confirmPatrol(*runtime, "UAV3", true));
+  BOOST_CHECK(runtime->missionReadyDrones().empty());
+  for (const auto* state : {"executing", "completed", "cancelled", "failed", "unrelated"}) {
+    BOOST_REQUIRE(Access::confirmPatrol(*runtime, "UAV3"));
+    for (const auto& id : {"UAV1", "UAV2", "UAV3"}) {
+      MissionState mission;
+      mission.droneId = id;
+      mission.missionId = "patrol";
+      mission.partId = mission.droneId == "UAV3" ? "p2" : "p1";
+      mission.attemptId = mission.droneId == "UAV1" ? "2" : "1";
+      mission.phase = state;
+      if (mission.phase == "unrelated") {
+        mission.missionId = "other";
+        mission.phase = "executing";
+      }
+      Access::reportMission(*runtime, mission);
+    }
+    const auto stop = runtime->stopPatrol();
+    if (std::string(state) == "executing") {
+      BOOST_REQUIRE_EQUAL(stop.size(), 2U);
+      BOOST_CHECK_EQUAL(stop[0].droneId, "UAV1");
+      BOOST_CHECK_EQUAL(stop[0].attemptId, "2");
+      BOOST_CHECK_EQUAL(stop[1].droneId, "UAV3");
+    }
+    else {
+      BOOST_CHECK(stop.empty());
+    }
+    BOOST_CHECK(runtime->stopPatrol().empty());
+    BOOST_CHECK(runtime->missionStartableDrones().empty());
+    BOOST_REQUIRE(runtime->missionForDrone("UAV2"));
+    BOOST_CHECK_NE(runtime->missionForDrone("UAV2")->partId, "cancel");
+  }
 }
 
 BOOST_FIXTURE_TEST_CASE(OnlyConfirmedPatrolHoldersCanStart, MainAppTrackingFixture)
@@ -951,6 +1020,12 @@ BOOST_FIXTURE_TEST_CASE(OnlyConfirmedPatrolHoldersCanStart, MainAppTrackingFixtu
     GroundStationTrackingTestAccess::reportMission(*runtime, *expected);
     BOOST_CHECK(GroundStationWindowTestAccess::startCandidates(window) == holders);
   }
+  MissionPlan replacement;
+  replacement.taskId = "replacement";
+  replacement.parts.resize(1);
+  BOOST_CHECK(!runtime->uploadMissionPlan(replacement, std::chrono::seconds(0)));
+  BOOST_CHECK(GroundStationWindowTestAccess::startCandidates(window) == holders);
+  BOOST_CHECK_EQUAL(runtime->stopPatrol().size(), 2U);
   BOOST_CHECK(!GroundStationTrackingTestAccess::confirmPatrol(*runtime, "UAV1"));
   BOOST_CHECK(GroundStationWindowTestAccess::startCandidates(window).empty());
 }

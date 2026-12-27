@@ -930,16 +930,21 @@ and safety-gate snapshots. The vehicle list, map markers, inspector panel,
 flight action bar, and mission controls refresh from the same state model instead
 of parsing temporary status strings, so multi-drone UI state remains tied to the
 selected drone.
-Mission upload responses and later telemetry both update the same
-`MissionState`; `uploaded`, `executing`, and `stopping` phases now drive the
-Start Mission and Stop Patrol buttons. Start Mission additionally combines the
-mission phase with a typed `FlightSafetyGateState`, so an uploaded mission is
-shown as blocked until the selected patrol drones have usable readiness and
-link/safety state. The mission-control model also records typed upload/start/stop
-reasons such as `waiting-heartbeat`, `progress-active`, and `ok`, so the UI and
-smoke tests do not have to infer why a mission button is disabled. Stop Patrol
-remains available for uploaded or active missions so the operator can still land
-drones during abnormal states.
+Mission upload responses and telemetry both update `MissionState`. The
+ground station enables Start Mission only for a complete set of confirmed
+assignments. It verifies each drone, task, part and attempt before each step.
+Arm and takeoff use their respective ground checks. Mission start requires an
+armed aircraft reporting `in-air`, ready systems and a fresh, connected link
+without a safety alert. During a reported takeoff, the ground station waits
+up to 30 further half-second checks for that transition.
+
+Stop Patrol cancels a pending dispatch and withdraws permission to start.
+For confirmed assignments, it requests landing only from matching holders
+that remain connected and can land. Patrol commands carry the expected task,
+part and attempt for a second check at the drone. An unresolved upload or
+landing needs a controller check. See `PATROL_CANCEL_CHECK_CONTROLLER`,
+`PATROL_STOP_UNCONFIRMED`, command responses and telemetry. The separate
+manual and emergency controls retain their own command checks.
 
 The ground station also keeps a typed `FlightCommandState` for the latest
 flight-control command per drone. Targeted MAVLink responses, command timeouts,
@@ -1046,59 +1051,37 @@ NDNSF invocation payloads into an ad-hoc file-transfer channel.
 
 ## Patrol Task Compensation
 
-Patrol missions are modeled as application-level tasks that may require more
-than one NDNSF service invocation to complete. NDNSF still sees each invocation
-as an independent request with a fresh `requestId`, `UserToken`, and
-`ProviderToken`; the ground-station application links them with a shared
-`patrol_task_id`.
+The ground station links independent `/UAV/Mission/Assign` calls by
+`patrol_task_id`, `part_id` and `attempt_id`. It initially targets one drone
+per part. A missing response triggers a query to the original drone. A
+matching upload report can confirm the part. If the outcome remains unknown,
+the task stops with `PATROL_PART_UNRESOLVED` and cannot start.
 
-The ground station keeps a small patrol task ledger:
+An unsent request or a verified, request-bound `mission-slot-busy` refusal
+before upload permits one further attempt. Targeted bootstrap can establish
+the response key even when a drone reports a busy slot. The drone checks
+the slot again before admitting an upload. A stored mission owns that slot.
+A second verified refusal ends the attempt immediately. Cancelling while
+the retry is pending identifies the potential new holder for inspection.
+The MAVLink backend asks the controller for its mission count before writing.
+It refuses an occupied or unconfirmed inventory, including after the drone
+application restarts. A retry never clears the controller's list. The
+UDP backend counts distinct, successfully sent waypoint sequence numbers
+in `waypoints_forwarded`. Retransmissions are logged separately. It accepts
+a positive final acknowledgment only after all sequence numbers were sent.
+A new upload cannot discard the current station's confirmed holders while
+their missions remain active.
 
-```text
-patrol_task_id
-attempt_id
-part_id
-assigned_provider
-state: pending / done / missing / compensated
-response_digest
-deadline_ms
-```
-
-The first attempt assigns all parts of a task by choosing candidate providers
-for each part. If the deadline expires and one or more parts have no valid
-response, the ground station sends one or more compensation requests containing
-only the missing parts. A compensation request does not restart the whole
-mission; it is another NDNSF invocation that belongs to the same
-application-level patrol task.
-
-The mission service remains a shared service name, `/UAV/Mission/Assign`.
-Task assignment is not encoded as a provider name inside the payload. Instead,
-providers use their selective ACK handler to report whether they currently have
-a mission slot available. A busy drone still publishes an ACK, but the ACK has
-`status=false` and metadata such as `mission_busy=true` and `queue=1`. Idle
-drones publish `status=true`, allowing normal NDNSF provider selection to pick
-an available drone.
-
-Example:
-
-```text
-Attempt 1:
-  part0 -> drone A
-  part1 -> drone B
-
-Result:
-  part1 done
-  part0 missing
-
-Attempt 2:
-  part0 -> candidates {drone A, drone B}
-  drone A ACK: mission_busy=true
-  drone B ACK: mission_busy=false
-  selection -> drone B
-
-Task:
-  done when part0 and part1 both have valid responses
-```
+During reassignment the ground station excludes confirmed holders and
+refreshes candidate departures. For one candidate it sends that drone's
+route directly. For several it publishes a single request with
+`per_drone_route=1` and one `waypoints_for_<drone_id>` field per candidate.
+Only an idle, matching provider advertising `mission_per_drone_route=1`
+with a fresh departure can win ordinary ACK selection. It reads its own
+route. For example, if A refuses part 0 and B already holds part 1, C can
+take part 0 with the original work points and C's own return point.
+`PATROL_TASK_DONE` reports that the uploads are confirmed. Actual mission
+execution and return require separate controller and trajectory evidence.
 
 This keeps NDNSF generic. The framework handles secure request, ACK,
 selection, response, provider tokens, replay protection, and timeout behavior.
@@ -1648,20 +1631,26 @@ the same cooperative patrol upload flow from the GUI. Use `+`/`-` to change
 zoom, drag the map to inspect nearby areas, and press `Center GS` to return to
 the ground station. Click the map repeatedly to append `WP1`, `WP2`, and later
 waypoints; `Undo WP` removes the last point, and `Clear WPs` resets the plan.
-If at least two map waypoints exist, the ground station clusters that route by
-the patrol-drone count and sends only each drone's resulting waypoint text in
-the NDNSF request payload. Each assigned route ends by returning to that
-drone's departure position sampled from telemetry at upload time. If no route is drawn, it uses the three patrol input
-boxes: center latitude, center longitude, and side length in meters, and
-generates one adjacent patrol sector per drone. Uploading a
-mission only installs waypoints in PX4. Pressing `Start Mission` now follows a
-QGroundControl-style phased sequence: arm all patrol drones, then send takeoff
-to all patrol drones, then start the uploaded mission on all patrol drones. A
-short stagger is kept inside each phase so the Targeted MAVLink path does not
-drop back-to-back requests. The start sequence uses only drones that
-successfully accepted the current mission upload; drones with missing or timed
-out uploads are skipped so an old PX4 mission cannot be started by accident.
-`Stop Patrol` sends `land` to the patrol drones.
+For at least two map waypoints, the ground station clusters the route into
+parts and adds a return point at each assignee's sampled departure position.
+[Reassignment](#patrol-task-compensation) binds a separate return point to
+each eligible candidate. Without a drawn route the ground station uses the
+center coordinates and side length to create adjacent patrol sectors.
+
+Uploading a mission installs the waypoints in PX4. After all parts are
+confirmed, `Start Mission` sequences arm, takeoff and mission start for the
+confirmed holders. A successful arm reply can precede the armed telemetry
+sample. If that drone is still ready on the ground and connected, the
+ground station requests a new sample and waits up to 2.5 seconds. Takeoff
+still requires armed telemetry. Mission start requires an armed, ready
+aircraft already in the air. Each step rechecks the assignment.
+
+`Stop Patrol` cancels the pending start timer and retires the launch
+permission. During dispatch, inspect each controller listed in
+`PATROL_CANCEL_CHECK_CONTROLLER` for an upload whose outcome may be
+unknown. For confirmed holders the ground station requests landing only
+while the task binding still matches. A cancellation is not a landing
+acknowledgment. Explicit manual controls and emergency stop remain separate.
 
 For a one-drone mission-upload smoke test, useful before starting a heavier
 single PX4/jMAVSim instance:
@@ -1724,16 +1713,17 @@ xvfb-run -a sudo -E python3 Experiments/NDNSF_UAV_GUI_Minindn.py \
 The ground station clusters drawn waypoints by the patrol-drone count, or
 generates one adjacent patrol sector per drone when no route is drawn. It
 assigns those parts through `/UAV/Mission/Assign`, appends a telemetry-based
-return-to-departure waypoint to each drone's route, and sends a compensation request if a part is
-missing. With the UDP MAVLink backend, DroneAPP now tries the standard
+return point to each route, and follows the [reassignment rules](#patrol-task-compensation).
+The injected upload delay in `--auto-patrol-test` exercises an unresolved
+outcome. Use `--auto-patrol-route-test` with it for the two-work-point case
+without that delay. After an empty inventory check, the UDP backend uses the
 MAVLink mission upload handshake (`MISSION_COUNT`, `MISSION_REQUEST(_INT)`,
 `MISSION_ITEM_INT`, `MISSION_ACK`). With the mock backend, the deterministic
 smoke path still reports command-long waypoint forwarding. Drone responses
 report `mission_transport`, `mission_ack`, `waypoints_forwarded`,
 `waypoint_acks_accepted`, and `last_waypoint_ack`, so field tests can tell
 whether the simulator/flight controller accepted the mission.
-The same smoke also checks typed `PATROL_PROGRESS` markers for missing parts,
-compensation, return-home planning, and final completion.
+The ground station records progress for each attempted upload in `PATROL_PROGRESS`.
 The ground-station runtime also keeps the latest typed `MissionPlan`, and the
 selected-drone inspector/map summary shows the selected drone's assigned
 `MissionPart`, waypoint count, and return-home flag.

@@ -110,6 +110,27 @@ public:
     return {};
   }
 };
+
+// Verify the complete public field set and its binding to the private envelope.
+void
+checkCompactDiscovery(const NativeEncodedRequest& encoded, const NativeJson& wire)
+{
+  BOOST_REQUIRE(encoded.discoveryPayload);
+  const std::string discovery(encoded.discoveryPayload->begin(), encoded.discoveryPayload->end());
+  NativeJson expected{{"schema", "ndnsf-di-request-discovery-v2"},
+                      {"schema_version", 2},
+                      {"request_contract_digest",
+                       nativePlanningDigest(encoded.wire.data(), encoded.wire.size())}};
+  for (const auto* key : {"request_id", "attempt", "service",
+                          "model_identity_hash", "plan_deadline_ms"})
+    expected[key] = wire.at(key);
+  expected["task"] = {{"adapter", wire.at("task").at("adapter")},
+                      {"placement_profile", "DI_PLACEMENT_V3"}};
+  BOOST_CHECK_EQUAL(discovery, nativeCanonicalJson(expected));
+  BOOST_CHECK(matchesNativeRequestDiscovery(
+    std::string(encoded.wire.begin(), encoded.wire.end()), discovery));
+}
+
 struct ClientStateFixture {
   ndn::security::KeyChain keyChain{"pib-memory:", "tpm-memory:"};
   ndn::DummyClientFace face{keyChain};
@@ -457,11 +478,7 @@ BOOST_AUTO_TEST_CASE(RequestEnvelopeMatchesSdkIdentityAndNativeProviderInput)
   const auto& metadata = *bounded.discoveryPayload;
   ndn_service_framework::RequestMessage request;
   BOOST_CHECK_NO_THROW(request.setDiscoveryPayload(ndn::Buffer(metadata.begin(), metadata.end())));
-  auto expectedDiscovery = boundedWire;
-  expectedDiscovery["input_payload_b64"] = "";
-  expectedDiscovery["options_payload_b64"] = "";
-  BOOST_CHECK_EQUAL(std::string(metadata.begin(), metadata.end()),
-                    nativeCanonicalJson(expectedDiscovery));
+  checkCompactDiscovery(bounded, boundedWire);
   const auto otherRequester = encodeNativeRequestEnvelope(model, input, contract,
     "/request/v4", 1, 10000, std::nullopt, {providerName}, inventory,
     probeAllowlist, ndn::Name("/requester/2").toUri());
@@ -583,13 +600,7 @@ BOOST_AUTO_TEST_CASE(RequestEnvelopeWorkObservationsPreserveWireAndCountRepresen
                         referenced ? "" : "AAH/AgM=");
       BOOST_CHECK_EQUAL(json.at("options_payload_b64").get<std::string>(),
                         mode == "INLINE" ? "e30=" : "");
-      BOOST_REQUIRE(encoded.discoveryPayload);
-      auto expectedDiscovery = json;
-      expectedDiscovery["input_payload_b64"] = "";
-      expectedDiscovery["options_payload_b64"] = "";
-      const auto& discovery = *encoded.discoveryPayload;
-      BOOST_CHECK_EQUAL(std::string(discovery.begin(), discovery.end()),
-                        nativeCanonicalJson(expectedDiscovery));
+      checkCompactDiscovery(encoded, json);
       const auto work = statistics->snapshot();
       BOOST_CHECK(work.complete);
       BOOST_CHECK_EQUAL(work.activeSpans, 0U);
@@ -708,7 +719,9 @@ BOOST_AUTO_TEST_CASE(ConfiguredClientClosesEmptyAckAndCancelsActualCorePendingCa
     NativeDiError,
     [](const auto& error) {
       return error.code() == "INVALID_GENERATION_OPTIONS" &&
-             std::string(error.what()).find("TOKEN_STREAMING runtime contract") != std::string::npos;
+             error.domain() == "local" && error.boundary() == "request" &&
+             std::string(error.what()).find(
+               "generation options require a token generation contract") != std::string::npos;
     });
   auto streamingRuntime = runtime;
   streamingRuntime.contract.generationMode = "TOKEN_STREAMING";
@@ -727,7 +740,8 @@ BOOST_AUTO_TEST_CASE(ConfiguredClientClosesEmptyAckAndCancelsActualCorePendingCa
     NativeDiError,
     [](const auto& error) {
       return error.code() == "INVALID_GENERATION_OPTIONS" &&
-             std::string(error.what()).find("stream identity") != std::string::npos;
+             error.domain() == "local" && error.boundary() == "request" &&
+             std::string(error.what()).find("generation identity mismatch") != std::string::npos;
     });
   const auto pumpUntil = [&](const std::function<bool()>& done) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -737,15 +751,21 @@ BOOST_AUTO_TEST_CASE(ConfiguredClientClosesEmptyAckAndCancelsActualCorePendingCa
     }
     return done();
   };
-  for (const bool cancel : {false, true}) {
-    NativeInferenceClient client(user, configuredAdapters, runtime, preparation, admission);
+  NativeInferenceClient client(user, configuredAdapters, runtime, preparation, admission);
+  NativeInferenceHandle previous;
+  for (const bool cancel : {true, false}) {
     NativeRequestOptions requestOptions;
     requestOptions.applicationRequestId = "qwen-wire-id";
     requestOptions.workStatistics = std::make_shared<NativeWorkStatistics>();
     auto publishedBytes = std::make_shared<std::atomic<std::uint64_t>>(0);
+    auto protectedDiscovery = std::make_shared<std::atomic<bool>>(false);
     user->setRequestPublisher(
-      [publishedBytes] (const auto&, const auto&, const auto&, const auto&,
-                        const ndn_service_framework::RequestMessage& message, size_t) {
+      [publishedBytes, protectedDiscovery]
+      (const auto&, const auto&, const auto&, const auto&,
+       const ndn_service_framework::RequestMessage& message, size_t) {
+        const auto& caps = message.getRequestCapabilities();
+        protectedDiscovery->store(caps.hasField("RequestScopedConfidentialityV1") &&
+                                  caps.getField("RequestScopedConfidentialityV1") == "required");
         publishedBytes->fetch_add(message.WireEncode().size());
       });
     auto handle = client.requestCooperative(model, application, std::make_shared<ClientTestSplit>(),
@@ -768,8 +788,20 @@ BOOST_AUTO_TEST_CASE(ConfiguredClientClosesEmptyAckAndCancelsActualCorePendingCa
     if (handle.status() != NativeRequestStatus::Pending) handle.result(std::chrono::milliseconds(0));
     BOOST_REQUIRE(handle.status() == NativeRequestStatus::Pending);
     BOOST_REQUIRE(user->hasPendingCall(id));
-    if (cancel) handle.cancel();
+    if (cancel) {
+      previous = handle;
+      handle.cancel();
+    }
     else {
+      // Reuse the client and application label while replaying the old cancellation.
+      BOOST_REQUIRE_NE(previous.requestId(), handle.requestId());
+      previous.cancel();
+      face.getIoContext().restart();
+      face.getIoContext().poll();
+      BOOST_CHECK(previous.status() == NativeRequestStatus::Cancelled);
+      BOOST_CHECK(!user->hasPendingCall(ndn::Name(previous.requestId())));
+      BOOST_REQUIRE(user->hasPendingCall(id));
+      BOOST_REQUIRE_EQUAL(user->getPendingCallCount(), 1U);
       user->postToIo([&, id] { BOOST_CHECK(user->closeDeferredAcksForTest(id)); });
     }
     BOOST_REQUIRE(pumpUntil([&] { return handle.status() != NativeRequestStatus::Pending && !user->hasPendingCall(id); }));
@@ -778,6 +810,7 @@ BOOST_AUTO_TEST_CASE(ConfiguredClientClosesEmptyAckAndCancelsActualCorePendingCa
     const auto terminalCounts = requestOptions.workStatistics->snapshot().counts;
     BOOST_CHECK_EQUAL(terminalCounts.at("core.requestPreparedBytes"), publishedBytes->load());
     BOOST_CHECK_GT(publishedBytes->load(), 0U);
+    BOOST_CHECK(protectedDiscovery->load());
     if (cancel) {
       BOOST_CHECK(handle.status() == NativeRequestStatus::Cancelled);
       BOOST_CHECK_EXCEPTION(handle.result(std::chrono::milliseconds(0)), NativeDiError,
@@ -788,12 +821,62 @@ BOOST_AUTO_TEST_CASE(ConfiguredClientClosesEmptyAckAndCancelsActualCorePendingCa
       BOOST_CHECK_EXCEPTION(handle.result(std::chrono::milliseconds(0)), NativeDiError,
         [](const auto& error) { return error.code() == "NATIVE_REQUEST_STAGE_FAILED" && error.boundary() == "ACK_CLOSED"; });
     }
-    client.close();
+    if (!cancel) {
+      client.close();
+    }
     handle.cancel(); // Repeated terminal actions must not recreate Core state.
     face.getIoContext().restart(); face.getIoContext().poll();
     BOOST_CHECK(!user->hasPendingCall(id));
     BOOST_CHECK(requestOptions.workStatistics->snapshot().counts == terminalCounts);
   }
+}
+
+BOOST_AUTO_TEST_CASE(InvocationV3RejectsStreamBeforeAnyRequestPublication)
+{
+  // A LocalMockUser reports usesInvocationV3()==false, so exercise the actual
+  // production User boundary with its external KeyChain. The Core V3 contract
+  // rejects stream at native request validation, before any request is built,
+  // dispatched, or published.
+  ndn::security::KeyChain v3Keys("pib-memory:", "tpm-memory:");
+  const auto certificate = ndn_service_framework::test::makeRsaIdentity(
+    v3Keys, ndn::Name("/client-test/v3-user"));
+  const auto authority = ndn_service_framework::test::makeRsaIdentity(
+    v3Keys, ndn::Name("/client-test/v3-aa"));
+  ndn_service_framework::test::IsolatedTestTrust v3Trust({certificate, authority});
+  const auto configPath = v3Trust.schemaPath() + ".session";
+  ndn_service_framework::test::ScopedEnvironmentValue session("NDNSF_CONFIG", configPath.c_str());
+  ndn::DummyClientFace v3Face(v3Keys);
+  auto v3User = std::make_shared<ndn_service_framework::ServiceUser>(
+    ndn_service_framework::ServiceUser::ExternalKeyChainTag{}, v3Face,
+    ndn::Name("/client-test/v3"), certificate, certificate, authority,
+    v3Trust.schemaPath(), &v3Keys);
+  BOOST_REQUIRE(v3User->usesInvocationV3());
+  auto published = std::make_shared<std::atomic<std::size_t>>(0);
+  v3User->setRequestPublisher(
+    [published] (const auto&, const auto&, const auto&, const auto&,
+                 const ndn_service_framework::RequestMessage&, size_t) {
+      published->fetch_add(1);
+    });
+  NativeInferenceClient client(v3User, adapters);
+  NativeApplicationInput input;
+  input.taskName = "task";
+  input.payload = {1};
+  input.inputSchemaDigest = model.adapter.inputSchemaDigest;
+  input.optionsSchemaDigest = model.adapter.optionsSchemaDigest;
+  NativeRequestOptions options;
+  options.stream = ndn_service_framework::StreamRequestOptions{};
+  BOOST_CHECK_EXCEPTION(
+    client.requestCooperative(model, input, std::make_shared<ClientTestSplit>(),
+      std::make_shared<NativePreSplitFirstPlacement>(), options),
+    NativeDiError,
+    [] (const auto& error) {
+      return error.code() == "UNSUPPORTED_FEATURE" && error.domain() == "local" &&
+             error.boundary() == "request" &&
+             std::string(error.what()).find("stream") != std::string::npos;
+    });
+  BOOST_CHECK_EQUAL(published->load(), 0U);
+  BOOST_CHECK_EQUAL(v3User->getPendingCallCount(), 0U);
+  client.close();
 }
 
 BOOST_AUTO_TEST_CASE(ExpiredOperationEntriesAreCompactedForLongLivedClient)

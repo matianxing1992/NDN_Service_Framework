@@ -1742,6 +1742,111 @@ BOOST_AUTO_TEST_CASE(FlightSafetyGateCombinesReadinessAndSafety)
   BOOST_CHECK_EQUAL(reason, "ok");
 }
 
+BOOST_AUTO_TEST_CASE(FlightSafetyGateRequiresAirborneStateForMissionStart)
+{
+  auto airborne = makeReadyState(true);
+  airborne.landedStateName = "in-air";
+  auto gate = FlightSafetyGateState::fromStates("A", airborne, makeSafeState());
+  BOOST_CHECK(gate.canStartAirborneMission);
+
+  // A takeoff-ready gate is armed on the ground, not airborne.
+  gate = FlightSafetyGateState::fromStates("A", makeReadyState(true), makeSafeState());
+  BOOST_CHECK(gate.canTakeoff);
+  BOOST_CHECK(!gate.canStartAirborneMission);
+
+  // A ground-only gate is disarmed as well as on the ground.
+  gate = FlightSafetyGateState::fromStates("A", makeReadyState(false), makeSafeState());
+  BOOST_CHECK(!gate.canStartAirborneMission);
+
+  auto disarmedAirborne = makeReadyState(false);
+  disarmedAirborne.landedStateName = "in-air";
+  gate = FlightSafetyGateState::fromStates("A", disarmedAirborne, makeSafeState());
+  BOOST_CHECK(!gate.canStartAirborneMission);
+
+  auto mismatchedReadiness = airborne;
+  mismatchedReadiness.droneId = "B";
+  gate = FlightSafetyGateState::fromStates("A", mismatchedReadiness, makeSafeState());
+  BOOST_CHECK(!gate.canStartAirborneMission);
+
+  auto mismatchedSafety = makeSafeState();
+  mismatchedSafety.droneId = "B";
+  gate = FlightSafetyGateState::fromStates("A", airborne, mismatchedSafety);
+  BOOST_CHECK(!gate.canStartAirborneMission);
+
+  // Mission start cannot rely on the takeoff gate when safety is absent.
+  gate = FlightSafetyGateState::fromStates("A", airborne, std::nullopt);
+  BOOST_CHECK(!gate.canStartAirborneMission);
+
+  auto staleSafety = makeSafeState();
+  staleSafety.linkState = "stale";
+  gate = FlightSafetyGateState::fromStates("A", airborne, staleSafety);
+  BOOST_CHECK(!gate.canStartAirborneMission);
+}
+
+BOOST_AUTO_TEST_CASE(FlightSafetyGateAwaitsArmTelemetryOnlyWhileTransient)
+{
+  const auto readiness = makeReadyState(false);
+  const auto safety = makeSafeState();
+  FlightCommandState command;
+  command.droneId = "A";
+  command.command = "arm";
+  command.accepted = "true";
+  command.ackResult = "accepted";
+
+  const auto awaitArm = FlightSafetyGateState::canAwaitArmTelemetry;
+  BOOST_CHECK(awaitArm("A", readiness, safety, command));
+  BOOST_CHECK(!FlightSafetyGateState::fromStates("A", readiness, safety).canTakeoff);
+  const auto armed = makeReadyState(true);
+  BOOST_CHECK(!awaitArm("A", armed, safety, command));
+  BOOST_CHECK(FlightSafetyGateState::fromStates("A", armed, safety).canTakeoff);
+
+  BOOST_CHECK(!awaitArm("A", std::nullopt, safety, command));
+  BOOST_CHECK(!awaitArm("A", readiness, std::nullopt, command));
+  BOOST_CHECK(!awaitArm("A", readiness, safety, std::nullopt));
+  auto status = readiness;
+  auto link = safety;
+  auto last = command;
+  for (const auto* id : {"", "unknown", "B"}) {
+    status.droneId = link.droneId = last.droneId = id;
+    BOOST_CHECK(!awaitArm("A", status, safety, command));
+    BOOST_CHECK(!awaitArm("A", readiness, link, command));
+    BOOST_CHECK(!awaitArm("A", readiness, safety, last));
+    BOOST_CHECK_EQUAL(awaitArm(id, status, link, last), std::string(id) == "B");
+  }
+
+  status = readiness;
+  status.gpsReady = "false";
+  BOOST_CHECK(!awaitArm("A", status, safety, command));
+  status = readiness;
+  status.landedStateName = "in-air";
+  BOOST_CHECK(!awaitArm("A", status, safety, command));
+  status = readiness;
+  status.armed = "unknown";
+  BOOST_CHECK(!awaitArm("A", status, safety, command));
+  link = safety;
+  for (const auto* state : {"stale", "lost", "waiting-heartbeat"}) {
+    link.linkState = state;
+    BOOST_CHECK(!awaitArm("A", readiness, link, command));
+  }
+  link = safety;
+  link.manualControlState = "send-failed";
+  BOOST_CHECK(!awaitArm("A", readiness, link, command));
+
+  last = command;
+  last.accepted = "false";
+  BOOST_CHECK(!awaitArm("A", readiness, safety, last));
+  last = command;
+  last.ackResult = "timeout";
+  BOOST_CHECK(!awaitArm("A", readiness, safety, last));
+  last = command;
+  last.command = "takeoff";
+  BOOST_CHECK(!awaitArm("A", readiness, safety, last));
+  BOOST_CHECK(!awaitArm("A", readiness, safety,
+                        FlightCommandState::makePending("A", "arm", 1000, 10500)));
+  BOOST_CHECK(!awaitArm("A", readiness, safety,
+                        FlightCommandState::makeTimeout("A", "arm", 1000, 11500, 10500)));
+}
+
 BOOST_AUTO_TEST_CASE(FlightActionControlStateMirrorsSafetyGate)
 {
   const auto readyGate = FlightSafetyGateState::fromStates("A", makeReadyState(true), makeSafeState());
@@ -1918,6 +2023,46 @@ BOOST_AUTO_TEST_CASE(MissionProgressTracksCompensationAndCompletion)
   BOOST_CHECK(progress.isComplete());
   BOOST_CHECK(!progress.isFailed());
   BOOST_CHECK_NE(progress.statusLine().find("compensated_parts=1"), std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(MissionInventoryRequestAndChecksum)
+{
+  using ndnsf::examples::uav::buildMavlinkMissionAckFrame;
+  using ndnsf::examples::uav::buildMavlinkMissionRequestListFrame;
+  using ndnsf::examples::uav::hasValidMavlinkCrc;
+  const Fields destination{{"target_system", "3"}, {"target_component", "1"}};
+  const auto query = buildMavlinkMissionRequestListFrame(destination);
+  const auto ack = buildMavlinkMissionAckFrame(destination);
+  BOOST_REQUIRE_EQUAL(query.size(), 10);
+  BOOST_CHECK_EQUAL(query[5], 43);
+  BOOST_CHECK_EQUAL(query[6], 3);
+  BOOST_CHECK_EQUAL(query[7], 1);
+  BOOST_CHECK(hasValidMavlinkCrc(query.data(), query.size(), 132));
+  BOOST_REQUIRE_EQUAL(ack.size(), 11);
+  BOOST_CHECK_EQUAL(ack[5], 47);
+  BOOST_CHECK_EQUAL(ack[6], 3);
+  BOOST_CHECK_EQUAL(ack[8], 0);
+  BOOST_CHECK(hasValidMavlinkCrc(ack.data(), ack.size(), 153));
+
+  // Independently generated MISSION_COUNT(0) frames from pymavlink v10 and v20.
+  const uint8_t v1[] = {254, 4, 0, 1, 1, 44, 0, 0, 255, 190, 0, 237};
+  uint8_t v2[] = {253, 4, 0, 0, 0, 1, 1, 44, 0, 0, 0, 0, 255, 190, 129, 34};
+  BOOST_CHECK(hasValidMavlinkCrc(v1, sizeof(v1), 221));
+  BOOST_CHECK(hasValidMavlinkCrc(v2, sizeof(v2), 221));
+  BOOST_CHECK(!hasValidMavlinkCrc(v2, sizeof(v2) - 1, 221));
+  v2[10] = 1;
+  BOOST_CHECK(!hasValidMavlinkCrc(v2, sizeof(v2), 221));
+}
+
+BOOST_AUTO_TEST_CASE(StoredMissionRetainsAssignmentSlot)
+{
+  for (const auto* phase : {"uploading", "uploaded", "executing", "stopping"}) {
+    BOOST_CHECK_MESSAGE(makeMissionState(phase).isBusyForAssignment(), phase);
+  }
+  for (const auto* phase : {"idle", "failed", "completed", "cancelled"}) {
+    BOOST_CHECK_MESSAGE(!makeMissionState(phase).isBusyForAssignment(), phase);
+  }
+  BOOST_CHECK(makeMissionState("uploaded").isStartable());
 }
 
 BOOST_AUTO_TEST_CASE(MissionPlanClustersWaypointsAndReturnsHome)

@@ -22,6 +22,7 @@
 #include <ndn-cxx/interest.hpp>
 #include <ndn-cxx/security/key-chain.hpp>
 #include <ndn-cxx/security/key-params.hpp>
+#include <ndn-cxx/util/scope.hpp>
 #include <ndn-cxx/util/sha256.hpp>
 #include <ndn-cxx/util/logger.hpp>
 

@@ -626,6 +626,9 @@ struct FlightSafetyGateState
   std::string manualControlState = "unknown";
   bool canArm = false;
   bool canTakeoff = false;
+  // True only for an armed, ready aircraft already airborne with a connected
+  // safety link for the same drone, so mission start need not recheck takeoff.
+  bool canStartAirborneMission = false;
   bool canLand = false;
   bool canManualControl = false;
   bool canControlPanel = false;
@@ -640,6 +643,12 @@ struct FlightSafetyGateState
   static FlightSafetyGateState fromStates(const std::string& droneId,
                                           const std::optional<ReadinessState>& readiness,
                                           const std::optional<SafetyState>& safety);
+  /** An accepted arm command may need a newer sample. Waiting cannot authorize takeoff. */
+  static bool canAwaitArmTelemetry(
+    const std::string& droneId,
+    const std::optional<ReadinessState>& readiness,
+    const std::optional<SafetyState>& safety,
+    const std::optional<FlightCommandState>& command);
   bool actionAllowed(const std::string& action, std::string& reason) const;
   std::string statusLine() const;
 };
@@ -1682,6 +1691,16 @@ buildMavlinkHeartbeatFrame(const Fields& params = {});
 std::vector<uint8_t>
 buildMavlinkParamSetFrame(const std::string& paramName, float value,
                           uint8_t paramType, const Fields& params = {});
+
+/** Validate a MAVLink 1 or 2 frame checksum. This does not authenticate signatures. */
+bool
+hasValidMavlinkCrc(const uint8_t* frame, size_t length, uint8_t extra);
+
+std::vector<uint8_t>
+buildMavlinkMissionRequestListFrame(const Fields& params = {});
+
+std::vector<uint8_t>
+buildMavlinkMissionAckFrame(const Fields& params = {});
 
 std::vector<uint8_t>
 buildMavlinkMissionCountFrame(uint16_t count, const Fields& params = {});

@@ -46,6 +46,10 @@ parser.add_argument('--replacement-after-first-event', action='store_true',
                     help='pause the primary after the requester emits its first token')
 parser.add_argument('--disable-replacement-after-first-event', action='store_true',
                     help='disable replacement after the first event and require terminal failure')
+parser.add_argument('--stage-interruption', choices=('short','off','on'), default=None,
+                    help='stop A after token 1. The 6 s fetch setting leaves unpublished '
+                         'manifests on the request deadline. Short resumes A, off/on wait '
+                         'until requester exit with replacement disabled/enabled')
 parser.add_argument('--stored-model-reuse', action='store_true',
                     help='A publishes to real Repo, then independent B/C use the stored model')
 parser.add_argument('--request-time-model-preparation', action='store_true',
@@ -80,6 +84,13 @@ if args.two_stage:
      args.request_time_model_preparation or args.repository_input or
      args.host_requester or args.host_cancel_after_event):
   parser.error('--two-stage cannot be combined with unrelated modes')
+if args.stage_interruption:
+ if not args.two_stage:
+  parser.error('--stage-interruption requires --two-stage')
+ if args.placement_control != 'adaptive':
+  parser.error('--stage-interruption requires --placement-control adaptive')
+ if args.memory_a_mib != 64 or args.memory_b_mib != 64:
+  parser.error('--stage-interruption requires --memory-a-mib 64 --memory-b-mib 64')
 if args.host_requester and not args.four_stage:
  parser.error('--host-requester requires --four-stage')
 if args.host_cancel_after_event and not args.host_requester:
@@ -116,8 +127,12 @@ if args.replacement_after_first_event and (not args.replacement or args.replacem
 if args.disable_replacement_after_first_event and not args.replacement_after_first_event:
  parser.error('--disable-replacement-after-first-event requires --replacement --replacement-after-first-event')
 expected_requester_exit = int(args.replacement_no_backup or args.disable_replacement_after_first_event)
-placement_expected_exit = int(args.placement_control == 'fixed' and
-                              (args.memory_a_mib == 1 or args.pause_provider_a_before_request))
+placement_expected_exits = {int(args.placement_control == 'fixed' and
+                                (args.memory_a_mib == 1 or args.pause_provider_a_before_request))}
+if args.stage_interruption == 'off':
+ placement_expected_exits={1}
+elif args.stage_interruption == 'on':
+ placement_expected_exits={0,1}  # Native refusal or a fully verified replacement.
 if args.replacement and args.conversation:
  parser.error('--replacement cannot be combined with --conversation')
 if args.stored_model_reuse and (args.conversation or args.recovery or args.replacement):
@@ -138,6 +153,62 @@ def run_command(*command,**options):
  return subprocess.run(*command,**options)
 def wait_ready(process,log,marker,timeout):
  return b.wait_marker(process,log,marker,remaining_timeout(timeout))
+def steady_us():
+ return time.monotonic_ns()//1000
+def second_dependency(request):
+ # Tensor rounds start at zero. The coordinator's operation index is distinct.
+ rows=[]
+ for line in (run_root/'provider-b.log').read_text(errors='replace').splitlines():
+  if 'NDNSF_DI_PROVIDER_STAGE stage=DEPENDENCY_FETCH ' not in line:
+   continue
+  fields=dict(part.split('=',1) for part in line.split() if '=' in part)
+  name=fields.get('plannedName','')
+  if (fields.get('requestId')==request and fields.get('attemptEpoch')=='1' and
+      fields.get('role')==stream_roles[1] and fields.get('provider')==provider_b and
+      name.startswith('/8=example/8=hello/8=provider-a/8=NDNSF-DI/8=tensor/') and
+      '/8=round/8=1/8=phase/8=continuation/' in name):
+   rows.append(fields)
+ return rows
+def check_interruption(stage,code):
+ text=(run_root/'requester.log').read_text(errors='replace')
+ lines=text.splitlines()
+ failures=[json.loads(line.split('NDNSF_DI_REQUEST_TERMINAL ',1)[1])
+           for line in lines if 'NDNSF_DI_REQUEST_TERMINAL ' in line]
+ stage['failure_records']=failures
+ success=text.count('NATIVE_REQUEST_SUCCEEDED ')
+ request=stage['request']
+ plan=stage['dependency'].get('planDigest')
+ if args.stage_interruption!='on':
+  if 'NDNSF_DI_NATIVE_REQUEST_REPLACEMENT ' in text:
+   raise RuntimeError('native replacement observed with replacement disabled')
+  first_ack='NDNSF_DI_NATIVE_ACK_CLOSED requestId='+request+' attemptEpoch=1 '
+  first_timer='NDNSF_DI_NATIVE_CORE_TIMER requestId='+request+' attempt=1 '
+  if (text.count('NDNSF_DI_NATIVE_ACK_CLOSED ')!=1 or first_ack not in text or
+      text.count('NDNSF_DI_NATIVE_CORE_TIMER ')!=1 or first_timer not in text or
+      any(row.get('attemptEpoch')!=1 for row in failures)):
+   raise RuntimeError('expected only the original Core request with replacement disabled')
+ if 'NATIVE_STREAM_ORACLE_FAILED' in text or 'NATIVE_RUNTIME_DRAIN_INCOMPLETE' in text:
+  raise RuntimeError('stream assertion or native drain failed')
+ if code==1:
+  # The CLI prints the same diagnostic for a local wait error on a pending request.
+  failure=failures[0] if len(failures)==1 else {}
+  reason=failure.get('code')
+  boundary=failure.get('boundary')
+  if (failure.get('requestId')!=request or success or not reason or not boundary or
+      boundary=='wait' or reason in ('LOCAL_WAIT_TIMEOUT','WAIT_TIMEOUT') or
+      f'NATIVE_REQUEST_STAGE_FAILED code={reason} boundary={boundary}' not in lines or
+      text.index('NDNSF_DI_REQUEST_TERMINAL ')<text.index('NATIVE_STREAM_FIRST_EVENT_STATUS=')):
+   raise RuntimeError('missing explicit native failure after the first event')
+ elif args.stage_interruption=='on':
+  # The native replacement marker precedes the new Core request and all execution.
+  raise RuntimeError('unverified replacement success: review new Core request, plan, '
+                     'C-to-B execution, delivered prefix and unique terminal result')
+ elif (args.stage_interruption!='short' or not plan or success!=1 or failures or
+       text.count('NATIVE_STREAM_ORACLE_PASS tokens=8 events=8')!=1 or
+       text.count('NATIVE_STREAM_TERMINAL ')!=1 or
+       f'NATIVE_STREAM_TERMINAL index=0 request={request}' not in lines or
+       f'NATIVE_REQUEST_SUCCEEDED request={request} plan={plan}' not in lines):
+  raise RuntimeError('missing original request completion or plan mismatch')
 b.install_termination_handlers()
 BUILD=args.build.resolve()
 CONTROLLER=b.native_program(BUILD, 'App_ServiceController'); AUTHORITY=b.native_program(BUILD, 'DI_NativeArtifactAuthority'); PROVIDER=b.native_program(BUILD, 'di-native-provider'); REQUESTER=b.native_program(BUILD, 'DI_NativeRequester'); WORKER=b.native_program(BUILD, "DI_NativeOnnxAssemblyWorker", source_subdir="", installed_subdir="libexec/ndnsf-di")
@@ -378,8 +449,8 @@ if args.replacement:
  rc['request']['allow_replacement']=not args.disable_replacement_after_first_event
  rc['request']['max_replacements']=0 if args.disable_replacement_after_first_event else 1
 if args.placement_control:
- rc['request']['allow_replacement']=False
- rc['request']['max_replacements']=0
+ rc['request']['allow_replacement']=args.stage_interruption=='on'
+ rc['request']['max_replacements']=int(rc['request']['allow_replacement'])
  if args.two_stage:
   if args.placement_control == 'fixed':
    rc['fixed_placement']={'role_providers':{stream_roles[0]:provider_a,
@@ -431,7 +502,7 @@ if args.four_stage or args.two_stage:
   role_artifacts.append(artifact_row)
  manifest['services'][0].update(roles=stream_roles,artifacts=role_artifacts)
 (run_root/'requester/options.json').write_text(json.dumps(options)); rc['request']['options_file']='options.json'; rc['stream_oracle']={'token_ids':[4,5,6,7,8,9,10,2]}
-if args.replacement_after_first_event:
+if args.replacement_after_first_event or args.stage_interruption:
  first_event=run_root/'requester/first-event'
  resume_reader=run_root/'requester/resume-reader'
  rc['test_only']=True
@@ -488,7 +559,8 @@ if args.stored_model_reuse:
  (run_root/'authority/authority.json').write_text(json.dumps(ac))
 for dirname,_ in provider_dirs:
  provider_manifest=manifest
- if args.replacement_after_first_event and dirname == provider_keys[provider_a]['dir']:
+ if ((args.replacement_after_first_event or args.stage_interruption) and
+     dirname == provider_keys[provider_a]['dir']):
   provider_manifest=copy.deepcopy(manifest)
   # Space apart actual ONNX epochs so the fault lands before the second token.
   provider_manifest['services'][0]['artifacts'][0]['metadata']['executionDelayMs']='500'
@@ -661,6 +733,10 @@ try:
   if args.stage_tcp and name == provider_b:
    pe['NDN_CLIENT_TRANSPORT']='tcp4://127.0.0.1:6363'
   command=provider_command(name)
+  if args.stage_interruption:
+   # This setting bounds published segment fetches. Initial manifest
+   # readiness can still use the entire request deadline in this runtime.
+   command+=['--repo-fetch-timeout-ms','6000']
   if args.replacement_after_first_event or args.placement_control:
    command+=['--statistics-file',str(provider_dir/'statistics.jsonl')]
   if args.placement_control:
@@ -718,17 +794,65 @@ try:
   os.kill(p.pid,signal.SIGSTOP); stopped_provider_a=True
   if args.replacement_after_first_event:
    resume_reader.touch()
+ if args.stage_interruption:
+  stage=measurements['stage_interruption']={'mode':args.stage_interruption,
+    'dependency_timeout_ms':6000,'request_timeout_ms':rc['request']['timeout_ms'],
+    'provider_a_pid':p.pid,'provider_b_pid':provider_processes[provider_b].pid,
+    'requester_pid':rq.pid}
+  wait_ready(rq,first_event,'first-event-flushed',30)
+  stage['first_seen_us']=steady_us()
+  pending=[line.split(' request=')[1] for line in (run_root/'requester.log').read_text().splitlines()
+           if line.startswith('NATIVE_STREAM_FIRST_EVENT_STATUS=PENDING index=0 request=')]
+  if len(pending)!=1 or rq.poll() is not None:
+   raise RuntimeError('request was not pending after its first output')
+  stage['request']=pending[0]
+  os.kill(p.pid,signal.SIGSTOP); stopped_provider_a=True
+  limit=time.monotonic()+remaining_timeout(1)
+  while Path('/proc/'+str(p.pid)+'/status').read_text().split('State:')[1].split()[0]!='T':
+   if time.monotonic()>=limit:
+    raise RuntimeError('provider A did not stop')
+   time.sleep(.005)
+  stage['stopped_us']=steady_us()
+  resume_reader.touch()
+  # The reader barrier alone says nothing about B's actual input wait.
+  limit=time.monotonic()+remaining_timeout(2)
+  while not (edges:=second_dependency(stage['request'])):
+   if rq.poll() is not None or time.monotonic()>=limit:
+    raise RuntimeError('provider B did not request the second activation')
+   time.sleep(.01)
+  if [row['status'] for row in edges]!=['begin']:
+   raise RuntimeError('provider B already finished its second fetch')
+  stage['waiting_us']=steady_us()
+  stage['dependency']=edges[0]
+  if args.stage_interruption=='short':
+   time.sleep(.75)
+   if (rq.poll() is not None or second_dependency(stage['request'])!=edges or
+       'NDNSF_DI_REQUEST_TERMINAL ' in (run_root/'requester.log').read_text()):
+    raise RuntimeError('request or dependency closed before resuming A')
+   stage['resume_us']=steady_us()
+   os.kill(p.pid,signal.SIGCONT); stopped_provider_a=False
  if args.stored_model_reuse or args.four_stage:
   wait_phase(rq)
  elif args.placement_control:
-  wait_phase(rq,require_success=placement_expected_exit == 0)
+  wait_phase(rq,require_success=False)
  else:
   rq.wait()
  print('requester rc',rq.returncode)
  if args.replacement and rq.returncode != expected_requester_exit:
   raise RuntimeError('unexpected native requester exit; see requester.log')
- if args.placement_control and rq.returncode != placement_expected_exit:
+ if args.placement_control and rq.returncode not in placement_expected_exits:
   raise RuntimeError('unexpected native placement requester exit; see requester.log')
+ if args.stage_interruption:
+  stage['exit_us']=steady_us()
+  stage['edge_at_exit']=second_dependency(stage['request'])
+  fetched=[row for row in stage['edge_at_exit'] if row['status']=='complete']
+  if args.stage_interruption=='short':
+   if (len(fetched)!=1 or fetched[0]['plannedName']!=edges[0]['plannedName'] or
+       int(fetched[0]['steady_us'])<stage['resume_us']):
+    raise RuntimeError('B did not fetch the original dependency after resume')
+  elif fetched:
+   raise RuntimeError('B completed the paused dependency')
+  check_interruption(stage,rq.returncode)
  if args.conversation and (run_root/'requester/conversation-state.json').is_file():
   state_path=run_root/'requester/conversation-state.json'
   if args.recovery:
@@ -774,8 +898,11 @@ except BaseException as error:
  measurements['first_failure']=str(error)
  raise
 finally:
- if 'stopped_provider_a' in locals() and stopped_provider_a and p.poll() is None:
-  os.kill(p.pid,signal.SIGCONT)
+ if 'stopped_provider_a' in locals() and stopped_provider_a:
+  if args.stage_interruption:
+   stage['cleanup_resume_us']=steady_us()
+  if p.poll() is None:
+   os.kill(p.pid,signal.SIGCONT)
  active_failure=sys.exc_info()[0] is not None
  strict_cleanup=(args.stored_model_reuse or args.four_stage or args.replacement or
                  args.placement_control)
@@ -807,8 +934,8 @@ finally:
      measurements['cleanup_errors'].append(name+' exited '+str(code))
   if args.placement_control:
    for name,code in measurements['actor_exit_codes'].items():
-    expected = placement_expected_exit if name == "requester" else 0
-    if code != expected:
+    expected=placement_expected_exits if name == "requester" else {0}
+    if code not in expected:
      measurements['cleanup_errors'].append(name+' exited '+str(code))
   measurements['live_processes']=[p.pid for p in children if p.poll() is None]
   measurements['total_wall_seconds']=time.monotonic()-driver_started

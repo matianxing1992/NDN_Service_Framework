@@ -14,6 +14,11 @@ int main(int argc,char** argv) try {
   const bool taskBusy = options.number("--task-busy", 0) == 1;
   const bool ackAll = options.number("--ack-all", 0) == 1;
   const bool jointShortage = options.number("--joint-shortage", 0) == 1;
+  const int crossingSeed = options.number("--crossing-seed", 0);
+  if (!options.get("--crossing-seed").empty() &&
+      (!jointShortage || providerIndex != 1 || crossingSeed < 30399 || crossingSeed > 30411))
+    throw std::invalid_argument("window-crossing requires Provider B and a registered seed");
+  const auto ownerThread = std::this_thread::get_id();
   if (ackAll && (mode != "SOLICIT" || !taskBusy))
     throw std::invalid_argument("ACK-all requires SOLICIT task-busy study");
   if (jointShortage && (mode != "SOLICIT" || !taskBusy))
@@ -127,10 +132,15 @@ int main(int argc,char** argv) try {
                {"memory_units",memory},{"observed_ns",now}};
         nsf::ServiceProvider::AckDecision decision;
         decision.status = false;
+        int delayMs = 0;
         try {
           const auto task = decodeTask(stringPayload(request.getPayload()));
           j["task"] = taskJson(task);
           decision.status = ackAll || taskScore(task, available, compute, memory) > 0;
+          if (crossingSeed && !task.warmup && task.id > 1) {
+            const auto slot = (task.id - 2 + std::max(0, crossingSeed - 30400)) % 6;
+            delayMs = slot < 2 ? 0 : slot < 4 ? 165 : 230;
+          }
         }
         catch (const std::exception& error) {
           j["error"] = error.what();
@@ -140,9 +150,23 @@ int main(int argc,char** argv) try {
           decision.payload = ndn::Buffer(feedback.begin(), feedback.end());
         else
           decision.message = feedback;
-        records.write({{"event","ack_handler"},{"provider",identity.toUri()},{"state",j},
-                       {"decision_status",decision.status},{"ack_all",ackAll},
-                       {"invocation_v3",request.isInvocationV3()},{"mono_ns",now}});
+        Json record{{"event","ack_handler"},{"provider",identity.toUri()},{"state",j},
+                    {"decision_status",decision.status},{"ack_all",ackAll},
+                    {"invocation_v3",request.isInvocationV3()},{"mono_ns",now}};
+        if (crossingSeed) {
+          // Model slower offer preparation on the ACK worker only. Keep the
+          // observation time in the signed offer; diagnostics stay off wire.
+          if (delayMs > 0) {
+            if (std::this_thread::get_id() == ownerThread) {
+              records.write({{"event", "crossing_owner_thread"}});
+              throw std::runtime_error("window-crossing requires an ACK worker");
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(delayMs));
+          }
+          record["delay_ms"] = delayMs;
+          record["ready_ns"] = nowNs();
+        }
+        records.write(record);
         return decision;
       }),nsf::ServiceProvider::RequestHandler([&, generation](const ndn::Name&,const ndn::Name&,const ndn::Name&,
           const ndn::Name& requestId,const nsf::RequestMessage& request) {

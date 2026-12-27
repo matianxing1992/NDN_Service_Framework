@@ -297,10 +297,14 @@ def validate_feedback_archive(directory, manifest, tasks):
     profile = references["profile"]
     paired = window and profile == "window-paired"
     shortage = window and profile == "shortage"
-    require((profile == "fast" or paired or shortage) and len(references["files"]) == 2,
+    crossing = window and profile == "window-crossing"
+    require((profile == "fast" or paired or shortage or crossing) and len(references["files"]) == 2,
             "wrong feedback profile")
     require(not shortage or seed == 30300, "wrong shortage seed")
-    classes = (["compute"] + ["memory"] * 12 if paired else
+    require(not crossing or (30399 <= seed <= 30411 and policy != RESERVE_RETRY_POLICY),
+            "wrong crossing seed or retry rule")
+    classes = (["compute"] * 13 if crossing else
+               ["compute"] + ["memory"] * 12 if paired else
                [("compute", "compute", "memory", "memory")[(seed + i) % 4] for i in range(13)])
     require([task["class"] for task in tasks] == classes, "feedback task phase mismatch")
     traces = availability_traces(profile, 60000, seed)
@@ -337,6 +341,9 @@ def validate_feedback_archive(directory, manifest, tasks):
             command = manifest["commands"][label + suffix]
             flags = dict(zip(command[1::2], command[2::2], strict=True))
             role = "user" if suffix == "-user" else "provider"
+            require(flags.get("--crossing-seed") ==
+                    (str(seed) if crossing and suffix == "-drone2" else None),
+                    "wrong crossing provider or seed")
             require(len(flags) * 2 + 1 == len(command)
                     and command[0] == "/usr/local/bin/ndnsf-dynamic-" + role
                     and Path(flags["--records"]).name == label + suffix + ".jsonl"
@@ -344,6 +351,11 @@ def validate_feedback_archive(directory, manifest, tasks):
                     and flags["--mode"] == "SOLICIT" and flags["--session"] == run["session"]
                     and flags["--group"] == run["group"], "actor invocation mismatch")
             if suffix == "-user":
+                if crossing:
+                    timing_env = manifest["actor_environment"][label + suffix]
+                    require(timing_env.get("NDNSF_CONTROL_TIMING") == "1"
+                            and timing_env.get("NDNSF_TIMELINE_TRACE_SAMPLE_RATE") == "1",
+                            "missing crossing receipt timing")
                 require(flags.get("--study-ack-ms") == (str(run["ack_ms"]) if window else None),
                         "window option mismatch")
                 require(flags["--period-ms"] == "4700" and Path(flags["--task-plan"]).name == "task-plan.json"
@@ -365,7 +377,7 @@ def validate_feedback_archive(directory, manifest, tasks):
                 require(flags["--identity"] == trace["producer"]
                         and flags["--recovery-condition"] == "prepared"
                         and flags["--force-unavailable"] == flags["--dwell-ms"] == "0"
-                        and flags.get("--joint-shortage") == ("1" if shortage else None)
+                        and flags.get("--joint-shortage") == ("1" if shortage or crossing else None)
                         and Path(flags["--availability-trace"]).name ==
                         references["files"][0 if suffix == "-drone1" else 1]["file"]
                         and flags["--ack-all"] == str(int(run["ack_all"])) and
@@ -440,7 +452,8 @@ def analyze(directory, oracle, *, ndnsf_only=False):
     coarse = manifest["schema"] == "ndnsf-spec207-coarse-v1"
     window = manifest["schema"] == "ndnsf-feedback-window-v1"
     audited = window or manifest["schema"] == "ndnsf-feedback-ablation-v2"
-    shortage = window and manifest.get("availability_trace", {}).get("profile") == "shortage"
+    profile = manifest.get("availability_trace", {}).get("profile")
+    shortage = window and profile in ("shortage", "window-crossing")
     feedback = audited or manifest["schema"] == "ndnsf-feedback-ablation-v1"
     require(not manifest.get("cleanup_errors") and manifest.get("children") and
             all(child["exit"] == 0 for child in manifest["children"]),
@@ -549,6 +562,13 @@ def analyze(directory, oracle, *, ndnsf_only=False):
                     row.update({"class": task["class"],
                                 "a_eligible_at_arrival": arrival_eligibility(
                                     task, changes, shortage)})
+                    if profile == "window-crossing":
+                        slot = (task["task"] - 2 + max(0, manifest["seed"] - 30400)) % 6
+                        first = task["task"] == 1
+                        row["eligible"] = "both" if first else "AB"[slot % 2]
+                        row["b_delay_ms"] = 0 if first else (0, 165, 230)[slot // 2]
+                        require(row["a_eligible_at_arrival"] == (row["eligible"] != "B"),
+                                "crossing eligibility mismatch")
             if window:
                 window_measurements(records, outcomes, run["origin_ns"], tasks)
             require(sum(row["success"] for row in outcomes) == native["successes"] and

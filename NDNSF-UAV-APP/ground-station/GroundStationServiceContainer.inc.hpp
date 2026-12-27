@@ -826,6 +826,32 @@ public:
     return out;
   }
 
+  /** Retire launch permission before cancelling a dispatch or stopping its holders. */
+  std::vector<MissionState>
+  stopPatrol()
+  {
+    std::scoped_lock guard(m_patrolTaskMutex, m_telemetryMutex);
+    if (!m_activePatrolTaskId.empty()) {
+      m_patrolCancelRequested = true;
+      NDN_LOG_INFO("PATROL_CANCEL_REQUEST task=" << m_activePatrolTaskId);
+    }
+    std::vector<MissionState> targets;
+    for (const auto& [id, expected] : m_confirmedMissions) {
+      const auto it = m_missionByDrone.find(id);
+      if (it != m_missionByDrone.end() && it->second.isStoppable() &&
+          it->second.droneId == id && it->second.missionId == expected.missionId &&
+          it->second.partId == expected.partId && it->second.attemptId == expected.attemptId) {
+        targets.push_back(it->second);
+      }
+      else {
+        NDN_LOG_INFO("PATROL_STOP_UNCONFIRMED task=" << expected.missionId
+                     << " part=" << expected.partId << " provider=" << id);
+      }
+    }
+    m_confirmedMissions.clear();
+    return targets;
+  }
+
   void
   injectMissionStateForTest(MissionState mission)
   {
@@ -3637,6 +3663,7 @@ public:
     {
       std::mutex mutex;
       std::condition_variable cv;
+      std::atomic<bool> closed{false};
       size_t completed = 0;
       size_t failed = 0;
       std::map<std::string, MissionPart> parts;
@@ -3653,18 +3680,12 @@ public:
       plan.completionObjective = "return-to-start";
     }
     plan.returnHomePlanned = plan.returnHomePlanned || plan.completionObjective == "return-to-start";
-    updateMissionPlan(plan);
-
     const auto state = std::make_shared<UploadState>();
-    {
-      std::lock_guard<std::mutex> guard(m_telemetryMutex);
-      m_confirmedMissions.clear();
+    if (!reservePatrolTask(plan.taskId)) {
+      return false;
     }
-    {
-      std::lock_guard<std::mutex> guard(m_patrolTaskMutex);
-      m_activePatrolTaskId = plan.taskId;
-      m_patrolCancelRequested = false;
-    }
+    auto release = ndn::make_scope_exit([this] { releasePatrolTask(); });
+    updateMissionPlan(plan);
     {
       std::lock_guard<std::mutex> guard(m_missionSessionMutex);
       m_missionSession = UavMissionSession::create(
@@ -3765,6 +3786,9 @@ public:
       };
       {
         std::lock_guard<std::mutex> guard(state->mutex);
+        if (state->closed && progress.phase == "assigning") {
+          return;
+        }
         progress.totalParts = state->parts.size();
         for (const auto& item : state->parts) {
           if (item.second.done) {
@@ -3775,13 +3799,13 @@ public:
             appendId(progress.pendingPartIds, item.first);
           }
         }
+        updateMissionProgress(progress);
       }
-      updateMissionProgress(progress);
       NDN_LOG_INFO("MISSION_PLAN_UPLOAD_PROGRESS " << progress.statusLine());
     };
-    auto isCancelled = [this, taskId = plan.taskId] {
+    auto isCancelled = [this, state, taskId = plan.taskId] {
       std::lock_guard<std::mutex> guard(m_patrolTaskMutex);
-      return m_patrolCancelRequested && m_activePatrolTaskId == taskId;
+      return state->closed || m_patrolCancelRequested || m_activePatrolTaskId != taskId;
     };
 
     NDN_LOG_INFO("MISSION_PLAN_UPLOAD_START task=" << plan.taskId
@@ -3791,6 +3815,9 @@ public:
 
     size_t dispatchIndex = 0;
     for (const auto& item : state->parts) {
+      if (isCancelled()) {
+        break;
+      }
       const auto partId = item.first;
       const auto part = item.second;
       const auto candidateDrones = parseDroneIds(part.assignedDrone, dispatchIndex++);
@@ -3838,7 +3865,7 @@ public:
         }
         const auto selected = std::make_shared<ndn::Name>();
         auto selectIdleCandidate =
-          [providerNames, taskId, partId, selectedProvider = selected](
+          [providerNames, taskId, partId, isCancelled, selectedProvider = selected](
             const std::vector<ndn_service_framework::AckSelectionCandidate>& candidates) {
             std::vector<ndn_service_framework::AckSelectionCandidate> selected;
             for (const auto& candidate : candidates) {
@@ -3861,6 +3888,9 @@ public:
                              << " provider=" << candidate.providerName);
                 continue;
               }
+              if (isCancelled()) {
+                break;
+              }
               *selectedProvider = candidate.providerName;
               selected.push_back(candidate);
               break;
@@ -3874,17 +3904,20 @@ public:
           m_ackTimeoutMs,
           std::move(selectIdleCandidate),
           m_timeoutMs,
-          [partId, state, emitProgress, taskId](const ndn::Name&) {
+          [partId, state, emitProgress, taskId, isCancelled](const ndn::Name&) {
             NDN_LOG_INFO("MISSION_PLAN_UPLOAD_PART_TIMEOUT task=" << taskId
                          << " part=" << partId);
             {
               std::lock_guard<std::mutex> guard(state->mutex);
+              if (isCancelled()) {
+                return;
+              }
               ++state->failed;
             }
             emitProgress("assigning");
             state->cv.notify_all();
           },
-          [this, partId, attemptId, selected, state, emitProgress, taskId](
+          [this, partId, attemptId, selected, state, emitProgress, taskId, isCancelled](
             const ndn_service_framework::ResponseMessage& response) {
             const auto fields = decodeFields(responsePayload(response));
             auto mission = MissionState::fromFields(fields);
@@ -3893,7 +3926,11 @@ public:
               matchesAssignment(mission, *selected, taskId, partId, attemptId);
             {
               std::lock_guard<std::mutex> guard(state->mutex);
+              if (isCancelled()) {
+                return;
+              }
               if (confirmed) {
+                updateMissionState(mission);
                 auto& part = state->parts.at(partId);
                 if (!part.done) {
                   part.done = true;
@@ -3906,7 +3943,6 @@ public:
               }
             }
             if (confirmed) {
-              updateMissionState(mission);
               NDN_LOG_INFO("MISSION_PLAN_UPLOAD_PART_DONE task=" << taskId
                            << " part=" << partId
                            << " provider=" << responder
@@ -3921,26 +3957,29 @@ public:
 
     const auto deadline = std::chrono::steady_clock::now() + timeout;
     bool ok = false;
+    bool cancelled = false;
     {
       std::unique_lock<std::mutex> lock(state->mutex);
-      state->cv.wait_until(lock, deadline, [&] {
+      waitForPatrol(state->cv, lock, deadline, [&] {
         return isCancelled() || state->completed + state->failed >= state->parts.size();
       });
       ok = !isCancelled() && state->failed == 0 && state->completed == state->parts.size();
       if (ok) {
         ok = confirmAssignments(plan.taskId, state->parts);
       }
+      cancelled = isCancelled();
+      ok = ok && !cancelled;
+      state->closed = true;
+      if (cancelled) {
+        for (const auto& [id, part] : state->parts) {
+          NDN_LOG_INFO("PATROL_CANCEL_CHECK_CONTROLLER task=" << plan.taskId
+                       << " part=" << id << " candidates=" << part.assignedDrone);
+        }
+      }
     }
-    emitProgress(ok ? "completed" : (isCancelled() ? "cancelled" : "failed"));
+    emitProgress(ok ? "completed" : (cancelled ? "cancelled" : "failed"));
     NDN_LOG_INFO("MISSION_PLAN_UPLOAD_DONE task=" << plan.taskId
                  << " ok=" << (ok ? "true" : "false"));
-    {
-      std::lock_guard<std::mutex> guard(m_patrolTaskMutex);
-      if (m_activePatrolTaskId == plan.taskId) {
-        m_activePatrolTaskId.clear();
-      }
-      m_patrolCancelRequested = false;
-    }
     return ok;
   }
 
@@ -4731,7 +4770,7 @@ public:
       std::map<std::string, MissionPart> parts;
       std::set<std::string> timedOut;
       std::set<std::string> notDispatched;
-      bool cancelled = false;
+      bool closed = false;
     };
 
     if (m_patrolDroneIds.size() < 2) {
@@ -4746,16 +4785,10 @@ public:
     }
 
     const std::string taskId = "patrol-" + std::to_string(nowMilliseconds());
-    {
-      std::lock_guard<std::mutex> guard(m_telemetryMutex);
-      m_confirmedMissions.clear();
+    if (!reservePatrolTask(taskId)) {
+      return false;
     }
-
-    {
-      std::lock_guard<std::mutex> guard(m_patrolTaskMutex);
-      m_activePatrolTaskId = taskId;
-      m_patrolCancelRequested = false;
-    }
+    auto release = ndn::make_scope_exit([this] { releasePatrolTask(); });
     auto state = std::make_shared<PatrolDemoState>();
     const auto patrolStarted = std::chrono::steady_clock::now();
     const auto overallDeadline = patrolStarted + timeout;
@@ -4806,11 +4839,6 @@ public:
       NDN_LOG_WARN("PATROL_DEPARTURE_BLOCKED task=" << taskId << " reason=" << reason);
       // No mission has been dispatched; release the reserved task slot so a
       // later patrol can start after telemetry recovers.
-      std::lock_guard<std::mutex> guard(m_patrolTaskMutex);
-      if (m_activePatrolTaskId == taskId) {
-        m_activePatrolTaskId.clear();
-        m_patrolCancelRequested = false;
-      }
       return false;
     }
     auto plan = buildPatrolMissionPlan(taskId, centerLat, centerLon, sideMeters,
@@ -4936,6 +4964,9 @@ public:
 
       {
         std::lock_guard<std::mutex> guard(state->mutex);
+        if (state->closed) {
+          return;
+        }
         progress.totalParts = state->parts.size();
         for (const auto& item : state->parts) {
           const auto& part = item.second;
@@ -4950,15 +4981,17 @@ public:
           else {
             appendId(progress.pendingPartIds, item.first);
           }
-          if (part.attempt > 1) {
+          if (part.done && part.attempt > 1) {
             ++progress.compensatedParts;
             appendId(progress.compensatedPartIds, item.first);
           }
         }
+        // Final progress and callback closure are one transition. A late
+        // timeout cannot replace this result or a subsequent task's state.
+        state->closed = !progress.isActive();
+        updateMissionProgress(progress);
+        logLedger("PATROL_PROGRESS " + progress.statusLine());
       }
-
-      updateMissionProgress(progress);
-      logLedger("PATROL_PROGRESS " + progress.statusLine());
     };
 
     auto allDone = [state] {
@@ -4973,7 +5006,7 @@ public:
     auto isTaskCancelled = [this, state, taskId] {
       {
         std::lock_guard<std::mutex> guard(state->mutex);
-        if (state->cancelled) {
+        if (state->closed) {
           return true;
         }
       }
@@ -4985,102 +5018,35 @@ public:
     // Do not call isTaskCancelled() there: re-locking the non-recursive mutex
     // would deadlock before the bounded patrol deadline can fire.
     auto isTaskCancelledWhileLocked = [this, state, taskId] {
-      if (state->cancelled) {
+      if (state->closed) {
         return true;
       }
       std::lock_guard<std::mutex> guard(m_patrolTaskMutex);
       return m_activePatrolTaskId != taskId || m_patrolCancelRequested;
     };
 
-    auto parseDroneIds = [] (const std::string& droneIds) {
-      std::vector<std::string> parsed;
-      if (droneIds.empty() || droneIds == "none") {
-        return parsed;
-      }
-      std::string token;
-      std::istringstream stream(droneIds);
-      while (std::getline(stream, token, ',')) {
-        token.erase(0, token.find_first_not_of(" \t\r\n"));
-        token.erase(token.find_last_not_of(" \t\r\n") + 1);
-        if (!token.empty()) {
-          parsed.push_back(token);
+    auto applyPatrolCancel = [state, taskId, logLedger] (uint64_t attempts) {
+      std::lock_guard<std::mutex> guard(state->mutex);
+      state->closed = true;
+      logLedger("PATROL_TASK_CANCEL_FINALIZE task=" + taskId +
+                " attempts=" + std::to_string(attempts));
+      // Closing a dispatch does not acknowledge a stop on any controller.
+      // Preserve each drone's actual telemetry, including an unrelated task.
+      for (const auto& [id, part] : state->parts) {
+        if (!state->notDispatched.count(id)) {
+          logLedger("PATROL_CANCEL_CHECK_CONTROLLER task=" + taskId + " part=" + id +
+                    " candidates=" + part.assignedDrone);
         }
       }
-      return parsed;
+      state->cv.notify_all();
     };
 
-    auto applyPatrolCancel = [this, state, taskId, completionObjective, patrolDroneText,
-                             logLedger, parseDroneIds] (uint64_t attempts) {
-      bool firstFinalize = false;
+    auto closeCallbacks = [state, taskId, logLedger] {
       {
         std::lock_guard<std::mutex> guard(state->mutex);
-        if (state->cancelled) {
-          return;
-        }
-        state->cancelled = true;
-        firstFinalize = true;
+        state->closed = true;
       }
-      if (!firstFinalize) {
-        return;
-      }
-
-      logLedger("PATROL_TASK_CANCEL_FINALIZE task=" + taskId + " attempts=" + std::to_string(attempts));
-
-      {
-        std::lock_guard<std::mutex> guard(m_patrolTaskMutex);
-        if (m_activePatrolTaskId == taskId) {
-          m_patrolCancelRequested = false;
-        }
-      }
-
-      std::vector<std::string> candidateDrones = parseDroneIds(patrolDroneText);
-      if (candidateDrones.empty()) {
-        candidateDrones = m_patrolDroneIds;
-      }
-      std::set<std::string> updated;
-      {
-        std::lock_guard<std::mutex> guard(state->mutex);
-        for (const auto& item : state->parts) {
-          const auto& part = item.second;
-          const auto fromPart = parseDroneIds(part.assignedDrone);
-          if (!fromPart.empty()) {
-            for (const auto& droneId : fromPart) {
-              updated.insert(droneId);
-            }
-          }
-        }
-      }
-      for (const auto& droneId : candidateDrones) {
-        updated.insert(droneId);
-      }
-
-      const auto now = nowMilliseconds();
-      for (const auto& droneId : updated) {
-        MissionState cancelState;
-        cancelState.droneId = droneId;
-        cancelState.missionId = taskId;
-        cancelState.partId = "cancel";
-        cancelState.phase = "cancelled";
-        cancelState.detail = "user-cancel";
-        cancelState.ack = "user_requested";
-        cancelState.transport = completionObjective;
-        cancelState.updatedMs = now;
-        updateMissionState(cancelState);
-      }
-    };
-
-    auto markCancel = [this, state, taskId, logLedger] {
-      {
-        std::lock_guard<std::mutex> guard(state->mutex);
-        state->cancelled = true;
-      }
-      {
-        std::lock_guard<std::mutex> guard(m_patrolTaskMutex);
-        if (m_activePatrolTaskId == taskId) {
-          m_patrolCancelRequested = false;
-        }
-      }
-      logLedger("PATROL_CANCELLED task=" + taskId);
+      logLedger("PATROL_CALLBACKS_CLOSED task=" + taskId);
     };
 
     auto dispatchPart = [&] (const std::string& partId, std::vector<std::string> droneIds,
@@ -5091,13 +5057,66 @@ public:
                   " part=" + partId + " reason=cancelled");
         return;
       }
+      // The original route includes its owner's return point. Freeze the work
+      // points, but resolve a new endpoint for each eligible replacement before
+      // publishing the request. A later Selection cannot rewrite that Data.
+      struct ReturnPoint
+      {
+        MissionWaypoint location;
+        uint64_t sampledMs;
+      };
+      std::map<std::string, ReturnPoint> homes;
+      if (attempt > 1) {
+        for (const auto& id : droneIds) {
+          const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+            overallDeadline - std::chrono::steady_clock::now());
+          if (isTaskCancelled() || remaining.count() <= 0) {
+            break;
+          }
+          resolveDeparturePointForDrone(id, std::min(remaining, std::chrono::milliseconds(900)));
+          const auto telemetry = telemetryForDrone(id);
+          const auto point = departurePointForTelemetry(id, telemetry);
+          if (point) {
+            homes.emplace(id, ReturnPoint{*point, telemetry->positionReceivedMs});
+          }
+        }
+        const auto now = nowMilliseconds();
+        droneIds.erase(std::remove_if(droneIds.begin(), droneIds.end(), [&] (const auto& id) {
+          const auto it = homes.find(id);
+          const bool stale = it == homes.end() || now < it->second.sampledMs ||
+                             now - it->second.sampledMs >= m_linkStaleMs;
+          if (stale) {
+            logLedger("PATROL_RETURN_UNAVAILABLE task=" + taskId + " part=" + partId +
+                      " provider=" + id);
+          }
+          return stale;
+        }), droneIds.end());
+      }
       const std::string candidateText = joinDroneIds(droneIds);
+      const bool perDrone = attempt > 1 && droneIds.size() > 1;
       MissionPart part;
       {
         std::lock_guard<std::mutex> guard(state->mutex);
-        auto& storedPart = state->parts[partId];
+        auto& storedPart = state->parts.at(partId);
+        if (isTaskCancelledWhileLocked() || storedPart.done) {
+          return;
+        }
         storedPart.assignedDrone = candidateText;
         storedPart.attempt = attempt;
+        if (attempt > 1) {
+          if (droneIds.empty() || !storedPart.returnHomePlanned ||
+              storedPart.waypoints.size() < 2) {
+            state->timedOut.insert(partId);
+            return;
+          }
+          // A pending retry may have reached a new holder even when the
+          // original request was refused. Include it in any cancellation check.
+          state->notDispatched.erase(partId);
+          state->timedOut.erase(partId);
+          if (!perDrone) {
+            storedPart.waypoints.back() = homes.at(candidateText).location;
+          }
+        }
         part = storedPart;
       }
       Fields payloadFields{
@@ -5109,11 +5128,21 @@ public:
         {"part_id", part.id},
         {"role", part.role},
         {"area", "demo-area"},
-        {"waypoints", part.waypointText()},
         {"capture_required", "true"},
         {"simulate_no_response", simulateNoResponse ? "true" : "false"},
         {"simulate_delay_ms", "6500"},
       };
+      if (perDrone) {
+        payloadFields.emplace("per_drone_route", "1");
+        auto route = part;
+        for (const auto& id : droneIds) {
+          route.waypoints.back() = homes.at(id).location;
+          payloadFields.emplace("waypoints_for_" + id, route.waypointText());
+        }
+      }
+      else {
+        payloadFields.emplace("waypoints", part.waypointText());
+      }
       if (droneIds.size() == 1) {
         payloadFields.emplace("target_system", mavlinkTargetSystemForDrone(droneIds.front()));
         payloadFields.emplace("target_component", "1");
@@ -5124,7 +5153,7 @@ public:
                 " part=" + part.id +
                 " candidates=" + candidateText +
                 " simulate_no_response=" + (simulateNoResponse ? "true" : "false") +
-                " waypoints=" + part.waypointText());
+                " waypoints=" + (perDrone ? "per-drone" : part.waypointText()));
 
       auto requestMessage = makeRequest(payload);
       std::vector<ndn::Name> providerNames;
@@ -5134,7 +5163,7 @@ public:
       }
       boost::asio::post(m_face.getIoContext(), [this, requestMessage = std::move(requestMessage),
                                   providerNames = std::move(providerNames),
-                                  taskId, partId, candidateText,
+                                  taskId, partId, candidateText, homes = std::move(homes),
                                   attempt, state, isTaskCancelled, simulateNoResponse,
                                   patrolRequestTimeoutMs, initialDeadline, overallDeadline,
                                   logLedger, emitProgress, isTaskCancelledWhileLocked] () mutable {
@@ -5166,15 +5195,27 @@ public:
           emitProgress("waiting-compensation", attempt);
           return;
         }
+        if (attempt > 1 && providerNames.size() == 1) {
+          const auto sampled = homes.at(candidateText).sampledMs;
+          const auto now = nowMilliseconds();
+          if (now < sampled || now - sampled >= m_linkStaleMs) {
+            logLedger("PATROL_RETURN_UNAVAILABLE task=" + taskId + " part=" + partId +
+                      " provider=" + candidateText);
+            std::lock_guard<std::mutex> guard(state->mutex);
+            state->timedOut.insert(partId);
+            state->cv.notify_all();
+            return;
+          }
+        }
         const auto selected = std::make_shared<ndn::Name>();
         auto selectIdleCandidate =
-          [providerNames, taskId, partId, attempt, logLedger, selectedProvider = selected,
-           state, limit, isTaskCancelledWhileLocked](
+          [this, providerNames, taskId, partId, attempt, logLedger, selectedProvider = selected,
+           state, limit, isTaskCancelledWhileLocked, homes = std::move(homes)](
             const std::vector<ndn_service_framework::AckSelectionCandidate>& candidates) {
             std::vector<ndn_service_framework::AckSelectionCandidate> selected;
             std::lock_guard<std::mutex> guard(state->mutex);
             if (isTaskCancelledWhileLocked() || state->parts.at(partId).attempt != attempt ||
-                (attempt == 1 && state->timedOut.count(partId)) ||
+                state->timedOut.count(partId) ||
                 std::chrono::steady_clock::now() >= limit) {
               return selected;
             }
@@ -5187,9 +5228,7 @@ public:
                 }
               }
               if (!inCandidateSet || !candidate.ack.getStatus()) {
-                if (!inCandidateSet) {
-                  continue;
-                }
+                continue;
               }
 
               const auto payload = candidate.ack.getPayload();
@@ -5203,10 +5242,21 @@ public:
                           " provider=" + candidate.providerName.toUri());
                 continue;
               }
-              if (!candidate.ack.getStatus()) {
-                continue;
+              if (attempt > 1) {
+                const auto id = fieldOr(fields, "drone_id", "");
+                const auto it = homes.find(id);
+                const auto now = nowMilliseconds();
+                if (fieldOr(fields, "mission_per_drone_route", "") != "1" ||
+                    it == homes.end() || droneIdentity(m_config, id) != candidate.providerName ||
+                    now < it->second.sampledMs || now - it->second.sampledMs >= m_linkStaleMs) {
+                  continue;
+                }
+                auto& assigned = state->parts.at(partId);
+                assigned.assignedDrone = id;
+                assigned.waypoints.back() = it->second.location;
+                logLedger("PATROL_ASSIGNED_ROUTE task=" + taskId + " part=" + partId +
+                          " provider=" + id + " waypoints=" + assigned.waypointText());
               }
-
               logLedger("PATROL_ACK_SELECTED task=" + taskId +
                         " attempt=" + std::to_string(attempt) +
                         " part=" + partId +
@@ -5254,32 +5304,35 @@ public:
             {
               std::lock_guard<std::mutex> guard(state->mutex);
               auto& part = state->parts[partId];
-              const bool lateFirstAttempt = attempt == 1 &&
-                state->timedOut.find(partId) != state->timedOut.end();
-              if (isTaskCancelledWhileLocked() || part.done || lateFirstAttempt ||
+              if (isTaskCancelledWhileLocked() || part.done || state->timedOut.count(partId) ||
                   part.attempt != attempt ||
                   std::chrono::steady_clock::now() >= limit) {
                 logLedger("PATROL_LATE_RESPONSE_IGNORED task=" + taskId +
                           " attempt=" + std::to_string(attempt) + " part=" + partId);
                 return;
               }
-              if (attempt == 1 && !response.getStatus() &&
+              if (!response.getStatus() && !selected->empty() &&
                   response.getProviderIdentity() == selected->toUri() &&
                   isPreUploadRefusal(fields, taskId, part)) {
-                state->notDispatched.insert(partId);
+                logLedger("PATROL_REFUSED task=" + taskId + " part=" + partId +
+                          " attempt=" + std::to_string(attempt) +
+                          " provider=" + part.assignedDrone + " reason=mission-slot-busy");
+                if (attempt == 1) {
+                  state->notDispatched.insert(partId);
+                }
                 state->timedOut.insert(partId);
                 state->cv.notify_all();
                 return;
               }
               if (response.getStatus() && matchesAssignment(
                     mission, *selected, taskId, partId, std::to_string(attempt))) {
+                updateMissionState(mission);
                 part.done = true;
                 part.completedBy = responder;
                 accepted = true;
               }
             }
             if (accepted) {
-              updateMissionState(mission);
               logLedger("PATROL_PART_DONE task=" + taskId +
                         " attempt=" + std::to_string(attempt) +
                         " part=" + partId +
@@ -5346,9 +5399,8 @@ public:
     logLedger("PATROL_ATTEMPT task=" + taskId + " attempt=1 parts=" + allPartIds);
     emitProgress("assigning", 1);
     size_t dispatchIndex = 0;
-    for (const auto& item : state->parts) {
-      const auto droneId = m_patrolDroneIds[dispatchIndex % m_patrolDroneIds.size()];
-      dispatchPart(item.first, {droneId}, 1,
+    for (const auto& item : plan.parts) {
+      dispatchPart(item.id, {item.assignedDrone}, 1,
                    simulateFirstPartMissing && dispatchIndex == 0);
       ++dispatchIndex;
       std::this_thread::sleep_for(std::chrono::milliseconds(250));
@@ -5361,8 +5413,8 @@ public:
     bool conflictingAssignments = false;
     {
       std::unique_lock<std::mutex> lock(state->mutex);
-      state->cv.wait_until(lock, initialDeadline, [&] {
-        if (state->cancelled || isTaskCancelledWhileLocked()) {
+      waitForPatrol(state->cv, lock, initialDeadline, [&] {
+        if (isTaskCancelledWhileLocked()) {
           return true;
         }
         for (const auto& item : state->parts) {
@@ -5456,23 +5508,13 @@ public:
       emitProgress(completedInFirstAttempt ? "completed" : "failed", 1);
       logLedger(std::string(completedInFirstAttempt ? "PATROL_TASK_DONE" : "PATROL_TASK_FAILED") +
                 " task=" + taskId + " attempts=1" + (unresolved ? " reason=unresolved" : ""));
-      markCancel();
-      std::lock_guard<std::mutex> guard(m_patrolTaskMutex);
-      if (m_activePatrolTaskId == taskId) {
-        m_activePatrolTaskId.clear();
-      }
+      closeCallbacks();
       return completedInFirstAttempt;
     }
     if (isTaskCancelled()) {
       emitProgress("cancelled", 1);
       logLedger("PATROL_TASK_CANCELLED task=" + taskId);
       applyPatrolCancel(1);
-      {
-        std::lock_guard<std::mutex> guard(m_patrolTaskMutex);
-        if (m_activePatrolTaskId == taskId) {
-          m_activePatrolTaskId.clear();
-        }
-      }
       return false;
     }
 
@@ -5530,10 +5572,6 @@ public:
           logLedger("PATROL_TASK_CANCELLED task=" + taskId +
                     " attempt=" + std::to_string(compensationTask.attempt));
           applyPatrolCancel(compensationTask.attempt);
-          std::lock_guard<std::mutex> guard(m_patrolTaskMutex);
-          if (m_activePatrolTaskId == taskId) {
-            m_activePatrolTaskId.clear();
-          }
           return false;
         }
         logLedger("PATROL_COMPENSATION task=" + compensationTask.taskId +
@@ -5558,55 +5596,96 @@ public:
     bool failed = false;
     {
       std::unique_lock<std::mutex> lock(state->mutex);
-      state->cv.wait_until(lock, overallDeadline, [&] {
-        if (state->cancelled || isTaskCancelledWhileLocked()) {
+      waitForPatrol(state->cv, lock, overallDeadline, [&] {
+        if (isTaskCancelledWhileLocked()) {
           return true;
         }
-        return allDone();
+        for (const auto& [id, part] : state->parts) {
+          if (!part.done && !state->timedOut.count(id)) {
+            return false;
+          }
+        }
+        return true;
       });
       failed = !allDone() || (!isTaskCancelledWhileLocked() &&
                               !confirmAssignments(taskId, state->parts));
     }
-    if (failed) {
+    if (failed && !isTaskCancelled()) {
       emitProgress("failed", 2);
       logLedger("PATROL_TASK_FAILED task=" + taskId);
-      markCancel();
-      std::lock_guard<std::mutex> guard(m_patrolTaskMutex);
-      if (m_activePatrolTaskId == taskId) {
-        m_activePatrolTaskId.clear();
-      }
+      closeCallbacks();
       return false;
     }
     if (isTaskCancelled()) {
       emitProgress("cancelled", 2);
       logLedger("PATROL_TASK_CANCELLED task=" + taskId);
       applyPatrolCancel(2);
-      std::lock_guard<std::mutex> guard(m_patrolTaskMutex);
-      if (m_activePatrolTaskId == taskId) {
-        m_activePatrolTaskId.clear();
-      }
       return false;
     }
     emitProgress("completed", 2);
     logLedger("PATROL_TASK_DONE task=" + taskId + " attempts=2");
-    markCancel();
-    std::lock_guard<std::mutex> guard(m_patrolTaskMutex);
-    if (m_activePatrolTaskId == taskId) {
-      m_activePatrolTaskId.clear();
-    }
+    closeCallbacks();
     return true;
   }
 
 private:
+  // A cancellation may not generate another network callback. Recheck it
+  // even on a silent link, without extending the original deadline.
+  template<typename Predicate>
+  static void
+  waitForPatrol(std::condition_variable& cv, std::unique_lock<std::mutex>& lock,
+                std::chrono::steady_clock::time_point deadline, Predicate finished)
+  {
+    while (!finished()) {
+      const auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) {
+        break;
+      }
+      cv.wait_until(lock, std::min(deadline, now + std::chrono::milliseconds(100)));
+    }
+  }
+
+  bool
+  reservePatrolTask(const std::string& taskId)
+  {
+    std::scoped_lock guard(m_patrolTaskMutex, m_telemetryMutex);
+    if (!m_activePatrolTaskId.empty()) {
+      NDN_LOG_WARN("PATROL_UPLOAD_BUSY task=" << m_activePatrolTaskId);
+      return false;
+    }
+    for (const auto& [id, holder] : m_confirmedMissions) {
+      const auto it = m_missionByDrone.find(id);
+      if (it == m_missionByDrone.end() ||
+          (it->second.missionId == holder.missionId && it->second.partId == holder.partId &&
+           it->second.attemptId == holder.attemptId && !it->second.isTerminal())) {
+        NDN_LOG_WARN("PATROL_UPLOAD_BUSY task=" << holder.missionId << " provider=" << id);
+        return false;
+      }
+    }
+    m_confirmedMissions.clear();
+    m_activePatrolTaskId = taskId;
+    m_patrolCancelRequested = false;
+    return true;
+  }
+
+  void
+  releasePatrolTask()
+  {
+    std::lock_guard<std::mutex> guard(m_patrolTaskMutex);
+    m_activePatrolTaskId.clear();
+    m_patrolCancelRequested = false;
+  }
+
   // Only this pre-admission failure guarantees the backend was never called.
   static bool
   isPreUploadRefusal(const Fields& fields, const std::string& task, const MissionPart& part)
   {
-    return part.attempt == 1 && fieldOr(fields, "accepted", "") == "false" &&
+    return (part.attempt == 1 || part.attempt == 2) &&
+           fieldOr(fields, "attempt_id", "") == std::to_string(part.attempt) &&
+           fieldOr(fields, "accepted", "") == "false" &&
            fieldOr(fields, "reason", "") == "mission-slot-busy" &&
            fieldOr(fields, "drone_id", "") == part.assignedDrone &&
-           fieldOr(fields, "mission_id", "") == task && fieldOr(fields, "part_id", "") == part.id &&
-           fieldOr(fields, "attempt_id", "") == "1";
+           fieldOr(fields, "mission_id", "") == task && fieldOr(fields, "part_id", "") == part.id;
   }
 
   bool
@@ -5637,7 +5716,11 @@ private:
   bool
   confirmAssignments(const std::string& task, const std::map<std::string, MissionPart>& parts)
   {
-    std::lock_guard<std::mutex> guard(m_telemetryMutex);
+    // Stop and confirmation commit to the same holder list under the same locks.
+    std::scoped_lock guard(m_patrolTaskMutex, m_telemetryMutex);
+    if (task.empty() || m_activePatrolTaskId != task || m_patrolCancelRequested) {
+      return false;
+    }
     m_confirmedMissions.clear();
     for (const auto& [id, part] : parts) {
       // A controller stores one active route. A second upload to that same
