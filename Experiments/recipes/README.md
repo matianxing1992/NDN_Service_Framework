@@ -959,6 +959,17 @@ in each round. For the synchronous SGD control, prepare with `--sync-sgd`
 and launch with `--mode sync-dp --steps 32` on the same four Providers.
 Compare the 32-commit control with K=1 within floating-point tolerance.
 
+For the interval sweep, run one cold and one warm request per directory
+with fresh work roots. Keep the installed executables, CPU sets, topology,
+optimizer and 32 input-group digests fixed. Check the numerical reference
+and export each adapter before scoring it with `qwen_routing benchmark`.
+Compare `selection.json` entries in `validation_curve` at equal cumulative
+sample counts. These are offline FP64 estimates at commit boundaries.
+The SDK clock covers a full training request, so it measures the cost of
+the 256-example budget only. Report the validation loss, test confusion matrix
+and paired-scene scores alongside the measured time. Sum router TX once per
+interface in each verification window and report the per-role wait separately.
+
 To compare local shard formats, run the same layout twice with fresh work roots
 and `--verify-repeat 3`. Add `--compact-shards` to the second run. The launcher
 defaults to JSON. The compact option applies only to this two-block recipe.
