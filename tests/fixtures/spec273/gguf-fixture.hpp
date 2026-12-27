@@ -154,7 +154,8 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
                      std::optional<std::size_t> blockCount = {},
                      bool expertClamp = false, bool withEngram = false,
                      bool withWindowAttention = false, bool withCompressor = false,
-                     std::uint32_t contextLength = 32, std::uint32_t slidingWindow = 3)
+                     std::uint32_t contextLength = 32, std::uint32_t slidingWindow = 3,
+                     std::uint32_t indexTopK = 2)
 {
   Bytes bytes;
   bytes.raw("GGUF");
@@ -250,7 +251,7 @@ makePipelineMetadata(const std::vector<std::uint32_t>& ratios,
     bytes.string("deepseek41.attention.indexer.head_count");
     bytes.scalar(4, 2);
     bytes.string("deepseek41.attention.indexer.top_k");
-    bytes.scalar(4, 2);
+    bytes.scalar(4, indexTopK);
     bytes.string("deepseek41.attention.indexer.key_length");
     bytes.scalar(4, 32);
     bytes.string("deepseek41.rope.scaling.original_context_length");

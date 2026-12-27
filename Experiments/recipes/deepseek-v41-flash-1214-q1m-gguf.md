@@ -35,15 +35,18 @@ without `READY`.
 
 ## Local prepared cache
 
-The source and prepared cache may coexist during preparation. The prepared
-cache is built with the native indexer and then reopened from a fresh process:
+Set `REQUESTER` to the requester JSON file, `SOURCE` to the verified shard
+directory and `STAGE0` and `STAGE1` to the two destination directories.
+The indexer plans the roles, stages their shards and reopens each stage
+in a fresh process. The source and staged files may coexist.
 
 ```bash
-ndnsf-di-gguf-index --pipeline-material <requester.json>
-ndnsf-di-gguf-index --stage-pipeline-material <requester.json> Stage0 <source> <stage0>
-ndnsf-di-gguf-index --stage-pipeline-material <requester.json> Stage1 <source> <stage1>
-ndnsf-di-gguf-index --pipeline-material <requester.json> Stage0 <stage0>
-ndnsf-di-gguf-index --pipeline-material <requester.json> Stage1 <stage1>
+set -eu
+ndnsf-di-gguf-index --pipeline-material "$REQUESTER"
+ndnsf-di-gguf-index --stage-pipeline-material "$REQUESTER" Stage0 "$SOURCE" "$STAGE0"
+ndnsf-di-gguf-index --stage-pipeline-material "$REQUESTER" Stage1 "$SOURCE" "$STAGE1"
+ndnsf-di-gguf-index --pipeline-material "$REQUESTER" Stage0 "$STAGE0"
+ndnsf-di-gguf-index --pipeline-material "$REQUESTER" Stage1 "$STAGE1"
 ```
 
 With just the requester file, `--pipeline-material` plans both roles. It
@@ -175,8 +178,9 @@ Changing the budgets or raising both context limits from 64 to 256 changes
 `artifact_profile_digest`, the catalog recipe and both role artifact digests.
 Preserve the original index bytes, including the paths recorded in the index.
 Check the new requester's recipe and profile digest against independently
-computed values. Run `ndnsf-di-gguf-index --pipeline-material <long-requester.json>`
-and check both returned role digests before staging.
+computed values. Set `REQUESTER` to the new file and run
+`ndnsf-di-gguf-index --pipeline-material "$REQUESTER"`. Check both
+returned role digests before staging.
 
 Use the same IDs in the input bundle. The pipeline preparation script checks
 the encoded input, enables `capture-gguf-blocks` on both providers and assigns
@@ -190,7 +194,18 @@ Read `MODEL_DIGEST` from `modelDigest` and `REVISION` from `sourceRevision`
 in the comparison policy. The material index has a separate digest.
 Set `COUNT` to 3 or 1 as described below.
 
+Use six CPU threads on each stage and in the reference runner. Preserve
+the runner log for each prefix, including the backend and the outcome of
+automatic flash attention selection. Leave `LLAMA_DSV41_SPARSE` unset for
+the default b11870 layout. With flash attention and half-precision masks,
+one sequence of 127 queries shares its keys and values. A single appended
+query gathers selected rows and retains the original window slots. Moving
+a visible row across a thread boundary can change rounding even when both
+runs use the same input tokens. Record any change to these settings before
+interpreting a difference in the scores.
+
 ```bash
+unset LLAMA_DSV41_SPARSE
 ndnsf-di-gguf-runner -m "$FIRST_SHARD" --tokens "$TOKEN_IDS" -n "$COUNT" -ngl 0 -t 6 -c 256 \
   --oracle-blocks --oracle-directory "$OUT" --oracle-cut 20 \
   --oracle-model-digest "$MODEL_DIGEST" --oracle-source-revision "$REVISION"

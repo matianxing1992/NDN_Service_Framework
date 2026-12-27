@@ -267,6 +267,9 @@ public:
     std::vector<ggml_fp16_t> gathered;
     ggml_tensor* kqMask = nullptr;
     auto* attnKeys = kv;
+    // b11870 gathers the selected rows per query for short batches. Longer
+    // single-sequence batches share one key/value plane across queries.
+    const bool gatherPerQuery = compressed && tokens <= 32;
     if (compressed) {
       auto* pre = ggml_new_graph_custom(ctx, GRAPH_NODES, false);
       ggml_set_output(qr);
@@ -283,45 +286,60 @@ public:
         selection = &*result.indexSelection;
       }
       const auto& rows = m_indexer->resolve(layer, beginPosition, tokens, *selection);
-      // Reproduce the reference graph layout: the raw window cache is padded to
-      // n_kv = align_up(max(256, used), 256) (mask zeros on the visible rows), and
-      // the compressed cache adds another aligned n_kv block.  For context 64 this
-      // is 256 raw + 256 compressed = 512 keys, which triggers the split-KV flash
-      // attention path with the same chunking as the reference.
-      const auto alignUp = [](std::uint64_t value, std::uint64_t alignment) {
-        return (value + alignment - 1) / alignment * alignment;
+      const auto padded = [](std::uint64_t count) {
+        return std::max<std::uint64_t>(1, (count + 255) / 256) * 256;
       };
-      std::uint64_t maxVisibleComp = 0;
-      std::vector<std::uint64_t> visibleRaw(tokens, 0);
-      std::vector<std::uint64_t> visibleComp(tokens, 0);
-      for (std::size_t token = 0; token < tokens; ++token) {
-        const auto windowEnd = history + token + 1;
-        visibleRaw[token] = std::min<std::uint64_t>(f.window, windowEnd);
-        visibleComp[token] = (beginPosition + token + 1) / geometry.compressRatio;
-        maxVisibleComp = std::max(maxVisibleComp, visibleComp[token]);
-      }
-      const auto rawNkv = alignUp(std::max<std::uint64_t>(256, beginPosition + tokens), 256);
-      const auto compNkv = alignUp(std::max<std::uint64_t>(256, maxVisibleComp), 256);
-      const auto stride = rawNkv + compNkv;
-      chargeRows(stride * headWidth * sizeof(ggml_fp16_t));
-      // First-pass graph storage is still live while its raw KV rows are gathered.
-      charge(ggml_gallocr_get_buffer_size(projected.get(), 0));
-      gathered.assign(tokens * stride * headWidth, ggml_fp16_t{0});
+      const auto maxVisible = (beginPosition + tokens) / geometry.compressRatio;
+      const auto rawSlots = padded(beginPosition + tokens);
+      const auto compSlots = gatherPerQuery ? std::min<std::uint64_t>(padded(maxVisible), c.indexTopK)
+                                            : padded(maxVisible);
+      const auto stride = rawSlots + compSlots;
+      const auto streams = gatherPerQuery ? tokens : 1;
+      const auto queries = gatherPerQuery ? 1 : tokens;
+
+      // The projection graph remains live until the window has been retained.
+      const auto projectionBytes = ggml_gallocr_get_buffer_size(projected.get(), 0);
+      charge(projectionBytes);
+      chargeRows(stride * sizeof(ggml_fp16_t));
+      charge(streams * stride * headWidth * sizeof(ggml_fp16_t));
+      const auto flags = gatherPerQuery ? 0 : maxVisible;
+      charge(flags);
+      std::vector<std::uint8_t> copied(flags, 0);
+      gathered.assign(streams * stride * headWidth, ggml_fp16_t{0});
       mask.assign(tokens * stride, masked);
+
+      // Keep raw positions in their original slots. Compacting them after an
+      // eviction changes where the CPU kernel splits the sum across threads.
       const auto* window = static_cast<const ggml_fp16_t*>(kv->data);
+      if (!gatherPerQuery) {
+        std::copy_n(window, keys * headWidth,
+                    gathered.data() + (beginPosition - history) * headWidth);
+      }
+      const auto unmasked = ggml_fp32_to_fp16(0.0f);
       for (std::size_t token = 0; token < tokens; ++token) {
         active();
-        const auto windowEnd = history + token + 1;
-        const auto visible = visibleRaw[token];
-        auto* destination = gathered.data() + token * stride * headWidth;
-        std::copy_n(window + (windowEnd - visible) * headWidth, visible * headWidth,
-                    destination);
-        // The reference top-k selection is sorted ascending, and the visible
-        // compressed rows are exactly the leading selection rows with index <
-        // visibleComp.  Keep that order and zero-pad the masked selection tail.
-        std::size_t compCount = 0;
+        const auto end = beginPosition + token + 1;
+        const auto visible = std::min<std::uint64_t>(f.window, end);
+        const auto first = end - visible;
+        auto* plane = gathered.data() + (gatherPerQuery ? token * stride * headWidth : 0);
+        auto* queryMask = mask.data() + token * stride;
+        if (gatherPerQuery) {
+          std::copy_n(window + (history + token + 1 - visible) * headWidth, visible * headWidth,
+                      plane + first * headWidth);
+        }
+        std::fill_n(queryMask + first, visible, unmasked);
+
+        const auto visibleComp = end / geometry.compressRatio;
+        std::size_t count = 0;
         for (const auto row : rows[token]) {
-          if (row >= visibleComp[token])
+          if (row >= visibleComp)
+            continue;
+          if (count >= visibleComp || count >= compSlots)
+            throw std::runtime_error("GGUF_CPU_SWA_INDEX_COUNT");
+          const auto slot = rawSlots + (gatherPerQuery ? count : row);
+          ++count;
+          queryMask[slot] = unmasked;
+          if (!gatherPerQuery && copied[row])
             continue;
           const auto* source = compressed->completedRows.data() +
                                std::uint64_t{row} * compressedWidth;
@@ -329,22 +347,16 @@ public:
                            [](auto x) { return std::isfinite(ggml_fp16_to_fp32(x)); })) {
             throw std::runtime_error("GGUF_CPU_SWA_NUMERICS");
           }
-          std::copy_n(source, headWidth,
-                      destination + (rawNkv + compCount) * headWidth);
-          ++compCount;
+          std::copy_n(source, headWidth, plane + slot * headWidth);
+          if (!gatherPerQuery)
+            copied[row] = 1;
         }
-        if (compCount > visibleComp[token])
-          throw std::runtime_error("GGUF_CPU_SWA_INDEX_COUNT");
-        std::fill_n(mask.begin() + token * stride, visible,
-                    ggml_fp32_to_fp16(0.0f));
-        std::fill_n(mask.begin() + token * stride + rawNkv, compCount,
-                    ggml_fp32_to_fp16(0.0f));
       }
       keepWindow();
-      workspace += ggml_gallocr_get_buffer_size(projected.get(), 0);
-      attnKeys = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, headWidth, stride, 1, tokens);
+      workspace += projectionBytes + flags;
+      attnKeys = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, headWidth, stride, 1, streams);
       attnKeys->data = gathered.data();
-      kqMask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, stride, 1, 1, tokens);
+      kqMask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, stride, queries, 1, streams);
       qr = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, f.queryRank, tokens);
       qr->data = queryLatents.data();
     }
@@ -354,15 +366,13 @@ public:
     kqMask->data = mask.data();
     auto* q = ggml_mul_mat(ctx, w[QUERY_B], qr);
     q = rotary(ggml_reshape_3d(ctx, q, headWidth, f.heads, tokens), false);
-    if (compressed)
+    if (gatherPerQuery)
       q = ggml_reshape_4d(ctx, q, headWidth, f.heads, 1, tokens);
-    // The reference raw path passes the F16 cache as both K and V, and its padded
-    // compressed path uses F16 per-chunk accumulation before F32 split-KV merge.
     auto* attended = ggml_flash_attn_ext(ctx, ggml_permute(ctx, q, 0, 2, 1, 3),
                                         attnKeys, attnKeys, kqMask,
                                         1.0f / std::sqrt(float(headWidth)), 0.0f, 0.0f);
     ggml_flash_attn_ext_add_sinks(attended, w[SINKS]);
-    if (compressed)
+    if (gatherPerQuery)
       attended = ggml_reshape_3d(ctx, attended, headWidth, f.heads, tokens);
     attended = rotary(attended, true);
     auto* grouped = ggml_reshape_3d(ctx, attended, groupWidth, f.outputGroups, tokens);

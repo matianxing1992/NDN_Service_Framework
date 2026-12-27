@@ -61,6 +61,7 @@
 #include <fstream>
 #include <functional>
 #include <future>
+#include <iomanip>
 #include <iterator>
 #include <numeric>
 #include <optional>
@@ -2655,6 +2656,81 @@ BOOST_AUTO_TEST_CASE(CpuAttentionCombinesWindowAndCompressedRowsUsingOneSoftmax)
   BOOST_CHECK_EXCEPTION(attention.run(0, 1, negative, first.nextState, {}, &compressed),
                         std::runtime_error, isError("GGUF_CPU_SWA_NUMERICS"));
   BOOST_CHECK_EQUAL(first.nextState.nextPosition(), 1u);
+
+  // Keep the same projections. The first head gives unit weight to each visible
+  // raw row, each selected compressed row and one zero-valued sink.
+  const auto longMaterial = [&](std::uint32_t topK) {
+    const auto name = std::to_string(topK);
+    const auto header = directory.path(name + ".gguf");
+    writeFile(header, makePipelineMetadata({2, 2}, {0}, {0}, -1, {}, true, false,
+                                           true, true, 256, 128, topK));
+    const auto manifest = nativeGgufMaterialIndexJson({header, weights});
+    const auto path = directory.path(name + ".json");
+    std::ofstream(path) << manifest;
+    auto contract = std::make_shared<NativeSelectionRoleV3>();
+    contract->layerEnd = 2;
+    contract->ggufMaterialIndexDigest = nativePlanningDigest(manifest);
+    return std::make_shared<const GgufPipelineMaterials>(GgufPipelineMaterials{
+      contract, nativeOpenPinnedGgufMaterialIndexFile(path, contract->ggufMaterialIndexDigest),
+      {}, {}, {}});
+  };
+  constexpr std::size_t ROW_WIDTH = 2 * WIDTH;
+  const std::vector<float> prompt(127 * WIDTH, 1.0f);
+  std::vector<std::uint16_t> rows(63 * ROW_WIDTH);
+  for (std::size_t row = 0; row < 63; ++row)
+    rows[row * ROW_WIDTH] = 0x2400; // +1/64
+  const GgufCompressedAttentionChunk chunk{0, rows};
+
+  // The 1214 profile can select every compressed row at this length. A shared
+  // 127-query batch preserves the small additions after the recent rows.
+  GgufCpuSwa full(longMaterial(512), 16U << 20, 6, 4U << 20);
+  const auto prefill = full.run(0, 0, prompt, {}, {}, &chunk);
+  BOOST_REQUIRE_EQUAL(prefill.output.size(), prompt.size());
+  BOOST_TEST_MESSAGE("127 queries: " << std::setprecision(10) << prefill.output[126 * WIDTH]);
+  BOOST_CHECK_SMALL(prefill.output[126 * WIDTH] - (127.0 + 63.0 / 64.0) / 191.0, 1e-6);
+  rows.resize(64 * ROW_WIDTH);
+  rows[63 * ROW_WIDTH] = 0x2400;
+  const auto at128 = full.run(0, 127, positive, prefill.nextState, {}, &chunk);
+  const auto at129 = full.run(0, 128, positive, at128.nextState, {}, &chunk);
+  const auto fresh = full.run(0, 0, std::vector<float>(129 * WIDTH, 1.0f), {}, {}, &chunk);
+  BOOST_CHECK_SMALL(at128.output.at(0) - 129.0 / 193.0, 1e-6);
+  BOOST_CHECK_SMALL(at129.output.at(0) - 129.0 / 193.0, 1e-6);
+  BOOST_CHECK_SMALL(fresh.output.at(128 * WIDTH) - 129.0 / 193.0, 1e-6);
+
+  // Six threads split 512 slots into chunks of 86. After the first eviction,
+  // shifting row 86 into slot 85 rounds 1/16 away in the first partial sum.
+  rows.assign(64 * ROW_WIDTH, 0);
+  std::vector<float> splitInputs(129 * WIDTH);
+  for (std::size_t token = 0; token < 129; ++token) {
+    const float value = token == 0 ? -1.f : token <= 85 ? 2.f : token == 86 ? 1.f / 16 : 0.f;
+    splitInputs[token * WIDTH] = value;
+    std::fill_n(splitInputs.begin() + token * WIDTH + 1, WIDTH - 1,
+                std::sqrt((WIDTH - value * value) / (WIDTH - 1)));
+  }
+  const auto last = splitInputs.begin() + 128 * WIDTH;
+  const auto before = full.run(0, 0, {splitInputs.begin(), last}, {}, {}, &chunk);
+  const auto after = full.run(0, 128, {last, splitInputs.end()}, before.nextState, {}, &chunk);
+  const auto all = full.run(0, 0, splitInputs, {}, {}, &chunk);
+  BOOST_TEST_MESSAGE("First eviction: " << std::setprecision(10) << after.output.at(0));
+  BOOST_CHECK_SMALL(before.output.at(127 * WIDTH) - (169.0 + 1.0 / 16.0) / 193.0, 1e-6);
+  BOOST_CHECK_SMALL(after.output.at(0) - (170.0 + 1.0 / 16.0) / 193.0, 1e-6);
+  BOOST_CHECK_SMALL(all.output.at(128 * WIDTH) - (170.0 + 1.0 / 16.0) / 193.0, 1e-6);
+
+  // Shared storage must not expose later rows to earlier queries or selected
+  // rows to other queries. With top-k two, tied scores keep the first two.
+  GgufCpuSwa sparse(longMaterial(2), 16U << 20, 6, 4U << 20);
+  for (std::size_t row = 0; row < 64; ++row)
+    rows[row * ROW_WIDTH] = row < 2 ? 0x2400 : 0x6400; // +1/64 or +1024
+  const auto limited = sparse.run(0, 0, std::vector<float>(128 * WIDTH, 1.f), {}, {}, &chunk);
+  for (std::size_t n = 1; n <= 128; ++n) {
+    const auto count = std::min<std::size_t>(n / 2, 2);
+    const auto expected = (n + count / 64.0) / (n + count + 1);
+    BOOST_CHECK_SMALL(limited.output.at((n - 1) * WIDTH) - expected, 1e-6);
+  }
+  // A single query gathers just two compressed slots. In the resulting
+  // 258-slot half-precision sum, the two small additions round away.
+  const auto one = sparse.run(0, 128, positive, limited.nextState, {}, &chunk);
+  BOOST_CHECK_SMALL(one.output.at(0) - 128.0 / 131.0, 1e-6);
 }
 
 BOOST_AUTO_TEST_CASE(CpuStageRunsClosedRangesAndRollsBackAfterOutputFailure)
@@ -3379,12 +3455,13 @@ runStageAcrossWindow(std::optional<std::size_t> marker, std::vector<NativeJson>*
       prompt[i] = i % 2 == 0 ? 2 : 0;
   }
   std::vector<std::uint32_t> tokens(prompt.begin(), prompt.end());
-  // The padded raw and compressed keys need 512 slots per row in addition
-  // to 2 MiB for verified reads. Retain the short test's limit as a control.
-  GgufCpuStage shortBudget(material(0, 3), limits);
+  // A shared plane fits the original 4 MiB limit. The verified reads alone
+  // need 2 MiB, leaving nothing for the attention graph at that limit.
+  auto insufficient = limits;
+  insufficient.attentionWorkspaceBytes = 2U << 20;
+  GgufCpuStage shortBudget(material(0, 3), insufficient);
   BOOST_CHECK_EXCEPTION(shortBudget.run(0, tokens, {}), std::runtime_error,
     [](const auto& error) { return std::string(error.what()) == "GGUF_CPU_SWA_WORKSPACE"; });
-  limits.attentionWorkspaceBytes = 16U << 20;
   const auto left = directory.path("left");
   const auto right = directory.path("right");
   const std::string leftProvider = "/A";
