@@ -291,6 +291,22 @@ def compact_qwen_rows(path: Path, rows: int, features: int) -> list[tuple[memory
     return list(zip(*matrices))
 
 
+def qwen_global_batch(recipe: dict, manifest: dict | None = None) -> int:
+    """Only the two-block recipe can combine two eight-row groups per update."""
+    batch = recipe.get("global_batch", 8)
+    steps = recipe.get("steps")
+    if type(batch) is not int or batch not in (8, 16):
+        raise SystemExit("invalid Qwen global_batch")
+    if batch == 16 and (recipe.get("schema") != "qwen-two-block-lora-v1" or
+                        type(steps) is not int or steps != 16):
+        raise SystemExit("global_batch 16 requires a 16-step two-block Qwen recipe")
+    if manifest is not None:
+        prepared = manifest.get("global_batch", 8)
+        if type(prepared) is not int or prepared != batch:
+            raise SystemExit("prepared Qwen global_batch differs from recipe.json")
+    return batch
+
+
 def audit_qwen_batches(recipe: dict, paths: list[Path], compact_shards: bool = False) -> list[str]:
     """Check each prepared global batch against the input recipe before starting actors."""
     two_blocks = recipe["schema"] == "qwen-two-block-lora-v1"
@@ -298,13 +314,18 @@ def audit_qwen_batches(recipe: dict, paths: list[Path], compact_shards: bool = F
                 "qwen-two-block-lora-v1": 64 * 1024 + 1}.get(recipe["schema"])
     if features is None:
         raise SystemExit("unknown Qwen batch layout")
-    if two_blocks and (len(recipe["shards"]) != 2 or
-                       any(len(rows) != 4 * recipe["steps"] for rows in recipe["shards"])):
-        raise SystemExit("invalid Qwen two-block source shards")
-    local_rows = 8 // len(paths)
+    batch = qwen_global_batch(recipe)
+    if compact_shards and not two_blocks:
+        raise SystemExit("--compact-shards requires the two-block Qwen recipe")
+    sources = recipe.get("shards")
+    if (not isinstance(sources, list) or len(sources) != batch // 4 or
+            any(not isinstance(rows, list) or len(rows) != 4 * recipe["steps"]
+                for rows in sources)):
+        raise SystemExit("invalid Qwen source shards")
+    if len(paths) not in (1, 2, 4):
+        raise SystemExit("invalid Qwen replica count")
+    local_rows = batch // len(paths)
     if compact_shards:
-        if not two_blocks:
-            raise SystemExit("--compact-shards requires the two-block Qwen recipe")
         shards = [compact_qwen_rows(path, recipe["steps"] * local_rows, features)
                   for path in paths]
     else:
@@ -316,9 +337,7 @@ def audit_qwen_batches(recipe: dict, paths: list[Path], compact_shards: bool = F
     for step in range(recipe["steps"]):
         begin = step * local_rows
         actual = [row for rows in shards for row in rows[begin:begin + local_rows]]
-        expected = [row for rows in recipe["shards"] for row in rows[step * 4:step * 4 + 4]]
-        if len(expected) != 8:
-            raise SystemExit("incomplete Qwen source batch")
+        expected = [row for rows in sources for row in rows[step * 4:step * 4 + 4]]
         digest = hashlib.sha256()
         for sample, source in zip(actual, expected):
             if (len(source["x"]) != features or source["label"] not in range(4) or
@@ -788,12 +807,13 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("prepared aggregation differs from requested layout")
     if manifest.get("compact_shards", False) is not args.compact_shards:
         raise SystemExit("prepared shard encoding differs from requested layout")
-    if args.dataset == "qwen" and (manifest.get("dataset") != "qwen" or
-                                   manifest.get("replicas") != args.providers or
-                                   manifest.get("layout_steps") != args.steps or
-                                   manifest.get("recipe_schema", "qwen-down-lora-v1") != recipe["schema"] or
-                                   manifest.get("recipe_digest") != recipe_digest):
-        raise SystemExit("prepared Qwen manifest differs from recipe.json")
+    if args.dataset == "qwen":
+        if (manifest.get("dataset") != "qwen" or manifest.get("replicas") != args.providers or
+                manifest.get("layout_steps") != args.steps or
+                manifest.get("recipe_schema", "qwen-down-lora-v1") != recipe["schema"] or
+                manifest.get("recipe_digest") != recipe_digest):
+            raise SystemExit("prepared Qwen manifest differs from recipe.json")
+        record["global_batch"] = qwen_global_batch(recipe, manifest)
     local_shards = distribute_shards(probe_root, manifest, providers, provider_dirs,
                                      per_role_arguments, args.verify_repeat)
     if args.dataset == "qwen":

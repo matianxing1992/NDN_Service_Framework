@@ -1814,6 +1814,8 @@ runPrepare(const PrepareArguments& options)
     manifest["dataset"] = "qwen";
     manifest["recipe_schema"] = recipe->schema;
     manifest["recipe_digest"] = recipe->digest;
+    if (reference.count("global_batch"))
+      manifest["global_batch"] = layout.rowsPerStep;
     manifest["base_sha256"] = qwen_probe::BASE_SHA256;
     manifest["learning_rate"] = recipe->learningRate;
     if (twoBlocks)
@@ -2528,7 +2530,7 @@ runVerify(const VerifyArguments& options)
     }
     // A partial microbatch still takes one masked graph execution.
     spec.accumulation = isQwen
-      ? (qwen_probe::GLOBAL_BATCH / roles.size() + batchRows - 1) / batchRows
+      ? (roles.front().stepRanges.front().second + batchRows - 1) / batchRows
       : SHARD_ROWS / options.steps / BATCH_ROWS;
   }
   if (options.checkCli) {
@@ -2791,6 +2793,14 @@ runVerify(const VerifyArguments& options)
     report.check("dp-sealed-plan", trained.planDigest == expectedPlanDigest,
                  "result plan digest " + trained.planDigest +
                  " differs from the plan this request sealed " + expectedPlanDigest);
+    if (isQwen) {
+      const auto batch = qwen_probe::globalBatch(manifest);
+      const auto capacity = roles.size() * qwen_probe::BATCH;
+      report.check("qwen-sealed-accumulation",
+                   plan.spec.accumulation == (batch + capacity - 1) / capacity &&
+                   reloaded.planDigest == expectedPlanDigest,
+                   "sealed accumulation or reloaded plan differs from the Qwen batch");
+    }
 
     const auto planRoles = plan.roles();
     bool roleNamesMatch = planRoles.size() == roles.size();

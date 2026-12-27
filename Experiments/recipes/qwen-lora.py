@@ -360,14 +360,16 @@ def grouped_schedule(rng, labels):
     return batches
 
 
-def select(oracle, size, paired):
-    """Use the original validation sweep or replay its fixed update budget on paired data."""
+def select(oracle, size, paired, global_batch=8):
+    """Compare learning rates on the exact microbatch order used by the Providers."""
     rng = np.random.default_rng(294)
     scale = 3072**-0.5
     initial = (rng.uniform(-scale, scale, (2, 3072)).astype(np.float32).astype(np.float64),
                np.zeros((1024, 2)))
     if paired == "grouped":
         schedule = grouped_schedule(rng, oracle.y[:size])
+        # Keep the same four-row microbatches and the same RNG state for initialization.
+        schedule = schedule.reshape(-1, global_batch // 4, 4)
     else:
         # Split each class once between Providers. Shuffle within each shard per epoch.
         classes = [rng.permutation(np.where(oracle.y[:size] == i)[0]).reshape(2, -1)
@@ -395,6 +397,8 @@ def select(oracle, size, paired):
                    max_split_error=oracle.split_error, trials=[])
     if oracle.schema == BLOCK_SCHEMA:
         summary["adam_epsilon"] = epsilon
+        if global_batch != 8:
+            summary["global_batch"] = global_batch
     if oracle.schema != DOWN_SCHEMA:
         zero_logits, zero_gradients = oracle.compute(schedule[0].ravel(), *initial)
         if oracle.schema == UP_DOWN_SCHEMA:
@@ -406,7 +410,7 @@ def select(oracle, size, paired):
     for rate in rates:
         weights = [p.copy() for p in initial]
         m, v = [0.] * len(weights), [0.] * len(weights)
-        for step, batch in enumerate(schedule.reshape(-1, 8), 1):
+        for step, batch in enumerate(schedule.reshape(-1, global_batch), 1):
             if step == 2:
                 # Keep the nonzero second-step check for the selected learning rate.
                 second_step = [p.copy() for p in weights]
@@ -416,7 +420,7 @@ def select(oracle, size, paired):
                 v[i] = 0.999 * v[i] + 0.001 * g**2
                 update = m[i] / (1 - 0.9**step) / (np.sqrt(v[i] / (1 - 0.999**step)) + epsilon)
                 weights[i] -= rate * update
-            if step % (size // 8):
+            if step % (size // global_batch):
                 continue
             logits, _ = oracle.compute(valid, *weights)
             trial = dict(rate=rate, steps=step, ce=losses(logits, y).mean(),
@@ -447,7 +451,8 @@ def prepare(args):
         return Reference(args.asset_root, examples, features, args.up_down)
 
     oracle = reference(development, rows)
-    summary, initial, selected, schedule = select(oracle, len(inputs["train"]), args.paired)
+    summary, initial, selected, schedule = select(oracle, len(inputs["train"]), args.paired,
+                                                  args.global_batch)
     summary.update(corpus_sha256=file_digest(CORPUS), prompt=PROMPT)
     if args.paired:
         summary["training_pairs_sha256"] = file_digest(TRAIN_PAIRS)
@@ -474,6 +479,8 @@ def prepare(args):
                                  adapted=adapted.tolist()))
     if args.two_blocks:
         recipe["adam_epsilon"] = summary["adam_epsilon"]
+        if args.global_batch != 8:
+            recipe["global_batch"] = args.global_batch
     save(root / "recipe.json", recipe)
     print("recipe_sha256", file_digest(root / "recipe.json"))
 
@@ -544,6 +551,11 @@ def export(args):
     selected = read_json(root / "selection.json")
     if schema not in LAYOUTS or recipe["schema"] != schema:
         raise ValueError("unsupported Qwen LoRA recipe")
+    batch = recipe.get("global_batch", 8)
+    if (batch not in ((8, 16) if schema == BLOCK_SCHEMA else (8,)) or
+            any(type(r.get("global_batch", 8)) is not int or r.get("global_batch", 8) != batch
+                for r in (selected, recipe, manifest)) or len(recipe["shards"]) * 4 != batch):
+        raise ValueError("Qwen global batch mismatch")
     if schema == BLOCK_SCHEMA and any(record.get("adam_epsilon") != BLOCK_ADAM_EPSILON
                                       for record in (selected, recipe, manifest)):
         raise ValueError("Qwen two-block AdamW epsilon mismatch")
@@ -701,7 +713,9 @@ def main():
     schedules.add_argument("--paired", action="store_const", const="independent",
                            help="shuffle 128 original and 128 paired requests by class")
     schedules.add_argument("--group-pairs", dest="paired", action="store_const", const="grouped",
-                           help="keep each scene in one microbatch for the same 32 updates")
+                           help="keep each scene in one microbatch")
+    prepare_cli.add_argument("--global-batch", type=int, choices=(8, 16), default=8,
+                             help="rows per update (default 8, 16 requires --two-blocks)")
     export_cli = modes.add_parser("export")
     export_cli.add_argument("--data-dir", type=Path, required=True)
     export_cli.add_argument("--probe-root", type=Path, required=True)
@@ -726,6 +740,8 @@ def main():
         parser.error("--up-down requires --group-pairs")
     if args.mode == "prepare" and args.two_blocks and args.paired != "grouped":
         parser.error("--two-blocks requires --group-pairs")
+    if args.mode == "prepare" and args.global_batch == 16 and not args.two_blocks:
+        parser.error("--global-batch 16 requires --two-blocks")
     validate_manifest(args.asset_root / "asset-manifest.json", MODEL)
     if args.mode == "prepare":
         prepare(args)

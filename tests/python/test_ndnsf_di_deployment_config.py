@@ -3151,27 +3151,58 @@ def test_compact_shards_require_two_block_qwen(tmp_path, monkeypatch):
             launcher['audit_qwen_batches'](dict(schema=schema), [tmp_path], compact_shards=True)
 
 
-@pytest.mark.parametrize('compact', [False, True])
-def test_qwen_two_block_batch_oracle_checks_sequence_and_role_order(tmp_path, monkeypatch, compact):
+def test_qwen_global_batch_matches_prepared_manifest(monkeypatch):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    batch = runpy.run_path(
+        str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['qwen_global_batch']
+    legacy = dict(schema='qwen-up-down-lora-v1', steps=16)
+    assert batch(legacy, {}) == batch(dict(legacy, global_batch=8), {}) == 8
+    with pytest.raises(SystemExit, match='global_batch'):
+        batch(dict(legacy, global_batch=16))
+    full = dict(schema='qwen-two-block-lora-v1', steps=16, global_batch=16)
+    assert batch(full, dict(global_batch=16)) == 16
+    for value in (None, True, '16', 16.0, 4, 12, 32):
+        with pytest.raises(SystemExit, match='global_batch'):
+            batch(dict(full, global_batch=value))
+    for steps in (15, 17, 32):
+        with pytest.raises(SystemExit, match='global_batch'):
+            batch(dict(full, steps=steps))
+    for manifest in ({}, dict(global_batch=8), dict(global_batch=16.0)):
+        with pytest.raises(SystemExit, match='global_batch'):
+            batch(full, manifest)
+
+
+@pytest.mark.parametrize('compact,batch', [(False, 8), (True, 8), (True, 16)])
+def test_qwen_two_block_batch_oracle_checks_sequence_and_role_order(tmp_path, monkeypatch,
+                                                                    compact, batch):
     monkeypatch.setattr(sys, 'path', sys.path.copy())
     audit = runpy.run_path(
         str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['audit_qwen_batches']
-    rows, prepared = [], []
-    digest = hashlib.sha256()
-    for i in range(8):
+    rows, prepared, wires = [], [], []
+    for i in range(batch):
         length = 1 if i < 4 else 64
         values = [i + 1] + [0] * 65535 + [length]
         labels = [int(j == i % 4) for j in range(4)]
         rows.append(dict(x=values, label=i % 4))
         prepared.append(dict(features=values, labels=labels))
-        digest.update(struct.pack('<f', i + 1) + bytes(4 * 65535) +
-                      struct.pack('<5f', length, *labels))
-    recipe = dict(schema='qwen-two-block-lora-v1', steps=1, shards=[rows[:4], rows[4:]])
+        wires.append(struct.pack('<f', i + 1) + bytes(4 * 65535) +
+                     struct.pack('<5f', length, *labels))
+    # Rotate the rows so a repeated or skipped step changes the expected digest.
+    steps = 16 if batch == 16 else 1
+    order = [[(step + i) % batch for i in range(batch)] for step in range(steps)]
+    digests = ['sha256:' + hashlib.sha256(b''.join(wires[i] for i in step)).hexdigest()
+               for step in order]
+    sources = [[rows[i] for step in order for i in step[start:start + 4]]
+               for start in range(0, batch, 4)]
+    recipe = dict(schema='qwen-two-block-lora-v1', steps=steps, shards=sources)
+    if batch == 16:
+        recipe['global_batch'] = batch
     for replicas in (1, 4):
-        count = 8 // replicas
+        local = batch // replicas
         paths = []
-        for start in range(0, 8, count):
-            samples = prepared[start:start + count]
+        for start in range(0, batch, local):
+            samples = [prepared[i] for step in order for i in step[start:start + local]]
+            count = len(samples)
             if compact:
                 path = tmp_path / f'shard-{replicas}-{start}' / 'v2.shard'
                 path.parent.mkdir()
@@ -3188,9 +3219,14 @@ def test_qwen_two_block_batch_oracle_checks_sequence_and_role_order(tmp_path, mo
                 path = tmp_path / f'{start}.shard'
                 path.write_text(json.dumps(dict(samples=samples)))
             paths.append(path)
-        assert audit(recipe, paths, compact) == ['sha256:' + digest.hexdigest()]
+        assert audit(recipe, paths, compact) == digests
     with pytest.raises(SystemExit, match='differs from recipe'):
         audit(recipe, paths[::-1], compact)
+    if batch == 16:
+        for invalid in (sources[:2], sources + sources[:1], [sources[0][1:], *sources[1:]]):
+            with pytest.raises(SystemExit, match='source shards'):
+                audit(dict(recipe, shards=invalid), paths, compact)
+        return
     if compact:
         path = paths[0]
         data = path.read_bytes()

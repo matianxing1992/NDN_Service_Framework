@@ -896,7 +896,7 @@ token against the installed prediction graph.
 
 Use `qwen_routing prepare --group-pairs --two-blocks --data-dir "$HOST/blocks"`.
 Use this directory for training and export. The two adapters share the previous
-recipe's rank, alpha, parameter count, grouped batches and 32-step budget.
+recipe's rank, alpha and parameter count. By default each of 32 updates uses eight rows.
 This recipe sets AdamW epsilon to 0.0001 to limit the effect of FP32 rounding
 on near-zero gradients. Both single-block recipes retain 1e-8.
 Preparation chooses the lowest validation cross-entropy among learning rates
@@ -910,6 +910,19 @@ loss. The launcher sets a 180-second Provider lease for this recipe in all
 layouts. The FP64 check measures the error caused by dropping gradients at earlier
 positions. Export loads the two down projections into the full 28-block model
 and checks the resulting logits for all 32 held-out prompts.
+
+For a four-Provider scaling comparison, prepare a separate directory with
+`qwen_routing prepare --group-pairs --two-blocks --global-batch 16 --data-dir "$HOST/b16"`.
+This groups consecutive four-row microbatches into 16 updates in the original
+256-row order. One Provider accumulates four microbatches per update. With four
+Providers, each computes one full microbatch. Preparation repeats the validation
+sweep and computes a new FP64 reference because the update schedule changed.
+
+Use that same directory for both layouts. For a matched star run, pass
+`--placement fixed --compact-shards --verify-repeat 4` to both launches. Use
+`--providers 1` for the control and `--providers 4 --hierarchical --binary-optimizer-digest`
+for the parallel run. Compare the first SDK training interval separately from
+the median of the next three requests. Each request starts from the original factors.
 
 For a single-Provider control use `--providers 1`. For both four-Provider runs
 use `--providers 4 --sites constrained --placement fixed`. Add

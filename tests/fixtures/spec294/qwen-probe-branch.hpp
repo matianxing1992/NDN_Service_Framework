@@ -11,7 +11,8 @@ constexpr std::int64_t SEQUENCE_WIDTH = 64 * 1024 + 1;
 constexpr double BLOCK_ADAM_EPSILON = 1e-4;
 constexpr std::size_t CLASSES = 4;
 constexpr std::size_t BATCH = 4;
-constexpr std::size_t GLOBAL_BATCH = 2 * BATCH;
+constexpr std::size_t DEFAULT_GLOBAL_BATCH = 2 * BATCH;
+constexpr std::size_t FULL_GLOBAL_BATCH = 4 * BATCH;
 constexpr std::size_t A_ELEMENTS = 2 * 3072;
 constexpr std::size_t B_ELEMENTS = 1024 * 2;
 constexpr char LAYER[] = "model.layers.27.mlp.down_proj";
@@ -70,6 +71,31 @@ bool
 supportsReplicas(std::uint64_t replicas)
 {
   return replicas == 1 || replicas == 2 || replicas == 4;
+}
+
+std::uint64_t
+globalBatch(const NativeJson& document)
+{
+  const auto field = document.find("global_batch");
+  if (field == document.end())
+    return DEFAULT_GLOBAL_BATCH;
+  if (!field->is_number_unsigned())
+    throw std::runtime_error("Qwen global_batch must be an unsigned integer");
+  return field->get<std::uint64_t>();
+}
+
+/** A full batch joins two consecutive eight-row groups from the same 256-row epoch. */
+std::uint64_t
+checkedGlobalBatch(const NativeJson& document, const std::string& schema, std::uint64_t steps)
+{
+  const auto rows = globalBatch(document);
+  if (rows != DEFAULT_GLOBAL_BATCH &&
+      !(rows == FULL_GLOBAL_BATCH && schema == TWO_BLOCK_SCHEMA && steps == 16))
+    throw std::runtime_error("Qwen global_batch must be 8 or 16 for a 16-step two-block recipe");
+  if (steps < 2 || steps > std::numeric_limits<std::uint64_t>::max() / rows ||
+      (schema == TWO_BLOCK_SCHEMA && steps > 32))
+    throw std::runtime_error("invalid Qwen LoRA update count");
+  return rows;
 }
 
 /** TrainingProgram's sorted name and content digest over load_frozen() from the
@@ -278,12 +304,12 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
       !document.at("steps").is_number_unsigned())
     throw std::runtime_error("invalid Qwen optimizer settings");
   const auto steps = document.at("steps").get<std::uint64_t>();
+  const auto batch = checkedGlobalBatch(document, recipe.schema, steps);
   auto& shards = document.at("shards");
-  if (!shards.is_array() || shards.size() != 2 || steps < 2 ||
-      steps > std::numeric_limits<std::uint64_t>::max() / GLOBAL_BATCH)
-    throw std::runtime_error("Qwen LoRA needs two shards and at least two updates");
-  if (twoBlocks && (steps > 32 || document.at("holdout").size() > 32))
-    throw std::runtime_error("Qwen two-block recipe exceeds 32 updates or 32 holdout rows");
+  if (!shards.is_array() || shards.size() != batch / BATCH)
+    throw std::runtime_error("Qwen source shard count differs from global_batch");
+  if (twoBlocks && document.at("holdout").size() > 32)
+    throw std::runtime_error("Qwen two-block recipe exceeds 32 holdout rows");
   for (const auto& samples : shards) {
     if (!samples.is_array() || samples.size() != steps * BATCH)
       throw std::runtime_error("Qwen source shard must have four rows per step");
@@ -309,14 +335,14 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
   auto& layout = recipe.layout;
   layout.replicas = replicas;
   layout.steps = steps;
-  layout.rowsPerStep = GLOBAL_BATCH;
+  layout.rowsPerStep = batch;
   layout.roleStepRows.resize(replicas);
   layout.roleStepRanges.resize(replicas);
-  const auto localRows = GLOBAL_BATCH / replicas;
+  const auto localRows = batch / replicas;
   layout.roleRows.assign(replicas, steps * localRows);
-  recipe.features.reserve(steps * GLOBAL_BATCH * width);
-  // Each step visits source 0 then source 1. With one Provider both
-  // microbatches are contiguous in its local shard and share one update.
+  recipe.features.reserve(steps * batch * width);
+  // Split the ordered source microbatches into consecutive role ranges.
+  // A single Provider accumulates all of them before the same update.
   for (std::size_t role = 0; role < replicas; ++role) {
     for (std::size_t step = 0; step < steps; ++step) {
       layout.roleStepRanges[role].emplace_back(step * localRows, localRows);
@@ -337,6 +363,8 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
   recipe.reference = NativeJson{
     {"schema", kReferenceSchema},
     {"scenarios", NativeJson::array({NativeJson{{"steps", steps}, {"parameters", parameters}}})}};
+  if (document.count("global_batch"))
+    recipe.reference["global_batch"] = batch;
   const auto& held = document.at("holdout");
   if (!held.is_array() || held.empty())
     throw std::runtime_error("Qwen requires an independent holdout");
@@ -362,7 +390,10 @@ checkedJson(const NativeJson& manifest, const std::string& key)
   const auto wire = readFile(manifest.at(key).get<std::string>());
   if (nativePlanningDigest(wire) != manifest.at(key + "_digest").get<std::string>())
     throw std::runtime_error("Qwen " + key + " digest mismatch");
-  return nativeParseJson(wire);
+  auto document = nativeParseJson(wire);
+  if (key == "reference" && globalBatch(document) != globalBatch(manifest))
+    throw std::runtime_error("Qwen global_batch differs from the numerical reference");
+  return document;
 }
 
 /** Check both the submitted request and the reloaded result against the same layout. */
@@ -373,15 +404,20 @@ checkLayout(const NativeJson& manifest, std::uint64_t replicas, std::uint64_t st
   if (!supportsReplicas(replicas) || !manifest.at("replicas").is_number_unsigned() ||
       manifest.at("replicas") != replicas || !roles.is_array() || roles.size() != replicas)
     throw std::runtime_error("Qwen member count differs from the prepared layout");
-  if (steps < 2 || steps > std::numeric_limits<std::uint64_t>::max() / GLOBAL_BATCH ||
-      !manifest.at("layout_steps").is_number_unsigned() || manifest.at("layout_steps") != steps ||
-      manifest.at("mode") != "sync-dp" || manifest.at("geometry").at("batch_rows") != BATCH)
+  const auto schema = manifest.value("recipe_schema", std::string{DOWN_SCHEMA});
+  const auto batch = checkedGlobalBatch(manifest, schema, steps);
+  const auto& geometry = manifest.at("geometry");
+  if (!manifest.at("layout_steps").is_number_unsigned() || manifest.at("layout_steps") != steps ||
+      manifest.at("mode") != "sync-dp" ||
+      !geometry.at("batch_rows").is_number_unsigned() || geometry.at("batch_rows") != BATCH ||
+      !geometry.at("sample_capacity").is_number_unsigned() ||
+      geometry.at("sample_capacity") != BATCH)
     throw std::runtime_error("Qwen steps or batch geometry differ from the prepared layout");
   if (manifest.at("shard") != roles.front().at("shard") ||
       manifest.at("provider_identity") != roles.front().at("provider_identity"))
     throw std::runtime_error("Qwen first Provider and shard differ from the role table");
 
-  const auto localRows = GLOBAL_BATCH / replicas;
+  const auto localRows = batch / replicas;
   std::set<std::string> providers;
   std::set<std::string> shardIds;
   for (std::size_t i = 0; i < replicas; ++i) {
@@ -393,7 +429,8 @@ checkLayout(const NativeJson& manifest, std::uint64_t replicas, std::uint64_t st
     if (role.at("role_index") != i || provider.empty() || !providers.insert(provider).second ||
         id.empty() || !shardIds.insert(id).second)
       throw std::runtime_error("Qwen role has an invalid index, Provider or shard identity");
-    if (shard.at("rows") != steps * localRows || !ranges.is_array() || ranges.size() != steps)
+    if (!shard.at("rows").is_number_unsigned() || shard.at("rows") != steps * localRows ||
+        !ranges.is_array() || ranges.size() != steps)
       throw std::runtime_error("Qwen shard row count differs from the step table");
     for (std::size_t step = 0; step < steps; ++step) {
       const auto& range = ranges.at(step);
