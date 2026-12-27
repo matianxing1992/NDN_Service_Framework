@@ -291,6 +291,35 @@ dividesSgdSteps(std::uint64_t value)
   return value > 0 && SGD_STEPS % value == 0;
 }
 
+/** A named partition fixes both the ordering of each eight-row group and its split. */
+std::string
+checkedPartition(const NativeJson& document)
+{
+  if (!document.count("partition") && !document.count("role_batch_rows"))
+    return {};
+  const auto name = document.at("partition").get<std::string>();
+  const auto& widths = document.at("role_batch_rows");
+  constexpr std::array<std::uint64_t, 4> unequal{1, 2, 2, 3};
+  if ((name != "mild" && name != "severe" && name != "unequal") ||
+      document.at("optimizer") != "sgd" || document.at("mode") != "fedavg" ||
+      document.at("local_steps") != SGD_STEPS || !widths.is_array() ||
+      widths.size() != unequal.size())
+    throw std::runtime_error("Qwen partition requires four roles and a single FedAvg round");
+  for (std::size_t i = 0; i < unequal.size(); ++i) {
+    const auto expected = name == "unequal" ? unequal[i] : SGD_BATCH_ROWS;
+    if (!widths.at(i).is_number_unsigned() || widths.at(i) != expected)
+      throw std::runtime_error("Qwen role batch widths differ from the named partition");
+  }
+  return name;
+}
+
+std::uint64_t
+roleBatchRows(const NativeJson& document, std::size_t role, std::uint64_t defaultRows)
+{
+  return document.count("role_batch_rows")
+           ? document.at("role_batch_rows").at(role).get<std::uint64_t>() : defaultRows;
+}
+
 std::uint64_t
 sgdInterval(const NativeJson& document)
 {
@@ -329,6 +358,7 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
   recipe.schema = document.at("schema").get<std::string>();
   recipe.programLayout = trainingLayout(recipe.schema);
   const bool twoBlocks = recipe.schema == TWO_BLOCK_SCHEMA;
+  const auto partition = checkedPartition(document);
   recipe.sgd = document.count("optimizer") || document.count("mode") ||
                document.count("local_steps") || document.count("rounds");
   std::uint64_t interval = 1;
@@ -339,6 +369,7 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
     const auto selection = nativeParseJson(readFile(directory / "selection.json"));
     const auto& selected = selection.at("selected");
     if (checkSgdSchedule(selection) != interval || selection.at("mode") != document.at("mode") ||
+        checkedPartition(selection) != partition ||
         selection.at("pair_schedule") != "grouped" ||
         !selected.at("steps").is_number_unsigned() || selected.at("steps") != SGD_STEPS ||
         !selected.at("rate").is_number() || selected.at("rate") != document.at("learning_rate"))
@@ -394,17 +425,18 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
   layout.rowsPerStep = batch;
   layout.roleStepRows.resize(replicas);
   layout.roleStepRanges.resize(replicas);
-  const auto localRows = batch / replicas;
-  layout.roleRows.assign(replicas, steps * localRows);
   recipe.features.reserve(steps * batch * width);
   // Split the ordered source microbatches into consecutive role ranges.
-  // A single Provider accumulates all of them before the same update.
+  // A role can straddle the boundary between two four-row sources.
+  std::size_t first = 0;
   for (std::size_t role = 0; role < replicas; ++role) {
+    const auto localRows = roleBatchRows(document, role, batch / replicas);
+    layout.roleRows.push_back(steps * localRows);
     for (std::size_t step = 0; step < steps; ++step) {
       if (step % interval == 0)
         layout.roleStepRanges[role].emplace_back(step * localRows, interval * localRows);
       auto& rows = layout.roleStepRows[role].emplace_back();
-      for (std::size_t index = role * localRows; index < (role + 1) * localRows; ++index) {
+      for (std::size_t index = first; index < first + localRows; ++index) {
         auto& sample = shards.at(index / BATCH).at(step * BATCH + index % BATCH);
         const auto x = readValues(sample.at("x"), width, "X");
         const auto label = readLabel(sample);
@@ -416,6 +448,7 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
           recipe.labels.push_back(i == label ? 1.0f : 0.0f);
       }
     }
+    first += localRows;
   }
   recipe.reference = NativeJson{{"schema", kReferenceSchema}};
   if (recipe.sgd) {
@@ -423,6 +456,10 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
                               "learning_rate"})
       recipe.reference[field] = document.at(field);
     recipe.reference["recipe_digest"] = recipe.digest;
+    if (!partition.empty()) {
+      recipe.reference["partition"] = partition;
+      recipe.reference["role_batch_rows"] = document.at("role_batch_rows");
+    }
   }
   if (recipe.sgd && document.at("mode") == "fedavg") {
     const auto rounds = document.at("rounds").get<std::uint64_t>();
@@ -464,6 +501,8 @@ checkedJson(const NativeJson& manifest, const std::string& key)
     throw std::runtime_error("Qwen " + key + " digest mismatch");
   auto document = nativeParseJson(wire);
   if (key == "reference") {
+    if (checkedPartition(document) != checkedPartition(manifest))
+      throw std::runtime_error("Qwen partition differs from the numerical reference");
     if (globalBatch(document) != globalBatch(manifest))
       throw std::runtime_error("Qwen global_batch differs from the numerical reference");
     if (manifest.count("optimizer")) {
@@ -501,6 +540,7 @@ checkLayout(const NativeJson& manifest, std::uint64_t replicas, std::uint64_t ve
   const auto schema = manifest.value("recipe_schema", std::string{DOWN_SCHEMA});
   if (manifest.at("mode") != (fedAvg ? "fedavg" : "sync-dp"))
     throw std::runtime_error("Qwen request mode differs from the prepared layout");
+  checkedPartition(manifest);
   const bool sgd = manifest.count("optimizer") != 0;
   const auto interval = sgd ? sgdInterval(manifest) : 1;
   if (sgd) {
@@ -531,11 +571,11 @@ checkLayout(const NativeJson& manifest, std::uint64_t replicas, std::uint64_t ve
       manifest.at("provider_identity") != roles.front().at("provider_identity"))
     throw std::runtime_error("Qwen first Provider and shard differ from the role table");
 
-  const auto localRows = batch / replicas;
-  const auto rowsPerCommit = interval * localRows;
   std::set<std::string> providers;
   std::set<std::string> shardIds;
   for (std::size_t i = 0; i < replicas; ++i) {
+    const auto localRows = roleBatchRows(manifest, i, batch / replicas);
+    const auto rowsPerCommit = interval * localRows;
     const auto& role = roles.at(i);
     const auto& shard = role.at("shard");
     const auto& ranges = role.at("step_ranges");

@@ -307,11 +307,28 @@ def qwen_global_batch(recipe: dict, manifest: dict | None = None) -> int:
     return batch
 
 
+def qwen_role_widths(record: dict, batch: int, providers: int) -> list[int]:
+    """Return each role's share of one input group, in sealed role order."""
+    if "partition" not in record and "role_batch_rows" not in record:
+        return [batch // providers] * providers
+    kind = record.get("partition")
+    widths = record.get("role_batch_rows")
+    expected = [1, 2, 2, 3] if kind == "unequal" else [2] * 4
+    if (kind not in ("mild", "severe", "unequal") or providers != 4 or batch != 8 or
+            widths != expected or any(type(w) is not int for w in widths)):
+        raise SystemExit("invalid Qwen partition or role batch widths")
+    return widths
+
+
 def check_qwen_recipe(recipe: dict, mode: str, providers: int, rounds: int) -> tuple[int, int]:
     """Resolve the number of DP commits or federated rounds before staging any inputs."""
     steps = recipe.get("steps")
     if type(steps) is not int or steps < 2:
         raise SystemExit("Qwen recipe.json must specify at least two integer steps")
+    if "partition" in recipe or "role_batch_rows" in recipe:
+        if mode != "fedavg" or recipe.get("local_steps") != 32:
+            raise SystemExit("Qwen partition study requires one federated round")
+        qwen_role_widths(recipe, 8, providers)
     if "optimizer" not in recipe:
         if mode != "sync-dp" or any(k in recipe for k in ("mode", "local_steps", "rounds")):
             raise SystemExit("Qwen AdamW requires sync-dp")
@@ -337,13 +354,19 @@ def check_qwen_recipe(recipe: dict, mode: str, providers: int, rounds: int) -> t
 def check_qwen_sgd_ranges(recipe: dict, manifest: dict) -> None:
     """Check the sealed roles against the 32 original groups before moving any shard."""
     local = recipe["local_steps"]
-    if len(manifest["roles"]) != 4 or manifest["geometry"]["batch_rows"] != 2:
+    default_width = manifest["geometry"]["batch_rows"]
+    if len(manifest["roles"]) != 4 or type(default_width) is not int or default_width != 2:
         raise SystemExit("wrong Qwen SGD role count or batch width")
-    for role in manifest["roles"]:
+    widths = qwen_role_widths(recipe, 8, 4)
+    if (manifest.get("partition") != recipe.get("partition") or
+            qwen_role_widths(manifest, 8, 4) != widths):
+        raise SystemExit("prepared Qwen partition differs from recipe")
+    for role, width in zip(manifest["roles"], widths):
         ranges = role["step_ranges"]
-        if (role["shard"]["rows"] != 64 or len(ranges) != 32 // local or
+        if (type(role["shard"]["rows"]) is not int or role["shard"]["rows"] != 32 * width or
+                len(ranges) != 32 // local or
                 any(type(r.get("begin")) is not int or type(r.get("count")) is not int or
-                    r["begin"] != i * local * 2 or r["count"] != local * 2
+                    r["begin"] != i * local * width or r["count"] != local * width
                     for i, r in enumerate(ranges))):
             raise SystemExit("Qwen SGD ranges must cover each local batch exactly once")
 
@@ -365,19 +388,19 @@ def audit_qwen_batches(recipe: dict, paths: list[Path], compact_shards: bool = F
         raise SystemExit("invalid Qwen source shards")
     if len(paths) not in (1, 2, 4):
         raise SystemExit("invalid Qwen replica count")
-    local_rows = batch // len(paths)
+    widths = qwen_role_widths(recipe, batch, len(paths))
     if compact_shards:
-        shards = [compact_qwen_rows(path, recipe["steps"] * local_rows, features)
-                  for path in paths]
+        shards = [compact_qwen_rows(path, recipe["steps"] * width, features)
+                  for path, width in zip(paths, widths)]
     else:
         shards = [json.loads(path.read_bytes())["samples"] for path in paths]
-    if any(len(rows) != recipe["steps"] * local_rows for rows in shards):
+    if any(len(rows) != recipe["steps"] * width for rows, width in zip(shards, widths)):
         raise SystemExit("prepared Qwen shard length differs from the global batch schedule")
     wire = struct.Struct(f"<{features + 4}f")
     digests = []
     for step in range(recipe["steps"]):
-        begin = step * local_rows
-        actual = [row for rows in shards for row in rows[begin:begin + local_rows]]
+        actual = [row for rows, width in zip(shards, widths)
+                  for row in rows[step * width:(step + 1) * width]]
         expected = [row for rows in sources for row in rows[step * 4:step * 4 + 4]]
         digest = hashlib.sha256()
         for sample, source in zip(actual, expected):
@@ -871,6 +894,9 @@ def main(argv: list[str] | None = None) -> int:
         if "local_steps" in recipe:
             check_qwen_sgd_ranges(recipe, manifest)
             record["local_steps"] = recipe["local_steps"]
+            if "partition" in recipe:
+                record["partition"] = recipe["partition"]
+                record["role_batch_rows"] = recipe["role_batch_rows"]
     local_shards = distribute_shards(probe_root, manifest, providers, provider_dirs,
                                      per_role_arguments, args.verify_repeat)
     if args.dataset == "qwen":

@@ -36,6 +36,8 @@ PREV_TARGET = "model.layers.26.mlp.down_proj"
 BLOCK_SCHEMA = "qwen-two-block-lora-v1"
 BLOCK_ADAM_EPSILON = 1e-4
 LOCAL_STEPS = (1, 2, 4, 8, 16, 32)
+PARTITIONS = ("balanced", "mild", "severe", "unequal")
+PARTITION_SEED = 294
 SGD_RATES = (0.001, 0.003, 0.01)
 SGD_RATE = 0.003  # Frozen on the T029 validation split before varying the interval.
 DOWN_SCHEMA = "qwen-down-lora-v1"
@@ -504,12 +506,18 @@ def sgd(oracle, initial, batches, rate):
     return weights
 
 
-def sgd_schedule(mode, local_steps):
+def sgd_schedule(mode, local_steps, partition="balanced"):
     if (type(local_steps) is not int or local_steps not in LOCAL_STEPS or
             mode not in ("fedavg", "sync-dp") or (mode == "sync-dp" and local_steps != 1)):
         raise ValueError("invalid Qwen SGD synchronization interval")
-    return dict(optimizer="sgd", mode=mode, local_steps=local_steps,
-                rounds=32 // local_steps if mode == "fedavg" else 0)
+    settings = dict(optimizer="sgd", mode=mode, local_steps=local_steps,
+                    rounds=32 // local_steps if mode == "fedavg" else 0)
+    if partition != "balanced":
+        if partition not in PARTITIONS or local_steps != 32:
+            raise ValueError("Qwen partition changes require one 32-step FedAvg round")
+        settings.update(partition=partition,
+                        role_batch_rows=[1, 2, 2, 3] if partition == "unequal" else [2] * 4)
+    return settings
 
 
 def require_sgd(record, **fields):
@@ -518,6 +526,75 @@ def require_sgd(record, **fields):
             raise ValueError(f"unexpected SGD {key}")
     if any(key in record for key in ("adam_epsilon", "optimizer_digest", "global_batch")):
         raise ValueError("unexpected AdamW or batch override in SGD recipe")
+    if "optimizer" in fields and (
+            any((key in fields) != (key in record) for key in ("partition", "role_batch_rows")) or
+            any(type(width) is not int for width in record.get("role_batch_rows", []))):
+        raise ValueError("unexpected Qwen SGD partition")
+
+
+def partition_rows(balanced, partition):
+    """Reassign rows within each eight-row group, keeping original/paired counts equal."""
+    if partition == "balanced":
+        return balanced
+    rng = np.random.default_rng(PARTITION_SEED)
+    if partition == "unequal":
+        # Move one row from role 0 to 3. Role 0 alternates AB and CD every
+        # two steps. Keep opposite labels on the two visits to each pair.
+        result = balanced.copy()
+        for block in result.reshape(4, 4, 2, 8):
+            first = rng.integers(2, size=2)
+            for rows, keep in zip(block, np.r_[first, 1 - first]):
+                rows[:] = rows[:, [keep, 2, 3, 4, 5, 6, 7, 1 - keep]]
+        return result
+
+    # Each source consists of ABCD. Swap sources together for two successive
+    # steps, then keep AB/CD pairs (mild) or group the two copies of each class.
+    groups = np.arange(balanced.size).reshape(32, 8)
+    swap = np.repeat(rng.integers(2, size=16).astype(bool), 2)
+    groups[swap] = np.roll(groups[swap], 4, axis=1)
+    if partition == "severe":
+        groups = groups[:, [0, 4, 1, 5, 2, 6, 3, 7]]
+    return groups
+
+
+def aggregate_deltas(initial, local, samples):
+    return [base + sum(n * (w - base) for n, w in zip(samples, factors_i)) / sum(samples)
+            for base, factors_i in zip(initial, zip(*local))]
+
+
+def compare_aggregation(initial, local, samples, weights, validation, validate):
+    """Compare the FP64 factor average with an offline average of the unscaled BA matrices."""
+    fractions = [n / sum(samples) for n in samples]
+    equal = aggregate_deltas(initial, local, [1] * len(samples))
+    equal_metrics = validate(equal)
+    gaps = {}
+    product = []
+    for layer, i in ((TARGET, 0), (PREV_TARGET, 2)):
+        a, b = weights[i:i+2]
+        # Concatenating rank-two factors represents sum(p_i B_i A_i) exactly.
+        # Keep the original alpha/r multiplier in the validation forward pass.
+        stacked_a = np.vstack([w[i] for w in local])
+        stacked_b = np.hstack([p * w[i+1] for p, w in zip(fractions, local)])
+        product.extend((stacked_a, stacked_b))
+        factor_sq = product_sq = gap_sq = maximum = 0.0
+        for start in range(0, len(b), 64):
+            block = b[start:start+64] @ a
+            target = stacked_b[start:start+64] @ stacked_a
+            diff = block - target
+            factor_sq += float(np.sum(block**2))
+            product_sq += float(np.sum(target**2))
+            gap_sq += float(np.sum(diff**2))
+            maximum = max(maximum, float(np.max(np.abs(diff))))
+        gaps[layer] = dict(factor_fro=factor_sq**0.5, product_fro=product_sq**0.5,
+                           difference_fro=gap_sq**0.5, max_abs=maximum,
+                           relative_fro=(gap_sq / product_sq)**0.5 if product_sq else None)
+    product_metrics = validate(product)
+    return dict(samples=samples, weights=fractions, factor_vs_product=gaps,
+                equal_max_factor_error={name: float(np.max(np.abs(a - b)))
+                                        for name, a, b in zip(LAYOUTS[BLOCK_SCHEMA], weights, equal)},
+                equal_validation=equal_metrics, product_validation=product_metrics,
+                equal_minus_weighted_ce=equal_metrics["ce"] - validation["ce"],
+                product_minus_factor_ce=product_metrics["ce"] - validation["ce"])
 
 
 def selected_trial(trials):
@@ -536,7 +613,7 @@ def federate(args):
     if args.data_dir.exists():
         raise FileExistsError(args.data_dir)
     interval = args.local_steps or (1 if args.sync_sgd else 32)
-    settings = sgd_schedule("sync-dp" if args.sync_sgd else "fedavg", interval)
+    settings = sgd_schedule("sync-dp" if args.sync_sgd else "fedavg", interval, args.partition)
     recipe = read_json(source / "recipe.json", 512 << 20)
     selected = read_json(source / "selection.json")
     if (recipe["schema"] != BLOCK_SCHEMA or recipe["steps"] != 32 or
@@ -548,7 +625,8 @@ def federate(args):
             selected["selected"]["rate"] != recipe["learning_rate"] or
             any(record.get("adam_epsilon") != BLOCK_ADAM_EPSILON or
                 any(k in record for k in ("optimizer", "mode", "local_steps", "rounds",
-                                           "global_batch", "optimizer_digest"))
+                                           "global_batch", "optimizer_digest", "partition",
+                                           "role_batch_rows"))
                 for record in (recipe, selected)) or
             [len(s) for s in recipe["shards"]] != [128, 128]):
         raise ValueError("federate requires a grouped two-block batch-8 source")
@@ -567,8 +645,13 @@ def federate(args):
     if [r["label"] for r in rows] != list(range(4)) * 64:
         raise ValueError("expected two ABCD microbatches per source step")
     groups = np.arange(len(rows)).reshape(32, 4, 2)
-    schedule = np.stack([np.roll(group, i // 2, axis=0) for i, group in enumerate(groups)])
-    roles = schedule.transpose(1, 0, 2)
+    balanced = np.stack([np.roll(group, i // 2, axis=0)
+                         for i, group in enumerate(groups)]).reshape(32, 8)
+    schedule = partition_rows(balanced, args.partition)
+    if not np.array_equal(np.sort(schedule, axis=1), groups.reshape(32, 8)):
+        raise ValueError("partition changed a training group")
+    widths = settings.get("role_batch_rows", [2] * 4)
+    roles = np.split(schedule, np.cumsum(widths)[:-1], axis=1)
     initial = [np.asarray(recipe["initial"][name], dtype=np.float64).reshape(FACTORS[name][2])
                for name in LAYOUTS[BLOCK_SCHEMA]]
     splits = corpus()
@@ -593,8 +676,10 @@ def federate(args):
     oracle = BlockReference(args.asset_root, [("", r["label"]) for r in rows] + valid,
                             rows + validation, check_from=len(rows))
     counts = [np.bincount(oracle.y[role.ravel()], minlength=4).tolist() for role in roles]
-    if counts != [[16] * 4] * 4:
-        raise ValueError("unbalanced local training shards")
+    for width, hist in zip(widths, counts):
+        classes = {"mild": 2, "severe": 1}.get(args.partition, 4)
+        if sorted(hist) != [0] * (4 - classes) + [32 * width // classes] * classes:
+            raise ValueError("unexpected local training label distribution")
     validation_index = slice(len(rows), None)
     labels = oracle.y[validation_index]
     base_ce = float(losses(oracle.base[validation_index], labels).mean())
@@ -605,16 +690,16 @@ def federate(args):
         return dict(ce=float(losses(logits, labels).mean()), accuracy=correct / len(labels),
                     correct=correct)
 
-    # Choose one rate on synchronous SGD independently of the aggregation interval.
-    batches = schedule.reshape(32, 8)
+    # Choose one rate on the original balanced schedule, before varying
+    # either local distributions or the aggregation interval.
     if cached:
-        if (prior["role_class_counts"] != counts or not np.allclose(
+        if (prior["role_class_counts"] != [[16] * 4] * 4 or not np.allclose(
                 [prior["base_ce"], prior["max_split_error"]], [base_ce, oracle.split_error],
                 atol=1e-12, rtol=1e-9)):
             raise ValueError("cached validation baseline or training distribution differs")
         trials, best = prior["trials"], prior["selected"]
     else:
-        trials = [dict(rate=rate, steps=32, **validate(sgd(oracle, initial, batches, rate)))
+        trials = [dict(rate=rate, steps=32, **validate(sgd(oracle, initial, balanced, rate)))
                   for rate in SGD_RATES]
         best = selected_trial(trials)
 
@@ -623,13 +708,12 @@ def federate(args):
     for begin in range(0, 32, interval):
         end = begin + interval
         if args.sync_sgd:
-            weights = sgd(oracle, weights, batches[begin:end], SGD_RATE)
+            weights = sgd(oracle, weights, schedule[begin:end], SGD_RATE)
         else:
-            spans = roles[:, begin:end]
+            spans = [role[begin:end] for role in roles]
             local = [sgd(oracle, weights, role, SGD_RATE) for role in spans]
             samples = [role.size for role in spans]
-            weights = [base + sum(n * (w - base) for n, w in zip(samples, factors_i)) / sum(samples)
-                       for base, factors_i in zip(weights, zip(*local))]
+            weights = aggregate_deltas(weights, local, samples)
         metrics = validate(weights)
         # Identify the offline FP64 trajectory separately from the native FP32 table.
         digest = hashlib.sha256(b"".join(w.astype("<f8", copy=False).tobytes() for w in weights))
@@ -641,6 +725,11 @@ def federate(args):
                    validation_curve=curve)
     if cached:
         summary["reference_selection_sha256"] = file_digest(cached / "selection.json")
+    if interval == 32:
+        if args.partition != "balanced":
+            summary["partition_seed"] = PARTITION_SEED
+        summary["aggregation"] = compare_aggregation(initial, local, samples, weights,
+                                                     metrics, validate)
     del oracle
 
     held = recipe["holdout"]
@@ -742,33 +831,38 @@ def export(args):
                 for r in (selected, recipe, manifest)) or len(recipe["shards"]) * 4 != batch):
         raise ValueError("Qwen global batch mismatch")
     use_sgd = any(key in record for record in (selected, recipe)
-                  for key in ("optimizer", "mode", "local_steps", "rounds"))
+                  for key in ("optimizer", "mode", "local_steps", "rounds", "partition",
+                              "role_batch_rows"))
     versions = recipe["steps"]
     if use_sgd:
-        settings = sgd_schedule(recipe["mode"], recipe["local_steps"])
+        settings = sgd_schedule(recipe["mode"], recipe["local_steps"],
+                                recipe.get("partition", "balanced"))
         rounds = settings["rounds"]
         versions = rounds or 32
         for record in (selected, recipe):
             require_sgd(record, **settings, steps=32)
         require_sgd(selected, rate_selection="sync-sgd", selected=selected_trial(selected["trials"]))
-        require_sgd(manifest, optimizer="sgd", mode=settings["mode"],
-                    local_steps=settings["local_steps"], replicas=4,
-                    layout_steps=0 if rounds else 32, layout_rounds=rounds)
-        width = 2 * settings["local_steps"]
-        ranges = [dict(begin=i * width, count=width) for i in range(versions)]
+        require_sgd(manifest, replicas=4, layout_steps=0 if rounds else 32, layout_rounds=rounds,
+                    **{key: value for key, value in settings.items() if key != "rounds"})
         # The original K=32 manifest used whole shards without an explicit table.
-        if rounds == 1 and all(role["step_ranges"] == [] for role in manifest["roles"]):
-            ranges = []
+        whole = (rounds == 1 and "partition" not in settings and
+                 all(role["step_ranges"] == [] for role in manifest["roles"]))
+        for i, rows in enumerate(settings.get("role_batch_rows", [2] * 4)):
+            role = manifest["roles"][i]
+            width = rows * settings["local_steps"]
+            ranges = [dict(begin=j * width, count=width) for j in range(versions)]
+            if (role["role_index"] != i or role["shard"]["rows"] != rows * 32 or
+                    (not whole and role["step_ranges"] != ranges)):
+                raise ValueError("Qwen SGD shard or range mismatch")
         if (schema != BLOCK_SCHEMA or [len(s) for s in recipe["shards"]] != [128, 128] or
                 manifest["geometry"]["batch_rows"] != 2 or
                 manifest["geometry"]["sample_capacity"] != 4 or
-                any(role["shard"]["rows"] != 64 or role["step_ranges"] != ranges
-                    for role in manifest["roles"]) or
                 selected["validation_sha256"] != file_digest(root / "validation.json") or
                 "training_pairs_sha256" not in selected):
             raise ValueError("Qwen SGD layout or source mismatch")
-    elif (manifest.get("mode", "sync-dp") != "sync-dp" or "optimizer" in manifest or
-          "local_steps" in manifest or manifest["layout_steps"] != recipe["steps"]):
+    elif (manifest.get("mode", "sync-dp") != "sync-dp" or
+          any(k in manifest for k in ("optimizer", "local_steps", "partition", "role_batch_rows")) or
+          manifest["layout_steps"] != recipe["steps"]):
         raise ValueError("Qwen training mode mismatch")
     elif schema == BLOCK_SCHEMA and any(record.get("adam_epsilon") != BLOCK_ADAM_EPSILON
                                         for record in (selected, recipe, manifest)):
@@ -847,8 +941,10 @@ def export(args):
 
 def validate_adapter(directory):
     receipt = read_json(directory / "routing.json")
-    if any(key in receipt for key in ("optimizer", "mode", "local_steps", "rounds")):
-        settings = sgd_schedule(receipt["mode"], receipt["local_steps"])
+    if any(key in receipt for key in ("optimizer", "mode", "local_steps", "rounds", "partition",
+                                      "role_batch_rows")):
+        settings = sgd_schedule(receipt["mode"], receipt["local_steps"],
+                                receipt.get("partition", "balanced"))
         require_sgd(receipt, **settings, member_count=4, steps=settings["rounds"] or 32)
     if (receipt["base_sha256"] != MODEL["files"]["sourceModel"]["sha256"] or
             receipt["weights_sha256"] != file_digest(directory / "adapter_model.safetensors") or
@@ -943,7 +1039,9 @@ def main():
     federate_cli.add_argument("--reference-dir", type=Path,
                               help="reuse validation rows and selected rate from the K=32 reference")
     federate_cli.add_argument("--local-steps", type=int, choices=LOCAL_STEPS,
-                              help="two-row updates per FedAvg round (default 32)")
+                              help="local updates per FedAvg round (default 32)")
+    federate_cli.add_argument("--partition", choices=PARTITIONS, default="balanced",
+                              help="role label or sample distribution (changes require K=32)")
     federate_cli.add_argument("--sync-sgd", action="store_true",
                               help="use synchronous eight-row SGD (local interval 1)")
     federate_cli.set_defaults(two_blocks=True, up_down=False)

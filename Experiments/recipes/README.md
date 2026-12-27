@@ -970,6 +970,16 @@ the 256-example budget only. Report the validation loss, test confusion matrix
 and paired-scene scores alongside the measured time. Sum router TX once per
 interface in each verification window and report the per-role wait separately.
 
+At K=32, use `federate --partition balanced`, `mild`, `severe` or `unequal`
+to compare label and sample-count skew. Each group still contains the same
+eight examples. Mild gives each Provider two classes and severe gives it one.
+Unequal uses one, two, two and three rows per local update, preserving the
+class proportions on each Provider. The sealed ranges and sample counts set
+the aggregation weights to 1/8, 1/4, 1/4 and 3/8 in this case. Inspect
+`selection.json` for per-role class counts and the offline comparison of
+averaging A and B separately with averaging the resulting BA matrices.
+Only the rank-two factor updates are exchanged and exported.
+
 To compare local shard formats, run the same layout twice with fresh work roots
 and `--verify-repeat 3`. Add `--compact-shards` to the second run. The launcher
 defaults to JSON. The compact option applies only to this two-block recipe.

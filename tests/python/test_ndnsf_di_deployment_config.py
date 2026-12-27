@@ -3187,6 +3187,24 @@ def test_qwen_fedavg_recipe_separates_local_steps_from_global_rounds(monkeypatch
         assert check(dict(fed, local_steps=k, rounds=r), 'fedavg', 4, r) == (0, r)
     sync = dict(fed, mode='sync-dp', rounds=0, local_steps=1)
     assert check(sync, 'sync-dp', 4, 3) == (32, 0)
+    for partition in ('mild', 'severe', 'unequal'):
+        widths = [1, 2, 2, 3] if partition == 'unequal' else [2] * 4
+        layout = dict(partition=partition, role_batch_rows=widths)
+        assert check(dict(fed, **layout), 'fedavg', 4, 1) == (0, 1)
+        for base in (legacy, sync):
+            with pytest.raises(SystemExit):
+                check(dict(base, **layout), 'sync-dp', 4, 3)
+        with pytest.raises(SystemExit):
+            check(dict(fed, local_steps=16, rounds=2, **layout), 'fedavg', 4, 2)
+    for layout in (dict(partition='unequal'), dict(role_batch_rows=[2] * 4),
+                   dict(partition='balanced', role_batch_rows=[2] * 4),
+                   dict(partition='mild', role_batch_rows=[1, 2, 2, 3]),
+                   dict(partition='severe', role_batch_rows=[2, 2, 2, 2.0])):
+        with pytest.raises(SystemExit):
+            check(dict(fed, **layout), 'fedavg', 4, 1)
+    for widths in (None, [2] * 4, [3, 2, 2, 1], [1, 2, 2], [True, 2, 2, 3]):
+        with pytest.raises(SystemExit):
+            check(dict(fed, partition='unequal', role_batch_rows=widths), 'fedavg', 4, 1)
     for change in (dict(local_steps=2), dict(rounds=1), dict(optimizer_digest='state')):
         with pytest.raises(SystemExit):
             check(dict(sync, **change), 'sync-dp', 4, 3)
@@ -3230,6 +3248,37 @@ def test_qwen_sgd_single_pass_ranges(monkeypatch):
     roles[3]['step_ranges'].pop()
     with pytest.raises(SystemExit, match='ranges'):
         check(recipe, manifest)
+
+    def partition_case(partition, widths):
+        layout = dict(partition=partition, role_batch_rows=widths)
+        recipe = dict(local_steps=32, **layout)
+        roles = [dict(shard=dict(rows=32 * width), step_ranges=[dict(begin=0, count=32 * width)])
+                 for width in widths]
+        manifest = dict(roles=roles, geometry=dict(batch_rows=2), **layout)
+        check(recipe, manifest)
+        for key in layout:
+            with pytest.raises(SystemExit):
+                check(recipe, {k: v for k, v in manifest.items() if k != key})
+        with pytest.raises(SystemExit):
+            check(dict(local_steps=32), manifest)
+        return recipe, manifest
+
+    mild, _ = partition_case('mild', [2] * 4)
+    _, severe = partition_case('severe', [2] * 4)
+    with pytest.raises(SystemExit):
+        check(mild, severe)
+    recipe, manifest = partition_case('unequal', [1, 2, 2, 3])
+    roles = manifest['roles']
+    for change in (dict(role_batch_rows=[2] * 4),
+                   dict(role_batch_rows=[True, 2, 2, 3]), dict(geometry=dict(batch_rows=1)),
+                   dict(geometry=dict(batch_rows=2.0)),
+                   dict(roles=roles[::-1])):
+        with pytest.raises(SystemExit):
+            check(recipe, dict(manifest, **change))
+    for change in (dict(shard=dict(rows=64)), dict(shard=dict(rows=32.0)),
+                   dict(step_ranges=[dict(begin=0, count=64)])):
+        with pytest.raises(SystemExit):
+            check(recipe, dict(manifest, roles=[dict(roles[0], **change), *roles[1:]]))
 
 
 def test_qwen_round_binds_stateless_sgd_and_preserves_adamw(tmp_path, monkeypatch):
@@ -3277,9 +3326,10 @@ def test_qwen_round_binds_stateless_sgd_and_preserves_adamw(tmp_path, monkeypatc
     assert training['optimizer_digest'] == optimizer
 
 
-@pytest.mark.parametrize('compact,batch', [(False, 8), (True, 8), (True, 16)])
+@pytest.mark.parametrize('compact,batch,unequal', [
+    (False, 8, False), (True, 8, False), (True, 16, False), (False, 8, True), (True, 8, True)])
 def test_qwen_two_block_batch_oracle_checks_sequence_and_role_order(tmp_path, monkeypatch,
-                                                                    compact, batch):
+                                                                    compact, batch, unequal):
     monkeypatch.setattr(sys, 'path', sys.path.copy())
     audit = runpy.run_path(
         str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['audit_qwen_batches']
@@ -3293,7 +3343,7 @@ def test_qwen_two_block_batch_oracle_checks_sequence_and_role_order(tmp_path, mo
         wires.append(struct.pack('<f', i + 1) + bytes(4 * 65535) +
                      struct.pack('<5f', length, *labels))
     # Rotate the rows so a repeated or skipped step changes the expected digest.
-    steps = 16 if batch == 16 else 1
+    steps = 16 if batch == 16 else (2 if unequal else 1)
     order = [[(step + i) % batch for i in range(batch)] for step in range(steps)]
     digests = ['sha256:' + hashlib.sha256(b''.join(wires[i] for i in step)).hexdigest()
                for step in order]
@@ -3302,10 +3352,12 @@ def test_qwen_two_block_batch_oracle_checks_sequence_and_role_order(tmp_path, mo
     recipe = dict(schema='qwen-two-block-lora-v1', steps=steps, shards=sources)
     if batch == 16:
         recipe['global_batch'] = batch
-    for replicas in (1, 4):
-        local = batch // replicas
+    if unequal:
+        recipe.update(partition='unequal', role_batch_rows=[1, 2, 2, 3])
+    for replicas in ((4,) if unequal else (1, 4)):
         paths = []
-        for start in range(0, batch, local):
+        start = 0
+        for local in recipe.get('role_batch_rows', [batch // replicas] * replicas):
             samples = [prepared[i] for step in order for i in step[start:start + local]]
             count = len(samples)
             if compact:
@@ -3324,7 +3376,14 @@ def test_qwen_two_block_batch_oracle_checks_sequence_and_role_order(tmp_path, mo
                 path = tmp_path / f'{start}.shard'
                 path.write_text(json.dumps(dict(samples=samples)))
             paths.append(path)
+            start += local
         assert audit(recipe, paths, compact) == digests
+    if unequal:
+        with pytest.raises(SystemExit):
+            audit(recipe, paths[::-1], compact)
+        with pytest.raises(SystemExit, match='differs from recipe'):
+            audit(recipe, [paths[0], paths[2], paths[1], paths[3]], compact)
+        return
     with pytest.raises(SystemExit, match='differs from recipe'):
         audit(recipe, paths[::-1], compact)
     if batch == 16:

@@ -1490,15 +1490,6 @@ runPrepare(const PrepareArguments& options)
   const auto labels = isQwen ? std::move(recipe->labels) :
                       fedAvg ? shardLabelsFor(fedAvgLayout.totalRows) : shardLabels();
   const auto geometry = nativeTrainingGeometryFromLayout(program.layout());
-  // Up to 256 sequence rows, each with 65,537 features encoded as JSON numbers.
-  auto maxShardBytes = twoBlocks ? (384U << 20) / replicas :
-                       isQwen ? 32U << 20 : 1U << 20;
-  if (options.compactShards) {
-    // Equal row counts per role. Both matrix headers fit in 1 KiB even with
-    // the longest permitted shard id and version.
-    const auto cells = layout.roleRows.front() * (geometry.featureWidth + geometry.labelWidth);
-    maxShardBytes = std::min<std::uint64_t>(maxShardBytes, cells * sizeof(float) + 1024);
-  }
   // Global rows of each role's own shard, in shard order. A FedAvg role owns
   // its whole shard; a DP role owns its per-step ranges in step order.
   std::vector<std::vector<std::size_t>> roleShardRows(replicas);
@@ -1516,11 +1507,21 @@ runPrepare(const PrepareArguments& options)
     std::string digest;
     std::filesystem::path path;
     std::uint64_t rows = 0;
+    std::uint64_t maxBytes = 0;
   };
   std::vector<RoleShard> roleShards;
   for (std::uint64_t role = 0; role < replicas; ++role) {
     const auto id = roleShardId(options, replicas, role);
     const auto& rows = roleShardRows[role];
+    // Divide the same 384 MiB sequence budget in proportion to each role's rows.
+    std::uint64_t maxShardBytes = twoBlocks
+      ? (384ULL << 20) * rows.size() / (layout.rowsPerStep * layout.steps)
+      : isQwen ? 32U << 20 : 1U << 20;
+    if (options.compactShards) {
+      // Both matrix headers fit in 1 KiB with the longest permitted id and version.
+      const auto cells = rows.size() * (geometry.featureWidth + geometry.labelWidth);
+      maxShardBytes = std::min<std::uint64_t>(maxShardBytes, cells * sizeof(float) + 1024);
+    }
     const auto writeShard = [&] (const auto& wire) {
       if (wire.size() > maxShardBytes)
         throw std::runtime_error("training shard exceeds the Provider budget");
@@ -1528,7 +1529,8 @@ runPrepare(const PrepareArguments& options)
         reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size());
       const auto path = shardRoot / id / (options.shardVersion + ".shard");
       writeFile(path, {reinterpret_cast<const char*>(wire.data()), wire.size()});
-      roleShards.push_back({id, digest, path, static_cast<std::uint64_t>(rows.size())});
+      roleShards.push_back({id, digest, path, static_cast<std::uint64_t>(rows.size()),
+                            maxShardBytes});
     };
     if (options.compactShards) {
       // readRecipe stores each role's consecutive steps in one contiguous slice.
@@ -1611,7 +1613,7 @@ runPrepare(const PrepareArguments& options)
     trainingConfig["shard_root"] = shardRoot.string();
     trainingConfig["save_dir"] = saveDirectory.string();
     trainingConfig["max_shard_samples"] = roleShards[role].rows;
-    trainingConfig["max_shard_bytes"] = maxShardBytes;
+    trainingConfig["max_shard_bytes"] = roleShards[role].maxBytes;
     trainingConfig["max_program_material_bytes"] = static_cast<std::uint64_t>(1U << 20);
     trainingConfig["shard_permissions"] = permissions;
     trainingConfig["program_material_dir"] = materialDirectory.string();
@@ -1837,6 +1839,10 @@ runPrepare(const PrepareArguments& options)
     if (recipe->sgd) {
       manifest["optimizer"] = reference.at("optimizer");
       manifest["local_steps"] = reference.at("local_steps");
+      if (reference.count("partition")) {
+        manifest["partition"] = reference.at("partition");
+        manifest["role_batch_rows"] = reference.at("role_batch_rows");
+      }
     }
     else if (twoBlocks)
       manifest["adam_epsilon"] = qwen_probe::BLOCK_ADAM_EPSILON;
@@ -2537,8 +2543,9 @@ runVerify(const VerifyArguments& options)
   for (std::size_t index = 0; index < roles.size(); ++index) {
     TrainingRoleAssignment role;
     role.roleIndex = index;
+    const auto width = isQwen ? qwen_probe::roleBatchRows(manifest, index, batchRows) : batchRows;
     role.shard = {roles[index].shardId, roles[index].shardVersion, roles[index].shardDigest,
-                  0, roles[index].rows, batchRows};
+                  0, roles[index].rows, width};
     spec.roles.push_back(role);
   }
   // An empty FedAvg table retains the synthetic fixture's whole-shard epochs.
@@ -2549,8 +2556,9 @@ runVerify(const VerifyArguments& options)
       const auto& range = roles[index].stepRanges.at(step);
       TrainingStepRoleRange entry;
       entry.roleIndex = index;
-      entry.range = {roles[index].shardId, roles[index].shardVersion,
-                     roles[index].shardDigest, range.first, range.second, batchRows};
+      entry.range = spec.roles.at(index).shard;
+      entry.range.begin = range.first;
+      entry.range.count = range.second;
       assignment.ranges.push_back(entry);
     }
     spec.steps.push_back(assignment);
@@ -3065,7 +3073,7 @@ runVerify(const VerifyArguments& options)
     }
     report.check("fedavg-role-own-shard", isolationBoundary.empty(), isolationBoundary);
 
-    // The synthetic fixture has a partial tail. Qwen has 32 full two-row batches.
+    // The synthetic fixture has a partial tail. Qwen has 32 full batches per role.
     std::string localBoundary;
     for (std::size_t index = 0; index < roles.size() && localBoundary.empty(); ++index) {
       const auto rows = roles[index].rows;
@@ -3073,9 +3081,9 @@ runVerify(const VerifyArguments& options)
         const auto& shard = plan.spec.roles.at(index).shard;
         if (plan.spec.optimizer.kind != TrainingOptimizerKind::Sgd ||
             plan.spec.optimizer.weightDecay != 0.0 || shard.begin != 0 || shard.count != rows ||
-            shard.batchRows != qwen_probe::SGD_BATCH_ROWS ||
+            shard.batchRows != qwen_probe::roleBatchRows(manifest, index, batchRows) ||
             rows != qwen_probe::SGD_STEPS * shard.batchRows)
-          localBoundary = "Qwen role does not cover 32 local two-row SGD updates";
+          localBoundary = "Qwen role does not cover 32 local SGD updates at its declared width";
         const auto perRound = rows / options.rounds;
         for (const auto& round : plan.spec.steps) {
           const auto& range = round.ranges.at(index).range;
