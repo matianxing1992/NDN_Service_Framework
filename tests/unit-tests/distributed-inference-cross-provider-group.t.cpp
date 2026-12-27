@@ -1704,9 +1704,31 @@ BOOST_AUTO_TEST_CASE(CoordinatorRejectsManifestMutationAndTerminalReuse)
   BOOST_CHECK_THROW(consumer.openSegment(altered, sealed.segments.front(), sealed.segments.front().dataName),
                     std::runtime_error);
 
+  // Exercise admission, not just the stateless opening operation. The supplied
+  // producer name is valid, but this manifest describes a different operation.
+  const auto& segment = sealed.segments.front();
+  BOOST_CHECK_THROW(consumer.acceptSegment(altered, segment, segment.dataName), std::runtime_error);
+  BOOST_CHECK(!consumer.deadlineExpired(120));
+  BOOST_REQUIRE(consumer.acceptSegment(sealed.manifest, segment, segment.dataName) ==
+                DataSegmentReplayWindow::Result::Accepted);
+  BOOST_CHECK(!consumer.deadlineExpired(119));
+  BOOST_CHECK(consumer.acceptSegment(sealed.manifest, segment, segment.dataName) ==
+              DataSegmentReplayWindow::Result::Duplicate);
+  BOOST_CHECK(consumer.deadlineExpired(120));
+
+  // A later authenticated segment must not move the first-acceptance anchor.
+  const auto later = sealCryptoFixture(producer, operation, "0", "src", "dst",
+                                       "tensor-later", {{'z', 'z'}}, 110);
+  BOOST_REQUIRE(consumer.acceptSegment(
+                  later.manifest, later.segments.front(), later.segments.front().dataName) ==
+                DataSegmentReplayWindow::Result::Accepted);
+  BOOST_CHECK(consumer.deadlineExpired(120));
+
   consumer.cancel("test-cancel");
   BOOST_CHECK(consumer.cancelled());
   BOOST_CHECK(consumer.terminal());
+  BOOST_CHECK_THROW(consumer.acceptSegment(sealed.manifest, segment, segment.dataName),
+                    std::runtime_error);
   BOOST_CHECK_THROW(consumer.epochKeyForProvider("/provider/P0"),
                     std::runtime_error);
   BOOST_CHECK_THROW(consumer.openSegment(sealed.manifest, sealed.segments.front(), sealed.segments.front().dataName),

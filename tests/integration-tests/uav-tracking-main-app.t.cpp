@@ -6,6 +6,38 @@ namespace {
 
 std::unique_ptr<Gtk::Main> trackingGtkRuntime;
 
+/** Test-owned observation of the LocalMock User's publication boundary. */
+struct SyncRequestPublication
+{
+  mutable std::mutex mutex;
+  size_t count = 0;
+  size_t selectionCount = 0;
+  ndn::Name requestId;
+  ndn::Name service;
+  std::string payload;
+
+  size_t
+  publicationCount() const
+  {
+    std::lock_guard<std::mutex> guard(mutex);
+    return count;
+  }
+
+  ndn::Name
+  publishedRequestId() const
+  {
+    std::lock_guard<std::mutex> guard(mutex);
+    return requestId;
+  }
+
+  size_t
+  publishedSelectionCount() const
+  {
+    std::lock_guard<std::mutex> guard(mutex);
+    return selectionCount;
+  }
+};
+
 struct TrackingGtkProcessFixture
 {
   ~TrackingGtkProcessFixture()
@@ -201,6 +233,104 @@ struct GroundStationTrackingTestAccess
   {
     return const_cast<ndn::Face&>(runtime.m_face).getIoContext().stopped();
   }
+
+  /** Bind an approved LocalMock requester to the runtime's own Face. */
+  static void
+  installLocalUser(GroundStationServiceContainer& runtime,
+                   const std::vector<std::pair<ndn::Name, ndn::Name>>& permissions,
+                   const std::shared_ptr<SyncRequestPublication>& publication = nullptr)
+  {
+    runtime.m_user = std::make_unique<ndn_service_framework::ServiceUser>(
+      ndn_service_framework::ServiceUser::LocalMockTag{}, runtime.m_face,
+      runtime.m_config.groupPrefix, runtime.m_gsCert, runtime.m_controllerCert,
+      runtime.m_config.trustSchema);
+    runtime.m_user->setHandlerThreads(0);
+    runtime.m_user->setUseTokens(false);
+    for (const auto& [provider, service] : permissions) {
+      ndn_service_framework::PermissionResponse response;
+      response.setTargetIdentity(runtime.m_gsCert.getIdentity().toUri());
+      response.setPermissionKind(ndn_service_framework::tlv::UserPermission);
+      response.setPolicyEpoch(1);
+      ndn_service_framework::PermissionEntry entry;
+      entry.setProviderName(provider.toUri());
+      entry.setServiceName(service.toUri());
+      entry.setToken("");
+      entry.setTtl(0);
+      entry.setVersion(1);
+      response.addEntry(entry);
+      runtime.m_user->applyPermissionResponse(response);
+    }
+    if (publication) {
+      runtime.m_user->setRequestPublisher(
+        [publication](const ndn::Name& requestId, const ndn::Name&,
+                      const std::vector<ndn::Name>&, const ndn::Name& serviceName,
+                      const ndn_service_framework::RequestMessage& requestMessage,
+                      size_t) {
+          const auto payload = requestMessage.getPayload();
+          std::lock_guard<std::mutex> guard(publication->mutex);
+          ++publication->count;
+          publication->requestId = requestId;
+          publication->service = serviceName;
+          publication->payload.assign(reinterpret_cast<const char*>(payload.data()),
+                                      payload.size());
+        });
+      runtime.m_user->setLocalPublicationHandler(
+        [publication](const ndn::Name&, const ndn::Buffer&) {
+          std::lock_guard<std::mutex> guard(publication->mutex);
+          ++publication->selectionCount;
+        });
+    }
+    runtime.m_containerReady = true;
+  }
+
+  /** Release the test-owned requester before the fixture tears down the face. */
+  static void
+  clearLocalUser(GroundStationServiceContainer& runtime)
+  {
+    runtime.m_user.reset();
+    runtime.m_containerReady = false;
+  }
+
+  static ndn::Name
+  droneProvider(GroundStationServiceContainer& runtime, const std::string& droneId)
+  {
+    return droneIdentity(runtime.m_config, droneId);
+  }
+
+  /** Run only the runtime Face queue; the borrowed tracking Face stays idle. */
+  static bool
+  pumpOwnFace(GroundStationServiceContainer& runtime, const std::function<bool()>& done,
+              std::chrono::milliseconds limit)
+  {
+    auto& io = runtime.m_face.getIoContext();
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    while (!done() && std::chrono::steady_clock::now() < deadline) {
+      io.restart();
+      io.run_for(std::chrono::milliseconds(1));
+    }
+    return done();
+  }
+
+  static void
+  drainOwnFace(GroundStationServiceContainer& runtime)
+  {
+    auto& io = runtime.m_face.getIoContext();
+    io.restart();
+    io.poll();
+  }
+
+  static bool
+  deliverResponse(GroundStationServiceContainer& runtime, const ndn::Name& requestId,
+                  const ndn::Name& provider, const Fields& fields)
+  {
+    ndn_service_framework::ResponseMessage response;
+    response.setStatus(true);
+    const auto text = encodeFields(fields);
+    auto payload = ndn::Buffer(reinterpret_cast<const uint8_t*>(text.data()),
+                               reinterpret_cast<const uint8_t*>(text.data()) + text.size());
+    response.setPayload(std::move(payload));
+    return runtime.m_user->handleDecryptedResponse(requestId, provider, response);
+  }
 };
 
 } // namespace
@@ -338,6 +468,80 @@ BOOST_FIXTURE_TEST_CASE(LocalRefusalReleasesTelemetryPoll, MainAppTrackingFixtur
   GroundStationTrackingTestAccess::pollWithoutGrants(*runtime, environment->userFace(), "A");
   GroundStationTrackingTestAccess::pollWithoutGrants(*runtime, environment->userFace(), "A");
   BOOST_CHECK(!runtime->telemetryForDrone("A").has_value());
+}
+
+BOOST_FIXTURE_TEST_CASE(QueuedSyncCommandPastCallerDeadlinePublishesNothing,
+                        MainAppTrackingFixture)
+{
+  using Access = GroundStationTrackingTestAccess;
+  using namespace std::chrono;
+  auto publication = std::make_shared<SyncRequestPublication>();
+  const auto provider = Access::droneProvider(*runtime, "UAV1");
+  Access::installLocalUser(*runtime,
+    {{provider, UavRuntimeConfig{}.serviceMavlinkExecute}}, publication);
+
+  // The Face never runs, so the dispatch is still queued when the caller's own
+  // deadline wins. The caller must publish nothing and record a timeout.
+  BOOST_CHECK(!runtime->sendMavlinkCommandToDroneSync(
+    "UAV1", "start_mission", {}, milliseconds(80)));
+  BOOST_CHECK_EQUAL(publication->publicationCount(), 0U);
+  auto command = runtime->commandForDrone("UAV1");
+  BOOST_REQUIRE(command);
+  BOOST_CHECK(command->isTimeout());
+  BOOST_CHECK_EQUAL(command->detail, "operator-timeout-decision");
+  auto snapshot = runtime->runtimeSnapshot();
+  auto* drone = snapshot.findDrone("UAV1");
+  BOOST_REQUIRE(drone);
+  BOOST_REQUIRE_EQUAL(drone->commandHistory.size(), 2U);
+
+  // Draining the expired queued action cannot publish or replace that state.
+  Access::drainOwnFace(*runtime);
+  BOOST_CHECK_EQUAL(publication->publicationCount(), 0U);
+  command = runtime->commandForDrone("UAV1");
+  BOOST_REQUIRE(command);
+  BOOST_CHECK(command->isTimeout());
+  snapshot = runtime->runtimeSnapshot();
+  drone = snapshot.findDrone("UAV1");
+  BOOST_REQUIRE(drone);
+  BOOST_CHECK_EQUAL(drone->commandHistory.size(), 2U);
+  Access::clearLocalUser(*runtime);
+  shutdown();
+}
+
+BOOST_FIXTURE_TEST_CASE(RevokedLeaseBlocksSyncCommandBeforeDispatch,
+                        MainAppTrackingFixture)
+{
+  using Access = GroundStationTrackingTestAccess;
+  using namespace std::chrono;
+  auto publication = std::make_shared<SyncRequestPublication>();
+  const auto provider = Access::droneProvider(*runtime, "UAV1");
+  Access::installLocalUser(*runtime,
+    {{provider, UavRuntimeConfig{}.serviceMavlinkExecute}}, publication);
+
+  // A lease revoked at entry is a lease decision, not a timeout, and nothing
+  // reaches the network.
+  const auto permitted = runtime->operatorAuthorityLease();
+  auto revoked = permitted;
+  revoked.revoked = true;
+  runtime->setOperatorAuthorityLease(revoked);
+  BOOST_CHECK(!runtime->sendMavlinkCommandToDroneSync(
+    "UAV1", "start_mission", {}, seconds(1)));
+  BOOST_CHECK_EQUAL(publication->publicationCount(), 0U);
+  auto command = runtime->commandForDrone("UAV1");
+  BOOST_REQUIRE(command);
+  BOOST_CHECK_EQUAL(command->ackResult, "blocked");
+  BOOST_CHECK_EQUAL(command->accepted, "false");
+  BOOST_CHECK(!command->isTimeout());
+  BOOST_CHECK_NE(command->detail.find("lease"), std::string::npos);
+  runtime->setOperatorAuthorityLease(permitted);
+
+  // The queued upload dispatch also refuses an expired caller deadline.
+  BOOST_CHECK(!runtime->runSingleDroneMissionUploadTest(seconds(1), false));
+  BOOST_CHECK_EQUAL(publication->publicationCount(), 0U);
+  Access::drainOwnFace(*runtime);
+  BOOST_CHECK_EQUAL(publication->publicationCount(), 0U);
+  Access::clearLocalUser(*runtime);
+  shutdown();
 }
 
 BOOST_FIXTURE_TEST_CASE(DeparturePointRequiresFreshMatchingFiniteTelemetry, MainAppTrackingFixture)

@@ -260,7 +260,7 @@ def validate_reserve_retry(records, tasks, origin, window_ack_ms):
 
 def validate_feedback_archive(directory, manifest, tasks):
     """Validate the whole block only after the runner has released its resources."""
-    from run_dynamic import (FEEDBACK_ARMS, RESERVE_RETRY_POLICY, WINDOW_CELLS, WINDOW_SCHEMA,
+    from run_dynamic import (FEEDBACK_ARMS, RESERVE_RETRY_POLICY, window_cell, WINDOW_SCHEMA,
                              availability_traces, feedback_context)
     window = manifest["schema"] == WINDOW_SCHEMA
     policy = feedback_retry_policy(manifest)
@@ -324,7 +324,7 @@ def validate_feedback_archive(directory, manifest, tasks):
         label, arm = run["id"], run["arm"]
         tag = run["cell"] if window else arm
         if window:
-            require(WINDOW_CELLS.get(tag) == (arm, run["ack_ms"]), "wrong window treatment")
+            require(window_cell(tag) == (arm, run["ack_ms"]), "wrong window treatment")
         require(arm in FEEDBACK_ARMS and label == f"b{seed}-d0-p4700-{tag}"
                 and run["user_exit"] == 0 and run["ack_all"] is (arm != "FEEDBACK")
                 and run["exclude_declined"] is True and run["filter_resources"] is (arm != "ACK_ALL"),
@@ -356,6 +356,8 @@ def validate_feedback_archive(directory, manifest, tasks):
                     require(timing_env.get("NDNSF_CONTROL_TIMING") == "1"
                             and timing_env.get("NDNSF_TIMELINE_TRACE_SAMPLE_RATE") == "1",
                             "missing crossing receipt timing")
+                require(flags.get("--close-on-best") == ("1" if tag == "F250best" else None),
+                        "early closure option mismatch")
                 require(flags.get("--study-ack-ms") == (str(run["ack_ms"]) if window else None),
                         "window option mismatch")
                 require(flags["--period-ms"] == "4700" and Path(flags["--task-plan"]).name == "task-plan.json"
@@ -367,8 +369,24 @@ def validate_feedback_archive(directory, manifest, tasks):
                 strategies = [row for row in user_records
                               if row.get("event") == "strategy"]
                 require(len(strategies) == 1
+                        and strategies[0].get("close_on_best", False) is (tag == "F250best")
                         and strategies[0].get("retry_policy") == policy,
                         "retry policy strategy mismatch")
+                if tag == "F250best":
+                    selections = [row for row in user_records
+                                  if row.get("event") == "ack_selection"]
+                    require(selections, "best closure selections missing")
+                    for selection in selections:
+                        calls = selection.get("coverage_calls")
+                        closed = selection.get("coverage_closed")
+                        require(isinstance(calls, int) and calls >= 0
+                                and isinstance(closed, bool),
+                                "best closure observation missing")
+                        if selection.get("sequence") != 1 and selection.get("candidates"):
+                            require(calls > 0,
+                                    "best closure hook missing for received offers")
+                    require(any(selection["coverage_closed"] for selection in selections),
+                            "best closure never triggered")
                 if policy == RESERVE_RETRY_POLICY:
                     validate_reserve_retry(user_records, tasks, run["origin_ns"],
                                            run["ack_ms"])
@@ -503,7 +521,8 @@ def analyze(directory, oracle, *, ndnsf_only=False):
     expected = arms[offset:] + arms[:offset]
     if window:
         from run_dynamic import window_order
-        expected = window_order(manifest["seed"], manifest["availability_trace"]["profile"])
+        expected = window_order(manifest["seed"], manifest["availability_trace"]["profile"],
+                                best_pair="F250best" in manifest["arm_order"])
     elif audited:
         from run_dynamic import feedback_order
         expected = feedback_order(manifest["seed"])

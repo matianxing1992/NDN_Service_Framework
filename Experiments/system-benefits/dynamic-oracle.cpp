@@ -204,13 +204,16 @@ checkFeedbackV2(const FeedbackV2View& view)
   const bool filterResources = windowStudy || arm != "ACK_ALL";
   uint64_t windowAckMs = 250;
   bool crossing = false;
+  bool closeOnBest = false;
+  size_t earlyCoverageClosures = 0;
   if (windowStudy) {
     // The per-run cell is authoritative; there is no manifest-wide window.
     check(!view.manifest.contains("ack_ms"), "feedback-window manifest ack_ms");
     check(view.run.contains("cell") && view.run.at("cell").is_string(),
           "feedback-window cell");
     const auto cell = view.run.at("cell").get<std::string>();
-    check(cell == "F250" || cell == "U250" || cell == "F175" || cell == "U175",
+    closeOnBest = cell == "F250best";
+    check(closeOnBest || cell == "F250" || cell == "U250" || cell == "F175" || cell == "U175",
           "feedback-window cell");
     windowAckMs = cell.compare(1,3,"250") == 0 ? 250 : 175;
     check(arm == (cell[0] == 'F' ? "FEEDBACK" : "ACK_ALL_USER_FILTER"),
@@ -220,6 +223,7 @@ checkFeedbackV2(const FeedbackV2View& view)
           "feedback-window cell window");
     const auto& reference = view.manifest.at("availability_trace");
     crossing = reference.at("profile") == "window-crossing";
+    check(!closeOnBest || (crossing && !reserveLastRetry), "best closure profile");
     check(reference.at("profile") == "window-paired"
           || reference.at("profile") == "fast"
           || crossing
@@ -247,6 +251,8 @@ checkFeedbackV2(const FeedbackV2View& view)
     if (row.at("event") == "strategy") strategies.push_back(row);
   check(strategies.size() == 1, "feedback-v2 startup strategy record");
   const auto& strategy = strategies.front();
+  check(strategy.contains("close_on_best") ? strategy.at("close_on_best") == closeOnBest
+                                           : !closeOnBest, "best closure strategy");
   check(strategy.at("mode") == "SOLICIT" && strategy.at("participation_study") == true
         && strategy.at("filter_resources") == filterResources
         && strategy.at("exclude_declined") == true
@@ -515,6 +521,20 @@ checkFeedbackV2(const FeedbackV2View& view)
             && selection.at("resource_eligible") == eligible
             && selection.at("excluded_count") == excludedCount
             && selection.at("remaining") == remaining, "feedback-v2 candidate counts");
+      if (closeOnBest) {
+        check(selection.contains("coverage_calls")
+              && selection.at("coverage_calls").is_number_unsigned()
+              && selection.contains("coverage_closed")
+              && selection.at("coverage_closed").is_boolean(),
+              "best closure observation");
+        const auto coverageCalls = selection.at("coverage_calls").get<uint64_t>();
+        check(advertised.empty() || unsignedField(selection, "sequence") == 1 ||
+              coverageCalls > 0,
+              "best closure hook missing for received offers");
+        if (selection.at("coverage_closed").get<bool>()) {
+          ++earlyCoverageClosures;
+        }
+      }
       const auto actual = selection.at("selected").get<std::string>();
       check(actual.empty() || advertised.count(actual),
             "feedback-v2 selected unknown candidate");
@@ -672,6 +692,8 @@ checkFeedbackV2(const FeedbackV2View& view)
         return names;
       }()}});
   }
+  check(!closeOnBest || earlyCoverageClosures > 0,
+        "best closure never triggered");
   return {{"feedback_v2",true},{"arm",arm},{"filter_resources",filterResources},
           {"exclude_declined",true},
           {"retry_policy",retryPolicy},
@@ -684,6 +706,7 @@ checkFeedbackV2(const FeedbackV2View& view)
           {"ineligible_candidates",ineligibleCandidates},
           {"filtered_candidates",filteredCandidates},
           {"excluded_candidates",excludedCandidates},
+          {"early_coverage_closures",earlyCoverageClosures},
           {"retry_edges",retryEdges},{"task_results",taskResults}};
 }
 
@@ -2131,6 +2154,38 @@ checkRecordFixtures()
     {v2Compute,0,{{100000000,{b},b,"",b,140000000,150000000,"success"}}},
     {v2Memory,4700,{{4800000000,{a,b},a,"",a,4840000000,4850000000,"success"}}}});
   v2Require(fWindow,0,2,0);
+  auto wrongClosure = fWindow;
+  for (auto& row : wrongClosure.users) {
+    if (row.at("event") == "strategy")
+      row["close_on_best"] = true;
+  }
+  denyV2(wrongClosure, "best closure strategy");
+  wrongClosure.run["cell"] = "F250best";
+  wrongClosure.run["ack_ms"] = uint64_t{250};
+  denyV2(wrongClosure, "best closure profile");
+
+  auto bestWindow = fWindow;
+  bestWindow.manifest["availability_trace"]["profile"] = "window-crossing";
+  bestWindow.run["cell"] = "F250best";
+  bestWindow.run["ack_ms"] = uint64_t{250};
+  for (auto& row : bestWindow.users) {
+    if (row.at("event") == "strategy") {
+      row["close_on_best"] = true;
+    }
+    if (row.at("event") == "ack_selection") {
+      row["coverage_calls"] = unsignedField(row, "sequence") == 1 ? uint64_t{0} :
+        (row.at("candidates").empty() ? uint64_t{0} : uint64_t{1});
+      row["coverage_closed"] = false;
+    }
+  }
+  v2FindUser(bestWindow.users, "ack_selection", 2, 1)["coverage_closed"] = true;
+  v2Require(bestWindow, 0, 2, 0);
+  auto missingClosure = bestWindow;
+  v2FindUser(missingClosure.users, "ack_selection", 2, 1)["coverage_closed"] = false;
+  denyV2(missingClosure, "best closure never triggered");
+  auto missingHook = bestWindow;
+  v2FindUser(missingHook.users, "ack_selection", 2, 1)["coverage_calls"] = uint64_t{0};
+  denyV2(missingHook, "best closure hook missing for received offers");
   auto delayed = unresolved(windowBuild("U175",3000,{{v2Compute,0,{
     {100000000,{a,b},b,"",b,140000000,150000000,"success"}}}}));
   v2FindUser(delayed.users,"ack_selection",1,1)["mono_ns"] = v2Origin + 2000000000ULL;

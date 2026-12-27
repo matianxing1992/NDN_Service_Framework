@@ -11113,6 +11113,30 @@ namespace ndn_service_framework
                                       size_t requestStrategy,
                                       const RequestId& requestedRequestId)
     {
+        return RequestService(providers, serviceName, std::move(requestMessage),
+                              ackTimeoutMs, std::move(onAcksHandler),
+                              CollaborationAckCoverageHandler(), timeoutMs,
+                              std::move(onTimeout), std::move(onResponseHandler),
+                              requestStrategy, requestedRequestId);
+    }
+
+    ndn::Name ServiceUser::RequestService(const std::vector<ndn::Name>& providers,
+                                      const ndn::Name& serviceName,
+                                      ndn_service_framework::RequestMessage requestMessage,
+                                      int ackTimeoutMs,
+                                      AckCandidatesHandler onAcksHandler,
+                                      CollaborationAckCoverageHandler onAckCoverage,
+                                      int timeoutMs,
+                                      TimeoutHandler onTimeout,
+                                      ResponseHandler onResponseHandler,
+                                      size_t requestStrategy,
+                                      const RequestId& requestedRequestId)
+    {
+        if (!onAcksHandler && onAckCoverage) {
+            NDN_LOG_ERROR("Reject ACK coverage hook without an ACK candidate handler serviceName="
+                          << serviceName.toUri());
+            return ndn::Name();
+        }
         if (!hasUserPermissionForRequest(providers, serviceName)) {
             NDN_LOG_ERROR("Reject request without user permission serviceName="
                           << serviceName.toUri());
@@ -11143,6 +11167,7 @@ namespace ndn_service_framework
         pendingCall.ackTimeoutMs = ackTimeoutMs;
         pendingCall.createdAtUs = nowMicroseconds();
         pendingCall.ackCandidatesHandler = std::move(onAcksHandler);
+        pendingCall.collaborationAckCoverageHandler = std::move(onAckCoverage);
         pendingCall.timeoutHandler = std::move(onTimeout);
         pendingCall.responseHandler = std::move(onResponseHandler);
         m_pendingCalls[requestId] = std::move(pendingCall);
@@ -13615,13 +13640,87 @@ namespace ndn_service_framework
                           << " candidateCount="
                           << pendingCall->second.successfulAckProviders.size());
             }
-            updateRequestLifecycleState(parsedV2->requestId, RequestLifecycleState::ACK_MATCHED);
+            const auto matchedCallCreatedAtUs = pendingCall->second.createdAtUs;
+            const auto matchedCallPublishedAtUs = pendingCall->second.publishedAtUs;
+            const auto matchedCallRequestName = pendingCall->second.requestName;
             auto& traceRecord = m_pendingCallTraceHistory[parsedV2->requestId];
             if (traceRecord.createdAtUs == 0) {
-                traceRecord.createdAtUs = pendingCall->second.createdAtUs;
+                traceRecord.createdAtUs = matchedCallCreatedAtUs;
             }
             traceRecord.matchedAck = true;
-            traceRecord.requestName = pendingCall->second.requestName;
+            traceRecord.requestName = matchedCallRequestName;
+            // Lifecycle observers may cancel and erase this invocation.
+            updateRequestLifecycleState(parsedV2->requestId, RequestLifecycleState::ACK_MATCHED);
+            pendingCall = m_pendingCalls.find(parsedV2->requestId);
+            if (pendingCall == m_pendingCalls.end() ||
+                pendingCall->second.createdAtUs != matchedCallCreatedAtUs ||
+                pendingCall->second.publishedAtUs != matchedCallPublishedAtUs ||
+                pendingCall->second.requestName != matchedCallRequestName) {
+                NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=ACK_MATCHED_CALL_RELEASED timestamp_us="
+                          << nowMicroseconds()
+                          << " requestId=" << parsedV2->requestId.toUri()
+                          << " providerName=" << parsedV2->providerName.toUri());
+                return false;
+            }
+            enum class AckCoverageEvaluation
+            {
+                NotApplicable,
+                Unsatisfied,
+                Satisfied,
+                CallReleased
+            };
+            const bool hasCoverageHandler = static_cast<bool>(
+                pendingCall->second.collaborationAckCoverageHandler);
+            const bool ordinaryCoverageEligible =
+                hasCoverageHandler &&
+                !pendingCall->second.isCollaboration &&
+                !usesR1ReservationSelection(pendingCall->second) &&
+                !pendingCall->second.targetedMode &&
+                pendingCall->second.requestMessage.getRequestMode() ==
+                    tlv::NormalRequest;
+            auto evaluateAckCoverage = [&]() {
+                if (!((pendingCall->second.isCollaboration && hasCoverageHandler) ||
+                      ordinaryCoverageEligible)) {
+                    return AckCoverageEvaluation::NotApplicable;
+                }
+                std::vector<AckCandidate> coverageCandidates;
+                coverageCandidates.reserve(pendingCall->second.requestAcks.size());
+                for (const auto& ack : pendingCall->second.requestAcks) {
+                    coverageCandidates.push_back(makeAckSelectionCandidate(ack));
+                }
+                // The hook is application code and may synchronously cancel the
+                // invocation. Keep its callable alive independently of the
+                // PendingCall iterator.
+                const auto coverageHandler =
+                    pendingCall->second.collaborationAckCoverageHandler;
+                bool applicationCoverageSatisfied = false;
+                try {
+                    applicationCoverageSatisfied = coverageHandler(coverageCandidates);
+                }
+                catch (const std::exception& error) {
+                    // Coverage is an optimization hint. A failed hook must
+                    // preserve the normal ACK deadline path rather than closing
+                    // a partial candidate set.
+                    NDN_LOG_ERROR("ACK coverage hook failed: " << error.what());
+                }
+                catch (...) {
+                    NDN_LOG_ERROR("ACK coverage hook failed");
+                }
+                pendingCall = m_pendingCalls.find(parsedV2->requestId);
+                if (pendingCall == m_pendingCalls.end() ||
+                    pendingCall->second.createdAtUs != matchedCallCreatedAtUs ||
+                    pendingCall->second.publishedAtUs != matchedCallPublishedAtUs ||
+                    pendingCall->second.requestName != matchedCallRequestName) {
+                    NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=ACK_COVERAGE_CALL_RELEASED timestamp_us="
+                              << nowMicroseconds()
+                              << " requestId=" << parsedV2->requestId.toUri()
+                              << " providerName=" << parsedV2->providerName.toUri());
+                    return AckCoverageEvaluation::CallReleased;
+                }
+                return applicationCoverageSatisfied ?
+                    AckCoverageEvaluation::Satisfied :
+                    AckCoverageEvaluation::Unsatisfied;
+            };
             NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=ACK_MATCHED_PENDING_CALL timestamp_us="
                       << nowMicroseconds()
                       << " requestId=" << parsedV2->requestId.toUri()
@@ -13640,6 +13739,23 @@ namespace ndn_service_framework
                                   parsedV2->providerName,
                                   ackMessage);
                 completeAckDecrypt();
+                if (ordinaryCoverageEligible) {
+                    const auto coverage = evaluateAckCoverage();
+                    if (coverage == AckCoverageEvaluation::CallReleased) {
+                        return false;
+                    }
+                    if (coverage == AckCoverageEvaluation::Satisfied) {
+                        pendingCall->second.ackWindowExpired = true;
+                        NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=ACK_SELECTION_EARLY_APPLICATION_COVERAGE timestamp_us="
+                                  << nowMicroseconds()
+                                  << " requestId=" << parsedV2->requestId.toUri()
+                                  << " ackProviderCount="
+                                  << pendingCall->second.requestAcks.size()
+                                  << " trigger=negative-ack");
+                        handleAckCollectionTimeout(parsedV2->requestId, false);
+                        return true;
+                    }
+                }
                 if (maybeEarlyStopAllKnownProvidersNegative(parsedV2->requestId)) {
                     return true;
                 }
@@ -13666,34 +13782,12 @@ namespace ndn_service_framework
                 }
                 const size_t learnedProviderCount =
                     pendingCall->second.learnedAckProviderCountAtPublish;
-                bool applicationCoverageSatisfied = false;
-                if (pendingCall->second.isCollaboration &&
-                    pendingCall->second.collaborationAckCoverageHandler) {
-                    std::vector<AckCandidate> coverageCandidates;
-                    coverageCandidates.reserve(
-                        pendingCall->second.requestAcks.size());
-                    for (const auto& ack : pendingCall->second.requestAcks) {
-                        coverageCandidates.push_back(
-                            makeAckSelectionCandidate(ack));
-                    }
-                    try {
-                        applicationCoverageSatisfied =
-                            pendingCall->second.collaborationAckCoverageHandler(
-                                coverageCandidates);
-                    }
-                    catch (const std::exception& error) {
-                        // Coverage is an optimization hint.  A failed hook
-                        // must preserve the normal ACK deadline path rather
-                        // than closing a partial candidate set.
-                        NDN_LOG_ERROR(
-                            "Collaboration ACK coverage hook failed: "
-                            << error.what());
-                    }
-                    catch (...) {
-                        NDN_LOG_ERROR(
-                            "Collaboration ACK coverage hook failed");
-                    }
+                const auto coverage = evaluateAckCoverage();
+                if (coverage == AckCoverageEvaluation::CallReleased) {
+                    return false;
                 }
+                const bool applicationCoverageSatisfied =
+                    coverage == AckCoverageEvaluation::Satisfied;
                 if (!usesR1ReservationSelection(pendingCall->second) &&
                     pendingCall->second.isCollaboration &&
                     (applicationCoverageSatisfied ||
@@ -13711,17 +13805,33 @@ namespace ndn_service_framework
                     handleAckCollectionTimeout(parsedV2->requestId, false);
                 }
                 else if (!usesR1ReservationSelection(pendingCall->second) &&
-                         !pendingCall->second.isCollaboration &&
-                         learnedProviderCount > 0 &&
-                         ackProviders.size() >= learnedProviderCount) {
-                    pendingCall->second.ackWindowExpired = true;
-                    NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=ACK_SELECTION_EARLY_LEARNED_PROVIDERS timestamp_us="
-                              << nowMicroseconds()
-                              << " requestId=" << parsedV2->requestId.toUri()
-                              << " ackProviderCount=" << ackProviders.size()
-                              << " learnedProviderCount="
-                              << learnedProviderCount);
-                    handleAckCollectionTimeout(parsedV2->requestId, false);
+                         !pendingCall->second.isCollaboration) {
+                    if (ordinaryCoverageEligible) {
+                        if (applicationCoverageSatisfied) {
+                            pendingCall->second.ackWindowExpired = true;
+                            NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=ACK_SELECTION_EARLY_APPLICATION_COVERAGE timestamp_us="
+                                      << nowMicroseconds()
+                                      << " requestId="
+                                      << parsedV2->requestId.toUri()
+                                      << " ackProviderCount="
+                                      << ackProviders.size()
+                                      << " learnedProviderCount="
+                                      << learnedProviderCount);
+                            handleAckCollectionTimeout(
+                                parsedV2->requestId, false);
+                        }
+                    }
+                    else if (learnedProviderCount > 0 &&
+                             ackProviders.size() >= learnedProviderCount) {
+                        pendingCall->second.ackWindowExpired = true;
+                        NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=ACK_SELECTION_EARLY_LEARNED_PROVIDERS timestamp_us="
+                                  << nowMicroseconds()
+                                  << " requestId=" << parsedV2->requestId.toUri()
+                                  << " ackProviderCount=" << ackProviders.size()
+                                  << " learnedProviderCount="
+                                  << learnedProviderCount);
+                        handleAckCollectionTimeout(parsedV2->requestId, false);
+                    }
                 }
                 return true;
             }

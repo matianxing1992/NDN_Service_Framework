@@ -2689,12 +2689,6 @@ ProviderGroupCoordinator::acceptAndOpenBoundSegment(
     if (!runtimeKeyActiveLocked(snapshot))
       throw std::runtime_error("NDNSF_DATA_V1 group is terminal");
     serial = m_serialExpertInput.has_value();
-    if (m_groupStartedAtMs == 0) {
-      m_groupStartedAtMs = manifest.createdAtMs != 0
-        ? manifest.createdAtMs
-        : std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count();
-    }
   }
   auto opened = openBoundSegment(manifest, segment, ciphertext, canonicalName, snapshot, batch);
   // Compute replay identity only after opening the segment. A serial
@@ -2708,6 +2702,13 @@ ProviderGroupCoordinator::acceptAndOpenBoundSegment(
   const auto result = replayWindow(manifest.operationIndex, opened.manifestDigest)
     .acceptAuthenticated(segment, std::move(fingerprint), opened.plaintext.size());
   if (result == DataSegmentReplayWindow::Result::Accepted) {
+    // Rejected inputs and duplicates must not start or extend the group deadline.
+    if (m_groupStartedAtMs == 0) {
+      m_groupStartedAtMs = manifest.createdAtMs != 0
+        ? manifest.createdAtMs
+        : std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count();
+    }
     m_lastProgressMs = std::max(m_lastProgressMs, manifest.createdAtMs);
   }
   return {result, std::move(opened.plaintext)};

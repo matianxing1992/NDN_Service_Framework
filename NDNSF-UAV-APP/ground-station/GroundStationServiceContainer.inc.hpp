@@ -1984,11 +1984,16 @@ public:
         return false;
       }
     }
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool done = false;
-    bool ok = false;
-    std::string ackResult = "unknown";
+    struct SyncCommandWaitState
+    {
+      std::mutex mutex;
+      std::condition_variable cv;
+      bool done = false;
+      bool ok = false;
+      std::string ackResult = "unknown";
+    };
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto state = std::make_shared<SyncCommandWaitState>();
     params["target_drone"] = droneId;
     params.emplace("target_system", mavlinkTargetSystemForDrone(droneId));
     params.emplace("target_component", "1");
@@ -1999,13 +2004,45 @@ public:
       droneId, commandName, requestStartMs, m_timeoutMs);
     pendingState.detail = "sync-targeted-request-sent";
     updateCommandState(pendingState);
+    auto finishTimeout = [this, state, droneId, commandName, requestStartMs] {
+      std::lock_guard<std::mutex> guard(state->mutex);
+      if (state->done) {
+        return;
+      }
+      state->done = true;
+      state->ok = false;
+      state->ackResult = "timeout";
+      const auto timeoutMs = nowMilliseconds();
+      updateCommandState(FlightCommandState::makeTimeout(
+        droneId, commandName, requestStartMs, timeoutMs, m_timeoutMs));
+      publishStatus("MAVLink " + commandName +
+                    " timed out for drone=" + droneId +
+                    " accepted=false ack=timeout forwarded_bytes=0" +
+                    " detail=operator-timeout-decision");
+      state->cv.notify_all();
+    };
+    auto finishAdmissionRejected = [this, state, droneId, commandName](
+                                     const std::string& reason) {
+      {
+        std::lock_guard<std::mutex> guard(state->mutex);
+        if (state->done) {
+          return;
+        }
+        state->done = true;
+        state->ok = false;
+        state->ackResult = "lease-blocked";
+      }
+      recordBlockedCommand(droneId, commandName, reason);
+      state->cv.notify_all();
+    };
     postTargetedRequest(
       droneIdentity(m_config, droneId),
       m_config.serviceMavlinkExecute,
       payload,
-      [&, requestStartMs](const std::string& responsePayload) {
+      [this, state, droneId, commandName, requestStartMs, deadline, finishTimeout](
+        const std::string& responsePayload) {
         const auto fields = decodeFields(responsePayload);
-        ackResult = fieldOr(fields, "ack_result", "unknown");
+        const auto ackResult = fieldOr(fields, "ack_result", "unknown");
         const auto accepted = fieldOr(fields, "accepted", "false");
         auto commandState = FlightCommandState::fromFields(fields);
         commandState.droneId = droneId;
@@ -2014,38 +2051,48 @@ public:
         commandState.updatedMs = nowMs;
         commandState.rttMs = nowMs - requestStartMs;
         if (commandState.detail == "idle") {
-          commandState.detail = accepted == "true" ? "sync-response-accepted" : "sync-response-rejected";
+          commandState.detail = accepted == "true" ?
+            "sync-response-accepted" : "sync-response-rejected";
         }
-        updateCommandState(commandState);
+        const bool ok = accepted == "true" &&
+                        (ackResult == "accepted" || ackResult.rfind("mock", 0) == 0);
         {
-          std::lock_guard<std::mutex> guard(mutex);
-          ok = accepted == "true" &&
-               (ackResult == "accepted" || ackResult.rfind("mock", 0) == 0);
-          done = true;
+          std::lock_guard<std::mutex> guard(state->mutex);
+          if (state->done) {
+            NDN_LOG_INFO("SINGLE_MISSION_COMMAND_LATE command=" << commandName
+                         << " drone=" << droneId << " ignored=local-completion");
+            return;
+          }
+          if (std::chrono::steady_clock::now() < deadline) {
+            state->done = true;
+            state->ok = ok;
+            state->ackResult = ackResult;
+            updateCommandState(commandState);
+            state->cv.notify_all();
+            return;
+          }
         }
-        cv.notify_all();
+        finishTimeout();
       },
-      [&] {
-        const auto timeoutMs = nowMilliseconds();
-        auto timeoutState = FlightCommandState::makeTimeout(
-          droneId, commandName, requestStartMs, timeoutMs, m_timeoutMs);
-        updateCommandState(timeoutState);
-        publishStatus("MAVLink " + commandName +
-                      " timed out for drone=" + droneId +
-                      " accepted=false ack=timeout forwarded_bytes=0" +
-                      " detail=operator-timeout-decision");
-        std::lock_guard<std::mutex> guard(mutex);
-        ackResult = "timeout";
-        done = true;
-        ok = false;
-        cv.notify_all();
-      });
-    std::unique_lock<std::mutex> lock(mutex);
-    cv.wait_for(lock, timeout, [&] { return done; });
+      [finishTimeout] {
+        finishTimeout();
+      },
+      -1, deadline,
+      [this, droneId, commandName](std::string& reason) {
+        return validateOperatorLease(droneId, commandName, reason);
+      },
+      finishAdmissionRejected);
+    std::unique_lock<std::mutex> lock(state->mutex);
+    state->cv.wait_until(lock, deadline, [&] { return state->done; });
+    if (!state->done) {
+      lock.unlock();
+      finishTimeout();
+      lock.lock();
+    }
     NDN_LOG_INFO("SINGLE_MISSION_COMMAND command=" << commandName
-                 << " ok=" << (done && ok ? "true" : "false")
-                 << " ack=" << ackResult);
-    return done && ok;
+                 << " ok=" << (state->done && state->ok ? "true" : "false")
+                 << " ack=" << state->ackResult);
+    return state->done && state->ok;
   }
 
   Fields
@@ -2351,10 +2398,26 @@ public:
       return false;
     }
     const std::string taskId = "mission-upload-" + std::to_string(nowMilliseconds());
-    std::mutex mutex;
-    std::condition_variable cv;
-    bool done = false;
-    bool ok = false;
+    struct MissionUploadWaitState
+    {
+      std::mutex mutex;
+      std::condition_variable cv;
+      bool done = false;
+      bool ok = false;
+    };
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto state = std::make_shared<MissionUploadWaitState>();
+    auto completeUploadFailure = [state, taskId](const std::string& reason) {
+      std::lock_guard<std::mutex> guard(state->mutex);
+      if (state->done) {
+        return;
+      }
+      state->done = true;
+      state->ok = false;
+      NDN_LOG_INFO("SINGLE_MISSION_RESULT ok=false task=" << taskId
+                   << " reason=" << reason);
+      state->cv.notify_all();
+    };
 
     auto makeWaypoints = [] {
       std::ostringstream os;
@@ -2384,16 +2447,34 @@ public:
     auto requestMessage = makeRequest(payload);
     std::vector<ndn::Name> providerNames{droneIdentity(m_config, droneId)};
     boost::asio::post(m_face.getIoContext(), [this, requestMessage = std::move(requestMessage),
-                                providerNames, taskId, &mutex, &cv, &done, &ok] () mutable {
+                                providerNames, taskId, droneId, deadline, state,
+                                completeUploadFailure] () mutable {
       if (!m_containerReady.load() || !m_user) {
-        std::lock_guard<std::mutex> guard(mutex);
-        done = true;
-        ok = false;
-        cv.notify_all();
+        completeUploadFailure("runtime-not-ready");
         return;
       }
+      const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+        deadline - std::chrono::steady_clock::now());
+      if (remaining < std::chrono::milliseconds(1)) {
+        completeUploadFailure("deadline-expired");
+        return;
+      }
+      std::string leaseReason;
+      if (!validateOperatorLease(droneId, "mission_assign", leaseReason)) {
+        completeUploadFailure("lease-blocked:" + leaseReason);
+        return;
+      }
+      const int dispatchTimeoutMs = std::min(m_timeoutMs, static_cast<int>(remaining.count()));
       auto selectIdleCandidate =
-        [providerNames](const std::vector<ndn_service_framework::AckSelectionCandidate>& candidates) {
+        [this, providerNames, droneId, deadline](
+          const std::vector<ndn_service_framework::AckSelectionCandidate>& candidates) {
+          std::string leaseReason;
+          if (std::chrono::steady_clock::now() >= deadline ||
+              !validateOperatorLease(droneId, "mission_assign", leaseReason)) {
+            NDN_LOG_INFO("SINGLE_MISSION_SELECTION_REJECTED drone=" << droneId
+                         << " reason=" << (leaseReason.empty() ? "deadline-expired" : leaseReason));
+            return std::vector<ndn_service_framework::AckSelectionCandidate>{};
+          }
           std::vector<ndn_service_framework::AckSelectionCandidate> selected;
           for (const auto& candidate : candidates) {
             if (!candidate.ack.getStatus() || !candidate.providerName.equals(providerNames.front())) {
@@ -2410,46 +2491,87 @@ public:
           }
           return selected;
         };
-      m_user->RequestService(
-        providerNames,
-        m_config.serviceMissionAssign,
-        std::move(requestMessage),
-        m_ackTimeoutMs,
-        std::move(selectIdleCandidate),
-        m_timeoutMs,
-        [&mutex, &cv, &done, &ok, taskId](const ndn::Name&) {
+      ndn::Name requestId;
+      try {
+        requestId = m_user->RequestService(
+          providerNames,
+          m_config.serviceMissionAssign,
+          std::move(requestMessage),
+          m_ackTimeoutMs,
+          std::move(selectIdleCandidate),
+          dispatchTimeoutMs,
+        [state, taskId](const ndn::Name&) {
+          std::lock_guard<std::mutex> guard(state->mutex);
+          if (state->done) {
+            return;
+          }
+          state->done = true;
+          state->ok = false;
           NDN_LOG_INFO("SINGLE_MISSION_TIMEOUT task=" << taskId);
-          std::lock_guard<std::mutex> guard(mutex);
-          done = true;
-          ok = false;
-          cv.notify_all();
+          state->cv.notify_all();
         },
-        [this, &mutex, &cv, &done, &ok, taskId](const ndn_service_framework::ResponseMessage& response) {
-          const auto fields = decodeFields(responsePayload(response));
-          const auto mission = MissionState::fromFields(fields);
-          const bool responseOk = response.getStatus() && fieldOr(fields, "accepted", "false") == "true";
-          updateMissionState(mission);
-          NDN_LOG_INFO("SINGLE_MISSION_DONE task=" << taskId
-                       << " ok=" << (responseOk ? "true" : "false")
-                       << " provider=" << mission.droneId
-                       << " phase=" << mission.phase
-                       << " detail=" << mission.detail
-                       << " mission_transport=" << mission.transport
-                       << " mission_ack=" << mission.ack
-                       << " waypoints_forwarded=" << mission.waypointsForwarded);
-          std::lock_guard<std::mutex> guard(mutex);
-          ok = responseOk;
-          done = true;
-          cv.notify_all();
+        [this, state, taskId, deadline, completeUploadFailure](
+          const ndn_service_framework::ResponseMessage& response) {
+          try {
+            const auto fields = decodeFields(responsePayload(response));
+            const auto mission = MissionState::fromFields(fields);
+          const bool responseOk = response.getStatus() &&
+                                  fieldOr(fields, "accepted", "false") == "true";
+          {
+            std::lock_guard<std::mutex> guard(state->mutex);
+            if (state->done) {
+              NDN_LOG_INFO("SINGLE_MISSION_LATE task=" << taskId
+                           << " ignored=local-completion");
+              return;
+            }
+            if (std::chrono::steady_clock::now() < deadline) {
+              state->done = true;
+              state->ok = responseOk;
+              updateMissionState(mission);
+              NDN_LOG_INFO("SINGLE_MISSION_DONE task=" << taskId
+                           << " ok=" << (responseOk ? "true" : "false")
+                           << " provider=" << mission.droneId
+                           << " phase=" << mission.phase
+                           << " detail=" << mission.detail
+                           << " mission_transport=" << mission.transport
+                           << " mission_ack=" << mission.ack
+                           << " waypoints_forwarded=" << mission.waypointsForwarded);
+              state->cv.notify_all();
+              return;
+            }
+          }
+            completeUploadFailure("response-after-deadline");
+          }
+          catch (const std::exception& error) {
+            NDN_LOG_ERROR("SINGLE_MISSION_RESPONSE_FAILED task=" << taskId
+                          << " error=" << error.what());
+            completeUploadFailure("response-callback-failed");
+          }
         });
+      }
+      catch (const std::exception& error) {
+        NDN_LOG_ERROR("SINGLE_MISSION_REQUEST_FAILED task=" << taskId
+                      << " error=" << error.what());
+        completeUploadFailure("request-failed");
+        return;
+      }
+      if (requestId.empty()) {
+        completeUploadFailure("request-id-empty");
+      }
     });
 
-    std::unique_lock<std::mutex> lock(mutex);
-    cv.wait_for(lock, timeout, [&] { return done; });
-    if (!(done && ok) || !startMission) {
-      return done && ok;
+    std::unique_lock<std::mutex> lock(state->mutex);
+    state->cv.wait_until(lock, deadline, [&] { return state->done; });
+    if (!state->done) {
+      state->done = true;
+      state->ok = false;
+      NDN_LOG_INFO("SINGLE_MISSION_TIMEOUT task=" << taskId);
     }
+    const bool uploaded = state->done && state->ok;
     lock.unlock();
+    if (!uploaded || !startMission) {
+      return uploaded;
+    }
 
     if (!sendMavlinkCommandToDroneSync(droneId, "arm", {{"arm", "true"}},
                                        std::chrono::milliseconds(m_timeoutMs))) {
@@ -8800,9 +8922,12 @@ private:
                       const std::string& payload,
                       std::function<void(std::string)> onSuccess,
                       std::function<void()> onTimeout = {},
-                      int timeoutOverrideMs = -1)
+                      int timeoutOverrideMs = -1,
+                      std::chrono::steady_clock::time_point deadline = {},
+                      std::function<bool(std::string&)> admissionCheck = {},
+                      std::function<void(const std::string&)> onAdmissionRejected = {})
   {
-    const int requestTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : m_timeoutMs;
+    int requestTimeoutMs = timeoutOverrideMs > 0 ? timeoutOverrideMs : m_timeoutMs;
     const auto queuedMs = nowMilliseconds();
     NDN_LOG_INFO("GS_TARGETED_PHASE phase=queued provider=" << provider.toUri()
                  << " service=" << service.toUri()
@@ -8811,7 +8936,9 @@ private:
     boost::asio::post(m_face.getIoContext(), [this, provider, service, payload,
                                 onSuccess = std::move(onSuccess),
                                 onTimeout = std::move(onTimeout), queuedMs,
-                                requestTimeoutMs] {
+                                requestTimeoutMs, deadline,
+                                admissionCheck = std::move(admissionCheck),
+                                onAdmissionRejected = std::move(onAdmissionRejected)]() mutable {
       if (!m_containerReady.load() || !m_user) {
         NDN_LOG_INFO("GS_TARGETED_PHASE phase=dispatch-rejected provider="
                      << provider.toUri() << " service=" << service.toUri()
@@ -8823,6 +8950,47 @@ private:
           onTimeout();
         }
         return;
+      }
+      // A queued dispatch owns only the caller's original deadline and lease.
+      // Recheck both here so a delayed Face cannot publish an expired action or
+      // extend the request beyond the caller's wait.
+      if (deadline != std::chrono::steady_clock::time_point{}) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - std::chrono::steady_clock::now());
+        if (remaining < std::chrono::milliseconds(1)) {
+          NDN_LOG_INFO("GS_TARGETED_PHASE phase=dispatch-rejected provider="
+                       << provider.toUri() << " service=" << service.toUri()
+                       << " request_id=none timestamp_ms=" << nowMilliseconds()
+                       << " elapsed_ms=" << (nowMilliseconds() - queuedMs)
+                       << " status=deadline-expired");
+          if (onTimeout) {
+            onTimeout();
+          }
+          else {
+            publishStatus("Targeted request deadline expired for " + service.toUri());
+          }
+          return;
+        }
+        requestTimeoutMs = std::min(requestTimeoutMs,
+                                    static_cast<int>(remaining.count()));
+      }
+      if (admissionCheck) {
+        std::string reason;
+        if (!admissionCheck(reason)) {
+          NDN_LOG_INFO("GS_TARGETED_PHASE phase=dispatch-rejected provider="
+                       << provider.toUri() << " service=" << service.toUri()
+                       << " request_id=none timestamp_ms=" << nowMilliseconds()
+                       << " elapsed_ms=" << (nowMilliseconds() - queuedMs)
+                       << " status=admission-rejected reason=" << reason);
+          publishStatus("Targeted " + service.toUri() + " blocked: " + reason);
+          if (onAdmissionRejected) {
+            onAdmissionRejected(reason);
+          }
+          else if (onTimeout) {
+            onTimeout();
+          }
+          return;
+        }
       }
       auto requestMessage = makeRequest(payload);
       const auto requestStartMs = nowMilliseconds();

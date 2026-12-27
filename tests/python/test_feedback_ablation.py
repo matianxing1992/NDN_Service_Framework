@@ -611,6 +611,18 @@ def test_reject_mixed_window_options_before_launch(tmp_path, monkeypatch, extra)
     assert failure.value.code == 2 and not (tmp_path / "out").exists()
 
 
+def test_best_pair_keeps_both_caps_and_does_not_expand_historical_matrix():
+    import run_dynamic as actor
+    assert actor.window_order(30400, "window-crossing", True) == ["F250", "F250best"]
+    assert actor.window_order(30401, "window-crossing", True) == ["F250best", "F250"]
+    assert actor.window_cell("F250best") == actor.window_cell("F250") == ("FEEDBACK", 250)
+    assert "F250best" not in actor.WINDOW_CELLS
+    with pytest.raises(ValueError, match="crossing"):
+        actor.window_order(30200, "fast", True)
+    with pytest.raises(ValueError, match="crossing"):
+        actor.window_order(30300, "window-crossing", True)
+
+
 def test_window_crossing_rotation_and_eligibility():
     import run_dynamic as actor
     orders = []

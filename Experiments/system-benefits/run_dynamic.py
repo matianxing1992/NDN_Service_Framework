@@ -93,8 +93,18 @@ def crossing_index(seed):
     return max(0, seed - 30400)  # 30399 is a separate pilot.
 
 
-def window_order(seed, profile):
-    """Counterbalance four treatments. The separate pilots never enter a matrix."""
+def window_cell(tag):
+    # The four-cell matrix and its historical treatment list are unchanged.
+    return WINDOW_CELLS["F250" if tag == "F250best" else tag]
+
+
+def window_order(seed, profile, best_pair=False):
+    """Counterbalance the default matrix or an explicit same-window pair."""
+    if best_pair:
+        if profile != "window-crossing":
+            raise ValueError("best pair requires window-crossing")
+        order = ["F250", "F250best"]
+        return order[::-1] if crossing_index(seed) % 2 else order
     if profile == "shortage":
         if seed != 30300:
             raise ValueError("invalid shortage-study seed/profile")
@@ -442,7 +452,8 @@ def run_locked(args, parser, root, output, lock, started):
                                             ["relay", "drone2"]], "mbps": 1000,
                                   "delay_ms": 10, "loss_percent": 0})
         if args.feedback_window:
-            manifest.update(schema=WINDOW_SCHEMA, arm_order=window_order(args.seed, profile))
+            manifest.update(schema=WINDOW_SCHEMA, arm_order=window_order(
+                args.seed, profile, args.best_pair))
             del manifest["ack_ms"]
         manifest.pop("baseline_attempt_ms")
         certs = [seed / "root.cert", *sorted(seed.glob("leaf-*.cert"))]
@@ -738,7 +749,7 @@ def run_locked(args, parser, root, output, lock, started):
         if cross_baselines and args.arm == "SOLICIT":
             manifest["arm_scope"] = "ndnsf-only"
         for index, cell in enumerate(arms):
-            mode, study_ms = WINDOW_CELLS[cell] if args.feedback_window else (cell, None)
+            mode, study_ms = window_cell(cell) if args.feedback_window else (cell, None)
             arm_start = usage()
             if comparison:
                 origin_path.write_text("0\n")
@@ -812,6 +823,7 @@ def run_locked(args, parser, root, output, lock, started):
                        if study else [])
                     + (["--equal-attempts", "1"] if args.equal_attempts else [])
                     + (["--study-ack-ms", str(study_ms)] if args.feedback_window else [])
+                    + (["--close-on-best", "1"] if cell == "F250best" else [])
                     + (["--reserve-last-retry", "1"] if args.reserve_last_retry else []))
                 wait_marker(user, log, "SPEC204_USER_WARM_READY")
                 if args.recovery_condition != "none":
@@ -1003,6 +1015,8 @@ if __name__ == "__main__":
     parser.add_argument("--arm", choices=ARMS + ["ADS_COARSE", "NSC", "GRPC", "FEEDBACK", "ACK_ALL"])
     parser.add_argument("--participation-study", action="store_true",
                         help="paired 2-second task-feedback/ACK-all ablation")
+    parser.add_argument("--best-pair", action="store_true",
+                        help="compare learned closure and application coverage at 250 ms")
     parser.add_argument("--feedback-window", action="store_true",
                         help="paired 250/175 ms F and U runs, first task at 250 ms")
     parser.add_argument("--reserve-last-retry", action="store_true",
@@ -1026,6 +1040,8 @@ if __name__ == "__main__":
         parser.error("--result-dir would move reusable state")
     validate_equal_attempts(args, parser)
     validate_retry_policy(args, parser)
+    if args.best_pair and not args.feedback_window:
+        parser.error("--best-pair requires --feedback-window")
     if args.feedback_window:
         if args.availability_profile == "window-crossing" and args.reserve_last_retry:
             parser.error("window-crossing fixes the immediate retry policy")
@@ -1035,7 +1051,7 @@ if __name__ == "__main__":
                 args.seed != 30300 or args.window_ms != 60000 or args.period_ms != 4700):
             parser.error("shortage profile requires seed 30300, 60 s and 4700 ms arrivals")
         try:
-            window_order(args.seed, args.availability_profile)
+            window_order(args.seed, args.availability_profile, args.best_pair)
         except ValueError as error:
             parser.error(str(error))
     elif args.availability_profile in ("window-paired", "shortage", "window-crossing"):
