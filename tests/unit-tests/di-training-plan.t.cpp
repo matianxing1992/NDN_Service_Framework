@@ -566,7 +566,7 @@ BOOST_AUTO_TEST_CASE(HierarchicalPlanSealsTwoPairsAndPreservesTheDefaultDigest)
   wrong.edges = flat.edges;
   BOOST_CHECK_THROW(wrong.validate(), std::invalid_argument);
 
-  for (auto invalid : {makeSyncDpSpec(2, 1, 1), makeFedAvgSpec(4, 1)}) {
+  for (auto invalid : {makeSyncDpSpec(2, 1, 1), makeFedAvgSpec(2, 1), makeFedAvgSpec(5, 1)}) {
     invalid.hierarchical = true;
     BOOST_CHECK_THROW(invalid.validate(), std::invalid_argument);
   }
@@ -576,9 +576,60 @@ BOOST_AUTO_TEST_CASE(HierarchicalPlanSealsTwoPairsAndPreservesTheDefaultDigest)
                     std::invalid_argument);
 }
 
-BOOST_AUTO_TEST_CASE(HierarchicalDiscoveryAndBindingsAgreeOnReadersAndResourceCharges)
+BOOST_AUTO_TEST_CASE(HierarchicalFedAvgSealsOnlyOneRemoteGroupAndRetainsTheBroadcast)
 {
-  auto binding = makeSyncDpBinding(4);
+  const auto flat = buildFedAvgPlan(4);
+  auto spec = flat.spec;
+  spec.hierarchical = true;
+  const auto plan = buildPlan(spec, flat.geometry, makeParameterByteSizes(PARAMETER_COUNT));
+  const auto decoded = nativeTrainingPlanFromJson(nativeTrainingPlanJson(plan));
+  BOOST_CHECK_EQUAL(planDigestOf(decoded), planDigestOf(plan));
+  BOOST_CHECK_NE(plan.specDigest, flat.specDigest);
+  BOOST_CHECK_NE(TrainingCheckpointContract::fromPlan(plan).digest(),
+                 TrainingCheckpointContract::fromPlan(flat).digest());
+  BOOST_REQUIRE_EQUAL(plan.edges.size(), flat.edges.size());
+  std::map<std::string, std::string> expected{
+    {"DELTA/trainer-1", "trainer-0"}, {"DELTA/trainer-3", "trainer-2"},
+    {"DELTA_GROUP/trainer-2", "trainer-0"}};
+  for (std::size_t i = 0; i < plan.edges.size(); ++i) {
+    const auto& edge = plan.edges[i];
+    const auto& original = flat.edges[i];
+    if (original.operationKind != "DELTA") {
+      BOOST_CHECK_EQUAL(edge.operationKind, original.operationKind);
+      BOOST_CHECK(edge.writers == original.writers);
+      BOOST_CHECK(edge.readers == original.readers);
+      continue;
+    }
+    const auto key = edge.operationKind + "/" + edge.writers.front();
+    BOOST_REQUIRE_EQUAL(expected.count(key), 1U);
+    BOOST_REQUIRE_EQUAL(edge.readers.size(), 1U);
+    BOOST_CHECK_EQUAL(edge.readers.front(), expected.at(key));
+    expected.erase(key);
+  }
+  BOOST_CHECK(expected.empty());
+  for (const auto& kind : {"DELTA", "DELTA_GROUP", "CANDIDATE"}) {
+    auto wrong = plan;
+    auto position = std::find_if(wrong.edges.begin(), wrong.edges.end(), [&](const auto& edge) {
+      return edge.operationKind == kind && edge.writers.front() != "trainer-1";
+    });
+    BOOST_REQUIRE(position != wrong.edges.end());
+    position->readers = {position->operationKind == "DELTA" ? "trainer-0" : "trainer-1"};
+    BOOST_CHECK_THROW(wrong.validate(), std::invalid_argument);
+    wrong.edges.erase(position);
+    BOOST_CHECK_THROW(wrong.validate(), std::invalid_argument);
+  }
+  auto mixed = flat;
+  mixed.edges = plan.edges;
+  BOOST_CHECK_THROW(mixed.validate(), std::invalid_argument);
+  mixed = plan;
+  mixed.edges = flat.edges;
+  BOOST_CHECK_THROW(mixed.validate(), std::invalid_argument);
+}
+
+void
+checkHierarchicalDiscovery(NativeTrainingRequestBinding binding,
+                           const std::vector<std::vector<std::uint64_t>>& readers)
+{
   const auto flat = nativeTrainingDiscoveryFor(binding);
   BOOST_CHECK(!nativeParseJson(flat.canonicalJson()).contains("hierarchical"));
   binding.spec.hierarchical = true;
@@ -588,9 +639,8 @@ BOOST_AUTO_TEST_CASE(HierarchicalDiscoveryAndBindingsAgreeOnReadersAndResourceCh
   BOOST_CHECK(discovery.hierarchical);
   BOOST_CHECK_EQUAL(discovery.specDigest, plan.specDigest);
   BOOST_CHECK_GT(discovery.trainingHostBytes, flat.trainingHostBytes);
-  BOOST_CHECK_GT(discovery.trainingStagingBytes, flat.trainingStagingBytes);
-  // Includes the control objects from and to the single coordinator.
-  const std::vector<std::vector<std::uint64_t>> readers{{1, 2, 3}, {0}, {0, 3}, {0, 2}};
+  BOOST_CHECK_EQUAL(discovery.trainingStagingBytes,
+                    flat.trainingStagingBytes + binding.geometry.parameterCount * 4);
   for (std::size_t index = 0; index < readers.size(); ++index) {
     BOOST_CHECK(nativeTrainingReaderRoleIndexes(discovery, index) == readers[index]);
     auto role = NativeTrainingRoleBindingV1::fromCanonicalJson(
@@ -598,10 +648,23 @@ BOOST_AUTO_TEST_CASE(HierarchicalDiscoveryAndBindingsAgreeOnReadersAndResourceCh
     BOOST_CHECK(role.hierarchical);
     BOOST_CHECK_EQUAL(role.trainingHostBytes, discovery.trainingHostBytes);
     BOOST_CHECK_EQUAL(role.trainingStagingBytes, discovery.trainingStagingBytes);
+    auto shortCharge = role;
+    shortCharge.trainingStagingBytes = flat.trainingStagingBytes;
+    BOOST_CHECK_THROW(shortCharge.validate(), std::invalid_argument);
     role.hierarchical = false;
     BOOST_CHECK_THROW(validateNativeTrainingRoleBinding(plan, role, plan.roles().at(index)),
                       std::invalid_argument);
   }
+}
+
+BOOST_AUTO_TEST_CASE(HierarchicalDiscoveryAndBindingsAgreeOnReadersAndResourceCharges)
+{
+  // Includes the control objects from and to the single coordinator.
+  checkHierarchicalDiscovery(makeSyncDpBinding(4), {{1, 2, 3}, {0}, {0, 3}, {0, 2}});
+  const auto fed = makeBinding(makeFedAvgSpec(4, 2),
+                               makeTrainingGeometry(PARAMETER_COUNT, SAMPLE_CAPACITY),
+                               makeParameterByteSizes(PARAMETER_COUNT));
+  checkHierarchicalDiscovery(fed, {{1, 2, 3}, {0}, {0}, {0, 2}});
 }
 
 BOOST_AUTO_TEST_CASE(BinaryOptimizerDigestIsSealedOnlyForHierarchicalAdamW)

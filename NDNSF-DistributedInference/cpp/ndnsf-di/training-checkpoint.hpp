@@ -54,7 +54,7 @@ struct TrainingCheckpointContract
   /** Ordered steps or rounds. Empty for FedAvg with a full local epoch per round. */
   std::vector<TrainingStepAssignment> steps;
   TrainingOptimizerConfig optimizer;
-  /** Preserve the gradient reduction order across restores. */
+  /** Preserve the gradient or delta reduction order across restores. */
   bool hierarchical = false;
 
   /** Reject an incomplete or internally inconsistent contract. */

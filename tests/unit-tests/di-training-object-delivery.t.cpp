@@ -809,6 +809,43 @@ BOOST_AUTO_TEST_CASE(ControlFactsRoundTripEveryKindExactly)
   }
 }
 
+BOOST_AUTO_TEST_CASE(DeltaGroupBindsBothOriginalContributionsToItsOwnKind)
+{
+  const std::vector<float> values{3.0f, -2.0f};
+  auto facts = commonFacts("DELTA_GROUP");
+  facts.writer = "trainer-2";
+  facts.bucketCount = 1;
+  facts.elementCount = values.size();
+  facts.bucketDigest = trainingValueDigest(values);
+  facts.members = {"trainer-2", "trainer-3"};
+  facts.contributionDigests = {digestOf("delta-2"), digestOf("delta-3")};
+  facts.contributionSamples = {2, 3};
+  facts.contributionLosses = {0.5, 1.25};
+  facts.contributionDigest = trainingContributionDigest(facts, {facts.bucketDigest});
+  checkFactsRoundTrip(facts, {"element_offset", "element_count", "bucket_digest",
+                                "contribution_digest", "members", "contribution_digests",
+                                "contribution_samples", "contribution_losses"});
+  const auto bundle = encodeTrainingObject("training/DELTA_GROUP/step/4", facts, values);
+  const auto admission = admitTrainingObject(bundle, facts.kind);
+  const auto payload = trainingValueContributions({admission},
+    trainingObjectValueTensorName(bundle.name));
+  BOOST_CHECK(floatsOf(payload.at(0).at(0)) == values);
+  BOOST_CHECK_THROW(admitTrainingObject(bundle, "DELTA"), std::invalid_argument);
+  BOOST_CHECK_THROW(admitTrainingObject(bundle, "GRADIENT_GROUP"), std::invalid_argument);
+  for (const auto* field : {"members", "contribution_digests", "contribution_samples",
+                            "contribution_losses"}) {
+    auto control = encodeTrainingObjectFacts(facts);
+    control.erase(field);
+    BOOST_CHECK_THROW(decodeTrainingObjectFacts(control, facts.kind), std::invalid_argument);
+  }
+  auto altered = facts;
+  altered.contributionSamples[1] += 1;
+  BOOST_CHECK_NE(trainingContributionDigest(altered, {facts.bucketDigest}),
+                 facts.contributionDigest);
+  altered.contributionLosses[1] = std::numeric_limits<double>::infinity();
+  BOOST_CHECK_THROW(encodeTrainingObjectFacts(altered), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_CASE(ControlFactsRejectUnknownMissingExtraMistypedAndNonFiniteFields)
 {
   // An unknown kind is refused on both sides of the wire.

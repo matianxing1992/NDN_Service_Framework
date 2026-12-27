@@ -370,8 +370,7 @@ TrainingCheckpointContract::validate() const
           isDigest(trainingGraphDigest),
           "training snapshot contract lacks a sealed program identity");
   require(mode == "sync-dp" || mode == "fedavg", "training snapshot contract mode is invalid");
-  require(!hierarchical || (mode == "sync-dp" && replicas == 4),
-          "hierarchical training requires four synchronous replicas");
+  require(!hierarchical || replicas == 4, "hierarchical training requires four replicas");
   require(replicas >= 1 && roleOrder.size() == replicas && roles.size() == replicas,
           "training snapshot contract role table differs from the replica count");
   require(totalSteps >= 1, "training snapshot contract has no step");

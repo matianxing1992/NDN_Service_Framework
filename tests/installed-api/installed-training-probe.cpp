@@ -1402,7 +1402,7 @@ runPrepare(const PrepareArguments& options)
   if (isQwen && (options.dataDirectory.empty() || !qwen_probe::supportsReplicas(replicas) ||
                  options.adamwResume ||
                  (fedAvg && (replicas != 4 || !qwen_probe::dividesSgdSteps(options.rounds)))))
-    throw std::invalid_argument("Qwen requires --data-dir and DP-1/2/4 or balanced FedAvg-4");
+    throw std::invalid_argument("Qwen requires --data-dir and DP-1/2/4 or FedAvg-4");
   if (options.hierarchical && replicas != 4)
     throw std::invalid_argument("--hierarchical requires four Providers");
   if (!isQwen && replicas > 1 &&
@@ -2987,7 +2987,7 @@ runVerify(const VerifyArguments& options)
                  " differs from the plan this request sealed " + expectedPlanDigest);
     report.check("fedavg-sealed-spec",
                  plan.spec.mode == TrainingReplicaMode::FedAvg && plan.spec.rounds == options.rounds &&
-                 plan.spec.accumulation == 1 &&
+                 plan.spec.accumulation == 1 && plan.spec.hierarchical == options.hierarchical &&
                  plan.spec.steps.size() == (isQwen ? options.rounds : 0),
                  "the sealed plan is not a federated plan of " + std::to_string(options.rounds) +
                  " rounds without gradient accumulation");
@@ -2999,8 +2999,7 @@ runVerify(const VerifyArguments& options)
     report.check("fedavg-sealed-roles", roleNamesMatch,
                  "sealed role names are not trainer-0..trainer-N-1");
 
-    // No GRADIENT object exists in a federated round: the sealed plan carries no
-    // GRADIENT edge at all, and a member publishes only DELTA.
+    // Both FedAvg layouts exchange parameter deltas after the local updates.
     bool gradientEdge = false;
     for (const auto& edge : plan.edges)
       if (edge.operationKind.find("GRADIENT") == 0)
@@ -3020,14 +3019,16 @@ runVerify(const VerifyArguments& options)
     const std::vector<std::string> nonCoordinator(planRoles.begin() + 1, planRoles.end());
     const std::vector<std::string> coordinatorOnly{coordinator};
     std::string edgeBoundary;
-    for (const auto& role : nonCoordinator) {
-      if (!edgeBoundary.empty())
+    for (std::size_t i = 1; i < planRoles.size(); ++i) {
+      const auto& role = planRoles[i];
+      const bool leader = options.hierarchical && i == 2;
+      const auto& reader = options.hierarchical && i == 3 ? planRoles.at(2) : coordinator;
+      const auto* delta = edgeFor(leader ? "DELTA_GROUP" : "DELTA", role);
+      if (!delta || delta->readers != std::vector<std::string>{reader} ||
+          edgeFor(leader ? "DELTA" : "DELTA_GROUP", role)) {
+        edgeBoundary = "unexpected delta edge or reader for " + role;
         break;
-      const auto* delta = edgeFor("DELTA", role);
-      if (delta == nullptr)
-        edgeBoundary = "role " + role + " writes no DELTA edge";
-      else if (delta->readers != coordinatorOnly)
-        edgeBoundary = "the DELTA edge of " + role + " does not name the coordinator alone";
+      }
     }
     for (const auto& kind : {std::string("CANDIDATE"), std::string("START"),
                              std::string("DECISION"), std::string("ADVANCE")}) {
@@ -3464,8 +3465,8 @@ main(int argc, char** argv)
         std::cerr << "di-training-probe: --work-root is required\n";
         return 2;
       }
-      if (options.hierarchical && (options.dataset == "digits" || options.mode != "sync-dp"))
-        throw std::invalid_argument("--hierarchical requires synthetic or Qwen synchronous DP");
+      if (options.hierarchical && options.dataset == "digits")
+        throw std::invalid_argument("--hierarchical requires synthetic or Qwen training");
       if (options.compactShards) {
         if (options.dataset != "qwen")
           throw std::invalid_argument("--compact-shards requires --dataset qwen");
@@ -3572,8 +3573,8 @@ main(int argc, char** argv)
         std::cerr << "di-training-probe: --mode must be sync-dp or fedavg\n";
         return 2;
       }
-      if (options.hierarchical && (options.dataset == "digits" || options.mode != "sync-dp"))
-        throw std::invalid_argument("--hierarchical requires synthetic or Qwen synchronous DP");
+      if (options.hierarchical && options.dataset == "digits")
+        throw std::invalid_argument("--hierarchical requires synthetic or Qwen training");
       if (options.dataset == "digits") {
         digits_probe::DigitsVerifyOptions digits;
         digits.workRoot = options.workRoot;

@@ -436,6 +436,14 @@ private:
   std::optional<NativeTrainingAdvanceResult>
   awaitGradient(const std::string& kind, std::size_t writerIndex);
 
+  /** Recompute the commitment over the admitted buckets in sealed order. */
+  void
+  verifyContribution(const std::string& kind, std::size_t writerIndex);
+
+  /** Release borrowed tensor views before the packages backing them. */
+  void
+  releaseBuckets(const std::string& kind, const std::vector<std::string>& writers);
+
   /** Sum the admitted buckets in the specified sealed writer order. */
   std::vector<float>
   sumGradients(const std::string& kind, const std::vector<std::string>& writers);
@@ -444,9 +452,13 @@ private:
   void
   aggregateContributions(const std::string& kind, const std::vector<std::string>& writers);
 
-  /** FedAvg: aggregate every admitted Delta, including this role's own, as
-   *  theta' = theta_t + sum(n_i * delta_i) / sum(n_i) in sealed role order with
-   *  a single division. */
+  /** Add weighted local deltas or a group's already weighted sum, without dividing. */
+  void
+  addDeltas(std::vector<double>& total, const std::string& kind,
+            const std::vector<std::string>& writers);
+
+  /** FedAvg: the remote leader publishes its weighted sum. Only the coordinator
+   *  computes theta' = theta_t + sum(n_i * delta_i) / sum(n_i). */
   void
   aggregateDeltas();
 

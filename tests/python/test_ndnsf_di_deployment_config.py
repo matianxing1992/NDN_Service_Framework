@@ -3149,7 +3149,8 @@ def test_hierarchical_gradient_trace_requires_each_edge_and_only_group_crossings
     (['--dataset', 'qwen'], '--binary-optimizer-digest requires'),
     (['--hierarchical'], '--binary-optimizer-digest requires'),
     (['--dataset', 'qwen', '--hierarchical', '--providers', '2'], '--hierarchical requires'),
-    (['--dataset', 'qwen', '--hierarchical', '--mode', 'fedavg'], '--hierarchical requires'),
+    (['--dataset', 'qwen', '--hierarchical', '--mode', 'fedavg'],
+     '--binary-optimizer-digest requires'),
 ])
 def test_binary_optimizer_digest_rejects_incompatible_launcher_options(tmp_path, monkeypatch,
                                                                      options, reason):
@@ -3540,6 +3541,11 @@ def test_training_objects_include_both_leaders_and_one_final_confirmation_per_me
     assert (tree['coordinator_pub'], tree['coordinator_recv']) == (160, 259)
     assert (tree['leader_pub'], tree['leader_recv']) == (129, 160)
     assert (tree['member_pub'], tree['member_recv']) == (97, 128)
+    fed = estimate('fedavg', 4, 0, 4, hierarchical=True)
+    assert (fed['total_pub'], fed['total_recv'], fed['remote_contributions']) == (55, 87, 12)
+    assert (fed['coordinator_pub'], fed['coordinator_recv']) == (16, 35)
+    assert (fed['leader_pub'], fed['leader_recv']) == (13, 20)
+    assert (fed['member_pub'], fed['member_recv']) == (13, 16)
     for mode, count in [('fedavg', 4), ('sync-dp', 2)]:
         with pytest.raises(ValueError):
             estimate(mode, count, 32, 0, hierarchical=True)

@@ -548,8 +548,7 @@ checkLayout(const NativeJson& manifest, std::uint64_t replicas, std::uint64_t ve
     if (replicas != 4 || schema != TWO_BLOCK_SCHEMA || version != SGD_STEPS / interval ||
         manifest.at(fedAvg ? "supported_steps" : "supported_rounds") != NativeJson::array() ||
         !supported.is_array() || supported.size() != 1 || !supported.front().is_number_unsigned() ||
-        supported.front() != version || (fedAvg && manifest.value("hierarchical", false)) ||
-        manifest.value("adamw_resume", false))
+        supported.front() != version || manifest.value("adamw_resume", false))
       throw std::runtime_error("Qwen SGD role or commit count differs from the prepared schedule");
   }
   else if (fedAvg || manifest.count("local_steps"))

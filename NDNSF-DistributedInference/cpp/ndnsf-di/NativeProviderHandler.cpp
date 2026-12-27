@@ -4561,8 +4561,10 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           const bool participates = edge.producers.front() == role || edge.consumers.front() == role;
           const auto key = keys.find(edge.keyScope);
           if (!groupCoordinator || participates != (key != keys.end())) {
-            failInvocation(edge.operationKind == "DELTA" ? "DI_TRAINING_DELTA_SCOPE_MISMATCH"
-                                                         : "DI_TRAINING_GRADIENT_SCOPE_MISMATCH");
+            const bool delta = edge.operationKind == "DELTA" ||
+                               edge.operationKind == "DELTA_GROUP";
+            failInvocation(delta ? "DI_TRAINING_DELTA_SCOPE_MISMATCH"
+                                 : "DI_TRAINING_GRADIENT_SCOPE_MISMATCH");
             return;
           }
           if (participates)

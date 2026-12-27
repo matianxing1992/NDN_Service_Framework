@@ -68,7 +68,7 @@ deriveTrainingObjectEdge(const DependencyEdge& sealed, std::uint64_t step,
 /** Facts one protected training object carries in its control tensor. */
 struct TrainingObjectFacts
 {
-  /** Sealed training operation, including the three hierarchical gradient stages. */
+  /** Sealed training operation, including hierarchical gradient and delta reductions. */
   std::string kind;
   std::string planDigest;
   std::string requestId;
@@ -79,7 +79,7 @@ struct TrainingObjectFacts
   std::string writer;
   std::uint64_t bucket = 0;
   std::uint64_t bucketCount = 0;
-  // GRADIENT, DELTA
+  // GRADIENT, DELTA and their reductions
   std::uint64_t elementOffset = 0;
   std::uint64_t elementCount = 0;
   /** Digest over the writer's complete contribution; identical in every
@@ -176,7 +176,7 @@ trainingObjectControlTensorName(const std::string& bundleName);
 std::string
 trainingValueDigest(const std::vector<float>& values);
 
-/** Commit to one contribution or gradient sum, with bucket digests in sealed order. */
+/** Commit to a contribution or a reduction, with bucket digests in sealed order. */
 std::string
 trainingContributionDigest(const TrainingObjectFacts& facts,
                            const std::vector<std::string>& buckets);

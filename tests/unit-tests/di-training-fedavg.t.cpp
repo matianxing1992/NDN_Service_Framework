@@ -262,6 +262,7 @@ struct FedAvgShape
   bool alternateLabelSign = false;
   /** Optional successive row counts by round and role for a single pass. */
   std::vector<std::vector<std::uint64_t>> roundCounts;
+  bool hierarchical = false;
 };
 
 std::size_t
@@ -390,6 +391,7 @@ makeFedAvgFixture(const FixtureDirectory& fixture, const std::string& stem, bool
 
   TrainingSpec spec;
   spec.mode = TrainingReplicaMode::FedAvg;
+  spec.hierarchical = shape.hierarchical;
   spec.replicas = shape.members;
   spec.rounds = shape.rounds;
   spec.accumulation = 1;
@@ -1530,6 +1532,20 @@ twoMemberShape()
   return shape;
 }
 
+FedAvgShape
+twoSiteShape()
+{
+  FedAvgShape shape;
+  shape.hierarchical = true;
+  shape.members = 4;
+  shape.rounds = 2;
+  shape.shardSizes = {7, 4, 9, 2};
+  // The sites contribute 4:6 and then 7:5, with different local tail batches.
+  shape.roundCounts = {{2, 2, 5, 1}, {5, 2, 4, 1}};
+  shape.alternateLabelSign = true;
+  return shape;
+}
+
 std::vector<double>
 oracleProbeFeatures(const FedAvgFixture& fixture, std::size_t rows)
 {
@@ -1543,6 +1559,240 @@ oracleProbeFeatures(const FedAvgFixture& fixture, std::size_t rows)
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(DiTrainingFedAvg)
+
+BOOST_AUTO_TEST_CASE(TwoSitesSendOneWeightedSumAndMatchFlatLoraOnEveryRound)
+{
+  FixtureDirectory directory;
+  auto shape = twoSiteShape();
+  const auto initial = loraDiscriminatingInitialValues();
+  const auto fixture = makeLoraMlpFixture(directory, "two-sites", shape, initial);
+  FedAvgSessions owner;
+  makeSessions(fixture, owner);
+  const auto drive = driveSessions(owner);
+  BOOST_REQUIRE_MESSAGE(drive.completed, drive.failure);
+
+  FixtureDirectory flatDirectory;
+  shape.hierarchical = false;
+  const auto flat = makeLoraMlpFixture(flatDirectory, "two-sites", shape, initial);
+  FedAvgSessions baseline;
+  makeSessions(flat, baseline);
+  const auto reference = driveSessions(baseline);
+  BOOST_REQUIRE_MESSAGE(reference.completed, reference.failure);
+  BOOST_CHECK_EQUAL(flat.program.digest(), fixture.program.digest());
+  BOOST_CHECK(flat.bindings.front().planDigest != fixture.bindings.front().planDigest);
+
+  const auto roles = fixture.plan->roles();
+  const std::vector<std::string> group{roles[2], roles[3]};
+  const std::vector<std::string> followers{roles[1], roles[2], roles[3]};
+  auto kinds = FEDAVG_OBJECT_KINDS;
+  kinds.insert("DELTA_GROUP");
+  BOOST_CHECK(owner.io->publishedKinds() == kinds);
+  BOOST_CHECK(!baseline.io->publishedAny("DELTA_GROUP"));
+  BOOST_CHECK_THROW(sealedInputEdge(fixture, roles[0], "DELTA", roles[3]), std::invalid_argument);
+  BOOST_CHECK_THROW(sealedInputEdge(fixture, roles[1], "DELTA_GROUP", roles[2]),
+                    std::invalid_argument);
+  for (const auto& object : owner.io->publishedAll()) {
+    if (object.kind == "DELTA") {
+      BOOST_CHECK(object.writer == roles[1] || object.writer == roles[3]);
+      BOOST_REQUIRE_EQUAL(object.readers.size(), 1U);
+      const auto& reader = object.writer == roles[1] ? roles[0] : roles[2];
+      BOOST_CHECK_EQUAL(object.readers.front(), reader);
+    }
+    else if (object.kind == "DELTA_GROUP") {
+      BOOST_CHECK_EQUAL(object.writer, roles[2]);
+      BOOST_CHECK(object.readers == std::vector<std::string>{roles[0]});
+    }
+    else if (object.kind == "CANDIDATE") {
+      BOOST_CHECK_EQUAL(object.writer, roles[0]);
+      BOOST_CHECK(object.readers == followers);
+    }
+    else if (object.kind == "READY") {
+      const auto ready = objectControl(object.bundle);
+      BOOST_CHECK(!ready.contains("gradient_digest") && !ready.contains("optimizer_digest"));
+      BOOST_CHECK(object.readers == std::vector<std::string>{roles[0]});
+    }
+    else {
+      continue;
+    }
+    BOOST_CHECK_EQUAL(owner.io->publishes(object.name), 1U);
+    for (const auto& role : roles) {
+      const bool reads = std::find(object.readers.begin(), object.readers.end(), role) !=
+                         object.readers.end();
+      BOOST_CHECK_EQUAL(owner.io->readerFetches(object.name, role), reads ? 1U : 0U);
+    }
+  }
+
+  BOOST_REQUIRE_EQUAL(drive.globalLosses.size(), shape.rounds);
+  auto theta = flattenInitial(initial);
+  for (std::size_t round = 0; round < shape.rounds; ++round) {
+    const auto& counts = shape.roundCounts[round];
+    std::vector<std::vector<TrainingSample>> slices;
+    for (std::size_t i = 0; i < roles.size(); ++i) {
+      const auto begin = fixture.roleSamples[i].begin() + (round ? shape.roundCounts[0][i] : 0);
+      slices.emplace_back(begin, begin + counts[i]);
+    }
+    const auto oracle = fedAvgOracle(true, theta, slices, shape.batchRows, 1, shape.learningRate);
+    const auto& losses = oracle.localLossSums.front();
+    const auto total = round == 0 ? 10U : 12U;
+    BOOST_CHECK_CLOSE(drive.globalLosses[round],
+                      (losses[0] + losses[1] + losses[2] + losses[3]) / total, 1e-2);
+    std::vector<double> weighted(theta.size());
+    for (std::size_t j = 0; j < theta.size(); ++j) {
+      for (std::size_t i : {2U, 3U})
+        weighted[j] += counts[i] * (oracle.localThetas[0][i][j] - theta[j]);
+    }
+    std::vector<float> actual;
+    std::vector<float> staged;
+    std::vector<float> flatStaged;
+    for (std::size_t bucket = 0; bucket < fixture.bucketBytes.size(); ++bucket) {
+      const auto sums = owner.io->publishedOf("DELTA_GROUP", roles[2], bucket);
+      const auto candidates = owner.io->publishedOf("CANDIDATE", roles[0], bucket);
+      const auto flatCandidates = baseline.io->publishedOf("CANDIDATE", roles[0], bucket);
+      BOOST_REQUIRE_EQUAL(sums.size(), shape.rounds);
+      BOOST_REQUIRE_EQUAL(candidates.size(), shape.rounds);
+      BOOST_REQUIRE_EQUAL(flatCandidates.size(), shape.rounds);
+      const auto slice = objectValues(candidates[round].bundle);
+      const auto flatSlice = objectValues(flatCandidates[round].bundle);
+      staged.insert(staged.end(), slice.begin(), slice.end());
+      flatStaged.insert(flatStaged.end(), flatSlice.begin(), flatSlice.end());
+      const auto values = objectValues(sums[round].bundle);
+      const auto sum = objectControl(sums[round].bundle);
+      const auto candidate = objectControl(candidates[round].bundle);
+      BOOST_CHECK_EQUAL(sum.at("parent_version").get<std::uint64_t>(), round);
+      BOOST_CHECK_EQUAL(sum.at("element_offset").get<std::uint64_t>(), actual.size());
+      BOOST_CHECK_EQUAL(values.size() * sizeof(float), fixture.bucketBytes[bucket]);
+      actual.insert(actual.end(), values.begin(), values.end());
+      BOOST_CHECK(sum.at("members").get<std::vector<std::string>>() == group);
+      BOOST_CHECK(candidate.at("contribution_samples").get<std::vector<std::uint64_t>>() == counts);
+      BOOST_CHECK_EQUAL(candidate.at("total_valid_samples").get<std::uint64_t>(), total);
+      for (std::size_t i : {2U, 3U}) {
+        BOOST_CHECK(sum.at("contribution_samples").at(i - 2) == counts[i]);
+        BOOST_CHECK_CLOSE(sum.at("contribution_losses").at(i - 2).get<double>(), losses[i], 1e-2);
+        BOOST_CHECK(sum.at("contribution_digests").at(i - 2) ==
+                    candidate.at("contribution_digests").at(i));
+      }
+    }
+    BOOST_CHECK_SMALL(maxViolation(actual, weighted, 5e-5, 5e-4), 1e-9);
+    theta = oracle.versions.back();
+    BOOST_CHECK_SMALL(maxViolation(staged, theta, 5e-5, 5e-4), 1e-9);
+    BOOST_CHECK_SMALL(maxViolation(staged, toDouble(flatStaged), 5e-5, 5e-4), 1e-9);
+  }
+  for (std::size_t i = 0; i < roles.size(); ++i) {
+    const auto actual = resultParameters(*owner.sessions[i]);
+    const auto expected = resultParameters(*baseline.sessions[i]);
+    BOOST_CHECK_EQUAL(owner.sessions[i]->committedVersion(), shape.rounds);
+    BOOST_CHECK_SMALL(maxViolation(actual, theta, 5e-5, 5e-4), 1e-9);
+    BOOST_CHECK_SMALL(maxViolation(actual, toDouble(expected), 5e-5, 5e-4), 1e-9);
+  }
+  const auto logits = productPredictions(fixture, resultParameters(*owner.sessions.front()),
+                                         probeFeatureRows(fixture, 4), 4);
+  const auto predicted = mlpPredictReference(loraMlpReference(theta),
+                                             oracleProbeFeatures(fixture, 4), 4);
+  BOOST_CHECK_SMALL(maxViolation(logits, predicted, 5e-5, 5e-4), 1e-9);
+}
+
+BOOST_AUTO_TEST_CASE(TwoSitesRejectMissingAndConflictingContributionsBeforeDecision)
+{
+  FixtureDirectory directory;
+  const auto fixture = makeLoraMlpFixture(directory, "two-site-faults", twoSiteShape());
+  const auto roles = fixture.plan->roles();
+  const auto edge = sealedInputEdge(fixture, roles[0], "DELTA_GROUP", roles[2]);
+  const auto buckets = fixture.bucketBytes.size();
+  const auto reject = [&] (FedAvgSessions& owner, std::size_t role, const std::string& reason) {
+    const auto drive = driveSessions(owner);
+    BOOST_REQUIRE_MESSAGE(drive.failed, "accepted invalid contribution: " + reason);
+    BOOST_CHECK_EQUAL(drive.failedRole, roles[role]);
+    BOOST_CHECK_MESSAGE(contains(drive.failure, reason), drive.failure);
+    BOOST_CHECK(!owner.io->publishedAny("DECISION"));
+    BOOST_CHECK(!owner.io->publishedAny("ADVANCE"));
+    for (const auto& session : owner.sessions)
+      BOOST_CHECK_EQUAL(session->committedVersion(), 0U);
+  };
+
+  {
+    FedAvgSessions owner;
+    makeSessions(fixture, owner);
+    owner.sessions.pop_back();
+    const auto local = sealedInputEdge(fixture, roles[2], "DELTA", roles[3]);
+    for (std::size_t bucket = 0; bucket < buckets; ++bucket)
+      owner.io->drop(derivedObjectName(local, 0, bucket));
+    reject(owner, 2, "not available");
+    BOOST_CHECK(!owner.io->publishedAny("DELTA_GROUP"));
+    BOOST_CHECK(!owner.io->publishedAny("CANDIDATE"));
+  }
+  {
+    FedAvgSessions owner;
+    makeSessions(fixture, owner);
+    owner.io->drop(derivedObjectName(edge, 0, buckets - 1));
+    reject(owner, 0, "not available");
+    BOOST_CHECK(!owner.io->publishedAny("CANDIDATE"));
+  }
+
+  // Wait for the real group leader's complete output. Rebuild consistent
+  // commitments where the rejection must come from a later admission check.
+  using Edit = std::function<void(TrainingObjectFacts&, std::vector<float>&)>;
+  const auto corrupt = [&] (std::size_t role, const std::string& reason, const Edit& edit,
+                             bool rehash = true) {
+    FedAvgSessions owner;
+    makeSessions(fixture, owner);
+    for (std::size_t i = 0; i < buckets; ++i)
+      owner.io->hold(derivedObjectName(edge, 0, i));
+    const auto waiting = driveSessions(owner, 16);
+    BOOST_REQUIRE_MESSAGE(!waiting.failed && !waiting.completed, waiting.failure);
+    BOOST_CHECK(!owner.io->publishedAny("CANDIDATE"));
+    std::vector<TrainingObjectFacts> facts;
+    std::vector<std::vector<float>> values;
+    std::vector<std::string> digests;
+    for (std::size_t i = 0; i < buckets; ++i) {
+      const auto object = owner.io->publishedObject("DELTA_GROUP", roles[2], i);
+      facts.push_back(decodeTrainingObjectFacts(objectControl(object.bundle), object.kind));
+      values.push_back(objectValues(object.bundle));
+      edit(facts.back(), values.back());
+      facts.back().bucketDigest = trainingValueDigest(values.back());
+      digests.push_back(facts.back().bucketDigest);
+    }
+    for (std::size_t i = 0; i < buckets; ++i) {
+      const auto name = derivedObjectName(edge, 0, i);
+      if (rehash)
+        facts[i].contributionDigest = trainingContributionDigest(facts[i], digests);
+      owner.io->rewrite(name, roles[0], [f = facts[i], v = values[i]] (const auto& input) {
+        return encodeTrainingObject(input.name, f, v);
+      });
+      owner.io->release(name);
+    }
+    reject(owner, role, reason);
+  };
+  corrupt(0, "sealed group", [&] (auto& f, auto&) { f.members.at(1) = roles[1]; });
+  corrupt(0, "sealed shard", [] (auto& f, auto&) {
+    std::swap(f.contributionSamples.at(0), f.contributionSamples.at(1));
+  });
+  corrupt(0, "buckets disagree", [] (auto& f, auto&) {
+    if (f.bucket == 1)
+      f.contributionLosses.at(1) += 1.0;
+  }, false);
+  corrupt(0, "digest differs from the complete buckets", [] (auto& f, auto& v) {
+    if (f.bucket == 2)
+      v.at(0) += 1.0f;
+  }, false);
+  corrupt(2, "misreports a group contribution", [] (auto& f, auto&) {
+    f.contributionDigests.at(1) = nativePlanningDigest("substituted delta");
+  });
+  corrupt(0, "Ready disagrees", [] (auto& f, auto&) { f.contributionLosses.at(1) += 1.0; });
+
+  // The remote member also verifies its own contribution independently of its leader.
+  FedAvgSessions owner;
+  makeSessions(fixture, owner);
+  const auto candidate = sealedInputEdge(fixture, roles[3], "CANDIDATE", roles[0]);
+  for (std::size_t i = 0; i < buckets; ++i) {
+    owner.io->rewrite(derivedObjectName(candidate, 0, i), roles[3], [] (const auto& input) {
+      return rewriteControl(input, [] (NativeJson& control) {
+        control.at("contribution_digests").at(3) = nativePlanningDigest("foreign delta");
+      });
+    });
+  }
+  reject(owner, 3, "misreports this member");
+  BOOST_CHECK(owner.io->publishedOf("READY", roles[3]).empty());
+}
 
 BOOST_AUTO_TEST_CASE(SinglePassWeightsOnlyTheCurrentSliceAndRejectsForgedPeerCounts)
 {

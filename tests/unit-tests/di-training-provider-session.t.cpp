@@ -1263,6 +1263,35 @@ BOOST_AUTO_TEST_CASE(HierarchicalRoleNeedsOneLocalGrantCoveringEverySealedReader
   BOOST_CHECK(config.authorizesRole(grant.requesterIdentity, binding, providers));
 }
 
+BOOST_AUTO_TEST_CASE(HierarchicalFedAvgRequiresExplicitPermissionForTheLocalLeader)
+{
+  const auto program = scalarProgram(1, 0.5f, "fed-pairs");
+  auto spec = makeFedAvgSpec(4, 2);
+  const auto flat = sealRole(program, spec, "fed-pairs");
+  spec.hierarchical = true;
+  const auto paired = sealRole(program, spec, "fed-pairs");
+  const auto flatMember = nativeTrainingRoleBindingFor(*flat.plan, 3);
+  const auto member = nativeTrainingRoleBindingFor(*paired.plan, 3);
+  const auto leader = nativeTrainingRoleBindingFor(*paired.plan, 2);
+  const std::map<std::string, std::string> providers{
+    {"trainer-0", "/site/a"}, {"trainer-1", "/site/b"},
+    {"trainer-2", "/site/c"}, {"trainer-3", "/site/d"}};
+  NativeTrainingProviderConfig config;
+  auto grant = localGrant(member, member.shards);
+  grant.updateReceivers = {"/site/a"};
+  config.shardPermissions = {grant};
+  BOOST_CHECK(config.authorizesRole(grant.requesterIdentity, flatMember, providers));
+  BOOST_CHECK(!config.authorizesRole(grant.requesterIdentity, member, providers));
+  config.shardPermissions.front().updateReceivers = {"/site/c"};
+  BOOST_CHECK(!config.authorizesRole(grant.requesterIdentity, member, providers));
+  config.shardPermissions.front().updateReceivers = {"/site/a", "/site/c"};
+  BOOST_CHECK(config.authorizesRole(grant.requesterIdentity, member, providers));
+  grant = localGrant(leader, leader.shards);
+  grant.updateReceivers = {"/site/a"};
+  config.shardPermissions = {grant};
+  BOOST_CHECK(config.authorizesRole(grant.requesterIdentity, leader, providers));
+}
+
 BOOST_AUTO_TEST_CASE(ShardSourceNeedsBothTheBindingAndALocalGrant)
 {
   const TempDirectory fixture;

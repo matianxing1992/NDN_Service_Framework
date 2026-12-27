@@ -936,7 +936,9 @@ BOOST_AUTO_TEST_CASE(TrainingGradientKeysRestrictBothDirectionsToTheSealedPair)
   const std::vector<GroupOperationV1> edges{
     {0, "GRADIENT_UP", {"1"}, {"0"}, "layout", 16, 4},
     {1, "GRADIENT_GROUP", {"0"}, {"2"}, "layout", 16, 4},
-    {2, "GRADIENT_DOWN", {"2"}, {"3"}, "layout", 16, 4}};
+    {2, "GRADIENT_DOWN", {"2"}, {"3"}, "layout", 16, 4},
+    {3, "DELTA", {"3"}, {"2"}, "layout", 16, 4},
+    {4, "DELTA_GROUP", {"2"}, {"0"}, "layout", 16, 4}};
   ProviderGroupCoordinator issuer(makeCoordinatorOptions());
   const auto capability = issuer.createCapability(
     "/request/pairs", "attempt-1", "sha256:plan", "group-1", 1,
@@ -997,10 +999,12 @@ BOOST_AUTO_TEST_CASE(TrainingDeltaKeyRejectsAmbiguousEndpointsAndGroupMac)
   group.createCapability("/request/fedavg", "attempt-1", "plan", "group-1", 1, members,
     {{1, "DELTA", {"1", "2"}, {"0"}, "layout", 16, 4},
      {2, "DELTA", {"1"}, {"0", "2"}, "layout", 16, 4},
-     {3, "DELTA", {"0"}, {"0"}, "layout", 16, 4}}, 32, 100, 500);
+     {3, "DELTA", {"0"}, {"0"}, "layout", 16, 4},
+     {4, "DELTA_GROUP", {"2"}, {"0", "1"}, "layout", 16, 4}}, 32, 100, 500);
   BOOST_CHECK_THROW(group.installTrainingDeltaKey(1, key), std::invalid_argument);
   BOOST_CHECK_THROW(group.installTrainingDeltaKey(2, key), std::invalid_argument);
   BOOST_CHECK_THROW(group.installTrainingDeltaKey(3, key), std::invalid_argument);
+  BOOST_CHECK_THROW(group.installTrainingEdgeKey(4, key), std::invalid_argument);
   options.groupMac = true;
   ProviderGroupCoordinator macGroup(options);
   macGroup.createCapability("/request/fedavg", "attempt-2", "plan", "group-2", 2, members,

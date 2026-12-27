@@ -59,10 +59,10 @@ readEnabledFlag(const NativeJson& root, std::set<std::string>& keys, const std::
 }
 
 void
-validateHierarchy(bool hierarchical, bool syncDp, std::uint64_t replicas)
+validateHierarchy(bool hierarchical, std::uint64_t replicas)
 {
-  if (hierarchical && (!syncDp || replicas != 4))
-    throw std::invalid_argument("hierarchical training requires four synchronous replicas");
+  if (hierarchical && replicas != 4)
+    throw std::invalid_argument("hierarchical training requires four replicas");
 }
 
 /** Deterministic training increment from the sealed fields the formula reads.
@@ -109,8 +109,9 @@ trainingResourceIncrementFromSealedFields(TrainingReplicaMode mode, std::uint64_
   // A zero staging increment would make the sealed resource view incomplete.
   std::uint64_t staging = addChecked(0, 4096, "staging bytes");
   if (hierarchical) {
-    // Discovery reserves the leader peak on each eligible Provider. The group
-    // and global sums can coexist while the second publication is staged.
+    // Reserve the leader peak on every eligible Provider. Sync DP can retain
+    // two sums. FedAvg accumulates in FP64 and releases the input buckets
+    // before staging the FP32 group delta.
     host = addChecked(host, mulChecked(2, parameterBytes, "hierarchical sums"), "host bytes");
     staging = addChecked(staging, parameterBytes, "hierarchical publication");
   }
@@ -410,7 +411,7 @@ TrainingSpec::roleShardIds() const
 void
 TrainingSpec::validate() const
 {
-  validateHierarchy(hierarchical, mode == TrainingReplicaMode::SyncDp, replicas);
+  validateHierarchy(hierarchical, replicas);
   if (binaryOptimizerDigest && (!hierarchical || optimizer.kind != TrainingOptimizerKind::AdamW))
     throw std::invalid_argument("binary optimizer digest requires hierarchical AdamW");
   if (replicas == 0 || replicas > 64)
@@ -738,7 +739,7 @@ trainingResourceIncrement(const TrainingSpec& spec, const NativeTrainingGeometry
 void
 NativeTrainingRoleBindingV1::validate() const
 {
-  validateHierarchy(hierarchical, mode == "sync-dp", replicas);
+  validateHierarchy(hierarchical, replicas);
   for (const auto* value : {&programDigest, &layoutDigest, &initializerDigest, &frozenBaseDigest,
                             &trainingSourceDigest, &trainingGraphDigest, &specDigest,
                             &planDigest})
@@ -1172,7 +1173,7 @@ NativeTrainingRoleShardsV1::validate() const
 void
 NativeTrainingDiscoveryV1::validate() const
 {
-  validateHierarchy(hierarchical, mode == "sync-dp", replicas);
+  validateHierarchy(hierarchical, replicas);
   if (schema != NATIVE_TRAINING_DISCOVERY_SCHEMA_V1)
     throw std::invalid_argument("training discovery schema is unsupported");
   validateRequesterIdentity(requesterIdentity, "training discovery");

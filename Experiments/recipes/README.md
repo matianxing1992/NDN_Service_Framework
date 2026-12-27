@@ -1020,6 +1020,20 @@ to compare named gradient Data on the inter-router face with logical reader coun
 
 ### Compare flat and hierarchical reduction
 
+For FedAvg, generate a balanced `--local-steps 8` directory and use
+`--providers 4 --mode fedavg --rounds 4 --sites constrained --placement fixed
+--dataset qwen --compact-shards --verify-repeat 2` with that directory.
+Run a second deployment with `--hierarchical`. Roles 1 and 3 publish their
+DELTA only to their respective leaders, 0 and 2. Role 2 sends a single
+DELTA_GROUP to 0 with the sample-weighted sum for roles 2 and 3 and evidence
+of both contributions. Role 0 divides the four-role sum by the total sample
+count and publishes one CANDIDATE. The leaders are trusted to compute the sums.
+The grant for role 3 must allow its local leader. Only the endpoints of each
+delta transfer receive its edge key. Check the two directions of the inter-site
+link, per-role object counts and the exported factors. The gradient trace
+applies only to synchronous DP.
+
+For synchronous DP, use the following procedure.
 Run the constrained profile twice with fresh work roots and `--verify-repeat 4`.
 For the second deployment also pass `--hierarchical`. This selects four synchronous
 replicas with ordered pairs (0, 1) and (2, 3). Each member sends its gradient sum to

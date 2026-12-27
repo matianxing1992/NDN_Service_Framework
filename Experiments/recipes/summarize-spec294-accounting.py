@@ -401,19 +401,30 @@ def c4_expectation(mode: str, replicas: int, steps: int, rounds: int,
     """
     n = replicas
     if hierarchical:
-        if mode != "sync-dp" or n != 4 or steps < 1:
-            raise ValueError("expected four synchronous training roles for hierarchical reduction")
-        # Two single-reader gradient edges in each phase. The coordinator
-        # also broadcasts three controls and receives two from each peer.
-        # Each non-coordinator sends one final COMPLETE.
-        per_version = dict(coordinator_pub=5, coordinator_recv=8, leader_pub=4,
-                           leader_recv=5, member_pub=3, member_recv=4)
-        totals = {key: count * steps for key, count in per_version.items()}
+        if n != 4:
+            raise ValueError("hierarchical reduction requires four training roles")
+        if mode == "sync-dp" and steps > 0:
+            versions, contributions = steps, 6
+            per_version = dict(coordinator_pub=5, coordinator_recv=8, leader_pub=4,
+                               leader_recv=5, member_pub=3, member_recv=4)
+        elif mode == "fedavg" and rounds > 0:
+            # The second leader replaces its own DELTA with a group sum
+            # and receives one member DELTA in place of the coordinator.
+            versions, contributions = rounds, 3
+            per_version = dict(coordinator_pub=4, coordinator_recv=8, leader_pub=3,
+                               leader_recv=5, member_pub=3, member_recv=4)
+        else:
+            raise ValueError("expected positive steps or rounds for hierarchical reduction")
+        totals = {key: count * versions for key, count in per_version.items()}
         totals["member_pub"] += 1
         totals["leader_pub"] += 1
         totals["coordinator_recv"] += 3
-        return dict(versions=steps, total_pub=15 * steps + 3, total_recv=21 * steps + 3,
-                    remote_contributions=6 * steps, per_version=per_version, **totals)
+        def total(direction):
+            return (totals["coordinator_" + direction] + totals["leader_" + direction] +
+                    2 * totals["member_" + direction])
+
+        return dict(versions=versions, total_pub=total("pub"), total_recv=total("recv"),
+                    remote_contributions=contributions * versions, per_version=per_version, **totals)
     if n == 1:
         # A single-replica plan seals no edges: no contribution leaves the only
         # Provider, so there is nothing to publish or receive on the wire.

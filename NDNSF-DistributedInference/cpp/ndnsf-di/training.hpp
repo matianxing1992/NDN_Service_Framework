@@ -137,7 +137,7 @@ struct TrainingSpec
   std::uint64_t maxResultBytes = 0;
   /** Keep the first scheduled snapshot for an explicit branch from that step. */
   bool checkpointOnce = false;
-  /** Reduce synchronous gradients in pairs (0,1) and (2,3) with leaders 0 and 2. */
+  /** Reduce gradients or sample-weighted deltas in pairs (0,1) and (2,3). */
   bool hierarchical = false;
   /** Hash the ordered FP32 moments in hierarchical AdamW READY messages.
    *  Checkpoints and the public result keep their canonical JSON encoding. */

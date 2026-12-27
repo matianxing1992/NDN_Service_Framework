@@ -209,15 +209,15 @@ unsignedArrayField(const NativeJson& control, const char* key)
 }
 
 bool
-isGradientSum(const std::string& kind)
+isReductionSum(const std::string& kind)
 {
-  return kind == "GRADIENT_GROUP" || kind == "GRADIENT_DOWN";
+  return kind == "GRADIENT_GROUP" || kind == "GRADIENT_DOWN" || kind == "DELTA_GROUP";
 }
 
 bool
 kindCarriesValues(const std::string& kind)
 {
-  return kind == "GRADIENT" || kind == "GRADIENT_UP" || isGradientSum(kind) ||
+  return kind == "GRADIENT" || kind == "GRADIENT_UP" || isReductionSum(kind) ||
          kind == "DELTA" || kind == "CANDIDATE";
 }
 
@@ -250,6 +250,7 @@ kindFields(const std::string& kind, bool hierarchicalReady)
                                 "contribution_digest", "members", "contribution_digests",
                                 "contribution_samples", "contribution_losses"};
     result["GRADIENT_DOWN"] = result.at("GRADIENT_GROUP");
+    result["DELTA_GROUP"] = result.at("GRADIENT_GROUP");
     for (auto& entry : result)
       entry.second.insert(common.begin(), common.end());
     return result;
@@ -476,18 +477,18 @@ decodeTrainingObjectFacts(const NativeJson& control, const std::string& expected
     facts.bucketDigest = stringField(control, "bucket_digest");
     if (expectedKind != "CANDIDATE")
       facts.contributionDigest = stringField(control, "contribution_digest");
-    if (expectedKind == "CANDIDATE" || isGradientSum(expectedKind)) {
+    if (expectedKind == "CANDIDATE" || isReductionSum(expectedKind)) {
       facts.contributionDigests = stringArrayField(control, "contribution_digests");
       facts.contributionSamples = unsignedArrayField(control, "contribution_samples");
     }
-    if (isGradientSum(expectedKind)) {
+    if (isReductionSum(expectedKind)) {
       facts.members = stringArrayField(control, "members");
       const auto& losses = control.at("contribution_losses");
       if (!losses.is_array())
-        throw std::invalid_argument("training gradient contribution losses are not an array");
+        throw std::invalid_argument("training contribution losses are not an array");
       for (const auto& loss : losses) {
         if (!loss.is_number() || !std::isfinite(loss.get<double>()))
-          throw std::invalid_argument("training gradient contribution loss is not finite");
+          throw std::invalid_argument("training contribution loss is not finite");
         facts.contributionLosses.push_back(loss.get<double>());
       }
     }
@@ -563,9 +564,8 @@ trainingContributionDigest(const TrainingObjectFacts& facts,
     commitment["loss_sum"] = facts.lossSum;
   }
   else {
-    // The two leaders publish distinct Producer-owned objects for the same
-    // global sum. Its commitment covers the ordered inputs, independently of
-    // the leader who sent this copy.
+    // Bind the ordered inputs and the reduction kind. Both gradient leaders
+    // can commit to the same global sum under distinct Producer names.
     commitment["kind"] = facts.kind;
     commitment["members"] = facts.members;
     commitment["contribution_digests"] = facts.contributionDigests;

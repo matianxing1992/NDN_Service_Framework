@@ -538,7 +538,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--steps", type=int,
                         help="DP updates (synthetic default 4, Qwen reads recipe.json)")
     parser.add_argument("--hierarchical", action="store_true",
-                        help="sum the two local pairs before exchanging gradients between leaders")
+                        help="reduce gradients or sample-weighted FedAvg updates in two pairs")
     parser.add_argument("--binary-optimizer-digest", action="store_true",
                         help="use FP32 moment digests for hierarchical Qwen READY messages")
     parser.add_argument("--compact-shards", action="store_true",
@@ -596,11 +596,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.compact_shards and args.dataset != "qwen":
         raise SystemExit("--compact-shards requires --dataset qwen")
-    if args.binary_optimizer_digest and (args.dataset != "qwen" or not args.hierarchical):
-        raise SystemExit("--binary-optimizer-digest requires --dataset qwen --hierarchical")
-    if args.hierarchical and (args.mode != "sync-dp" or args.providers != 4 or
-                              args.dataset == "digits" or args.scenario != "normal"):
-        raise SystemExit("--hierarchical requires four synchronous synthetic or Qwen Providers")
+    if args.binary_optimizer_digest and (
+            args.dataset != "qwen" or not args.hierarchical or args.mode != "sync-dp"):
+        raise SystemExit("--binary-optimizer-digest requires hierarchical Qwen AdamW")
+    if args.hierarchical and (
+            args.providers != 4 or args.dataset == "digits" or args.scenario != "normal"):
+        raise SystemExit("--hierarchical requires four synthetic or Qwen Providers in a normal run")
     if args.sites:
         if args.dataset != "qwen" or args.providers != 4 or args.placement == "dynamic":
             raise SystemExit("--sites requires --dataset qwen --providers 4 and fixed placement")
@@ -616,6 +617,8 @@ def main(argv: list[str] | None = None) -> int:
         actor_env[name] = value
 
     if args.gradient_trace:
+        if args.mode != "sync-dp":
+            raise SystemExit("--gradient-trace requires synchronous DP")
         if args.dataset != "qwen" or args.providers != 4 or args.verify_repeat != 1:
             raise SystemExit("--gradient-trace requires --dataset qwen --providers 4 --verify-repeat 1")
         if (actor_env.setdefault("NDNSF_DI_RUNTIME_TIMING", "1") != "1" or

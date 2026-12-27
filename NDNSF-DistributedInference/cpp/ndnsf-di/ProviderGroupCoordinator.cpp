@@ -1108,8 +1108,8 @@ ProviderGroupCoordinator::RuntimeKeySnapshot::~RuntimeKeySnapshot()
 bool
 ProviderGroupCoordinator::usesTrainingEdgeKey(std::string_view kind) noexcept
 {
-  return kind == "DELTA" || kind == "GRADIENT_UP" || kind == "GRADIENT_GROUP" ||
-         kind == "GRADIENT_DOWN";
+  return kind == "DELTA" || kind == "DELTA_GROUP" || kind == "GRADIENT_UP" ||
+         kind == "GRADIENT_GROUP" || kind == "GRADIENT_DOWN";
 }
 
 void
