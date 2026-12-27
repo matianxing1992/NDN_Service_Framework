@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import runpy
 from pathlib import Path
 import sys
 import tempfile
@@ -353,6 +354,73 @@ def _decode_bundle(payload):
         offset += byte_length
     assert offset == len(payload)
     return tensors
+
+
+class GgufCaptureProfileTest(unittest.TestCase):
+    def test_1214_capture_preserves_input_and_validates_before_setup(self):
+        recipes = ROOT / "Experiments/recipes"
+        renderer = runpy.run_path(str(recipes / "render-deepseek-v41-flash-1214-q1m-profile.py"))
+        pipeline = runpy.run_path(str(ROOT / "Experiments/TigerCluster/jobs/spec273/prepare-gguf-pipeline.py"))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            meta = root / "index.json"
+            meta.write_text(json.dumps({"shards": [{"bytes": 100}], "materialIndexDigest": "sha256:" + "4" * 64}))
+            bundle = root / "input.bundle"
+            output = root / "profile.json"
+            argv = ["render", "--prefix", td, "--material-index", str(meta), "--role-index", str(meta),
+                    "--metadata", td, "--tokenizer", str(meta), "--input", str(bundle),
+                    "--source-manifest", str(meta), "--release-manifest", str(meta),
+                    "--topology", str(meta), "--output", str(output)]
+            bundle.write_bytes(prepare.encode_native_input_bundle([19923]))
+            with patch.object(sys, "argv", argv + ["--prompt-tokens", "1"]):
+                renderer["main"]()
+            short = json.loads(output.read_text())
+            self.assertEqual(short["workload"]["prompt_token_ids"], [19923])
+            self.assertNotIn("captureFormat", short["oracle"])
+
+            tokens = list(range(127))
+            bundle.write_bytes(prepare.encode_native_input_bundle(tokens))
+            args = argv + ["--prompt-tokens", "127", "--context-tokens", "256"]
+            with patch.object(sys, "argv", args), self.assertRaises(SystemExit):
+                renderer["main"]()
+            digest = "sha256:" + "3" * 64
+            args += ["--block-position-policy-digest", digest, "--prompt-token-ids", *map(str, tokens)]
+            with patch.object(sys, "argv", args):
+                renderer["main"]()
+            profile = json.loads(output.read_text())
+            self.assertEqual(profile["workload"]["prompt_token_ids"], tokens)
+            self.assertEqual(profile["oracle"]["positionPolicyDigest"], digest)
+            self.assertEqual(profile["oracle"]["captureFormat"], "blocks-v1")
+
+            for case, outputs, independent in ((short, ["first", "repeat"], True),
+                                               (profile, ["first"], False)):
+                blocks = pipeline["block_capture_prompt_tokens"](case) is not None
+                turns, mode = pipeline["request_turns"](root, case["workload"], "options", blocks=blocks)
+                self.assertEqual([Path(t["output_file"]).stem for t in turns], outputs)
+                self.assertIs(mode, independent)
+
+            # Keep file hashes valid. An unrelated but well-formed token sequence must still fail.
+            target = root / "deploy"
+            for field, value in (("captureFormat", "other"), ("positionPolicyDigest", "bad"),
+                                 ("layerOracle", None), ("vocabularySize", 129281),
+                                 ("prompt_tokens", 128), ("prompt_token_ids", [129280] + tokens[1:]),
+                                 ("prompt_token_ids", [True] + tokens[1:]),
+                                 ("prompt_token_ids", tokens[::-1])):
+                with self.subTest(field=field, value=value):
+                    invalid = json.loads(output.read_text())
+                    section = "workload" if field.startswith("prompt_") else "oracle"
+                    invalid[section][field] = value
+                    with self.assertRaises(ValueError):
+                        pipeline["render"](invalid, target, "unused")
+                    self.assertFalse(target.exists())
+            profile["stages"][0]["cpu_limits"]["context_tokens"] = 129
+            with self.assertRaisesRegex(ValueError, "context_tokens differ"):
+                pipeline["render"](profile, target, "unused")
+            for stage in profile["stages"]:
+                stage["cpu_limits"]["context_tokens"] = 128
+            with self.assertRaises(ValueError):
+                pipeline["render"](profile, target, "unused")
+            self.assertFalse(target.exists())
 
 
 class LocalProfileProjectionTest(unittest.TestCase):

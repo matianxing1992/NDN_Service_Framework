@@ -1930,6 +1930,38 @@ def test_ort_profiles_require_explicit_provider_setting(ops, deployment, monkeyp
     assert '--capture-ort-profiles' not in argv
 
 
+@pytest.mark.parametrize('requested', [None, False, True])
+def test_gguf_block_capture_launch_requires_complete_capture_and_forwards_quota(
+        ops, deployment, requested):
+    module = importlib.import_module('_spec217_ops.deployment_config')
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    root, config = deployment
+    provider = next(row for row in config['actors'] if row['kind'] == 'provider')
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({provider['identity']: 'key.pem'}))
+    params = provider.setdefault('parameters', {})
+    params.update({'grant-authority-public-key': 'key.pem', 'recipient-key-map': 'recipients.json'})
+    if requested is True:
+        params.update({'capture-gguf-blocks': True,
+                       'capture-complete-kv-state': True,
+                       'capture-logits-output': 'h.20,pre_mix.20',
+                       'capture-max-request-bytes': 256 << 20})
+    elif requested is False:
+        params['capture-gguf-blocks'] = False
+    frozen = module.load_deployment(write_config(root, config))
+    provider = next(row for row in frozen['actors'] if row['id'] == provider['id'])
+    state = dict(boot_id='a' * 32, configuration_sha256='b' * 64)
+    argv, _ = cluster._native_launch(frozen, provider, root, state)
+    capture_flags = ('--capture-gguf-blocks', '--capture-complete-kv-state',
+                     '--capture-logits-output', '--capture-max-request-bytes')
+    for flag in capture_flags:
+        assert (flag in argv) is (requested is True)
+    if requested is True:
+        assert argv[argv.index('--capture-logits-output') + 1] == 'h.20,pre_mix.20'
+        assert argv[argv.index('--capture-max-request-bytes') + 1] == str(256 << 20)
+        assert '--statistics-file' in argv
+
+
 @pytest.mark.parametrize('value', [0, -1, True, 1.0, '1000', 3600001])
 def test_periodic_sync_setting_rejects_invalid_values(ops, deployment, value):
     module = importlib.import_module('_spec217_ops.deployment_config')
@@ -2158,12 +2190,41 @@ def test_repo_manifest_tuning_rejects_invalid_before_launch(ops, deployment, opt
 
 
 @pytest.mark.parametrize('value', [1, 'true', None])
-@pytest.mark.parametrize('option', ['sample-kv-state-values', 'capture-complete-kv-state'])
+@pytest.mark.parametrize('option', ['sample-kv-state-values', 'capture-complete-kv-state',
+                                    'capture-gguf-blocks'])
 def test_kv_state_probe_requires_boolean_before_launch(ops, deployment, value, option):
     module = importlib.import_module('_spec217_ops.deployment_config')
     root, config = deployment
     config['actors'][-1].setdefault('parameters', {})[option] = value
     with pytest.raises(ValueError, match=option):
+        module.load_deployment(write_config(root, config))
+    assert not (root / 'state_root').exists()
+
+
+@pytest.mark.parametrize(('parameters', 'message'), [
+    ({'capture-gguf-blocks': True}, 'capture-complete-kv-state'),
+    ({'capture-gguf-blocks': True, 'capture-complete-kv-state': False},
+     'capture-complete-kv-state'),
+    ({'capture-gguf-blocks': True, 'capture-complete-kv-state': True},
+     'capture-logits-output'),
+    ({'capture-gguf-blocks': True, 'capture-complete-kv-state': True,
+      'capture-logits-output': ''}, 'capture-logits-output'),
+    ({'capture-gguf-blocks': True, 'capture-complete-kv-state': True,
+      'capture-logits-output': 'logits', 'sample-kv-state-values': True},
+     'choose one KV qualification mode'),
+    ({'capture-gguf-blocks': True, 'capture-complete-kv-state': True,
+      'capture-logits-output': 'logits', 'capture-max-request-bytes': '256'},
+     'capture-max-request-bytes'),
+    ({'capture-gguf-blocks': True, 'capture-complete-kv-state': True,
+      'capture-logits-output': 'logits', 'capture-max-request-bytes': 5 * 1024 ** 3},
+     'capture-max-request-bytes'),
+])
+def test_gguf_block_capture_requires_complete_capture_and_existing_checks(
+        ops, deployment, parameters, message):
+    module = importlib.import_module('_spec217_ops.deployment_config')
+    root, config = deployment
+    config['actors'][-1].setdefault('parameters', {}).update(parameters)
+    with pytest.raises(ValueError, match=message):
         module.load_deployment(write_config(root, config))
     assert not (root / 'state_root').exists()
 

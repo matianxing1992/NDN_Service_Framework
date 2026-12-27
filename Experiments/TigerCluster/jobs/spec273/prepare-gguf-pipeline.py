@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render a Slurm GGUF deployment and ask the native indexer to verify the stage plan."""
+"""Render a MiniNDN or Slurm GGUF deployment and ask the native indexer to verify the stage plan."""
 
 import argparse
 import hashlib
@@ -20,6 +20,11 @@ ABIS = {CPU_BACKEND: "ndnsf-deepseek-v41-gguf-cpu-v1",
 ROLES = ("Stage0", "Stage1")
 REQUESTER_SCHEMA = "ndnsf-di-native-requester-v1"
 EPOCH = "epoch-1"
+BLOCK_CAPTURE_FORMAT = "blocks-v1"
+BLOCK_CAPTURE_MAX_REQUEST_BYTES = 256 << 20
+MAX_BLOCK_PROMPT_TOKENS = 127
+MAX_CONTEXT_TOKENS = 512
+SHA256_FORMAT = re.compile(r"sha256:[0-9a-f]{64}")
 
 
 def canonical(value):
@@ -38,6 +43,46 @@ def read(path):
     return json.loads(Path(path).read_bytes())
 
 
+def block_capture_prompt_tokens(profile):
+    """Validate the frozen prompt before creating identities or deployment state."""
+    oracle = profile["oracle"]
+    if "captureFormat" not in oracle:
+        return None
+    if oracle["captureFormat"] != BLOCK_CAPTURE_FORMAT:
+        raise ValueError("unsupported GGUF capture format")
+    position = oracle.get("positionPolicyDigest")
+    if not isinstance(position, str) or not SHA256_FORMAT.fullmatch(position):
+        raise ValueError("GGUF positionPolicyDigest must be sha256:<64 lowercase hex>")
+    if not isinstance(oracle.get("layerOracle"), dict) or not oracle["layerOracle"]:
+        raise ValueError("block capture requires the layerOracle profile")
+    vocabulary = oracle.get("vocabularySize")
+    if type(vocabulary) is not int or vocabulary <= 0 or (
+            profile["layer_count"] == 40 and vocabulary != 129280):
+        raise ValueError("invalid GGUF block capture vocabularySize")
+    workload = profile["workload"]
+    tokens = workload.get("prompt_token_ids")
+    if (not isinstance(tokens, list) or not 1 <= len(tokens) <= MAX_BLOCK_PROMPT_TOKENS or
+            any(type(token) is not int or not 0 <= token < vocabulary for token in tokens)):
+        raise ValueError("GGUF prompt_token_ids must be 1..127 integers inside the vocabulary")
+    if type(workload.get("prompt_tokens")) is not int or workload["prompt_tokens"] != len(tokens):
+        raise ValueError("GGUF prompt_tokens does not match prompt_token_ids")
+    contexts = [stage["cpu_limits"]["context_tokens"] for stage in profile["stages"]]
+    if any(type(n) is not int or not len(tokens) + 2 <= n <= MAX_CONTEXT_TOKENS for n in contexts):
+        raise ValueError("GGUF context_tokens must accommodate the prompt and both appends")
+    if len(set(contexts)) != 1:
+        raise ValueError("GGUF stage context_tokens differ")
+    return tokens
+
+
+def request_turns(root, workload, options, *, blocks):
+    # The comparator bounds the whole directory. Two block captures can exceed it.
+    names = ("first",) if blocks else ("first", "repeat")
+    turns = [dict(input_file=workload["input"], options_file=str(options),
+                  output_file=str(root / "output" / (name + ".json"))) for name in names]
+    # independent_requests is the native two-turn mode.
+    return turns, len(turns) == 2
+
+
 def render(profile, root, operator):
     quantization = profile["quantization"]
     if not isinstance(quantization, str) or not re.fullmatch(r"[A-Za-z0-9.=-]+", quantization):
@@ -45,6 +90,7 @@ def render(profile, root, operator):
     sys.path.insert(0, str(CHECKOUT / "Experiments"))
     base = runpy.run_path(str(CHECKOUT / "Experiments/prepare-native-deployment.py"))
     credentials = runpy.run_path(str(CHECKOUT / "tests/fixtures/spec242/prepare-deployment.py"))
+    workload = profile["workload"]
     write = base["write_json"]
     deployment_id = profile["id"]
     if not re.fullmatch(r"[a-z][a-z0-9-]{0,47}", deployment_id):
@@ -77,6 +123,7 @@ def render(profile, root, operator):
     stages = profile["stages"]
     if tuple(stage["role"] for stage in stages) != ROLES:
         raise ValueError("expected ordered Stage0 and Stage1")
+    block_prompt_ids = block_capture_prompt_tokens(profile)
     backends = {}
     actors = [dict(id=name, kind=kind, node=nodes[0]["id"], resources=dict(cpus=1))
               for name, kind in (("controller", "controller"), ("authority", "artifact-authority"),
@@ -88,12 +135,15 @@ def render(profile, root, operator):
             raise ValueError("CUDA limits and device must be specified together")
         capture = ("h." + str(profile["cut"]) + ",pre_mix." + str(profile["cut"])
                    if role == ROLES[0] else "logits")
+        parameters = {"roles": role, "offer-backend": backend, "offer-can-provision": True,
+                      "offer-has-model": True, "capture-complete-kv-state": True,
+                      "capture-logits-output": capture}
+        if block_prompt_ids is not None:
+            parameters.update({"capture-gguf-blocks": True,
+                               "capture-max-request-bytes": BLOCK_CAPTURE_MAX_REQUEST_BYTES})
         actors.append(dict(id=role.lower(), kind="provider", node=stage["node"],
             resources=dict(cpus=stage["cpu_limits"]["threads"], gpu_devices=[gpu] if gpu else [],
-                           allow_sharing=False),
-            parameters={"roles": role, "offer-backend": backend, "offer-can-provision": True,
-                        "offer-has-model": True, "capture-complete-kv-state": True,
-                        "capture-logits-output": capture}))
+                           allow_sharing=False), parameters=parameters))
     identities = {actor["id"]: namespace + "/" + actor["id"] for actor in actors}
     placements = {role: identities[role.lower()] for role in ROLES}
     for actor in actors:
@@ -109,13 +159,17 @@ def render(profile, root, operator):
     model_digest = digest(Path(material["manifest"]).read_bytes())
     if model_digest != material["manifest_digest"]:
         raise ValueError("GGUF source manifest digest mismatch")
-    workload = profile["workload"]
     tokenizer = Path(workload["tokenizer"])
     tokenizer_digest = digest(tokenizer.read_bytes())
     if tokenizer_digest != workload["tokenizer_digest"]:
         raise ValueError("GGUF tokenizer digest mismatch")
-    if digest(Path(workload["input"]).read_bytes()) != workload["input_digest"]:
+    input_bytes = Path(workload["input"]).read_bytes()
+    if digest(input_bytes) != workload["input_digest"]:
         raise ValueError("GGUF input bundle digest mismatch")
+    if block_prompt_ids is not None and input_bytes != base["encode_native_input_bundle"](
+            block_prompt_ids):
+        raise ValueError("GGUF input bundle does not encode prompt_token_ids")
+    prompt_ids = workload.get("prompt_token_ids", [workload["prompt_tokens"]])
     graph = identity(dict(schema="ndnsf-di-deepseek41-gguf-text-graph-v1",
                           materialIndexDigest=pin))
     model_name = profile["model_name"]
@@ -236,16 +290,15 @@ def render(profile, root, operator):
     if (not isinstance(max_event_retries, int) or max_event_retries < 0 or
             max_event_retries > 8):
         raise ValueError("request max_event_retries is outside the stream contract")
+    turns, independent = request_turns(root, workload, options, blocks=block_prompt_ids is not None)
     request = dict(service=network["service"], task="task", generation_mode="TOKEN_STREAMING",
                    tokenizer_digest=tokenizer_digest, options_file=str(options), max_candidates=1,
                    max_policy_ms=5000, provider_names=list(placements.values()),
                    timeout_ms=profile["request_timeout_ms"], ack_timeout_ms=5000,
-                   no_progress_ms=profile["no_progress_ms"], independent_requests=True,
+                   no_progress_ms=profile["no_progress_ms"], independent_requests=independent,
                    interest_lifetime_ms=interest_lifetime_ms, max_event_retries=max_event_retries,
                    adapter_composition_digest=identity(adapter), task_descriptor_digest=schema,
                    input_layout_digest=schema, security_policy_digest=digest(policy.read_bytes()))
-    turns = [dict(input_file=workload["input"], options_file=str(options),
-                  output_file=str(root / "output" / (name + ".json"))) for name in ("first", "repeat")]
     requester = dict(schema=REQUESTER_SCHEMA, catalog=catalog, limits=limits, grant=grant,
         model_input=dict(mode="source"), request=request, turns=turns,
         fixed_placement=dict(role_providers=placements),
@@ -286,7 +339,7 @@ def render(profile, root, operator):
         schema="ndnsf-di-gguf-pp-oracle-v1", modelDigest=model_digest,
         sourceRevision=profile["source_revision"], tokenizerDigest=tokenizer_digest,
         context=stages[0]["cpu_limits"]["context_tokens"], layerCount=profile["layer_count"],
-        cut=profile["cut"], promptTokens=workload.get("prompt_token_ids", [workload["prompt_tokens"]]), eosToken=1,
+        cut=profile["cut"], promptTokens=prompt_ids, eosToken=1,
         minNewTokens=3, maxNewTokens=3,
         participants=[dict(provider=placements[row["role"]], artifactDigest=row["artifactDigest"])
                       for row in summary["roles"]]))

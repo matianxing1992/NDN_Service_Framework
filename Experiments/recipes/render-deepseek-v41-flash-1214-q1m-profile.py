@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 
 
@@ -22,6 +23,10 @@ def main():
     p.add_argument("--tokenizer", type=Path, required=True)
     p.add_argument("--input", type=Path, required=True)
     p.add_argument("--prompt-tokens", type=int, required=True)
+    p.add_argument("--prompt-token-ids", type=int, nargs="+",
+                   help="frozen prompt token IDs; length must match --prompt-tokens")
+    p.add_argument("--block-position-policy-digest",
+                   help="opt into blocks-v1 capture with this frozen position policy digest")
     p.add_argument("--topology", type=Path,
                    default=Path("tests/minindn/fixtures/spec291-deepseek-q1m.conf"))
     p.add_argument("--prefix", type=Path, default=Path("/usr/local"))
@@ -42,6 +47,20 @@ def main():
     p.add_argument("--request-timeout-ms", type=int, default=3600000)
     p.add_argument("--no-progress-ms", type=int, default=900000)
     args = p.parse_args()
+    if (args.block_position_policy_digest is None) != (args.prompt_token_ids is None):
+        raise SystemExit("--prompt-token-ids and --block-position-policy-digest "
+                         "are required together")
+    if (args.prompt_token_ids is not None and
+            len(args.prompt_token_ids) != args.prompt_tokens):
+        raise SystemExit("--prompt-token-ids length must match --prompt-tokens")
+    if (args.block_position_policy_digest is not None and
+            not re.fullmatch(r"sha256:[0-9a-f]{64}", args.block_position_policy_digest)):
+        raise SystemExit("--block-position-policy-digest must be sha256:<64 lowercase hex>")
+    prompt_token_ids = args.prompt_token_ids
+    if prompt_token_ids is None:
+        if args.prompt_tokens != 1:
+            raise SystemExit("--prompt-token-ids is required when --prompt-tokens != 1")
+        prompt_token_ids = [19923]
     if args.requester:
         requester = json.loads(args.requester.read_bytes())
         source = requester["catalog"]["source"]
@@ -134,7 +153,8 @@ def main():
                      "tokenizer_digest": sha(args.tokenizer),
                      "input": str(args.input.resolve(strict=True)),
                      "input_digest": sha(args.input),
-                     "prompt_tokens": args.prompt_tokens, "prompt_token_ids": [19923]},
+                     "prompt_tokens": args.prompt_tokens,
+                     "prompt_token_ids": prompt_token_ids},
         "oracle": {
             "vocabularySize": 129280, "hiddenSize": 5120,
             "layerOracle": {
@@ -146,6 +166,9 @@ def main():
             "logitsAbsoluteTolerance": 1e-3, "stateAbsoluteTolerance": 1e-3,
         },
     }
+    if args.block_position_policy_digest is not None:
+        profile["oracle"].update(captureFormat="blocks-v1",
+                                 positionPolicyDigest=args.block_position_policy_digest)
     args.output.write_text(json.dumps(profile, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 

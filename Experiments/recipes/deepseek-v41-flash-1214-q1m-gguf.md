@@ -46,10 +46,10 @@ ndnsf-di-gguf-index --pipeline-material <requester.json> Stage0 <stage0>
 ndnsf-di-gguf-index --pipeline-material <requester.json> Stage1 <stage1>
 ```
 
-After both stage directories are verified from a fresh process, delete only
-`<TARGET>/source`; keep the sealed indexes, metadata shard, stage directories,
-and tokenizer/config. The source manifest and preparation receipt are retained
-as identity history.
+Keep the sealed indexes, metadata, stage directories, tokenizer, configuration,
+source manifest and preparation receipt. Retain access to a complete set of
+all five original shards in a single directory until the independent reference
+runs are complete. The two prepared stage directories each hold only a subset.
 
 ## Requirements and limits
 
@@ -67,21 +67,67 @@ as identity history.
 ## Comparing saved predictions
 
 Run `ndnsf-di-gguf-compare POLICY REFERENCE_DIR INGRESS_DIR TERMINAL_DIR REQUESTER_FINAL REQUEST_ID`.
-The default comparison uses one incremental reference run. To check each prediction
-against a fresh computation, set `"referenceMode": "full-prefix"` in the v1 policy
-and supply its `layerOracle` settings. For prediction `i` starting at zero, start
-a separate reference process with the initial prompt followed by the first `i`
-reference tokens. Generate one token. Keep only `complete.json`, `epoch-0.json`
-and `layers/epoch-0.json` in `REFERENCE_DIR/prefix-i/` (for example, `prefix-0/`).
-Use the same two incremental stage directories and final result for both comparisons.
+Keep one capture directory per stage. Create the parent of each reference
+directory. The runner creates the directory passed to `--oracle-directory`
+and rejects any existing target, including an empty directory.
+The comparator counts all files in a stage directory against its 256 MiB limit
+before filtering on request ID.
 
-Each full reference covers every position so far. The comparator checks those rows
-against the initial batch and each subsequent single row. With complete inputs,
-`matchedEpochs` counts predictions that matched before a discrepancy. A stop reason
-can disagree even when every token matches. Save stderr for incomplete inputs.
+The original one-token profile (`19923`) uses JSON and requests an initial answer and
+a repeat. The reference runner accepts up to 32 prompt tokens in this mode.
+For a fresh reference at prediction `i`, put only `complete.json`, `epoch-0.json`
+and `layers/epoch-0.json` under `REFERENCE_DIR/prefix-i/`.
 
-The comparator accepts up to 32 predictions and requires the prompt length plus
-the prediction count limit minus one to fit the context (up to 512 positions).
-The current reference program limits captures to 32 prompt tokens. A 127-token
-1214 capture also exceeds the stage and file size limits. The full-prefix format
-alone cannot run that workload.
+### Crossing the 128-position window
+
+Use `render-deepseek-v41-flash-1214-q1m-profile.py` with `--prompt-tokens 127`, `--prompt-token-ids`
+followed by the 127 integer IDs, `--context-tokens 256`, and
+`--block-position-policy-digest` followed by the independently pinned
+`sha256:` digest for the plan. Freeze this value before collecting results.
+Start with the ASCII text `NDNSF-DI-POSITION-POLICY-V1`. Append three fields
+in order, the canonical adapter descriptor digest, `input_ids`, and the graph
+digest. Prefix each field with a newline, its decimal byte length and a colon.
+Include the `sha256:` prefixes of both digests. Hash these bytes with SHA-256
+without a final newline. The result uses the same `sha256:` prefix. Use the
+planned model descriptor for these inputs, independently of the captured output.
+The renderer checks the format. The native comparator checks each position.
+Build both the GGML CPU stage and the matching reference runner. Check the
+actual Provider binary for block support before preparing a long request.
+
+Use the same IDs in the input bundle. The pipeline preparation script checks
+the encoded input, enables `capture-gguf-blocks` on both providers and assigns
+a 256 MiB capture budget to each. This profile issues just the first request.
+Start a fresh deployment for a repeat.
+
+The short reference shell recipe fixes its input to one token. For each
+long reference run, set `FIRST_SHARD` to the original first shard,
+`TOKEN_IDS` to the current comma-separated prefix and `OUT` to a fresh path.
+Read `MODEL_DIGEST` from `modelDigest` and `REVISION` from `sourceRevision`
+in the comparison policy. The material index has a separate digest.
+Set `COUNT` to 3 or 1 as described below.
+
+```bash
+ndnsf-di-gguf-runner -m "$FIRST_SHARD" --tokens "$TOKEN_IDS" -n "$COUNT" -ngl 0 -t 6 -c 256 \
+  --oracle-blocks --oracle-directory "$OUT" --oracle-cut 20 \
+  --oracle-model-digest "$MODEL_DIGEST" --oracle-source-revision "$REVISION"
+```
+
+1. For the incremental reference, use `-n 3`. Compare against the emitted
+   `oracle-policy.json` with `captureFormat` set to `blocks-v1`.
+2. For the fresh references, start a new process for each prediction, using
+   `-n 1`. Extend the initial prompt with the preceding reference choices.
+   Each `prefix-i` directory, starting at zero, contains `complete.json` and
+   `epoch-0.ggcap`. A block capture accepts up to 129 input positions.
+   Compare the same stage files and requester result with a copy of the
+   policy that adds `"referenceMode": "full-prefix"`.
+3. Compare the two reference computations separately on identical prefixes.
+   Passing both stage comparisons does not establish agreement between
+   the references. Retain the first differing choice and stop comparing
+   downstream positions once their inputs differ.
+
+The comparator permits up to 32 predictions. The prompt length plus the
+prediction limit minus one must fit the context, which is at most 512.
+The 1214 profile requires all three decisions. Retain early stops and
+incomplete captures separately. With complete inputs, `matchedEpochs` counts
+the decisions that matched before the first discrepancy. Check the stop
+reason as well as the token IDs.

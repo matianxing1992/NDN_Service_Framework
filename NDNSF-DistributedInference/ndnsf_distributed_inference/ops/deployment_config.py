@@ -1110,7 +1110,7 @@ def _translate_native(config, by_kind, resolve):
                 "compile-tp-onnx", "onnx-cpu-threads", "tensor-on-demand", "tensor-auth",
                 "enable-segment-manifest",
                 "capture-complete-kv-state", "capture-logits-output",
-                "capture-max-request-bytes",
+                "capture-gguf-blocks", "capture-max-request-bytes",
                 "enable-admission-lease", "require-execution-lease", "execution-policy", "admission-lease-ttl-ms",
                 "grant-authority-public-key", "recipient-key-map", "repo-fetch-timeout-ms",
                 "assembly-timeout-ms", "core-work-timeout-ms", "core-svs-periodic-sync-ms",
@@ -1168,7 +1168,7 @@ def _translate_native(config, by_kind, resolve):
                         "allow-selection-generation-options",
                         "enable-segment-manifest", "capture-ort-profiles", "compile-tp-onnx", "tensor-on-demand",
                         "enable-admission-lease", "require-execution-lease", "sample-kv-state-values",
-                        "capture-complete-kv-state"):
+                        "capture-complete-kv-state", "capture-gguf-blocks"):
                 if key in parameters:
                     _boolean(parameters[key], "provider.parameters." + key)
             if parameters.get("selection-provisioned"):
@@ -1225,6 +1225,12 @@ def _translate_native(config, by_kind, resolve):
                 # Freeze the effective setting in the managed launch rather than
                 # relying on the packaged Provider's compiled default.
                 parameters["enable-segment-manifest"] = True
+            if parameters.get("capture-gguf-blocks"):
+                field = "provider.parameters.capture-gguf-blocks"
+                if not parameters.get("capture-complete-kv-state"):
+                    _fail(field, "requires capture-complete-kv-state")
+                if "capture-logits-output" not in parameters:
+                    _fail(field, "requires capture-logits-output")
             if parameters.get("sample-kv-state-values") and parameters.get("capture-complete-kv-state"):
                 _fail("provider.parameters", "choose one KV qualification mode")
             if "capture-logits-output" in parameters:
