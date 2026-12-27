@@ -18,6 +18,7 @@
 #include <ndn-cxx/security/verification-helpers.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <set>
 #include <thread>
 
@@ -311,44 +312,35 @@ struct JobFlowFixture : tracking_fixture::ConfigFixture
             }
             return;
           }
-          const size_t syntheticCount = realSource ? 2 : 3;
-          const auto inputs = context.waitFor(TRACKING_INPUT_KEY_SCOPE,
-            ndn::Name("/example/uav/tracking"), syntheticCount, 3000);
-          if (inputs.size() != syntheticCount) {
-            throw std::runtime_error("fixture synthetic source dependency missing");
-          }
-          if (realSource) {
-            // A real source publishes named large Data, not the synthetic
-            // fixture's arbitrary abc topic. Consume its actual production object.
-            const auto sequence = std::stoull(fieldOr(fields, "window_id", "window-0").substr(7)) + 1;
-            const auto& source = definition.sources[0];
-            const auto name = makeUavObservationDataName(source.producerIdentity, "UAV1",
-              source.sourceEpoch, sequence, "FRAME", 1);
-            const auto frame = context.fetchLargeFromProducerCurrent(
-              name, TRACKING_INPUT_KEY_SCOPE, source.producerIdentity, 3000);
-            const ndn::Buffer expected{0xff, 0xd8, 0xff, 0xd9};
-            if (!frame || *frame != expected) {
-              throw std::runtime_error("fixture real source frame missing or corrupted");
-            }
-          }
+          // Each camera must supply its exact FRAME. An SVS notice alone cannot prove delivery.
+          const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+          const ndn::Buffer realSourceFrame{0xff, 0xd8, 0xff, 0xd9};
           const auto sequence = std::stoull(fieldOr(fields, "window_id", "window-0").substr(7)) + 1;
           Json frames = Json::array();
           std::array<std::string, 3> imageDigests;
           for (size_t camera = 0; camera < 3; ++camera) {
             const auto& source = definition.sources[camera];
+            const auto frameName = makeUavObservationDataName(source.producerIdentity,
+              source.cameraId, source.sourceEpoch, sequence, "FRAME", 1);
+            const auto frame = context.fetchLargeFromProducerCurrent(
+              frameName, TRACKING_INPUT_KEY_SCOPE, source.producerIdentity, deadline, {});
+            if (!frame) {
+              throw std::runtime_error("fixture could not fetch FRAME " + frameName.toUri());
+            }
+            const auto& expected = realSource && camera == 0 ?
+              realSourceFrame : tracking_fixture::trackingFixtureJpeg();
+            if (*frame != expected) {
+              throw std::runtime_error("fixture FRAME content mismatch " + frameName.toUri());
+            }
             const auto name = makeUavObservationDataName(source.producerIdentity,
               source.cameraId, source.sourceEpoch, sequence, "OBSERVATION", 1).toUri();
-            const auto& jpeg = tracking_fixture::trackingFixtureJpeg();
-            const auto imageDigest = realSource && camera == 0 ?
-              digestOf(std::string("\xff\xd8\xff\xd9", 4)) : digestOf(std::string(jpeg.begin(), jpeg.end()));
+            const auto imageDigest = digestOf(std::string(frame->begin(), frame->end()));
             imageDigests[camera] = imageDigest;
             frames.push_back({{"tracks", Json::array()}, {"cameraId", source.cameraId}, {"sequence", sequence},
               {"ptsUs", sequence * 1000}, {"imageWidth", uint64_t(640)}, {"imageHeight", uint64_t(480)},
               {"sourceId", source.sourceId}, {"sourceEpoch", source.sourceEpoch},
               {"inputDigest", imageDigest}, {"observationName", name},
-              {"imageRef", {{"name", makeUavObservationDataName(source.producerIdentity,
-                source.cameraId, source.sourceEpoch, sequence, "FRAME", 1).toUri()},
-                {"digest", imageDigest}}},
+              {"imageRef", {{"name", frameName.toUri()}, {"digest", imageDigest}}},
               {"observationDigest", tracking_fixture::ABC_DIGEST},
               {"observation", {{"schema", "uav-observation-v2"}, {"sourceId", source.sourceId},
                 {"sourceEpoch", source.sourceEpoch}, {"sequence", sequence},

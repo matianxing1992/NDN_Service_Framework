@@ -6,6 +6,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -15,8 +16,10 @@ sys.path.insert(0, str(PIPELINE_DIR))
 sys.path.insert(0, str(ROOT / "tools/ndnsf-di"))
 
 from llm_pipeline_lib import (  # noqa: E402
+    _stage_state_dict,
     encode_qwen_input_ids,
     qwen_transformer_model_from_stage_package,
+    qwen_transformer_stage_spec,
     role_name,
     run_qwen_transformer_stage,
     warm_qwen_transformer_stage,
@@ -40,6 +43,47 @@ else:
 
 
 class Spec168TinyQwenFixtureTest(unittest.TestCase):
+    @unittest.skipUnless(QWEN3_TRANSFORMERS_AVAILABLE, "requires Qwen3 in Transformers")
+    def test_bf16_stage_preserves_rotary_frequencies(self) -> None:
+        import torch
+
+        config = Qwen3Config(
+            vocab_size=32, hidden_size=32, intermediate_size=64,
+            num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1,
+            head_dim=16, max_position_embeddings=512, rope_theta=10000.0,
+        )
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(168)
+            full = Qwen3ForCausalLM(config).eval()
+        spec = qwen_transformer_stage_spec(
+            role=role_name(1), stages=2, layer_count=2, model_name="tiny-qwen3")
+        weights = _stage_state_dict(full.state_dict(), spec)
+        reference = full.model.rotary_emb
+        hidden = torch.zeros((1, 3, 32), dtype=torch.bfloat16)
+        positions = torch.tensor([[0, 127, 257]])
+        expected = reference(hidden, positions)
+        load = torch.nn.Module.load_state_dict
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "stage.pt"
+            torch.save({
+                "spec": spec,
+                "config": config.to_dict(),
+                "state_dict": {k: v.bfloat16() for k, v in weights.items()},
+            }, path)
+            for fallback in (False, True):
+                with self.subTest(fallback=fallback):
+                    def load_state(module, state, **kwargs):
+                        if fallback and kwargs.get("assign"):
+                            raise TypeError("assign unavailable")
+                        return load(module, state, **kwargs)
+
+                    with mock.patch.object(torch.nn.Module, "load_state_dict", load_state):
+                        stage = qwen_transformer_model_from_stage_package(path)
+                    self.assertTrue(all(p.dtype == torch.bfloat16 for p in stage.parameters()))
+                    rotary = stage.model.rotary_emb
+                    torch.testing.assert_close(rotary.inv_freq, reference.inv_freq, rtol=0, atol=0)
+                    torch.testing.assert_close(rotary(hidden, positions), expected, rtol=0, atol=0)
+
     @unittest.skipUnless(
         QWEN3_TRANSFORMERS_AVAILABLE,
         "local Transformers installation does not expose Qwen3; run the exact locked runtime gate",

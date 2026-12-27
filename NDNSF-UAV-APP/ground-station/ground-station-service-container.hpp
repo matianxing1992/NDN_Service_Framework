@@ -77,23 +77,6 @@ using namespace std::chrono_literals;
 constexpr const char* PX4_SITL_TAKEOFF_AMSL_M = "505";
 
 std::string
-mavlinkTargetSystemForDrone(const std::string& droneId)
-{
-  if (droneId.size() == 1 && droneId[0] >= 'A' && droneId[0] <= 'Z') {
-    return std::to_string(static_cast<int>(droneId[0] - 'A') + 1);
-  }
-  if (droneId.size() == 1 && droneId[0] >= 'a' && droneId[0] <= 'z') {
-    return std::to_string(static_cast<int>(droneId[0] - 'a') + 1);
-  }
-  if (!droneId.empty() &&
-      std::all_of(droneId.begin(), droneId.end(),
-                  [] (char ch) { return ch >= '0' && ch <= '9'; })) {
-    return droneId;
-  }
-  return "1";
-}
-
-std::string
 findJoystickDevice()
 {
   for (int i = 0; i < 8; ++i) {

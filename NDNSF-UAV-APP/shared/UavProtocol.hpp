@@ -518,6 +518,8 @@ struct TelemetryState
   std::string manualFreshForMs = "0";
   std::string manualReplayCount = "0";
   std::string safetyDetail = "idle";
+  // Time of the last global position received by the drone adapter.
+  uint64_t positionReceivedMs = 0;
   uint64_t timestampMs = 0;
 
   static TelemetryState fromFields(const Fields& fields);
@@ -968,6 +970,7 @@ struct MissionState
   std::string waypointsForwarded = "0";
   std::string waypointAcksAccepted = "0";
   uint64_t updatedMs = 0;
+  std::string attemptId;
 
   static MissionState fromFields(const Fields& fields);
   Fields toFields() const;
@@ -1646,6 +1649,29 @@ videoPacketToStreamChunk(const VideoPacket& packet);
 
 VideoPacket
 streamChunkToVideoPacket(const ndn_service_framework::StreamChunk& chunk);
+
+/**
+ * Legacy target-system mapping used by ground-station operator commands.
+ *
+ * Single letters map as A=1..Z=26 (and a=1..z=26), numeric identifiers are
+ * passed through, and an unknown identifier keeps the historical fallback "1".
+ */
+std::string
+mavlinkTargetSystemForDrone(const std::string& droneId);
+
+/**
+ * Resolve the MAVLink target system for a mission assignment.
+ *
+ * A missing explicit address is resolved from the local drone identifier using
+ * the same letter/numeric mapping, restricted to numeric 1..255.  An explicit
+ * address must be a numeric value in that range and equal the local mapping.
+ * Returns no value for an unknown local identifier, an invalid or
+ * out-of-range explicit address, or a mismatch, and sets reason accordingly.
+ */
+std::optional<uint8_t>
+resolveMavlinkMissionTargetSystem(const std::string& droneId,
+                                  const std::string& explicitTargetSystem,
+                                  std::string* reason = nullptr);
 
 std::vector<uint8_t>
 buildMockMavlinkFrame(const std::string& commandName, const Fields& params);

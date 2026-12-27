@@ -3220,28 +3220,50 @@ private:
   std::vector<std::string>
   missionStartEligibleDrones() const
   {
-    std::vector<std::string> out;
-    for (const auto& droneId : m_droneIds) {
-      if (missionStartGateForDrone(droneId).canStart) {
-        out.push_back(droneId);
+    const auto confirmed = m_runtime.missionStartableDrones();
+    if (confirmed.size() != m_runtime.missionReadyDrones().size()) {
+      return {};
+    }
+    for (const auto& id : confirmed) {
+      if (std::find(m_droneIds.begin(), m_droneIds.end(), id) == m_droneIds.end() ||
+          !missionStartGateForDrone(id).canStart) {
+        return {};
       }
     }
-    return out;
+    return confirmed;
   }
 
   MissionControlState
   missionControlState() const
   {
+    const auto confirmed = m_runtime.missionStartableDrones();
     std::vector<MissionStartGateState> gates;
     gates.reserve(m_droneIds.size());
+    bool otherUpload = false;
     for (const auto& droneId : m_droneIds) {
-      gates.push_back(missionStartGateForDrone(droneId));
+      auto gate = missionStartGateForDrone(droneId);
+      if (gate.missionUploaded &&
+          std::find(confirmed.begin(), confirmed.end(), droneId) == confirmed.end()) {
+        // An old upload remains visible and stoppable, but cannot join the task.
+        otherUpload = true;
+        gate.missionUploaded = false;
+        gate.canStart = false;
+      }
+      gates.push_back(gate);
     }
-    return MissionControlState::fromStates(gates,
-                                           m_runtime.missionProgressSnapshot(),
-                                           m_patrolUploadInFlight.load(),
-                                           m_missionStartInFlight.load(),
-                                           m_patrolStopInFlight.load());
+    auto state = MissionControlState::fromStates(gates, m_runtime.missionProgressSnapshot(),
+                                                 m_patrolUploadInFlight.load(),
+                                                 m_missionStartInFlight.load(),
+                                                 m_patrolStopInFlight.load());
+    if (otherUpload && !state.stopPending) {
+      state.canStop = true;
+      state.stopReason = "ok";
+    }
+    if (state.canStart && state.startEligibleCount != m_runtime.missionReadyDrones().size()) {
+      state.canStart = false;
+      state.startReason = "assignment-changed";
+    }
+    return state;
   }
 
   DroneListRowState
@@ -4370,19 +4392,26 @@ private:
   void
   scheduleMissionStartPhase(int phase, size_t droneIndex)
   {
-    const auto startableDrones = m_runtime.missionStartableDrones();
-    const auto eligibleDrones = missionStartEligibleDrones();
-    if (startableDrones.empty()) {
+    // Timers must never reinterpret the previous index in a different list.
+    auto abortStart = [this] {
       m_missionStartInFlight = false;
-      m_status.set_text("No uploaded patrol mission is ready; upload mission before Start Mission");
+      m_status.set_text("Mission start stopped. Check assignments and flight readiness.");
       updateSelectedActionControls();
-      return;
+    };
+    if (phase == 0 && droneIndex == 0) {
+      m_startSequence.clear();
+      for (const auto& id : missionStartEligibleDrones()) {
+        const auto mission = m_runtime.missionForDrone(id);
+        if (!mission) {
+          abortStart();
+          return;
+        }
+        m_startSequence.push_back(*mission);
+      }
     }
-    if (eligibleDrones.empty()) {
-      const auto state = missionControlState();
-      m_missionStartInFlight = false;
-      m_status.set_text("Patrol mission start blocked: " + state.startBlocked);
-      updateSelectedActionControls();
+    const auto& eligibleDrones = m_startSequence;
+    if (eligibleDrones.empty() || m_patrolStopInFlight || m_patrolUploadInFlight) {
+      abortStart();
       return;
     }
     if (droneIndex >= eligibleDrones.size()) {
@@ -4408,17 +4437,21 @@ private:
       return;
     }
 
-    const auto droneId = eligibleDrones[droneIndex];
+    const auto& expected = eligibleDrones[droneIndex];
+    const auto& droneId = expected.droneId;
+    const auto mission = m_runtime.missionForDrone(droneId);
+    const auto current = m_runtime.missionStartableDrones();
+    if (!mission || mission->missionId != expected.missionId ||
+        mission->partId != expected.partId || mission->attemptId != expected.attemptId ||
+        std::find(current.begin(), current.end(), droneId) == current.end() ||
+        !missionStartGateForDrone(droneId).canStart) {
+      abortStart();
+      return;
+    }
     if (phase == 0) {
       const auto flightGate = flightSafetyGateForDrone(droneId);
       if (!flightGate || !flightGate->canArm) {
-        m_status.set_text("Mission sequence: Drone " + droneId +
-                          " arm skipped (" +
-                          (flightGate ? flightGate->armReason : std::string("no-flight-gate")) + ")");
-        Glib::signal_timeout().connect([this, droneIndex] {
-          scheduleMissionStartPhase(0, droneIndex + 1);
-          return false;
-        }, 250);
+        abortStart();
         return;
       }
       m_status.set_text("Mission sequence: arming Drone " + droneId +
@@ -4434,13 +4467,7 @@ private:
     if (phase == 1) {
       const auto flightGate = flightSafetyGateForDrone(droneId);
       if (!flightGate || !flightGate->canTakeoff) {
-        m_status.set_text("Mission sequence: Drone " + droneId +
-                          " takeoff blocked (" +
-                          (flightGate ? flightGate->takeoffReason : std::string("no-flight-gate")) + ")");
-        Glib::signal_timeout().connect([this, droneIndex] {
-          scheduleMissionStartPhase(1, droneIndex + 1);
-          return false;
-        }, 250);
+        abortStart();
         return;
       }
       m_status.set_text("Mission sequence: takeoff Drone " + droneId +
@@ -4979,6 +5006,7 @@ private:
   std::atomic<bool> m_manualControlDone{false};
   std::atomic<bool> m_gamepadDone{false};
   std::atomic<bool> m_patrolUploadInFlight{false};
+  std::vector<MissionState> m_startSequence;
   std::atomic<bool> m_missionStartInFlight{false};
   std::atomic<bool> m_patrolStopInFlight{false};
   std::atomic<bool> m_authorityRefreshInFlight{false};

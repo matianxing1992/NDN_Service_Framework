@@ -370,6 +370,13 @@ approval again or hide an exception in a special-case branch.
   `academic-humanizer` for prose and `review` for changes. If unavailable, apply
   this handbook directly; missing source, tools or evidence needed for the task
   must still be reported.
+- Use `claim-scope-audit` when a manuscript caveat may hide a design,
+  implementation or measurement gap. Start with the intended behavior,
+  trace the first divergence and, when authorized, repair the responsible
+  path. Retest the original failure, adverse cases and recovery before
+  revising the claim. Preserve real safety conditions, negative evidence
+  and unresolved questions. Use `anti-defensive-writing` for redundant
+  qualifiers after the engineering review.
 - Install bundled packages only when requested or needed for a chosen skill
   workflow. Copy missing packages to `$CODEX_HOME/skills`, or `~/.codex/skills`
   when `CODEX_HOME` is unset. Use this checkout's `skills/` as the source after

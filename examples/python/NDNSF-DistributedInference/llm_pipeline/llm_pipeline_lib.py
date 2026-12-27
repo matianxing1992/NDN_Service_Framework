@@ -3770,7 +3770,6 @@ def qwen_transformer_model_from_stage_package(
                 DecoderLayer(config, layer_idx=layer_idx)
                 for layer_idx in range(start, end)
             ])
-            self.rotary_emb = RotaryEmbedding(config=config)
             if stage_index == stage_count - 1:
                 self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
@@ -3826,6 +3825,9 @@ def qwen_transformer_model_from_stage_package(
         model = _StageCausalLM()
         model.to(dtype=stage_dtype)
         model.load_state_dict(remapped, strict=True)
+    # Rotary frequencies are derived from the config, not stored in the package.
+    # Create them off meta after the weight cast to preserve their FP32 precision.
+    model.model.rotary_emb = RotaryEmbedding(config=config)
     # The model now owns the state tensors (or copied them in the compatibility
     # path); release the package graph before moving to CUDA or warming so the
     # serialized state dict cannot keep a second copy resident.

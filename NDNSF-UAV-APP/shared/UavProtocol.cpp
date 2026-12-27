@@ -2229,6 +2229,7 @@ TelemetryState::fromFields(const Fields& fields)
   TelemetryState state;
   state.telemetryFreshness = fieldOr(fields, "telemetry_freshness", state.telemetryFreshness);
   state.droneId = fieldOr(fields, "drone_id", state.droneId);
+  state.positionReceivedMs = uint64FieldOr(fields, "position_received_ms", 0);
   state.lat = fieldOr(fields, "lat", state.lat);
   state.lon = fieldOr(fields, "lon", state.lon);
   state.altitudeM = fieldOr(fields, "altitude_m", state.altitudeM);
@@ -2325,6 +2326,7 @@ TelemetryState::toFields() const
                                landedStateName == "on-ground";
   return {
     {"drone_id", droneId},
+    {"position_received_ms", std::to_string(positionReceivedMs)},
     {"lat", lat},
     {"lon", lon},
     {"altitude_m", altitudeM},
@@ -4238,6 +4240,7 @@ MissionState
 MissionState::fromFields(const Fields& fields)
 {
   MissionState state;
+  state.attemptId = fieldOr(fields, "mission_attempt_id", fieldOr(fields, "attempt_id", ""));
   state.droneId = fieldOr(fields, "drone_id", state.droneId);
   state.missionId = fieldOr(fields, "mission_id", fieldOr(fields, "active_mission_id", state.missionId));
   state.partId = fieldOr(fields, "part_id", fieldOr(fields, "active_mission_part", state.partId));
@@ -4273,6 +4276,7 @@ MissionState::toFields() const
     {"waypoints_forwarded", waypointsForwarded},
     {"waypoint_acks_accepted", waypointAcksAccepted},
     {"mission_updated_ms", std::to_string(updatedMs)},
+    {"mission_attempt_id", attemptId},
   };
 }
 
@@ -6952,6 +6956,101 @@ streamChunkToVideoPacket(const ndn_service_framework::StreamChunk& chunk)
     packet.fecDataLengths = formatVideoFecDataLengths(chunk.fec->dataLengths);
   }
   return packet;
+}
+
+namespace {
+
+bool
+isDecimalDigits(const std::string& text)
+{
+  return !text.empty() &&
+         std::all_of(text.begin(), text.end(),
+                     [] (char ch) { return ch >= '0' && ch <= '9'; });
+}
+
+std::optional<uint8_t>
+parseMavlinkSystemNumber(const std::string& text)
+{
+  if (text.empty()) {
+    return std::nullopt;
+  }
+  unsigned int value = 0;
+  for (const auto ch : text) {
+    if (ch < '0' || ch > '9') {
+      return std::nullopt;
+    }
+    value = value * 10 + static_cast<unsigned int>(ch - '0');
+    if (value > 255) {
+      return std::nullopt;
+    }
+  }
+  if (value == 0) {
+    return std::nullopt;
+  }
+  return static_cast<uint8_t>(value);
+}
+
+std::optional<uint8_t>
+mavlinkSystemForDroneId(const std::string& droneId)
+{
+  if (droneId.size() == 1) {
+    const auto ch = droneId[0];
+    if (ch >= 'A' && ch <= 'Z') {
+      return static_cast<uint8_t>(ch - 'A' + 1);
+    }
+    if (ch >= 'a' && ch <= 'z') {
+      return static_cast<uint8_t>(ch - 'a' + 1);
+    }
+  }
+  return parseMavlinkSystemNumber(droneId);
+}
+
+} // namespace
+
+std::string
+mavlinkTargetSystemForDrone(const std::string& droneId)
+{
+  if (isDecimalDigits(droneId)) {
+    return droneId;
+  }
+  if (const auto system = mavlinkSystemForDroneId(droneId)) {
+    return std::to_string(static_cast<unsigned int>(*system));
+  }
+  return "1";
+}
+
+std::optional<uint8_t>
+resolveMavlinkMissionTargetSystem(const std::string& droneId,
+                                  const std::string& explicitTargetSystem,
+                                  std::string* reason)
+{
+  if (reason) {
+    reason->clear();
+  }
+  const auto localSystem = mavlinkSystemForDroneId(droneId);
+  if (!localSystem) {
+    if (reason) {
+      *reason = "unknown-drone-system";
+    }
+    return std::nullopt;
+  }
+  if (explicitTargetSystem.empty()) {
+    return localSystem;
+  }
+  const auto explicitSystem = parseMavlinkSystemNumber(explicitTargetSystem);
+  if (!explicitSystem) {
+    if (reason) {
+      *reason = "invalid-target-system";
+    }
+    return std::nullopt;
+  }
+  if (*explicitSystem != *localSystem) {
+    if (reason) {
+      *reason = "target-system-mismatch";
+    }
+    return std::nullopt;
+  }
+  return explicitSystem;
 }
 
 std::vector<uint8_t>

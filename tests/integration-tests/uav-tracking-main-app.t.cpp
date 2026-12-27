@@ -42,6 +42,12 @@ struct GroundStationTrackingPanelTestAccess
 
 struct GroundStationWindowTestAccess
 {
+  static std::vector<std::string>
+  startCandidates(const GroundStationWindow& window)
+  {
+    return window.missionStartEligibleDrones();
+  }
+
   static bool trackingDrawn(const GroundStationWindow& window)
   {
     return window.m_tabs.get_current_page() == 1 && window.m_trackingPanel &&
@@ -72,6 +78,57 @@ pumpTrackingGtk()
 struct GroundStationTrackingTestAccess
 {
   static void
+  pollWithoutGrants(GroundStationServiceContainer& runtime, ndn::Face& face,
+                    const std::string& droneId)
+  {
+    if (!runtime.m_user) {
+      runtime.m_user = std::make_unique<ndn_service_framework::ServiceUser>(
+        ndn_service_framework::ServiceUser::LocalMockTag{}, face,
+        runtime.m_config.groupPrefix, runtime.m_gsCert,
+        runtime.m_controllerCert, runtime.m_config.trustSchema);
+      runtime.m_user->setHandlerThreads(0);
+    }
+    auto& io = runtime.m_face.getIoContext();
+    io.restart();
+    runtime.requestTelemetryStatusForDrone(droneId);
+    BOOST_REQUIRE_EQUAL(runtime.m_telemetryInFlightDrones.count(droneId), 1U);
+    runtime.requestTelemetryStatusForDrone(droneId);
+    io.poll();
+    BOOST_CHECK_EQUAL(runtime.m_telemetryInFlightDrones.count(droneId), 0U);
+  }
+
+  static bool
+  confirmPatrol(GroundStationServiceContainer& runtime, const std::string& second)
+  {
+    std::map<std::string, MissionPart> parts;
+    parts["p1"].completedBy = "UAV1";
+    parts["p1"].attempt = 2;
+    parts["p2"].completedBy = second;
+    parts["p2"].attempt = 1;
+    parts["p1"].done = parts["p2"].done = true;
+    return runtime.confirmAssignments("patrol", parts);
+  }
+
+  static void
+  reportMission(GroundStationServiceContainer& runtime, const MissionState& mission)
+  {
+    TelemetryState telemetry;
+    telemetry.droneId = mission.droneId;
+    telemetry.timestampMs = nowMilliseconds();
+    runtime.updateDroneState(telemetry, mission);
+    ReadinessState ready;
+    ready.droneId = mission.droneId;
+    ready.heartbeatSeen = ready.flightControllerReady = ready.gpsReady = "true";
+    ready.ekfReady = ready.batteryReady = "true";
+    ready.armed = "false";
+    ready.mode = "STANDBY";
+    ready.landedStateName = "on-ground";
+    ready.readiness = "ready";
+    ready.readinessReason = "ok";
+    runtime.injectReadinessStateForTest(ready);
+  }
+
+  static void
   attach(GroundStationServiceContainer& runtime, ndn_service_framework::ServiceUser& user,
          ndn::Face& face)
   {
@@ -83,6 +140,26 @@ struct GroundStationTrackingTestAccess
   failRuntime(GroundStationServiceContainer& runtime)
   {
     runtime.handleRuntimeFailure("test startup failure after owner installation");
+  }
+
+  static std::optional<MissionWaypoint>
+  departurePoint(GroundStationServiceContainer& runtime, const std::string& droneId)
+  {
+    return runtime.cachedDeparturePointForDrone(droneId);
+  }
+
+  static std::optional<MissionWaypoint>
+  resolveDeparturePoint(GroundStationServiceContainer& runtime, const std::string& droneId)
+  {
+    return runtime.resolveDeparturePointForDrone(droneId, std::chrono::milliseconds(900));
+  }
+
+  static void
+  storeTelemetry(GroundStationServiceContainer& runtime, const std::string& droneId,
+                 const TelemetryState& telemetry)
+  {
+    std::lock_guard<std::mutex> guard(runtime.m_telemetryMutex);
+    runtime.m_telemetryByDrone[droneId] = telemetry;
   }
 
   static bool
@@ -106,6 +183,7 @@ struct MainAppTrackingFixture : JobFlowFixture
     releaseCompute->store(false);
     releaseSource->store(false);
     UavRuntimeConfig config;
+    config.trustSchema = environment->profile().trustSchemaPath;
     config.groupPrefix = ndn::Name("/example/uav/group");
     config.controllerPrefix = ndn::Name("/example/uav/controller");
     config.groundStationIdentity = ndn::Name("/example/uav/gs");
@@ -220,6 +298,64 @@ struct MainAppTrackingFixture : JobFlowFixture
 };
 
 BOOST_AUTO_TEST_SUITE(UavTrackingMainGroundStation)
+
+BOOST_FIXTURE_TEST_CASE(LocalRefusalReleasesTelemetryPoll, MainAppTrackingFixture)
+{
+  GroundStationTrackingTestAccess::pollWithoutGrants(*runtime, environment->userFace(), "A");
+  GroundStationTrackingTestAccess::pollWithoutGrants(*runtime, environment->userFace(), "A");
+  BOOST_CHECK(!runtime->telemetryForDrone("A").has_value());
+}
+
+BOOST_FIXTURE_TEST_CASE(DeparturePointRequiresFreshMatchingFiniteTelemetry, MainAppTrackingFixture)
+{
+  const std::string drone = "UAV1";
+  const auto makeTelemetry = [] (const std::string& id, const std::string& lat,
+                                 const std::string& lon, uint64_t timestamp) {
+    TelemetryState telemetry;
+    telemetry.droneId = id;
+    telemetry.lat = lat;
+    telemetry.lon = lon;
+    telemetry.timestampMs = timestamp;
+    telemetry.positionReceivedMs = timestamp;
+    return telemetry;
+  };
+  const auto invalid = [&] (const TelemetryState& telemetry) {
+    GroundStationTrackingTestAccess::storeTelemetry(*runtime, drone, telemetry);
+    return !GroundStationTrackingTestAccess::departurePoint(*runtime, drone);
+  };
+
+  BOOST_CHECK(!GroundStationTrackingTestAccess::departurePoint(*runtime, drone));
+  BOOST_CHECK(!GroundStationTrackingTestAccess::resolveDeparturePoint(*runtime, drone));
+  BOOST_CHECK(invalid(makeTelemetry(drone, "35.1", "-89.9", 0)));
+  BOOST_CHECK(invalid(makeTelemetry(drone, "35.1", "-89.9",
+                                    nowMilliseconds() + 5000)));
+  BOOST_CHECK(invalid(makeTelemetry(drone, "35.1", "-89.9",
+                                    nowMilliseconds() - 4000)));
+  BOOST_CHECK(invalid(makeTelemetry("UAV2", "35.1", "-89.9", nowMilliseconds())));
+  for (const auto& position : {std::pair<std::string, std::string>{"nan", "-89.9"},
+                               {"35.1x", "-89.9"}, {"91", "-89.9"},
+                               {"35.1", "-181"}, {"unknown", "unknown"}}) {
+    BOOST_CHECK(invalid(makeTelemetry(drone, position.first, position.second,
+                                      nowMilliseconds())));
+  }
+
+  const auto valid = makeTelemetry(drone, "35.1186", "-89.9375", nowMilliseconds());
+  auto delayed = valid;
+  delayed.positionReceivedMs -= 4000;
+  BOOST_CHECK(invalid(delayed));
+  delayed.positionReceivedMs = 0;
+  BOOST_CHECK(invalid(delayed));
+  GroundStationTrackingTestAccess::storeTelemetry(*runtime, drone, valid);
+  const auto cached = GroundStationTrackingTestAccess::departurePoint(*runtime, drone);
+  BOOST_REQUIRE(cached);
+  BOOST_CHECK_SMALL(cached->lat - 35.1186, 1e-9);
+  BOOST_CHECK_SMALL(cached->lon + 89.9375, 1e-9);
+  // Recovery reuses the validated cached sample without another request.
+  const auto recovered = GroundStationTrackingTestAccess::resolveDeparturePoint(*runtime, drone);
+  BOOST_REQUIRE(recovered);
+  BOOST_CHECK_SMALL(recovered->lat - 35.1186, 1e-9);
+  BOOST_CHECK_SMALL(recovered->lon + 89.9375, 1e-9);
+}
 
 BOOST_FIXTURE_TEST_CASE(MonitorWrongDroneExpiredAndRevokedCannotPublishRequests,
                         MainAppTrackingFixture)
@@ -712,6 +848,49 @@ BOOST_FIXTURE_TEST_CASE(ActualGtkCancelButtonUsesFacadeAndWaitsForNativeDrain,
     }
     pumpTrackingGtk();
   }
+}
+
+BOOST_FIXTURE_TEST_CASE(OnlyConfirmedPatrolHoldersCanStart, MainAppTrackingFixture)
+{
+  int argc = 1;
+  char name[] = "patrol-confirmation-fixture";
+  char* arguments[] = {name, nullptr};
+  char** argv = arguments;
+  if (!trackingGtkRuntime) {
+    trackingGtkRuntime = std::make_unique<Gtk::Main>(argc, argv);
+  }
+  GroundStationWindow window(*runtime, false, 10, 0,
+    false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false,
+    {"UAV1", "UAV2", "UAV3"}, 0.0, 0.0, 1000, nullptr);
+  BOOST_REQUIRE(GroundStationTrackingTestAccess::confirmPatrol(*runtime, "UAV3"));
+  // The original holder reports a late upload after the spare and
+  // another assignee have confirmed their respective patrol parts.
+  for (const auto& id : {"UAV1", "UAV2", "UAV3"}) {
+    MissionState mission;
+    mission.droneId = id;
+    mission.missionId = "patrol";
+    mission.attemptId = mission.droneId == "UAV1" ? "2" : "1";
+    mission.phase = "uploaded";
+    mission.partId = mission.droneId == "UAV3" ? "p2" : "p1";
+    GroundStationTrackingTestAccess::reportMission(*runtime, mission);
+  }
+  const std::vector<std::string> holders{"UAV1", "UAV3"};
+  const auto candidates = GroundStationWindowTestAccess::startCandidates(window);
+  BOOST_CHECK_EQUAL_COLLECTIONS(candidates.begin(), candidates.end(),
+                                holders.begin(), holders.end());
+  const auto expected = runtime->missionForDrone("UAV1");
+  BOOST_REQUIRE(expected);
+  for (const auto& field : {"mission_id", "part_id", "mission_attempt_id"}) {
+    auto fields = expected->toFields();
+    fields[field] = "old";
+    GroundStationTrackingTestAccess::reportMission(*runtime, MissionState::fromFields(fields));
+    BOOST_CHECK(GroundStationWindowTestAccess::startCandidates(window).empty());
+    GroundStationTrackingTestAccess::reportMission(*runtime, *expected);
+    BOOST_CHECK(GroundStationWindowTestAccess::startCandidates(window) == holders);
+  }
+  BOOST_CHECK(!GroundStationTrackingTestAccess::confirmPatrol(*runtime, "UAV1"));
+  BOOST_CHECK(GroundStationWindowTestAccess::startCandidates(window).empty());
 }
 
 BOOST_FIXTURE_TEST_CASE(ActualGtkWholeWindowDrawsAndDisconnectsTelemetryBeforeDestruction,

@@ -91,6 +91,8 @@ using ndnsf::examples::uav::decodeUavVideoEnvelopeStrict;
 using ndnsf::examples::uav::deriveUavVideoNonce;
 using ndnsf::examples::uav::encodeFields;
 using ndnsf::examples::uav::decodeFields;
+using ndnsf::examples::uav::mavlinkTargetSystemForDrone;
+using ndnsf::examples::uav::resolveMavlinkMissionTargetSystem;
 using ndnsf::examples::uav::encodeVideoPacket;
 using ndnsf::examples::uav::encodeVideoStreamDescriptor;
 using ndnsf::examples::uav::loadMissionPlanDocument;
@@ -2013,6 +2015,86 @@ BOOST_AUTO_TEST_CASE(MissionPlanDeterministicClusteringPrototype)
   }
 }
 
+BOOST_AUTO_TEST_CASE(MavlinkMissionTargetSystemMapsLocalDroneIdentity)
+{
+  std::string reason;
+  auto target = resolveMavlinkMissionTargetSystem("A", "", &reason);
+  BOOST_REQUIRE(target.has_value());
+  BOOST_CHECK_EQUAL(static_cast<unsigned int>(*target), 1U);
+  BOOST_CHECK(reason.empty());
+
+  target = resolveMavlinkMissionTargetSystem("B", "2", &reason);
+  BOOST_REQUIRE(target.has_value());
+  BOOST_CHECK_EQUAL(static_cast<unsigned int>(*target), 2U);
+  BOOST_CHECK(reason.empty());
+
+  target = resolveMavlinkMissionTargetSystem("C", "", &reason);
+  BOOST_REQUIRE(target.has_value());
+  BOOST_CHECK_EQUAL(static_cast<unsigned int>(*target), 3U);
+
+  target = resolveMavlinkMissionTargetSystem("c", "", &reason);
+  BOOST_REQUIRE(target.has_value());
+  BOOST_CHECK_EQUAL(static_cast<unsigned int>(*target), 3U);
+
+  target = resolveMavlinkMissionTargetSystem("42", "", &reason);
+  BOOST_REQUIRE(target.has_value());
+  BOOST_CHECK_EQUAL(static_cast<unsigned int>(*target), 42U);
+
+  target = resolveMavlinkMissionTargetSystem("255", "255", &reason);
+  BOOST_REQUIRE(target.has_value());
+  BOOST_CHECK_EQUAL(static_cast<unsigned int>(*target), 255U);
+  BOOST_CHECK(reason.empty());
+}
+
+BOOST_AUTO_TEST_CASE(MavlinkMissionTargetSystemRejectsInvalidMissionAddresses)
+{
+  std::string reason;
+  auto target = resolveMavlinkMissionTargetSystem("drone-x", "", &reason);
+  BOOST_CHECK(!target.has_value());
+  BOOST_CHECK_EQUAL(reason, "unknown-drone-system");
+
+  target = resolveMavlinkMissionTargetSystem("0", "", &reason);
+  BOOST_CHECK(!target.has_value());
+  BOOST_CHECK_EQUAL(reason, "unknown-drone-system");
+
+  target = resolveMavlinkMissionTargetSystem("256", "", &reason);
+  BOOST_CHECK(!target.has_value());
+  BOOST_CHECK_EQUAL(reason, "unknown-drone-system");
+
+  for (const auto* invalidAddress : {"0", "256", "999", "-1", "1x", " 1"}) {
+    reason.clear();
+    target = resolveMavlinkMissionTargetSystem("A", invalidAddress, &reason);
+    BOOST_CHECK(!target.has_value());
+    BOOST_CHECK_EQUAL(reason, "invalid-target-system");
+  }
+}
+
+BOOST_AUTO_TEST_CASE(MavlinkMissionTargetSystemRejectsMismatchedExplicitAddress)
+{
+  std::string reason;
+  auto target = resolveMavlinkMissionTargetSystem("B", "1", &reason);
+  BOOST_CHECK(!target.has_value());
+  BOOST_CHECK_EQUAL(reason, "target-system-mismatch");
+
+  target = resolveMavlinkMissionTargetSystem("A", "3", &reason);
+  BOOST_CHECK(!target.has_value());
+  BOOST_CHECK_EQUAL(reason, "target-system-mismatch");
+
+  target = resolveMavlinkMissionTargetSystem("42", "43", &reason);
+  BOOST_CHECK(!target.has_value());
+  BOOST_CHECK_EQUAL(reason, "target-system-mismatch");
+}
+
+BOOST_AUTO_TEST_CASE(MavlinkTargetSystemLegacyOperatorMappingIsPreserved)
+{
+  BOOST_CHECK_EQUAL(mavlinkTargetSystemForDrone("A"), "1");
+  BOOST_CHECK_EQUAL(mavlinkTargetSystemForDrone("B"), "2");
+  BOOST_CHECK_EQUAL(mavlinkTargetSystemForDrone("z"), "26");
+  BOOST_CHECK_EQUAL(mavlinkTargetSystemForDrone("42"), "42");
+  BOOST_CHECK_EQUAL(mavlinkTargetSystemForDrone("256"), "256");
+  BOOST_CHECK_EQUAL(mavlinkTargetSystemForDrone("unknown"), "1");
+}
+
 BOOST_AUTO_TEST_CASE(VideoAdaptiveStateRoundTripsAndReportsPressure)
 {
   VideoAdaptiveState state;
@@ -3119,6 +3201,16 @@ BOOST_AUTO_TEST_CASE(DroneListAvailabilitySummaryShowsSubsystems)
   BOOST_CHECK_NE(row.rowText.find("video=streaming"), std::string::npos);
   BOOST_CHECK_NE(row.rowText.find("recording=recording"), std::string::npos);
   BOOST_CHECK_NE(row.rowText.find("repo=stored"), std::string::npos);
+}
+
+BOOST_AUTO_TEST_CASE(ReplyTimeDoesNotRefreshPosition)
+{
+  auto sample = TelemetryState::fromFields({{"timestamp_ms", "5000"}});
+  BOOST_CHECK_EQUAL(sample.positionReceivedMs, 0U);
+  sample.positionReceivedMs = 1200;
+  const auto decoded = TelemetryState::fromFields(sample.toFields());
+  BOOST_CHECK_EQUAL(decoded.timestampMs, 5000U);
+  BOOST_CHECK_EQUAL(decoded.positionReceivedMs, 1200U);
 }
 
 BOOST_AUTO_TEST_CASE(TelemetryFreshnessAndManualNeutralRegression)

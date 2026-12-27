@@ -18,6 +18,7 @@ class AckWindowUser final : public EncryptedAckUser
 {
 public:
   using EncryptedAckUser::EncryptedAckUser;
+  using ServiceUser::finalizeTimedOutPendingCall;
 
   void
   markAckDecryptInFlight(const ndn::Name& requestId)
@@ -484,6 +485,159 @@ BOOST_FIXTURE_TEST_CASE(CustomAckCollectionUsesLearnedProvidersAndDeadline, AckW
   observe(2, {providerA}, false);
   observe(2, {providerA, providerB}, true);
   observe(2, {}, false);
+}
+
+BOOST_FIXTURE_TEST_CASE(CustomEmptyDecisionReleasesAdmission, AckWindowFixture)
+{
+  ControlledClock clock(10'000'000);
+  ServiceUser::AdaptiveAdmissionOptions options;
+  options.initialWindow = options.maxWindow = options.hardInflightLimit = 1;
+  user.setAdaptiveAdmissionControl(options);
+  std::vector<ndn::Name> published;
+  RequestMessage request;
+  user.setRequestPublisher(
+    [&] (const auto& id, const auto&, const auto&, const auto&, const auto& value, size_t) {
+      published.push_back(id);
+      request = value;
+    });
+  std::vector<ndn::Name> timeouts;
+  const auto timeout = [&] (const auto& id) { timeouts.push_back(id); };
+  const auto response = [] (const auto&) { BOOST_FAIL("unexpected response"); };
+  std::vector<size_t> offerCounts;
+  const auto submit = [&] {
+    return user.RequestService({providerA, providerB}, service, {}, 250,
+      ServiceUser::AckCandidatesHandler([&] (const auto& offers) {
+        offerCounts.push_back(offers.size());
+        return std::vector<AckSelectionCandidate>{};
+      }), 2000, timeout, response);
+  };
+  const auto first = submit();
+  const auto second = submit();
+  BOOST_REQUIRE_EQUAL(published.size(), 1U);
+  BOOST_REQUIRE_EQUAL(published.front(), first);
+  BOOST_REQUIRE_EQUAL(user.getAdaptiveAdmissionQueueDepth(), 1U);
+  const auto firstRequest = request;
+
+  // With no offers the selector still makes a final decision.
+  clock.nowUs = user.ackWindowBounds(first).second;
+  BOOST_CHECK(!user.expireAckWindowForTest(first));
+  BOOST_REQUIRE_EQUAL(offerCounts.size(), 1U);
+  BOOST_CHECK_EQUAL(offerCounts.front(), 0U);
+  BOOST_REQUIRE_EQUAL(published.size(), 2U);
+  BOOST_CHECK_EQUAL(published.back(), second);
+  BOOST_CHECK_EQUAL(user.getAdaptiveAdmissionQueueDepth(), 0U);
+  BOOST_CHECK_EQUAL(user.getAdaptiveAdmissionInflight(), 1U);
+  BOOST_CHECK_EQUAL(user.scheduledTimeoutMs(first), 2000);
+  BOOST_CHECK(timeouts.empty());
+
+  const auto third = user.RequestService({providerA, providerB}, service, {}, 250,
+    ServiceUser::AckSelectionStrategy::RandomSelection, 5000, timeout, response);
+  spec231DeliverAck(*this, firstRequest, first, providerB);
+  BOOST_CHECK(!user.expireAckWindowForTest(first));
+  BOOST_REQUIRE_EQUAL(published.size(), 2U);
+  BOOST_CHECK(user.getSelectionPublishedProviders(first).empty());
+
+  // A positive offer may still be filtered out. Wait for authentication first.
+  spec231DeliverAck(*this, request, second, providerA);
+  BOOST_REQUIRE_EQUAL(user.ackDecryptsInFlight(second), 1U);
+  clock.nowUs = user.ackWindowBounds(second).second;
+  BOOST_CHECK(!user.expireAckWindowForTest(second));
+  BOOST_CHECK_EQUAL(published.size(), 2U);
+  pumpFace(face, ndn::time::milliseconds(30));
+  BOOST_REQUIRE_EQUAL(offerCounts.size(), 2U);
+  BOOST_CHECK_EQUAL(offerCounts.back(), 1U);
+  BOOST_CHECK(user.getSelectionPublishedProviders(second).empty());
+  BOOST_REQUIRE_EQUAL(published.size(), 3U);
+  BOOST_CHECK_EQUAL(published.back(), third);
+
+  // Built-in random selection can still accept a late ACK and owns the slot.
+  clock.nowUs = user.ackWindowBounds(third).second;
+  BOOST_CHECK(!user.expireAckWindowForTest(third));
+  BOOST_CHECK_EQUAL(user.getAdaptiveAdmissionInflight(), 1U);
+  BOOST_CHECK(timeouts.empty());
+  clock.nowUs = 12'000'000;
+  user.finalizeTimedOutPendingCall(first);
+  user.finalizeTimedOutPendingCall(second);
+  BOOST_REQUIRE_EQUAL(timeouts.size(), 2U);
+  BOOST_CHECK_EQUAL(timeouts.front(), first);
+  BOOST_CHECK_EQUAL(timeouts.back(), second);
+  BOOST_CHECK_EQUAL(user.getAdaptiveAdmissionInflight(), 1U);
+  spec231DeliverAck(*this, request, third, providerB);
+  pumpFace(face, ndn::time::milliseconds(30));
+  BOOST_CHECK_EQUAL(user.getSelectedProvider(third), providerB);
+  BOOST_CHECK_EQUAL(user.getSelectionPublishedProviders(third).size(), 1U);
+}
+
+BOOST_FIXTURE_TEST_CASE(CustomEmptyDecisionRespectsQueueLimit, AckWindowFixture)
+{
+  ControlledClock clock(10'000'000);
+  ServiceUser::AdaptiveAdmissionOptions options;
+  options.initialWindow = options.maxWindow = options.hardInflightLimit = 1;
+  options.hardQueueLimit = 1;
+  user.setAdaptiveAdmissionControl(options);
+  std::vector<ndn::Name> published;
+  user.setRequestPublisher(
+    [&] (const auto& id, const auto&, const auto&, const auto&, const auto&, size_t) {
+      published.push_back(id);
+    });
+  const auto submit = [&] (int timeoutMs = 2000) {
+    return user.RequestService({providerA}, service, {}, 250,
+      ServiceUser::AckCandidatesHandler([] (const auto&) {
+        return std::vector<AckSelectionCandidate>{};
+      }), timeoutMs, [] (const auto&) {}, [] (const auto&) {});
+  };
+  const auto first = submit();
+  clock.nowUs = user.ackWindowBounds(first).second;
+  user.expireAckWindowForTest(first);
+  BOOST_CHECK_EQUAL(user.getAdaptiveAdmissionInflight(), 0U);
+
+  // One request is already waiting for its timeout. The second request
+  // keeps the slot occupied and only one more request can queue.
+  const auto second = submit();
+  const auto third = submit(5000);
+  clock.nowUs = user.ackWindowBounds(second).second;
+  user.expireAckWindowForTest(second);
+  BOOST_REQUIRE_EQUAL(published.size(), 2U);
+  BOOST_CHECK_EQUAL(user.getAdaptiveAdmissionInflight(), 1U);
+  BOOST_CHECK_EQUAL(user.getAdaptiveAdmissionQueueDepth(), 1U);
+  const auto rejected = user.getRequestStatus(submit());
+  BOOST_REQUIRE(rejected);
+  BOOST_CHECK(rejected->state == ServiceUser::RequestLifecycleState::ADMISSION_REJECTED);
+
+  clock.nowUs = 12'000'000;
+  user.finalizeTimedOutPendingCall(first);
+  BOOST_CHECK_EQUAL(published.size(), 2U);
+  clock.nowUs += 250'000;
+  user.finalizeTimedOutPendingCall(second);
+  BOOST_REQUIRE_EQUAL(published.size(), 3U);
+  BOOST_CHECK_EQUAL(published.back(), third);
+  BOOST_CHECK_EQUAL(user.getAdaptiveAdmissionQueueDepth(), 0U);
+  clock.nowUs = user.ackWindowBounds(third).second;
+  user.expireAckWindowForTest(third);
+  BOOST_CHECK_EQUAL(user.getAdaptiveAdmissionInflight(), 0U);
+}
+
+BOOST_FIXTURE_TEST_CASE(CustomInvalidDecisionKeepsAdmission, AckWindowFixture)
+{
+  ControlledClock clock(10'000'000);
+  user.setRequestPublisher([] (const auto&, const auto&, const auto&, const auto&,
+                               const auto&, size_t) {});
+  for (bool fail : {false, true}) {
+    const auto id = user.RequestService({providerA}, service, {}, 250,
+      ServiceUser::AckCandidatesHandler([fail] (const auto&) {
+        if (fail) {
+          throw std::runtime_error("selector failed");
+        }
+        return std::vector<AckSelectionCandidate>(1);
+      }), 2000, [] (const auto&) {}, [] (const auto&) {});
+    clock.nowUs = user.ackWindowBounds(id).second;
+    BOOST_CHECK(!user.expireAckWindowForTest(id));
+    BOOST_CHECK(user.getSelectionPublishedProviders(id).empty());
+    BOOST_CHECK_EQUAL(user.getAdaptiveAdmissionInflight(), 1U);
+    clock.nowUs += 1'750'000;
+    user.finalizeTimedOutPendingCall(id);
+    BOOST_CHECK_EQUAL(user.getAdaptiveAdmissionInflight(), 0U);
+  }
 }
 
 BOOST_FIXTURE_TEST_CASE(Spec231ExpiredPlanCannotPublishSelection, AckWindowFixture)

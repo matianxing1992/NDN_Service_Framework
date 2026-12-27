@@ -14363,22 +14363,14 @@ namespace ndn_service_framework
                                 "request"}});
         }
 
-        bool selected = false;
-        if (pendingCall->second.isCollaboration ||
-            pendingCall->second.acksHandler ||
-            pendingCall->second.ackCandidatesHandler) {
-            selected = evaluateCustomAckSelection(pendingCall->second);
-        }
-        else {
-            selected = evaluateBuiltInAckSelection(pendingCall->second);
-        }
-
-        const bool hasSelectedCandidate =
-            !pendingCall->second.selectedProvider.empty() ||
-            !pendingCall->second.customSelectedAcks.empty() ||
-            (pendingCall->second.strategy == ndn_service_framework::tlv::AllSelected &&
-             !pendingCall->second.successfulAckProviders.empty());
-        selected = selected && hasSelectedCandidate && !pendingCall->second.timedOut;
+        auto& call = pendingCall->second;
+        const bool custom = call.acksHandler || call.ackCandidatesHandler;
+        const bool validDecision = (custom || call.isCollaboration) ?
+            evaluateCustomAckSelection(call) : evaluateBuiltInAckSelection(call);
+        const bool hasSelectedCandidate = !call.selectedProvider.empty() ||
+            !call.customSelectedAcks.empty() ||
+            (call.strategy == tlv::AllSelected && !call.successfulAckProviders.empty());
+        const bool selected = validDecision && hasSelectedCandidate && !call.timedOut;
 
         pendingCall->second.ackSelectionCompletedAtUs = nowMicroseconds();
         NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=ACK_SELECTION_END timestamp_us="
@@ -14402,7 +14394,7 @@ namespace ndn_service_framework
                                 std::to_string(pendingCall->second.streamOptions->attemptEpoch) :
                                 "request"}});
         }
-        if (selected && hasSelectedCandidate) {
+        if (selected) {
             pendingCall->second.providerSelected = true;
             updateRequestLifecycleState(requestId, RequestLifecycleState::PROVIDER_SELECTED);
             NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=PROVIDER_SELECTED timestamp_us="
@@ -14423,10 +14415,24 @@ namespace ndn_service_framework
             }
         }
         else {
-            // ACK selection without a provider is not terminal: late ACKs may
-            // still arrive and trigger selection. Keep the admission slot
-            // until the call completes or times out so overload is reflected
-            // in the user-side controller instead of admitting more work.
+            // A frozen empty custom decision cannot admit a late ACK. Built-in random
+            // selection can. Keep the original timeout callback in both cases.
+            if (custom && validDecision && !call.timedOut && call.ackDecisionMade &&
+                !call.isCollaboration &&
+                call.requestMessage.getRequestMode() == tlv::NormalRequest &&
+                call.strategy != tlv::AllSelected && !usesR1ReservationSelection(call) &&
+                call.timeoutMs > 0 && m_adaptiveAdmissionOptions.enabled) {
+                // Bound calls waiting solely for timeout to one queue's capacity.
+                const auto limits =
+                    getEffectiveAdaptiveAdmissionQueueLimits(m_adaptiveAdmissionWindow);
+                const auto active = m_adaptiveAdmissionInflight + m_adaptiveAdmissionQueue.size();
+                if (m_pendingCalls.size() < active + limits.second) {
+                    // Releasing the slot may synchronously publish the next request.
+                    releaseAdaptiveAdmissionSlot(requestId, call, "no_provider_selected",
+                                                 call.ackSelectionCompletedAtUs);
+                    return false;
+                }
+            }
             NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=ACK_SELECTION_NO_PROVIDER_PENDING"
                       << " timestamp_us=" << pendingCall->second.ackSelectionCompletedAtUs
                       << " requestId=" << requestId.toUri()
@@ -15030,6 +15036,11 @@ namespace ndn_service_framework
                 pendingCall.timedOut = true;
                 return false;
             }
+            // A deliberate empty result is a valid decision. An unmatched
+            // nonempty result below is a failed selection.
+            if (selectedCandidates.empty()) {
+                return true;
+            }
             for (const auto& selectedCandidate : selectedCandidates) {
                 for (const auto& storedAck : pendingCall.requestAcks) {
                     if (!storedAck.providerName.equals(selectedCandidate.providerName) ||
@@ -15074,6 +15085,9 @@ namespace ndn_service_framework
                 NDN_LOG_ERROR("Application ACK selector failed");
                 pendingCall.timedOut = true;
                 return false;
+            }
+            if (selectedMessages.empty()) {
+                return true;
             }
             for (const auto& selectedMessage : selectedMessages) {
                 const auto* storedAck = findStoredAck(pendingCall, selectedMessage);

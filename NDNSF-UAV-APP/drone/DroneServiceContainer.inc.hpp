@@ -174,6 +174,7 @@ public:
     const bool airborne = m_airborne.load();
     return {
       {"fc_state", "mock-ready"},
+      {"position_received_ms", std::to_string(nowMilliseconds())},
       {"lat", "35.1186"},
       {"lon", "-89.9375"},
       {"altitude_m", "42.0"},
@@ -1046,7 +1047,8 @@ private:
       const auto latE7 = readI32(payload + 8);
       const auto lonE7 = readI32(payload + 12);
       const auto altMm = readI32(payload + 16);
-      if (latE7 != 0 || lonE7 != 0) {
+      if (fixType >= 3 && (latE7 != 0 || lonE7 != 0)) {
+        m_latestTelemetry["position_received_ms"] = std::to_string(nowMilliseconds());
         m_latestTelemetry["lat"] = formatDouble(latE7 / 10000000.0, 7);
         m_latestTelemetry["lon"] = formatDouble(lonE7 / 10000000.0, 7);
       }
@@ -1071,6 +1073,7 @@ private:
       const auto vy = readI16(payload + 22) / 100.0;
       m_latestTelemetry["lat"] = formatDouble(latE7 / 10000000.0, 7);
       m_latestTelemetry["lon"] = formatDouble(lonE7 / 10000000.0, 7);
+      m_latestTelemetry["position_received_ms"] = std::to_string(nowMilliseconds());
       m_latestTelemetry["altitude_m"] = formatDouble(relativeAltMm / 1000.0);
       m_latestTelemetry["groundspeed_mps"] = formatDouble(std::sqrt(vx * vx + vy * vy));
     }
@@ -1179,8 +1182,12 @@ private:
     const double lon = kDefaultHomeLon + static_cast<double>(eastM) / (metersPerDegreeLat * cosLat);
     m_latestTelemetry["local_north_m"] = formatDouble(northM);
     m_latestTelemetry["local_east_m"] = formatDouble(eastM);
-    m_latestTelemetry["lat"] = formatDouble(lat, 7);
-    m_latestTelemetry["lon"] = formatDouble(lon, 7);
+    // The local map origin is a display convention. It cannot supply
+    // the global position or refresh the time of a previous observation.
+    if (!m_latestTelemetry.count("position_received_ms")) {
+      m_latestTelemetry["lat"] = formatDouble(lat, 7);
+      m_latestTelemetry["lon"] = formatDouble(lon, 7);
+    }
   }
 
   void
@@ -5131,8 +5138,6 @@ private:
           auto missionFields = mission.toFields();
           telemetry.insert(missionFields.begin(), missionFields.end());
           telemetry["drone_id"] = m_droneId;
-          telemetry.emplace("lat", "35.1186");
-          telemetry.emplace("lon", "-89.9375");
           telemetry["mission_status"] = mission.phase;
           telemetry["video"] = isStreaming() ? "streaming" : "stopped";
           telemetry["capture"] = isCapturing() ? "on" : "off";
@@ -5210,6 +5215,21 @@ private:
           const auto partId = fieldOr(fields, "part_id", role);
           const auto attemptId = fieldOr(fields, "attempt_id", "1");
           const auto waypoints = fieldOr(fields, "waypoints", "");
+          std::string targetSystemReason;
+          const auto missionTargetSystem = resolveMavlinkMissionTargetSystem(
+            m_droneId, fieldOr(fields, "target_system", ""), &targetSystemReason);
+          if (!missionTargetSystem) {
+            NDN_LOG_INFO("UAV_MISSION_TARGET_REJECTED drone=" << m_droneId
+                         << " requested_target_system=" << fieldOr(fields, "target_system", "")
+                         << " reason=" << targetSystemReason);
+            return makeResponse(false, encodeFields({
+              {"accepted", "false"},
+              {"reason", targetSystemReason},
+              {"drone_id", m_droneId},
+              {"part_id", partId},
+              {"attempt_id", attemptId},
+            }), "mission target system rejected");
+          }
           bool expectedIdle = false;
           if (!missionBusy->compare_exchange_strong(expectedIdle, true)) {
             return makeResponse(false, encodeFields({
@@ -5251,6 +5271,7 @@ private:
             missionState->droneId = m_droneId;
             missionState->missionId = missionId;
             missionState->partId = partId;
+            missionState->attemptId = attemptId;
             missionState->phase = "uploading";
             missionState->detail = "forwarding-waypoints-to-flight-controller";
             missionState->updatedMs = nowMilliseconds();
@@ -5263,7 +5284,8 @@ private:
             {"part_id", partId},
             {"attempt_id", attemptId},
             {"altitude_m", fieldOr(fields, "altitude_m", "15")},
-            {"target_system", fieldOr(fields, "target_system", "1")},
+            {"target_system",
+             std::to_string(static_cast<unsigned int>(*missionTargetSystem))},
             {"target_component", fieldOr(fields, "target_component", "1")},
             {"mission_mode", attemptId == "1" ? "initial-upload" : "compensation-goto"},
           });
@@ -5292,6 +5314,7 @@ private:
             forwardedWaypoints,
             fieldOr(missionResult, "waypoint_acks_accepted", "0"),
             nowMilliseconds(),
+            attemptId,
           };
           {
             std::lock_guard<std::mutex> guard(*missionMutex);
