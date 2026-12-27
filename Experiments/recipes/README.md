@@ -1033,6 +1033,13 @@ delta transfer receive its edge key. Check the two directions of the inter-site
 link, per-role object counts and the exported factors. The gradient trace
 applies only to synchronous DP.
 
+For the slow-member control, repeat the flat four-Provider Qwen FedAvg run
+with `--slow-provider-index 3`. The zero-based index selects one Provider
+under fixed placement. It keeps its first logical CPU and one ONNX thread.
+Check the measured process affinities, the other three assignments and the
+per-role compute and wait times against the unmodified run. Keep the recipe,
+link profile, placement and number of commits identical.
+
 For synchronous DP, use the following procedure.
 Run the constrained profile twice with fresh work roots and `--verify-repeat 4`.
 For the second deployment also pass `--hierarchical`. This selects four synchronous

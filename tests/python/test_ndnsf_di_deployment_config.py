@@ -3162,6 +3162,66 @@ def test_binary_optimizer_digest_rejects_incompatible_launcher_options(tmp_path,
     assert not work.exists()
 
 
+def test_slow_provider_keeps_other_cpu_sets_unchanged(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    allocate = runpy.run_path(
+        str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['provider_cpu_sets']
+    # Two sockets, each with four SMT cores. Siblings are eight CPU IDs apart.
+    for cpu in range(16):
+        topology = tmp_path / f'cpu{cpu}/topology'
+        topology.mkdir(parents=True)
+        (topology / 'physical_package_id').write_text(str(cpu % 8 // 4))
+        (topology / 'core_id').write_text(str(cpu % 4))
+    monkeypatch.setattr(os, 'sched_getaffinity', lambda pid: set(range(16)), raising=False)
+    monkeypatch.setitem(allocate.__globals__, 'Path',
+                        lambda path: tmp_path / Path(path).relative_to('/sys/devices/system/cpu'))
+    normal = [[0, 1, 8, 9], [2, 3, 10, 11], [4, 5, 12, 13], [6, 7, 14, 15]]
+    assert allocate(2) == normal[:2]
+    assert allocate(4) == normal
+    for slow in range(4):
+        expected = normal.copy()
+        expected[slow] = normal[slow][:1]
+        assert allocate(4, slow_provider_index=slow) == expected
+    assert allocate(4, slow_provider_index=None) == normal
+
+
+@pytest.mark.parametrize('options', [
+    ['--slow-provider-index', '-1'],
+    ['--slow-provider-index', '4'],
+    ['--dataset', 'synthetic'],
+    ['--dataset', 'digits'],
+    ['--providers', '3'],
+    ['--mode', 'sync-dp'],
+    ['--placement', 'dynamic'],
+    ['--sites', 'fast', '--placement', 'dynamic'],
+    ['--scenario', 'cancel'],
+    ['--scenario', 'missing-member'],
+])
+def test_slow_provider_rejects_incompatible_options(tmp_path, monkeypatch, options):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    launch = runpy.run_path(str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['main']
+    monkeypatch.setattr(os, 'geteuid', lambda: 1000)
+    work = tmp_path / 'run'
+    with pytest.raises(SystemExit, match='--slow-provider-index'):
+        launch(['--work-root', str(work), '--dataset', 'qwen', '--mode', 'fedavg',
+                '--providers', '4', '--placement', 'fixed', '--slow-provider-index', '0', *options])
+    assert not work.exists()
+
+
+def test_slow_provider_requires_fixed_placement_or_sites(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    launch = runpy.run_path(str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['main']
+    monkeypatch.setattr(os, 'geteuid', lambda: 1000)
+    args = ['--work-root', str(tmp_path / 'run'), '--dataset', 'qwen', '--mode', 'fedavg',
+            '--providers', '4', '--slow-provider-index', '3']
+    with pytest.raises(SystemExit, match='--slow-provider-index'):
+        launch(args)
+    # Valid options reach the privilege check without starting MiniNDN.
+    for options in (['--placement', 'fixed'], ['--sites', 'fast'], ['--sites', 'constrained']):
+        with pytest.raises(SystemExit, match='MiniNDN requires root'):
+            launch(args + options)
+
+
 def test_compact_shards_require_two_block_qwen(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, 'path', sys.path.copy())
     launcher = runpy.run_path(str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))

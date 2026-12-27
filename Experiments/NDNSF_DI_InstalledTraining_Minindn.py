@@ -223,8 +223,8 @@ def wait_for_provider_ready(process, log: Path, statistics: Path, timeout: float
     raise RuntimeError(f"timeout waiting for provider readiness: {log}")
 
 
-def provider_cpu_sets(count: int) -> list[list[int]]:
-    """Select two distinct physical cores with two allowed threads each per Provider."""
+def provider_cpu_sets(count: int, slow_provider_index: int | None = None) -> list[list[int]]:
+    """Keep the same core assignment while restricting one optional Provider to one CPU."""
     siblings: dict[tuple[int, int], list[int]] = {}
     for cpu in sorted(os.sched_getaffinity(0)):
         topology = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology")
@@ -235,7 +235,10 @@ def provider_cpu_sets(count: int) -> list[list[int]]:
     if len(cores) < 2 * count:
         raise SystemExit(f"training requires {2 * count} physical cores with two allowed "
                          f"threads each, found {len(cores)}")
-    return [sorted(cores[i] + cores[i + 1]) for i in range(0, 2 * count, 2)]
+    assignments = [sorted(cores[i] + cores[i + 1]) for i in range(0, 2 * count, 2)]
+    if slow_provider_index is not None:
+        assignments[slow_provider_index] = assignments[slow_provider_index][:1]
+    return assignments
 
 
 def policy_text(controller: str, authority: str, user: str, providers: list[str], service: str,
@@ -555,6 +558,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--providers", type=int, default=1,
                         help="number of installed Providers (logical training roles) to start; "
                              "each gets its own identity, credentials and training configuration")
+    parser.add_argument("--slow-provider-index", type=int,
+                        help="pin this zero-based Qwen FedAvg Provider to its first logical "
+                             "CPU and use one ONNX thread, keeping the other assignments fixed")
     parser.add_argument("--placement", choices=("dynamic", "fixed"),
                         help="training placement control: dynamic lets the planner search; "
                              "fixed pins each logical role to its own Provider identity")
@@ -594,6 +600,14 @@ def main(argv: list[str] | None = None) -> int:
                              "work root: round 1 is the cold round and later rounds are warm "
                              "rounds that reuse read-only material with fresh requests")
     args = parser.parse_args(argv)
+    if args.placement is None:
+        args.placement = "fixed" if args.sites else "dynamic"
+    if args.slow_provider_index is not None and (
+            args.providers != 4 or not 0 <= args.slow_provider_index < args.providers or
+            args.dataset != "qwen" or args.mode != "fedavg" or args.scenario != "normal" or
+            args.placement != "fixed"):
+        raise SystemExit("--slow-provider-index needs index 0..3 and a normal four-Provider "
+                         "Qwen FedAvg run with fixed placement")
     if args.compact_shards and args.dataset != "qwen":
         raise SystemExit("--compact-shards requires --dataset qwen")
     if args.binary_optimizer_digest and (
@@ -606,9 +620,6 @@ def main(argv: list[str] | None = None) -> int:
         if args.dataset != "qwen" or args.providers != 4 or args.placement == "dynamic":
             raise SystemExit("--sites requires --dataset qwen --providers 4 and fixed placement")
         args.topology = ROOT / "Experiments/Topology" / f"qwen-cpu-sites-{args.sites}.conf"
-        args.placement = "fixed"
-    elif args.placement is None:
-        args.placement = "dynamic"
     actor_env: dict[str, str] = {}
     for item in args.actor_env:
         name, separator, value = item.partition("=")
@@ -738,7 +749,7 @@ def main(argv: list[str] | None = None) -> int:
     taskset = shutil.which("taskset")
     if taskset is None:
         raise SystemExit("training Provider CPU binding requires taskset from util-linux")
-    cpu_sets = provider_cpu_sets(args.providers)
+    cpu_sets = provider_cpu_sets(args.providers, args.slow_provider_index)
 
     work = args.work_root.resolve()
     if raw_inputs is not None and (work == raw_inputs or raw_inputs in work.parents):
@@ -775,6 +786,8 @@ def main(argv: list[str] | None = None) -> int:
                                    "requester": user, "provider": provider,
                                    "providers": providers, "group": group},
                     "phases": {}}
+    if args.slow_provider_index is not None:
+        record["slow_provider_index"] = args.slow_provider_index
     if args.sites:
         record["sites"] = args.sites
     if args.hierarchical:

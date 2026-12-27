@@ -2795,6 +2795,42 @@ checkFedAvgLoraRestore(bool singlePass)
       BOOST_CHECK_EQUAL(cursor.count, singlePass ? shape.roleStepCounts[role] : shard.count);
       BOOST_CHECK_EQUAL(cursor.batchRows, shape.batchRows);
     }
+    if (singlePass) {
+      // Rewind only the second role to an already committed slice. Give the
+      // source a consistent checksum and reference to isolate cursor admission.
+      const auto stale = reencodeEnvelope(wire, [&] (NativeJson& body) {
+        body.at("next_ranges").at(1).at("begin") = shape.roleStepCounts[1];
+      }, true);
+      auto replay = options;
+      replay.requestSuffix = "-stale-cursor";
+      replay.checkpointEvery = 0;
+      replay.protectedRestore.reset();
+      replay.restoreReference = nativeTrainingCheckpointReference(stale);
+      const auto invalid = makeLoraMlpFixture(directory, "fedavg-lora", shape, samples, replay);
+      const auto clock = std::make_shared<TestClock>();
+      clock->now = saved.createdAtMs;
+      const auto source = std::make_shared<RecordingSource>(clock);
+      source->add({SAVER_IDENTITY, SAVER_PREFIX, replay.restoreReference, stale.size(),
+                   saved.validUntilMs}, stale);
+      SessionPorts injected;
+      injected.checkpointing.source = source;
+      injected.checkpointing.originalAttemptActive = [] { return false; };
+      RecoverySessions refused;
+      refused.reports->resize(shape.replicas);
+      const auto session = makeSession(invalid, 0, refused, injected);
+      for (unsigned attempt = 0; attempt < 2; ++attempt) {
+        BOOST_CHECK_EXCEPTION(session->advance(), std::invalid_argument, [] (const auto& error) {
+          return std::string(error.what()) ==
+            "training snapshot next ranges differ from the sealed plan";
+        });
+      }
+      BOOST_CHECK(!session->started());
+      BOOST_CHECK_THROW(session->terminalResult(), std::logic_error);
+      BOOST_CHECK_EQUAL(session->committedVersion(), 0U);
+      BOOST_CHECK_EQUAL(invalid.shards->loads(), 0U);
+      BOOST_CHECK(!refused.io->publishedAny("START"));
+      BOOST_CHECK(!refused.io->publishedAny("DECISION"));
+    }
   }
   RecoverySessions resumed;
   makeSessions(branch, resumed, [&] (std::uint64_t role) {
