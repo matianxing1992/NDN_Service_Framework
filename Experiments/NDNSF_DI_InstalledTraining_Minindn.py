@@ -350,12 +350,18 @@ def check_qwen_recipe(recipe: dict, mode: str, providers: int, rounds: int) -> t
             raise SystemExit("Qwen AdamW requires sync-dp")
         return steps, 0
     local = recipe.get("local_steps")
-    if (recipe["optimizer"] != "sgd" or recipe.get("schema") != "qwen-two-block-lora-v1" or
+    adaptive = recipe["optimizer"] == "local-adamw"
+    if adaptive and (mode != "fedavg" or recipe.get("adam_epsilon") != 1e-4 or
+                     "lookahead_roles" in recipe or "partition" in recipe):
+        raise SystemExit("local AdamW requires balanced synchronous FedAvg and epsilon 1e-4")
+    if (recipe["optimizer"] not in ("sgd", "local-adamw") or
+            recipe.get("schema") != "qwen-two-block-lora-v1" or
             recipe.get("mode") != mode or providers != 4 or steps != 32 or
-            any(key in recipe for key in ("global_batch", "adam_epsilon", "optimizer_digest")) or
+            (not adaptive and "adam_epsilon" in recipe) or
+            any(key in recipe for key in ("global_batch", "optimizer_digest")) or
             type(local) is not int or local <= 0 or steps % local or
             type(recipe.get("rounds")) is not int):
-        raise SystemExit("invalid Qwen SGD recipe")
+        raise SystemExit("invalid Qwen local update recipe")
     sources = recipe.get("shards")
     if (not isinstance(sources, list) or len(sources) != 2 or
             any(not isinstance(rows, list) or len(rows) != 4 * steps for rows in sources)):
@@ -364,15 +370,18 @@ def check_qwen_recipe(recipe: dict, mode: str, providers: int, rounds: int) -> t
         return steps, 0
     if mode == "fedavg" and type(rounds) is int and recipe["rounds"] == rounds == steps // local:
         return 0, rounds
-    raise SystemExit("Qwen SGD round count disagrees with the input groups")
+    raise SystemExit("Qwen round count disagrees with the input groups")
 
 
-def check_qwen_sgd_ranges(recipe: dict, manifest: dict) -> None:
+def check_qwen_ranges(recipe: dict, manifest: dict) -> None:
     """Check the sealed roles against the 32 original groups before moving any shard."""
     local = recipe["local_steps"]
     default_width = manifest["geometry"]["batch_rows"]
     if len(manifest["roles"]) != 4 or type(default_width) is not int or default_width != 2:
-        raise SystemExit("wrong Qwen SGD role count or batch width")
+        raise SystemExit("wrong Qwen role count or batch width")
+    if (("adam_epsilon" in manifest) != ("adam_epsilon" in recipe) or
+            manifest.get("adam_epsilon") != recipe.get("adam_epsilon")):
+        raise SystemExit("prepared Qwen epsilon differs from recipe")
     widths = qwen_role_widths(recipe, 8, 4)
     if qwen_lookahead_roles(manifest) != qwen_lookahead_roles(recipe):
         raise SystemExit("prepared Qwen lookahead roles differ from recipe")
@@ -386,7 +395,7 @@ def check_qwen_sgd_ranges(recipe: dict, manifest: dict) -> None:
                 any(type(r.get("begin")) is not int or type(r.get("count")) is not int or
                     r["begin"] != i * local * width or r["count"] != local * width
                     for i, r in enumerate(ranges))):
-            raise SystemExit("Qwen SGD ranges must cover each local batch exactly once")
+            raise SystemExit("Qwen ranges must cover each local batch exactly once")
 
 
 def audit_qwen_batches(recipe: dict, paths: list[Path], compact_shards: bool = False) -> list[str]:
@@ -512,9 +521,9 @@ def check_qwen_round(probe_root: Path, training: dict, evaluation: dict,
             raise RuntimeError(f"incomplete Qwen {receipt['command'][1]} report")
     wire = (probe_root / "result/training-result.bin").read_bytes()
     result = json.loads(wire)
-    if optimizer == "sgd":
+    if optimizer in ("sgd", "local-adamw"):
         if any("optimizer_digest" in r for r in (result, training, evaluation)):
-            raise RuntimeError("Qwen SGD must not carry an optimizer digest")
+            raise RuntimeError("Qwen result has no persistent optimizer state in this mode")
     elif optimizer != "adamw" or not result.get("optimizer_digest"):
         raise RuntimeError("Qwen AdamW requires an optimizer digest")
     if (not training.get("training_request_id") or not training.get("parameter_digest") or
@@ -729,6 +738,8 @@ def main(argv: list[str] | None = None) -> int:
         steps, args.rounds = check_qwen_recipe(recipe, args.mode, args.providers, args.rounds)
         if args.hierarchical and "lookahead_roles" in recipe:
             raise SystemExit("Qwen lookahead requires flat FedAvg")
+        if args.hierarchical and recipe.get("optimizer") == "local-adamw":
+            raise SystemExit("Qwen local AdamW requires flat FedAvg")
         if args.binary_optimizer_digest and recipe.get("optimizer") == "sgd":
             raise SystemExit("stateless Qwen SGD cannot use --binary-optimizer-digest")
         if args.compact_shards and recipe.get("schema") != "qwen-two-block-lora-v1":
@@ -918,15 +929,19 @@ def main(argv: list[str] | None = None) -> int:
                 manifest.get("layout_steps") != args.steps or
                 manifest.get("layout_rounds") != args.rounds or manifest.get("mode") != args.mode or
                 manifest.get("optimizer") != recipe.get("optimizer") or
+                manifest.get("learning_rate") != recipe["learning_rate"] or
                 manifest.get("local_steps") != recipe.get("local_steps") or
                 manifest.get("recipe_schema", "qwen-down-lora-v1") != recipe["schema"] or
                 manifest.get("recipe_digest") != recipe_digest):
             raise SystemExit("prepared Qwen manifest differs from recipe.json")
         record["global_batch"] = qwen_global_batch(recipe, manifest)
         record["optimizer"] = recipe.get("optimizer", "adamw")
+        record["learning_rate"] = recipe["learning_rate"]
         if "local_steps" in recipe:
-            check_qwen_sgd_ranges(recipe, manifest)
+            check_qwen_ranges(recipe, manifest)
             record["local_steps"] = recipe["local_steps"]
+            if "adam_epsilon" in recipe:
+                record["adam_epsilon"] = recipe["adam_epsilon"]
             if "lookahead_roles" in recipe:
                 record["lookahead_roles"] = recipe["lookahead_roles"]
             if "partition" in recipe:
@@ -1862,7 +1877,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.dataset == "qwen":
                 request_ids = {item.get("training_request_id") for item in round_results}
                 optimizers = {item.get("optimizer_digest") for item in round_results}
-                same_optimizer = (optimizers == {None} if record["optimizer"] == "sgd" else
+                same_optimizer = (optimizers == {None} if record["optimizer"] != "adamw" else
                                   len(optimizers) == 1 and all(optimizers))
                 record["phases"]["coldWarm"].update({
                     "distinctRequestIds": len(request_ids),

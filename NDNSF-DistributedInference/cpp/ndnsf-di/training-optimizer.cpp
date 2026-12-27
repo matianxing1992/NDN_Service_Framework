@@ -16,13 +16,6 @@ requireFinite(const std::vector<float>& values, const char* label)
   }
 }
 
-std::vector<float>
-checkedResult(std::vector<float> result)
-{
-  requireFinite(result, "candidate");
-  return result;
-}
-
 } // namespace
 
 void
@@ -60,7 +53,8 @@ applyTrainingSgd(const std::vector<float>& parameters,
       static_cast<double>(parameters[index]) -
       learningRate * static_cast<double>(gradients[index]));
   }
-  return checkedResult(std::move(result));
+  requireFinite(result, "candidate");
+  return result;
 }
 
 std::vector<float>
@@ -103,7 +97,7 @@ applyTrainingAdamW(const std::vector<float>& parameters,
   }
   requireFinite(nextM, "first moment");
   requireFinite(nextV, "second moment");
-  checkedResult(result);
+  requireFinite(result, "candidate");
   state.m = std::move(nextM);
   state.v = std::move(nextV);
   ++state.step;

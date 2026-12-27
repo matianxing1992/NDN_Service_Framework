@@ -239,7 +239,7 @@ struct NativeTrainingRoleBindingV1
   /** "sync-dp" or "fedavg". */
   std::string mode;
   std::uint64_t accumulation = 1;
-  /** "SGD" or "AdamW". */
+  /** "SGD", "AdamW" or "LocalAdamW". */
   std::string optimizer;
   std::uint64_t checkpointEvery = 0;
   /** Sorted unique shard identities this role may read. */

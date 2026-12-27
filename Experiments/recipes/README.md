@@ -959,6 +959,17 @@ in each round. For the synchronous SGD control, prepare with `--sync-sgd`
 and launch with `--mode sync-dp --steps 32` on the same four Providers.
 Compare the 32-commit control with K=1 within floating-point tolerance.
 
+To compare local AdamW with SGD, prepare a fresh directory using
+`qwen_routing federate --source-dir "$HOST/trimmed" --data-dir "$HOST/local-adamw"
+--local-steps 8 --local-adamw`. The recipe chooses the rate with the lowest
+final validation cross-entropy from 0.001, 0.003 and 0.01. Launch the same
+four-Provider command with this directory and `--rounds 4`. Use balanced
+shards and flat aggregation without lookahead. Each Provider resets its
+moments and step counter at the start of each round, applies eight mean-gradient
+updates (β₁ = 0.9, β₂ = 0.999, ε = 0.0001, zero decay), and contributes its
+parameter delta and sample count. The final adapter has no persistent optimizer
+state. Compare against SGD at the same K and check the input-group digests.
+
 For the interval sweep, run one cold and one warm request per directory
 with fresh work roots. Keep the installed executables, CPU sets, topology,
 optimizer and 32 input-group digests fixed. Check the numerical reference

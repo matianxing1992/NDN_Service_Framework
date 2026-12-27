@@ -36,7 +36,8 @@ def training_config(record):
                 'two sites require four fixed Qwen training roles')
         if record['mode'] == 'fedavg':
             local, rounds = record.get('local_steps'), record.get('rounds')
-            require(record.get('optimizer') == 'sgd' and type(record.get('steps')) is int and
+            require(record.get('optimizer') in ('sgd', 'local-adamw') and
+                    type(record.get('steps')) is int and
                     record['steps'] == 0 and type(local) is int and local > 0 and
                     type(rounds) is int and rounds > 0 and local * rounds == 32,
                     'invalid two-site FedAvg schedule')

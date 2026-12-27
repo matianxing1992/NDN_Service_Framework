@@ -1211,6 +1211,103 @@ BOOST_AUTO_TEST_CASE(FedAvgRejectsUnsupportedOptimizer)
     makeParameterByteSizes(PARAMETER_COUNT)), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(LocalAdamWSealsTheAlgorithmAndChargesBothPairsOfMoments)
+{
+  constexpr std::uint64_t PARAMETER_BYTES = 4096;
+  const auto geometry = makeTrainingGeometry(PARAMETER_BYTES / 4, 4);
+  auto spec = makeSegmentedFedAvgSpec(8);
+  spec.optimizer.learningRate = 0.003;
+  spec.optimizer.epsilon = 1e-4;
+  const auto sgdDigest = spec.digest();
+  const auto sgd = trainingResourceIncrement(spec, geometry);
+  spec.optimizer.kind = TrainingOptimizerKind::LocalAdamW;
+  const auto request = makeBinding(spec, geometry, {PARAMETER_BYTES});
+  const auto decoded = NativeTrainingRequestBinding::fromCanonicalJson(request.canonicalJson());
+  BOOST_CHECK(decoded.spec.optimizer.kind == TrainingOptimizerKind::LocalAdamW);
+  BOOST_CHECK_NE(decoded.spec.digest(), sgdDigest);
+  const auto discovery = nativeTrainingDiscoveryFor(decoded);
+  BOOST_CHECK_EQUAL(discovery.trainingHostBytes, sgd.trainingHostBytes + 4 * PARAMETER_BYTES);
+  BOOST_CHECK_EQUAL(discovery.trainingStagingBytes, sgd.trainingStagingBytes);
+
+  const auto world = makeWorld();
+  const auto candidates = enumerateTraining(world, decoded, world.fullTemplate);
+  BOOST_REQUIRE_EQUAL(candidates.size(), 1U);
+  const auto& candidate = candidates.front();
+  BOOST_REQUIRE(candidate.executionPlan.training);
+  const auto& plan = *candidate.executionPlan.training;
+  auto wire = nativeTrainingPlanJson(plan);
+  BOOST_CHECK_EQUAL(wire.at("spec").at("optimizer").at("kind").get<std::string>(),
+                    "LocalAdamW");
+  BOOST_CHECK_EQUAL(nativeTrainingPlanFromJson(wire).specDigest, discovery.specDigest);
+  wire["spec"]["optimizer"]["epsilon"] = 1e-5;
+  BOOST_CHECK_THROW(nativeTrainingPlanFromJson(wire), std::invalid_argument);
+  wire["spec"]["optimizer"]["kind"] = "local-adamw";
+  BOOST_CHECK_THROW(TrainingSpec::fromCanonicalJson(nativeCanonicalJson(wire.at("spec"))),
+                    std::invalid_argument);
+  BOOST_CHECK_THROW(TrainingCheckpointContract::fromPlan(plan), std::invalid_argument);
+
+  const auto roles = prepareTrainingRoles(world.inspected, candidate);
+  BOOST_REQUIRE_EQUAL(roles.size(), 4U);
+  for (const auto& role : roles) {
+    auto received = nativeSelectionRoleV3FromJson(nativeSelectionRoleV3ToJson(role), role.role);
+    BOOST_REQUIRE(received.trainingBinding);
+    auto& binding = *received.trainingBinding;
+    BOOST_CHECK_EQUAL(binding.optimizer, "LocalAdamW");
+    BOOST_CHECK_EQUAL(binding.trainingHostBytes, discovery.trainingHostBytes);
+    BOOST_CHECK_NO_THROW(validateNativeTrainingRoleBinding(plan, binding, role.role));
+    const auto total = nativeTrainingRoleTotalCharge(received, received.backend);
+    BOOST_REQUIRE(total);
+    BOOST_CHECK_EQUAL(nativeLeaseResourceCharge(received, 1).hostBytes, total->hostBytes);
+    binding.trainingHostBytes = sgd.trainingHostBytes;
+    BOOST_CHECK_THROW(nativeLeaseResourceCharge(received, 1), std::invalid_argument);
+    binding.optimizer = "SGD";
+    BOOST_CHECK_NO_THROW(binding.validate());
+    BOOST_CHECK_THROW(validateNativeTrainingRoleBinding(plan, binding, role.role),
+                      std::invalid_argument);
+  }
+}
+
+BOOST_AUTO_TEST_CASE(LocalAdamWRequiresFlatSegmentedFedAvgWithoutPersistentState)
+{
+  for (auto invalid : {makeSyncDpSpec(4, 1, 1), makeFedAvgSpec(4, 4)}) {
+    invalid.optimizer.kind = TrainingOptimizerKind::LocalAdamW;
+    BOOST_CHECK_THROW(invalid.validate(), std::invalid_argument);
+  }
+  auto spec = makeSegmentedFedAvgSpec(8);
+  spec.optimizer.kind = TrainingOptimizerKind::LocalAdamW;
+  const auto rejects = [&](const auto& change) {
+    auto invalid = spec;
+    change(invalid);
+    BOOST_CHECK_THROW(invalid.validate(), std::invalid_argument);
+  };
+  rejects([] (auto& s) {
+    s.replicas = 1;
+    s.roles.resize(1);
+    for (auto& step : s.steps)
+      step.ranges.resize(1);
+  });
+  rejects([] (auto& s) { s.optimizer.weightDecay = 0.01; });
+  rejects([] (auto& s) { s.hierarchical = true; });
+  rejects([] (auto& s) { s.lookaheadRoles = {1}; });
+  rejects([] (auto& s) { s.checkpointEvery = 1; });
+  rejects([] (auto& s) { s.restoreReference = digestOf("snapshot"); });
+
+  const auto plan = buildPlan(spec, makeTrainingGeometry(PARAMETER_COUNT, 4),
+                              makeParameterByteSizes(PARAMETER_COUNT));
+  const auto binding = nativeTrainingRoleBindingFor(plan, 0);
+  const auto rejectBinding = [&](const auto& change) {
+    auto invalid = binding;
+    change(invalid);
+    BOOST_CHECK_THROW(trainingResourceIncrementForRole(invalid), std::invalid_argument);
+  };
+  rejectBinding([] (auto& b) { b.replicas = 1; });
+  rejectBinding([] (auto& b) { b.mode = "sync-dp"; });
+  rejectBinding([] (auto& b) { b.hierarchical = true; });
+  rejectBinding([] (auto& b) { b.restoreBytes = 1; });
+  rejectBinding([] (auto& b) { b.checkpointEvery = 1; });
+  rejectBinding([] (auto& b) { b.optimizer = "AdamW"; });
+}
+
 BOOST_AUTO_TEST_CASE(ReplicaStrategyEmitsOneValidatedFullReplicaCandidate)
 {
   const auto world = makeWorld();

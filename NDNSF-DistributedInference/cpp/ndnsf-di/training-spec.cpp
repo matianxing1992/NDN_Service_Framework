@@ -10,10 +10,38 @@
 #include <limits>
 #include <set>
 #include <stdexcept>
+#include <string_view>
 #include <tuple>
+#include <utility>
 
 namespace ndnsf::di {
 namespace {
+
+constexpr std::pair<TrainingOptimizerKind, const char*> OPTIMIZERS[]{
+  {TrainingOptimizerKind::Sgd, "SGD"},
+  {TrainingOptimizerKind::AdamW, "AdamW"},
+  {TrainingOptimizerKind::LocalAdamW, "LocalAdamW"},
+};
+
+TrainingOptimizerKind
+optimizerKind(std::string_view name)
+{
+  for (const auto& [kind, label] : OPTIMIZERS)
+    if (name == label)
+      return kind;
+  throw std::invalid_argument("training optimizer kind is unsupported");
+}
+
+void
+validateOptimizerScope(TrainingOptimizerKind kind, bool fedAvg, std::uint64_t replicas,
+                       bool hierarchical, bool checkpointing)
+{
+  if (kind == TrainingOptimizerKind::LocalAdamW &&
+      (!fedAvg || replicas < 2 || hierarchical || checkpointing))
+    throw std::invalid_argument("LocalAdamW requires flat multi-role FedAvg without checkpoints");
+  if (fedAvg && kind == TrainingOptimizerKind::AdamW)
+    throw std::invalid_argument("federated training requires no-momentum local SGD without decay");
+}
 
 bool
 isDigest(const std::string& value)
@@ -99,6 +127,10 @@ trainingResourceIncrementFromSealedFields(TrainingReplicaMode mode, std::uint64_
   host = addChecked(host, mulChecked(4, parameterBytes, "parameter buffers"), "host bytes");
   if (adamw)
     host = addChecked(host, mulChecked(2, parameterBytes, "AdamW moments"), "host bytes");
+  if (optimizer == TrainingOptimizerKind::LocalAdamW) {
+    // The round's private m/v and the next pair coexist until the update succeeds.
+    host = addChecked(host, mulChecked(4, parameterBytes, "local AdamW moments"), "host bytes");
+  }
   host = addChecked(host, sampleBytes, "host bytes");
   if (fedavg)
     host = addChecked(host, parameterBytes, "federated work copy");
@@ -298,6 +330,15 @@ parseGeometry(const NativeJson& value)
 
 } // namespace
 
+const char*
+detail::trainingOptimizerName(TrainingOptimizerKind kind)
+{
+  for (const auto& [value, label] : OPTIMIZERS)
+    if (value == kind)
+      return label;
+  throw std::invalid_argument("training optimizer kind is unsupported");
+}
+
 void
 TrainingRestoreReferenceV1::validate() const
 {
@@ -429,9 +470,16 @@ TrainingSpec::validate() const
     throw std::invalid_argument("training replica count is out of range");
   if (roles.size() != replicas)
     throw std::invalid_argument("training role table does not match the replica count");
+  const bool checkpointing = checkpointEvery != 0 || checkpointOnce || restore ||
+                             !restoreReference.empty();
+  validateOptimizerScope(optimizer.kind, mode == TrainingReplicaMode::FedAvg, replicas,
+                         hierarchical, checkpointing);
+  if (optimizer.kind == TrainingOptimizerKind::LocalAdamW &&
+      (steps.empty() || !lookaheadRoles.empty()))
+    throw std::invalid_argument("LocalAdamW requires explicit rounds without lookahead");
   if (!lookaheadRoles.empty()) {
     if (mode != TrainingReplicaMode::FedAvg || hierarchical || steps.empty() || rounds < 2 ||
-        checkpointEvery || checkpointOnce || restore || !restoreReference.empty())
+        checkpointing)
       throw std::invalid_argument(
         "lookahead requires flat segmented FedAvg without checkpoints or restore");
     std::uint64_t previous = 0;
@@ -491,8 +539,8 @@ TrainingSpec::validate() const
       throw std::invalid_argument("federated range table must cover every round");
     if (accumulation != 1)
       throw std::invalid_argument("federated training does not accumulate gradients");
-    if (optimizer.kind != TrainingOptimizerKind::Sgd || optimizer.weightDecay != 0.0)
-      throw std::invalid_argument("federated training requires no-momentum local SGD without decay");
+    if (optimizer.weightDecay != 0.0)
+      throw std::invalid_argument("federated training requires zero weight decay");
   }
   if (!steps.empty()) {
     std::vector<std::vector<TrainingShardRange>> perRole(roles.size());
@@ -582,7 +630,7 @@ detail::trainingSpecValue(const TrainingSpec& input)
     {"rounds", input.rounds},
     {"accumulation", input.accumulation},
     {"optimizer", NativeJson{
-      {"kind", input.optimizer.kind == TrainingOptimizerKind::Sgd ? "SGD" : "AdamW"},
+      {"kind", detail::trainingOptimizerName(input.optimizer.kind)},
       {"learning_rate", input.optimizer.learningRate}, {"beta1", input.optimizer.beta1},
       {"beta2", input.optimizer.beta2}, {"epsilon", input.optimizer.epsilon},
       {"weight_decay", input.optimizer.weightDecay}}},
@@ -685,10 +733,7 @@ TrainingSpec::fromCanonicalJson(const std::string& json)
   for (const auto& key : optimizerKeys)
     if (!optimizer.contains(key))
       throw std::invalid_argument("training optimizer omits a field");
-  const auto kind = optimizer.at("kind").get<std::string>();
-  if (kind == "SGD") spec.optimizer.kind = TrainingOptimizerKind::Sgd;
-  else if (kind == "AdamW") spec.optimizer.kind = TrainingOptimizerKind::AdamW;
-  else throw std::invalid_argument("training optimizer kind is unsupported");
+  spec.optimizer.kind = optimizerKind(optimizer.at("kind").get<std::string>());
   spec.optimizer.learningRate = optimizer.at("learning_rate").get<double>();
   spec.optimizer.beta1 = optimizer.at("beta1").get<double>();
   spec.optimizer.beta2 = optimizer.at("beta2").get<double>();
@@ -785,9 +830,10 @@ NativeTrainingRoleBindingV1::validate() const
     throw std::invalid_argument("training role binding role position is out of range");
   if (mode != "sync-dp" && mode != "fedavg")
     throw std::invalid_argument("training role binding mode is unsupported");
-  if (optimizer != "SGD" && optimizer != "AdamW")
-    throw std::invalid_argument("training role binding optimizer is unsupported");
-  if (accumulation == 0 || accumulation > 4096)
+  const auto kind = optimizerKind(optimizer);
+  validateOptimizerScope(kind, mode == "fedavg", replicas, hierarchical,
+                         checkpointEvery != 0 || restoreBytes != 0);
+  if (accumulation == 0 || accumulation > 4096 || (mode == "fedavg" && accumulation != 1))
     throw std::invalid_argument("training role binding accumulation is out of range");
   if (shards.empty())
     throw std::invalid_argument("training role binding has no data shard");
@@ -800,8 +846,7 @@ NativeTrainingRoleBindingV1::validate() const
   geometry.validate();
   auto expected = trainingResourceIncrementFromSealedFields(
     mode == "sync-dp" ? TrainingReplicaMode::SyncDp : TrainingReplicaMode::FedAvg,
-    replicas, hierarchical,
-    optimizer == "SGD" ? TrainingOptimizerKind::Sgd : TrainingOptimizerKind::AdamW,
+    replicas, hierarchical, kind,
     checkpointEvery, restoreBytes, geometry.parameterCount, geometry.sampleCapacity,
     geometry.featureWidth, geometry.labelWidth);
   // A role alone has the geometry and a digest of the step table. Validate

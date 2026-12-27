@@ -105,15 +105,17 @@ public:
                                std::size_t begin, std::size_t count,
                                std::size_t batchRows, TrainingStepStats* stats = nullptr) const;
 
-  /** Run one FedAvg local epoch: per-batch mean gradient followed immediately
-   * by a no-momentum SGD update, with no gradient exchanged between batches. */
+  /** Run one full FedAvg local epoch with per-batch mean SGD, including for
+   *  executors configured for DP AdamW. LocalAdamW requires an explicit range. */
   TrainingLocalState runFedAvgEpoch(const TrainingLocalState& state,
                                     const TrainingShardReader& shard,
                                     std::size_t batchRows,
                                     TrainingStepStats* stats = nullptr) const;
 
-  /** Run local SGD on the sealed rows of one round. Check the session guard
-   *  after every batch, before returning or computing another gradient. */
+  /** Apply per-batch mean SGD or LocalAdamW on the sealed rows of one round.
+   *  LocalAdamW starts with zero moments and step, discards them on return and
+   *  adds the completed batch count to the caller's update count. Check the
+   *  session guard after every batch before returning or computing another. */
   TrainingLocalState runFedAvgRange(const TrainingLocalState& state,
                                     const TrainingShardReader& shard,
                                     std::size_t begin, std::size_t count,

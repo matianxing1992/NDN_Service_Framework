@@ -5,7 +5,7 @@
 // filesystem-backed shards and an in-memory DependencyIo double that carries the
 // sealed object names.  Expected values come from an independent FP64 per-end
 // simulation built on tests/fixtures/spec294/training-oracle.hpp: every end runs
-// its own local SGD over its own shard and the coordinator merges the deltas by
+// local SGD or AdamW over its shard and the coordinator merges the deltas by
 // sample count.  No case calls the product aggregator or the product optimizer
 // to produce an expected value.
 //
@@ -265,6 +265,7 @@ struct FedAvgShape
   std::vector<std::vector<std::uint64_t>> roundCounts;
   bool hierarchical = false;
   std::vector<std::uint64_t> lookaheadRoles;
+  TrainingOptimizerKind optimizer = TrainingOptimizerKind::Sgd;
 };
 
 std::size_t
@@ -399,7 +400,9 @@ makeFedAvgFixture(const FixtureDirectory& fixture, const std::string& stem, bool
   spec.rounds = shape.rounds;
   spec.accumulation = 1;
   spec.maxResultBytes = 64ULL << 20;
-  spec.optimizer.kind = TrainingOptimizerKind::Sgd;
+  spec.optimizer.kind = shape.optimizer;
+  if (shape.optimizer == TrainingOptimizerKind::LocalAdamW)
+    spec.optimizer.epsilon = 1e-4;
   spec.optimizer.learningRate = shape.learningRate;
   spec.optimizer.weightDecay = 0.0;
   for (std::uint64_t role = 0; role < shape.members; ++role) {
@@ -1338,11 +1341,11 @@ struct LocalEpoch
 /**
  * One end's local epoch: traverse the shard once in batches of at most
  * `batchRows` rows (the tail batch is never dropped), divide each batch's summed
- * gradient by that batch's valid sample count and apply plain SGD immediately.
+ * gradient by that batch's valid sample count and apply the update immediately.
  */
 LocalEpoch
 localEpoch(bool lora, const std::vector<double>& theta, const std::vector<TrainingSample>& shard,
-           std::size_t batchRows, double learningRate)
+           std::size_t batchRows, double learningRate, AdamWReferenceState* adam = nullptr)
 {
   LocalEpoch result;
   result.theta = theta;
@@ -1354,8 +1357,13 @@ localEpoch(bool lora, const std::vector<double>& theta, const std::vector<Traini
     auto gradient = parameterGradient(lora, result.theta, batch);
     for (auto& value : gradient)
       value /= static_cast<double>(rows);
-    for (std::size_t index = 0; index < result.theta.size(); ++index)
-      result.theta[index] = sgdUpdate(result.theta[index], gradient[index], learningRate);
+    if (adam) {
+      result.theta = adamwUpdate(result.theta, gradient, learningRate, 0.9, 0.999, 1e-4, 0, *adam);
+    }
+    else {
+      for (std::size_t index = 0; index < result.theta.size(); ++index)
+        result.theta[index] = sgdUpdate(result.theta[index], gradient[index], learningRate);
+    }
     result.samples += rows;
     ++result.batches;
     offset += rows;
@@ -1379,7 +1387,8 @@ struct FedAvgOracle
 FedAvgOracle
 fedAvgOracle(bool lora, const std::vector<double>& initial,
              const std::vector<std::vector<TrainingSample>>& shards, std::size_t batchRows,
-             std::uint64_t rounds, double learningRate)
+             std::uint64_t rounds, double learningRate,
+             std::vector<AdamWReferenceState>* moments = nullptr)
 {
   FedAvgOracle oracle;
   oracle.versions.push_back(initial);
@@ -1391,8 +1400,9 @@ fedAvgOracle(bool lora, const std::vector<double>& initial,
     std::vector<std::uint64_t> samples;
     std::vector<std::size_t> batches;
     std::vector<std::vector<double>> thetas;
-    for (const auto& shard : shards) {
-      const auto epoch = localEpoch(lora, theta, shard, batchRows, learningRate);
+    for (std::size_t role = 0; role < shards.size(); ++role) {
+      auto* adam = moments ? &moments->at(role) : nullptr;
+      const auto epoch = localEpoch(lora, theta, shards[role], batchRows, learningRate, adam);
       for (std::size_t index = 0; index < theta.size(); ++index)
         weighted[index] += static_cast<double>(epoch.samples) * (epoch.theta[index] - theta[index]);
       total += epoch.samples;
@@ -1552,6 +1562,20 @@ twoSiteShape()
 }
 
 FedAvgShape
+localAdamWShape()
+{
+  FedAvgShape shape;
+  shape.optimizer = TrainingOptimizerKind::LocalAdamW;
+  shape.learningRate = 0.003;
+  shape.members = 4;
+  shape.rounds = 2;
+  shape.shardSizes = {32, 12, 16, 22};
+  shape.roundCounts = {{16, 3, 11, 7}, {16, 9, 5, 15}};
+  shape.alternateLabelSign = true;
+  return shape;
+}
+
+FedAvgShape
 lookaheadShape()
 {
   FedAvgShape shape;
@@ -1578,6 +1602,140 @@ oracleProbeFeatures(const FedAvgFixture& fixture, std::size_t rows)
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(DiTrainingFedAvg)
+
+BOOST_AUTO_TEST_CASE(LocalAdamWResetsEveryRoundAndWeightsLoraDeltasByCurrentRows)
+{
+  FixtureDirectory directory;
+  const auto shape = localAdamWShape();
+  const auto fixture = makeLoraMlpFixture(directory, "local-adamw", shape);
+  const auto roles = fixture.plan->roles();
+  FedAvgSessions owner;
+  makeSessions(fixture, owner);
+  const auto drive = driveSessions(owner);
+  BOOST_REQUIRE_MESSAGE(drive.completed, drive.failure);
+  BOOST_CHECK(owner.io->publishedKinds() == FEDAVG_OBJECT_KINDS);
+  BOOST_REQUIRE_EQUAL(drive.globalLosses.size(), shape.rounds);
+
+  auto parent = flattenInitial(mlpInitialValues(true));
+  std::vector<AdamWReferenceState> previous;
+  std::vector<std::size_t> batches(roles.size());
+  for (std::size_t r = 0; r < shape.rounds; ++r) {
+    const auto& counts = shape.roundCounts[r];
+    std::vector<std::vector<TrainingSample>> slices;
+    for (std::size_t i = 0; i < roles.size(); ++i) {
+      const auto begin = fixture.roleSamples[i].begin() + (r ? shape.roundCounts[0][i] : 0);
+      slices.emplace_back(begin, begin + counts[i]);
+    }
+    // Only the parameters cross the round boundary. Keep the old moments
+    // separately to prove that continuing each member's Adam trajectory fails.
+    std::vector<AdamWReferenceState> fresh(roles.size());
+    const auto oracle = fedAvgOracle(true, parent, slices, shape.batchRows, 1,
+                                     shape.learningRate, &fresh);
+    const auto& expected = oracle.versions.back();
+    const auto sgd = fedAvgOracle(true, parent, slices, shape.batchRows, 1, shape.learningRate);
+    BOOST_CHECK_GT(maxViolation(expected, sgd.versions.back(), 5e-5, 5e-4), 1.0);
+    BOOST_CHECK_GT(maxViolation(expected, meanOfDeltasReference(oracle, parent), 5e-5, 5e-4), 1.0);
+    if (r > 0) {
+      const auto continued = fedAvgOracle(true, parent, slices, shape.batchRows, 1,
+                                          shape.learningRate, &previous);
+      BOOST_CHECK_GT(maxViolation(expected, continued.versions.back(), 5e-5, 5e-4), 1.0);
+    }
+    previous = std::move(fresh);
+
+    std::vector<float> staged;
+    NativeJson digests;
+    for (std::size_t b = 0; b < fixture.bucketBytes.size(); ++b) {
+      const auto candidates = owner.io->publishedOf("CANDIDATE", roles[0], b);
+      BOOST_REQUIRE_EQUAL(candidates.size(), shape.rounds);
+      const auto control = objectControl(candidates[r].bundle);
+      BOOST_CHECK(control.at("contribution_samples").get<std::vector<std::uint64_t>>() == counts);
+      if (b == 0)
+        digests = control.at("contribution_digests");
+      else
+        BOOST_CHECK(control.at("contribution_digests") == digests);
+      const auto values = objectValues(candidates[r].bundle);
+      staged.insert(staged.end(), values.begin(), values.end());
+    }
+    BOOST_CHECK_SMALL(maxViolation(staged, expected, 5e-5, 5e-4), 1e-9);
+    double loss = 0;
+    std::uint64_t rows = 0;
+    for (std::size_t i = 0; i < roles.size(); ++i) {
+      rows += counts[i];
+      loss += oracle.localLossSums[0][i];
+      batches[i] += oracle.localBatches[0][i];
+      if (i == 0) continue;
+      const auto ready = objectControl(owner.io->publishedOf("READY", roles[i]).at(r).bundle);
+      BOOST_CHECK(!ready.contains("optimizer_digest"));
+      BOOST_CHECK(ready.at("contribution_digest") == digests.at(i));
+      BOOST_CHECK_EQUAL(ready.at("valid_samples").get<std::uint64_t>(), counts[i]);
+      BOOST_CHECK_CLOSE(ready.at("loss_sum").get<double>(), oracle.localLossSums[0][i], 1e-2);
+      std::vector<float> delivered;
+      for (std::size_t b = 0; b < fixture.bucketBytes.size(); ++b) {
+        const auto deltas = owner.io->publishedOf("DELTA", roles[i], b);
+        BOOST_REQUIRE_EQUAL(deltas.size(), shape.rounds);
+        const auto control = objectControl(deltas[r].bundle);
+        BOOST_CHECK(control.at("contribution_digest") == ready.at("contribution_digest"));
+        const auto values = objectValues(deltas[r].bundle);
+        delivered.insert(delivered.end(), values.begin(), values.end());
+      }
+      auto delta = oracle.localThetas[0][i];
+      for (std::size_t j = 0; j < delta.size(); ++j)
+        delta[j] -= parent[j];
+      BOOST_CHECK_SMALL(maxViolation(delivered, delta, 5e-5, 5e-4), 1e-9);
+    }
+    BOOST_CHECK_CLOSE(drive.globalLosses[r], loss / rows, 1e-2);
+    parent = expected;
+  }
+  for (std::size_t i = 0; i < roles.size(); ++i) {
+    const auto& session = *owner.sessions[i];
+    BOOST_CHECK_EQUAL(session.committedVersion(), shape.rounds);
+    BOOST_CHECK(!resultJson(session).contains("optimizer_digest"));
+    BOOST_CHECK_SMALL(maxViolation(resultParameters(session), parent, 5e-5, 5e-4), 1e-9);
+    const auto details = nativeParseJson(owner.reports->at(i).back().details);
+    BOOST_CHECK_EQUAL(details.at("local_batch").get<std::uint64_t>(), batches[i]);
+    BOOST_CHECK_EQUAL(details.at("local_valid_samples").get<std::uint64_t>(), shape.shardSizes[i]);
+  }
+}
+
+BOOST_AUTO_TEST_CASE(LocalAdamWRejectsMissingDeltaAndDiscardsCancelledLocalUpdates)
+{
+  FixtureDirectory directory;
+  const auto fixture = makeLoraMlpFixture(directory, "local-adamw-abort", localAdamWShape());
+  const auto roles = fixture.plan->roles();
+  for (const bool cancel : {false, true}) {
+    FedAvgSessions owner;
+    makeSessions(fixture, owner);
+    if (cancel) {
+      // Role 1 completes two batches in round one. Interrupt the next round
+      // immediately after its first private update, before its DELTA exists.
+      const auto stats = std::make_shared<NativeWorkStatistics>();
+      owner.sessions[1]->setWorkStatistics(stats);
+      owner.sessions[1]->setExecutionGuard([stats] {
+        const auto work = stats->snapshot();
+        const auto update = work.phases.find("training-update");
+        if (update != work.phases.end() && update->second.calls == 3)
+          throw std::runtime_error("cancelled local AdamW update");
+      });
+    }
+    else {
+      const auto edge = sealedInputEdge(fixture, roles[0], "DELTA", roles[3]);
+      owner.io->drop(derivedObjectName(edge, 1, 0));
+    }
+    const auto drive = driveSessions(owner);
+    BOOST_REQUIRE(drive.failed);
+    BOOST_CHECK_EQUAL(drive.failedRole, roles[cancel ? 1 : 0]);
+    const auto reason = cancel ? "cancelled local AdamW update" : "not available";
+    BOOST_CHECK_MESSAGE(contains(drive.failure, reason), drive.failure);
+    if (cancel)
+      BOOST_CHECK_EQUAL(owner.io->publishedOf("DELTA", roles[1]).size(), 1U);
+    for (const auto& kind : {"CANDIDATE", "DECISION", "ADVANCE"})
+      BOOST_CHECK_EQUAL(owner.io->publishedOf(kind, roles[0]).size(), 1U);
+    for (const auto& session : owner.sessions) {
+      BOOST_CHECK_EQUAL(session->committedVersion(), 1U);
+      BOOST_CHECK_THROW(session->terminalResult(), std::logic_error);
+    }
+  }
+}
 
 BOOST_AUTO_TEST_CASE(LookaheadComputesOneSliceEarlyButRequiresStartBeforePublication)
 {

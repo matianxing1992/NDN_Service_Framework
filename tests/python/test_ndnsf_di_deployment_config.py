@@ -2883,8 +2883,9 @@ def test_training_forwarding_verifies_each_tree_edge(sites, fedavg):
     assert delta[edge]['txBytes'] == 1000 and delta[edge]['outData'] == 2
 
 
-def test_two_site_fedavg_requires_fixed_qwen_sgd_and_one_pass():
+def test_two_site_fedavg_requires_fixed_qwen_and_one_pass():
     checker, record, _, _ = training_forwarding_case('fast', fedavg=True)
+    checker['training_config'](dict(record, optimizer='local-adamw', adam_epsilon=1e-4))
     ids = record['identities']
     for change in (dict(mode='other'), dict(dataset='synthetic'), dict(placement='dynamic'),
                    dict(providers=2, identities=dict(ids, providers=ids['providers'][:2]))):
@@ -3268,6 +3269,14 @@ def test_qwen_fedavg_recipe_separates_local_steps_from_global_rounds(monkeypatch
         assert check(dict(fed, local_steps=k, rounds=r), 'fedavg', 4, r) == (0, r)
     sync = dict(fed, mode='sync-dp', rounds=0, local_steps=1)
     assert check(sync, 'sync-dp', 4, 3) == (32, 0)
+    adaptive = dict(fed, optimizer='local-adamw', local_steps=8, rounds=4, adam_epsilon=1e-4)
+    assert check(adaptive, 'fedavg', 4, 4) == (0, 4)
+    for change in [dict(adam_epsilon=None), dict(adam_epsilon=1e-8), dict(lookahead_roles=[1]),
+                   dict(optimizer_digest='state'), dict(mode='sync-dp')]:
+        with pytest.raises(SystemExit):
+            check(dict(adaptive, **change), 'fedavg', 4, 4)
+    with pytest.raises(SystemExit):
+        check(dict(sync, optimizer='local-adamw', adam_epsilon=1e-4), 'sync-dp', 4, 3)
     ahead = dict(fed, local_steps=8, rounds=4, lookahead_roles=[1, 2])
     assert check(ahead, 'fedavg', 4, 4) == (0, 4)
     for roles in [None, 1, [], [0], [4], [2, 1], [1, 1], [True], [1.0]]:
@@ -3320,15 +3329,19 @@ def test_qwen_fedavg_recipe_separates_local_steps_from_global_rounds(monkeypatch
             check(dict(fed, **change), 'fedavg', 4, 1)
 
 
-def test_qwen_sgd_single_pass_ranges(monkeypatch):
+def test_qwen_single_pass_ranges(monkeypatch):
     monkeypatch.setattr(sys, 'path', sys.path.copy())
     check = runpy.run_path(
-        str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['check_qwen_sgd_ranges']
+        str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['check_qwen_ranges']
     roles = [dict(shard=dict(rows=64),
                   step_ranges=[dict(begin=i * 8, count=8) for i in range(8)]) for _ in range(4)]
     manifest = dict(roles=roles, geometry=dict(batch_rows=2))
     recipe = dict(local_steps=4)
     check(recipe, manifest)
+    check(dict(recipe, adam_epsilon=1e-4), dict(manifest, adam_epsilon=1e-4))
+    for changed in (manifest, dict(manifest, adam_epsilon=1e-8)):
+        with pytest.raises(SystemExit, match='epsilon'):
+            check(dict(recipe, adam_epsilon=1e-4), changed)
     ahead = dict(recipe, lookahead_roles=[1, 2])
     check(ahead, dict(manifest, lookahead_roles=[1, 2]))
     for changed in [manifest, dict(manifest, lookahead_roles=[1, 3]),
@@ -3400,10 +3413,13 @@ def test_qwen_round_binds_stateless_sgd_and_preserves_adamw(tmp_path, monkeypatc
 
     training = prepare()
     check(tmp_path, training, evaluation, optimizer='sgd')
+    check(tmp_path, training, evaluation, optimizer='local-adamw')
     assert 'optimizer_digest' not in training
     with pytest.raises(RuntimeError):
         check(tmp_path, training, evaluation)
     for forged in (None, '', optimizer):
+        with pytest.raises(RuntimeError):
+            check(tmp_path, prepare(optimizer_digest=forged), evaluation, optimizer='local-adamw')
         with pytest.raises(RuntimeError):
             check(tmp_path, prepare(optimizer_digest=forged), evaluation, optimizer='sgd')
     training = prepare()
@@ -3524,6 +3540,9 @@ def test_fedavg_accounting_distinguishes_single_pass_and_repeated_epochs(tmp_pat
                       phases=dict(verify=dict(exit=0)))
         if local is not None:
             record.update(optimizer='sgd', local_steps=local)
+            adaptive = dict(record, optimizer='local-adamw', adam_epsilon=1e-4)
+            (evidence / 'record.json').write_text(json.dumps(adaptive))
+            assert summarize(tmp_path)['samples']['effectiveSamples'] == samples
         (evidence / 'record.json').write_text(json.dumps(record))
         assert summarize(tmp_path)['samples']['effectiveSamples'] == samples
 
@@ -8082,7 +8101,14 @@ def test_allocation_owner_orders_real_steps_and_keeps_failure_boundaries(
             assert result['failure'] == 'ALLOCATION_ROLE_STOP_GRACE_EXPIRED:p1'
             assert result['role_stop_requests'] == [dict(role_id='p1', status='GRACE_EXPIRED')]
     assert all(item['status'] == 'ZERO' for item in result['cleanup'])
-    assert all(module.cluster.owned_state(row['proof']) == 'EXITED' for row in result['launches'])
+    for row in result['launches']:
+        # The deadline can expire after durable launch intent but before Popen.
+        if row.get('spawn_failed'):
+            assert mode == 'timeout' and result['failure'] == 'ALLOCATION_TIMEOUT'
+            assert row is result['launches'][-1] and 'proof' not in row
+            assert dict(id=row['id'], status='ZERO') in result['cleanup']
+        else:
+            assert module.cluster.owned_state(row['proof']) == 'EXITED'
     assert all(child.poll() is not None for child in children)
     target = args.deployment.parent / 'allocation.json'
     before = target.read_bytes()

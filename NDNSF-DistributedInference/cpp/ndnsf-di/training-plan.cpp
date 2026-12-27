@@ -204,8 +204,6 @@ NativeTrainingPlanV1::validate() const
   const auto parameterBytes = geometry.parameterCount * 4;
   if (bucketTotal != parameterBytes)
     throw std::invalid_argument("training plan buckets do not cover the parameter bytes");
-  if (spec.mode == TrainingReplicaMode::FedAvg && spec.optimizer.kind != TrainingOptimizerKind::Sgd)
-    throw std::invalid_argument("federated training plan requires SGD");
   if (spec.replicas == 1) {
     if (!edges.empty())
       throw std::invalid_argument("single-role training plan cannot carry network edges");
@@ -504,7 +502,7 @@ detail::TrainingRoleBindings::TrainingRoleBindings(const NativeTrainingPlanV1& p
   m_common.hierarchical = plan.spec.hierarchical;
   m_common.mode = plan.spec.mode == TrainingReplicaMode::SyncDp ? "sync-dp" : "fedavg";
   m_common.accumulation = plan.spec.accumulation;
-  m_common.optimizer = plan.spec.optimizer.kind == TrainingOptimizerKind::Sgd ? "SGD" : "AdamW";
+  m_common.optimizer = trainingOptimizerName(plan.spec.optimizer.kind);
   m_common.checkpointEvery = plan.spec.checkpointEvery;
   m_common.restoreBytes = plan.spec.restore ? plan.spec.restore->protectedWireBytes : 0;
   m_common.geometry = plan.geometry;

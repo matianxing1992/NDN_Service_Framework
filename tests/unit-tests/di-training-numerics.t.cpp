@@ -259,6 +259,31 @@ BOOST_AUTO_TEST_CASE(ScalarExampleDistinguishesDpFromFedAvg)
   BOOST_CHECK_CLOSE(fedAvgW, 0.63475, 1e-4);
   BOOST_CHECK(std::abs(fedAvgW - dpState.parameters.front()) > 0.3);
 
+  // A prior update count must not advance the range's bias correction. The
+  // two-row batch and one-row tail each use their own mean gradient.
+  TrainingOptimizerConfig config{TrainingOptimizerKind::LocalAdamW, 0.1, 0.9, 0.999, 1e-4};
+  TrainingLocalExecutor local(program, trainRunner, config);
+  TrainingStepStats stats;
+  const auto stepped = local.runFedAvgRange(fedB, shardB, 0, 3, 2, &stats);
+  AdamWReferenceState moments;
+  auto expected = toDouble(fedB.parameters);
+  for (int i = 0; i < 2; ++i)
+    expected = adamwUpdate(expected, {expected.front() - 3.0}, config.learningRate,
+                           config.beta1, config.beta2, config.epsilon, 0.0, moments);
+  BOOST_CHECK_SMALL(maxViolation(stepped.parameters, expected, 1e-5, 1e-4), 1e-9);
+  BOOST_CHECK_EQUAL(stepped.updates, fedB.updates + 2);
+  BOOST_CHECK(stepped.adam.m.empty() && stepped.adam.v.empty() && stepped.adam.step == 0);
+  BOOST_CHECK_EQUAL(stats.batches, 2U);
+  BOOST_CHECK_EQUAL(stats.validSamples, 3U);
+  BOOST_CHECK_THROW(local.runDpStep(state0, shardB, 0, 3, 2), std::invalid_argument);
+  BOOST_CHECK_THROW(local.runFedAvgEpoch(state0, shardB, 1), std::invalid_argument);
+  config.kind = TrainingOptimizerKind::AdamW;
+  TrainingLocalExecutor persistent(program, trainRunner, config);
+  const auto initial = persistent.initialState();
+  BOOST_CHECK_THROW(local.applyUpdate(initial, dpGradient), std::invalid_argument);
+  BOOST_CHECK_THROW(persistent.runFedAvgRange(initial, shardB, 0, 3, 2), std::invalid_argument);
+  BOOST_CHECK(persistent.runFedAvgEpoch(initial, shardB, 1).parameters == fedB.parameters);
+
   // The same runners serve a second program, then return to the first executor.
   const TrainingProgram other("train", "predict", layout, {{2.0f}});
   TrainingLocalExecutor alternate(other, trainRunner, executor.optimizer(), predictRunner);

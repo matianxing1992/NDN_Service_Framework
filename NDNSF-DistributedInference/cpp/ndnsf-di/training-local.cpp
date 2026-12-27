@@ -9,11 +9,19 @@
 #include <cfenv>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
 namespace ndnsf::di {
 namespace {
+
+void
+rejectLocalAdamW(TrainingOptimizerKind kind)
+{
+  if (kind == TrainingOptimizerKind::LocalAdamW)
+    throw std::invalid_argument("local AdamW requires an explicit FedAvg range");
+}
 
 float
 checkedFloat(double value, const char* label)
@@ -102,8 +110,11 @@ expectedShapeFloats(const NamedTensor& tensor, const std::vector<std::int64_t>& 
 void
 TrainingOptimizerConfig::validate() const
 {
-  if (kind != TrainingOptimizerKind::Sgd && kind != TrainingOptimizerKind::AdamW)
+  if (kind != TrainingOptimizerKind::Sgd && kind != TrainingOptimizerKind::AdamW &&
+      kind != TrainingOptimizerKind::LocalAdamW)
     throw std::invalid_argument("training optimizer kind is unsupported");
+  if (kind == TrainingOptimizerKind::LocalAdamW && weightDecay != 0.0)
+    throw std::invalid_argument("local AdamW requires zero weight decay");
   if (kind == TrainingOptimizerKind::Sgd)
     validateTrainingUpdateInputs({1.0f}, {1.0f}, learningRate, 0.0, 0.0, 1.0, weightDecay);
   else
@@ -307,6 +318,7 @@ TrainingLocalExecutor::applyUpdate(const TrainingLocalState& state,
                                    const std::vector<float>& gradient,
                                    TrainingStepStats* stats) const
 {
+  rejectLocalAdamW(m_optimizer.kind);
   NativeWorkScope work(m_statistics, "training-update", NativeWorkKind::LOCAL);
   const auto& layout = m_program.layout();
   state.validate(layout.parameterCount());
@@ -338,6 +350,7 @@ TrainingLocalExecutor::computeDpRange(const TrainingLocalState& state,
                                       std::size_t begin, std::size_t count,
                                       std::size_t batchRows) const
 {
+  rejectLocalAdamW(m_optimizer.kind);
   const auto& layout = m_program.layout();
   if (batchRows == 0 || batchRows > layout.sampleCapacity)
     throw std::invalid_argument("training microbatch rows exceed the fixed graph capacity");
@@ -403,6 +416,7 @@ TrainingLocalExecutor::runFedAvgEpoch(const TrainingLocalState& state,
                                       std::size_t batchRows,
                                       TrainingStepStats* stats) const
 {
+  rejectLocalAdamW(m_optimizer.kind);
   if (m_optimizer.kind == TrainingOptimizerKind::Sgd && m_optimizer.weightDecay == 0.0)
     return runFedAvgRange(state, shard, 0, shard.sampleCount(), batchRows, stats);
   // The full-epoch API also accepts executors configured for another optimizer.
@@ -420,8 +434,10 @@ TrainingLocalExecutor::runFedAvgRange(const TrainingLocalState& state,
                                       std::size_t batchRows, TrainingStepStats* stats,
                                       const std::function<void()>& guard) const
 {
-  if (m_optimizer.kind != TrainingOptimizerKind::Sgd || m_optimizer.weightDecay != 0.0)
-    throw std::invalid_argument("federated training requires no-momentum local SGD without decay");
+  const bool localAdam = m_optimizer.kind == TrainingOptimizerKind::LocalAdamW;
+  if ((!localAdam && m_optimizer.kind != TrainingOptimizerKind::Sgd) ||
+      m_optimizer.weightDecay != 0.0)
+    throw std::invalid_argument("federated training requires SGD or local AdamW without decay");
   const auto& layout = m_program.layout();
   if (batchRows == 0 || batchRows > layout.sampleCapacity)
     throw std::invalid_argument("training microbatch rows exceed the fixed graph capacity");
@@ -437,8 +453,13 @@ TrainingLocalExecutor::runFedAvgRange(const TrainingLocalState& state,
     : std::size_t{1};
   if (shard.featureWidth() != featureWidth || shard.labelWidth() != labelWidth)
     throw std::invalid_argument("training shard dimensions differ from the graph layout");
-  TrainingLocalState current = state;
-  current.adam = {};
+  TrainingLocalState current{state.parameters, {}, state.updates};
+  if (localAdam) {
+    // The bias correction step counts only batches in this sealed range.
+    current.updates = 0;
+    current.adam.m.assign(current.parameters.size(), 0.0f);
+    current.adam.v.assign(current.parameters.size(), 0.0f);
+  }
   TrainingStepStats total;
   total.gradients.assign(static_cast<std::size_t>(layout.parameterCount()), 0.0f);
   std::size_t offset = begin;
@@ -446,12 +467,20 @@ TrainingLocalExecutor::runFedAvgRange(const TrainingLocalState& state,
   while (offset < end) {
     const auto rows = std::min(batchRows, end - offset);
     const auto batch = shard.read(offset, rows, shard.version(), shard.digest());
-    const auto part = computeBatch(current, batch);
-    std::vector<float> gradient = part.gradients;
-    for (auto& value : gradient)
+    auto part = computeBatch(current, batch);
+    for (auto& value : part.gradients)
       value = checkedFloat(static_cast<double>(value) /
                            static_cast<double>(part.validSamples), "batch mean gradient");
-    current = applyUpdate(current, gradient);
+    if (localAdam) {
+      NativeWorkScope work(m_statistics, "training-update", NativeWorkKind::LOCAL);
+      current.parameters = applyTrainingAdamW(current.parameters, part.gradients,
+        m_optimizer.learningRate, m_optimizer.beta1, m_optimizer.beta2, m_optimizer.epsilon,
+        m_optimizer.weightDecay, current.adam);
+      current.updates = current.adam.step;
+    }
+    else {
+      current = applyUpdate(current, part.gradients);
+    }
     if (guard) guard();
     total.lossSum += part.lossSum;
     total.validSamples += part.validSamples;
@@ -460,8 +489,14 @@ TrainingLocalExecutor::runFedAvgRange(const TrainingLocalState& state,
   }
   if (total.validSamples != count)
     throw std::runtime_error("training FedAvg valid sample count differs from the range");
+  if (localAdam) {
+    current.adam = {};
+    if (current.updates > std::numeric_limits<std::uint64_t>::max() - state.updates)
+      throw std::overflow_error("training local update counter overflow");
+    current.updates += state.updates;
+  }
   if (stats) {
-    *stats = total;
+    *stats = std::move(total);
     stats->candidate = current.parameters;
   }
   return current;

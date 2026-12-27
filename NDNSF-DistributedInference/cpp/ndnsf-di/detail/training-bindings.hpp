@@ -5,6 +5,10 @@
 
 namespace ndnsf::di::detail {
 
+/** Canonical optimizer identifier shared by the spec and sealed roles. */
+const char*
+trainingOptimizerName(TrainingOptimizerKind kind);
+
 /** The same typed computation table used for the spec digest and the sealed plan. */
 NativeJson
 trainingSpecValue(const TrainingSpec& spec);

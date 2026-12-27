@@ -38,7 +38,7 @@ BLOCK_ADAM_EPSILON = 1e-4
 LOCAL_STEPS = (1, 2, 4, 8, 16, 32)
 PARTITIONS = ("balanced", "mild", "severe", "unequal")
 PARTITION_SEED = 294
-SGD_RATES = (0.001, 0.003, 0.01)
+INTERVAL_RATES = (0.001, 0.003, 0.01)
 SGD_RATE = 0.003  # Frozen on the T029 validation split before varying the interval.
 DOWN_SCHEMA = "qwen-down-lora-v1"
 UP_DOWN_SCHEMA = "qwen-up-down-lora-v1"
@@ -369,6 +369,15 @@ def grouped_schedule(rng, labels):
     return batches
 
 
+def adamw_step(weights, gradients, m, v, step, rate, epsilon):
+    """Advance a zero-decay AdamW reference by one bias-corrected step."""
+    for i, g in enumerate(gradients):
+        m[i] = 0.9 * m[i] + 0.1 * g
+        v[i] = 0.999 * v[i] + 0.001 * g**2
+        update = m[i] / (1 - 0.9**step) / (np.sqrt(v[i] / (1 - 0.999**step)) + epsilon)
+        weights[i] -= rate * update
+
+
 def select(oracle, size, paired, global_batch=8):
     """Compare learning rates on the exact microbatch order used by the Providers."""
     rng = np.random.default_rng(294)
@@ -424,11 +433,7 @@ def select(oracle, size, paired, global_batch=8):
                 # Keep the nonzero second-step check for the selected learning rate.
                 second_step = [p.copy() for p in weights]
             _, gradients = oracle.compute(batch, *weights)
-            for i, g in enumerate(gradients):
-                m[i] = 0.9 * m[i] + 0.1 * g
-                v[i] = 0.999 * v[i] + 0.001 * g**2
-                update = m[i] / (1 - 0.9**step) / (np.sqrt(v[i] / (1 - 0.999**step)) + epsilon)
-                weights[i] -= rate * update
+            adamw_step(weights, gradients, m, v, step, rate, epsilon)
             if step % (size // global_batch):
                 continue
             logits, _ = oracle.compute(valid, *weights)
@@ -494,24 +499,36 @@ def prepare(args):
     print("recipe_sha256", file_digest(root / "recipe.json"))
 
 
-def sgd(oracle, initial, batches, rate):
-    """Replay plain SGD with the mean gradient of each nonempty batch in FP64."""
+def local_updates(oracle, initial, batches, rate, optimizer="sgd"):
+    """The moments and bias correction counter belong to just this slice."""
     weights = [p.copy() for p in initial]
-    for batch in batches:
+    m, v = [0.] * len(weights), [0.] * len(weights)
+    for step, batch in enumerate(batches, 1):
         _, gradients = oracle.compute(batch, *weights)
-        for weight, gradient in zip(weights, gradients):
-            weight -= rate * gradient
+        if optimizer == "local-adamw":
+            adamw_step(weights, gradients, m, v, step, rate, BLOCK_ADAM_EPSILON)
+        elif optimizer == "sgd":
+            for weight, gradient in zip(weights, gradients):
+                weight -= rate * gradient
+        else:
+            raise ValueError("unsupported local optimizer")
     if not all(np.isfinite(w).all() for w in weights):
-        raise ValueError("non-finite SGD parameters")
+        raise ValueError("non-finite local parameters")
     return weights
 
 
-def sgd_schedule(mode, local_steps, partition="balanced", lookahead_roles=None):
+def interval_settings(mode, local_steps, partition="balanced", lookahead_roles=None,
+                      optimizer="sgd"):
     if (type(local_steps) is not int or local_steps not in LOCAL_STEPS or
-            mode not in ("fedavg", "sync-dp") or (mode == "sync-dp" and local_steps != 1)):
-        raise ValueError("invalid Qwen SGD synchronization interval")
-    settings = dict(optimizer="sgd", mode=mode, local_steps=local_steps,
+            mode not in ("fedavg", "sync-dp") or (mode == "sync-dp" and local_steps != 1) or
+            optimizer not in ("sgd", "local-adamw")):
+        raise ValueError("invalid Qwen optimizer or synchronization interval")
+    settings = dict(optimizer=optimizer, mode=mode, local_steps=local_steps,
                     rounds=32 // local_steps if mode == "fedavg" else 0)
+    if optimizer == "local-adamw":
+        if mode != "fedavg" or partition != "balanced" or lookahead_roles is not None:
+            raise ValueError("local AdamW requires balanced synchronous FedAvg")
+        settings["adam_epsilon"] = BLOCK_ADAM_EPSILON
     if lookahead_roles is not None:
         if (settings["rounds"] < 2 or not isinstance(lookahead_roles, list) or not lookahead_roles or
                 any(type(i) is not int or not 1 <= i < 4 for i in lookahead_roles) or
@@ -526,18 +543,19 @@ def sgd_schedule(mode, local_steps, partition="balanced", lookahead_roles=None):
     return settings
 
 
-def require_sgd(record, **fields):
+def require_interval(record, **fields):
     for key, value in fields.items():
         if type(record.get(key)) is not type(value) or record[key] != value:
-            raise ValueError(f"unexpected SGD {key}")
-    if any(key in record for key in ("adam_epsilon", "optimizer_digest", "global_batch")):
-        raise ValueError("unexpected AdamW or batch override in SGD recipe")
+            raise ValueError(f"unexpected training schedule field {key}")
+    if ("optimizer_digest" in record or "global_batch" in record or
+            ("adam_epsilon" in record and record.get("optimizer") != "local-adamw")):
+        raise ValueError("unexpected optimizer state or batch override")
     if "optimizer" in fields and (
             any((key in fields) != (key in record)
                 for key in ("partition", "role_batch_rows", "lookahead_roles")) or
             any(type(i) is not int for i in record.get("lookahead_roles", [])) or
             any(type(width) is not int for width in record.get("role_batch_rows", []))):
-        raise ValueError("unexpected Qwen SGD partition")
+        raise ValueError("unexpected Qwen interval partition")
 
 
 def partition_rows(balanced, partition):
@@ -606,12 +624,12 @@ def compare_aggregation(initial, local, samples, weights, validation, validate):
                 product_minus_factor_ce=product_metrics["ce"] - validation["ce"])
 
 
-def selected_trial(trials):
-    if (tuple(t["rate"] for t in trials) != SGD_RATES or
+def selected_trial(trials, local_adamw=False):
+    if (tuple(t["rate"] for t in trials) != INTERVAL_RATES or
             any(t["steps"] != 32 or not np.isfinite(t["ce"]) for t in trials)):
-        raise ValueError("unexpected synchronous SGD validation trials")
-    best = min(trials, key=lambda trial: trial["ce"])
-    if best["rate"] != SGD_RATE:
+        raise ValueError("unexpected validation trials")
+    best = min(trials, key=lambda t: (t["ce"], -t["correct"]) if local_adamw else t["ce"])
+    if not local_adamw and best["rate"] != SGD_RATE:
         raise ValueError("validation selection differs from the frozen SGD learning rate")
     return best
 
@@ -622,8 +640,8 @@ def federate(args):
     if args.data_dir.exists():
         raise FileExistsError(args.data_dir)
     interval = args.local_steps or (1 if args.sync_sgd else 32)
-    settings = sgd_schedule("sync-dp" if args.sync_sgd else "fedavg", interval, args.partition,
-                            args.lookahead_roles)
+    settings = interval_settings("sync-dp" if args.sync_sgd else "fedavg", interval, args.partition,
+                                 args.lookahead_roles, "local-adamw" if args.local_adamw else "sgd")
     recipe = read_json(source / "recipe.json", 512 << 20)
     selected = read_json(source / "selection.json")
     if (recipe["schema"] != BLOCK_SCHEMA or recipe["steps"] != 32 or
@@ -674,7 +692,7 @@ def federate(args):
         # Only reuse validation features and rate selection. All training and
         # test rows, initial factors and graph identities come from the source.
         prior = read_json(cached / "selection.json")
-        require_sgd(prior, **sgd_schedule("fedavg", 32), **identity,
+        require_interval(prior, **interval_settings("fedavg", 32), **identity,
                     validation_sha256=file_digest(cached / "validation.json"),
                     selected=selected_trial(prior["trials"]))
         validation = read_json(cached / "validation.json", 64 << 20)
@@ -700,41 +718,54 @@ def federate(args):
         return dict(ce=float(losses(logits, labels).mean()), accuracy=correct / len(labels),
                     correct=correct)
 
-    # Choose one rate on the original balanced schedule, before varying
-    # either local distributions or the aggregation interval.
+    # The SGD controls share their original rate. Local AdamW selects its own below.
     if cached:
         if (prior["role_class_counts"] != [[16] * 4] * 4 or not np.allclose(
                 [prior["base_ce"], prior["max_split_error"]], [base_ce, oracle.split_error],
                 atol=1e-12, rtol=1e-9)):
             raise ValueError("cached validation baseline or training distribution differs")
         trials, best = prior["trials"], prior["selected"]
-    else:
-        trials = [dict(rate=rate, steps=32, **validate(sgd(oracle, initial, balanced, rate)))
-                  for rate in SGD_RATES]
+    elif not args.local_adamw:
+        trials = [dict(rate=rate, steps=32, **validate(local_updates(oracle, initial, balanced, rate)))
+                  for rate in INTERVAL_RATES]
         best = selected_trial(trials)
 
-    weights = previous = initial
-    ahead = settings.get("lookahead_roles", [])
-    curve = []
-    for begin in range(0, 32, interval):
-        end = begin + interval
-        if args.sync_sgd:
-            weights = sgd(oracle, weights, schedule[begin:end], SGD_RATE)
-        else:
-            spans = [role[begin:end] for role in roles]
-            bases = [previous if i in ahead else weights for i in range(len(spans))]
-            local = [sgd(oracle, base, role, SGD_RATE) for base, role in zip(bases, spans)]
-            samples = [role.size for role in spans]
-            previous, weights = weights, aggregate_deltas(weights, bases, local, samples)
-        metrics = validate(weights)
-        # Identify the offline FP64 trajectory separately from the native FP32 table.
-        digest = hashlib.sha256(b"".join(w.astype("<f8", copy=False).tobytes() for w in weights))
-        curve.append(dict(version=end // interval, samples=end * 8,
-                          factors_sha256=digest.hexdigest(), **metrics))
-        if ahead:
-            parent = begin // interval
-            curve[-1]["base_versions"] = [parent - int(parent > 0 and i in ahead)
-                                           for i in range(len(roles))]
+    def run(rate):
+        local, samples = [], []
+        weights = previous = initial
+        ahead = settings.get("lookahead_roles", [])
+        curve = []
+        for begin in range(0, 32, interval):
+            end = begin + interval
+            if args.sync_sgd:
+                weights = local_updates(oracle, weights, schedule[begin:end], rate)
+            else:
+                spans = [role[begin:end] for role in roles]
+                bases = [previous if i in ahead else weights for i in range(len(spans))]
+                local = [local_updates(oracle, base, role, rate, settings["optimizer"])
+                         for base, role in zip(bases, spans)]
+                samples = [role.size for role in spans]
+                previous, weights = weights, aggregate_deltas(weights, bases, local, samples)
+            metrics = validate(weights)
+            # Identify the offline FP64 trajectory separately from the native FP32 table.
+            digest = hashlib.sha256(b"".join(w.astype("<f8", copy=False).tobytes() for w in weights))
+            curve.append(dict(version=end // interval, samples=end * 8,
+                              factors_sha256=digest.hexdigest(), **metrics))
+            if ahead:
+                parent = begin // interval
+                curve[-1]["base_versions"] = [parent - int(parent > 0 and i in ahead)
+                                               for i in range(len(roles))]
+        return weights, curve, local, samples, metrics
+
+    if args.local_adamw:
+        # Choose by validation loss at the final commit, before opening the test split.
+        identity["rate_selection"] = "local-adamw"
+        runs = {rate: run(rate) for rate in INTERVAL_RATES}
+        trials = [dict(rate=rate, steps=32, **outcome[-1]) for rate, outcome in runs.items()]
+        best = selected_trial(trials, local_adamw=True)
+        weights, curve, local, samples, metrics = runs[best["rate"]]
+    else:
+        weights, curve, local, samples, metrics = run(best["rate"])
     summary = dict(**settings, **identity, role_class_counts=counts,
                    max_split_error=oracle.split_error, base_ce=base_ce,
                    trials=trials, selected=best, federated_validation=metrics,
@@ -846,22 +877,25 @@ def export(args):
             any(type(r.get("global_batch", 8)) is not int or r.get("global_batch", 8) != batch
                 for r in (selected, recipe, manifest)) or len(recipe["shards"]) * 4 != batch):
         raise ValueError("Qwen global batch mismatch")
-    use_sgd = any(key in record for record in (selected, recipe)
-                  for key in ("optimizer", "mode", "local_steps", "rounds", "partition",
-                              "role_batch_rows", "lookahead_roles"))
+    has_interval = any(key in record for record in (selected, recipe)
+                       for key in ("optimizer", "mode", "local_steps", "rounds", "partition",
+                                   "role_batch_rows", "lookahead_roles"))
     versions = recipe["steps"]
-    if use_sgd:
-        settings = sgd_schedule(recipe["mode"], recipe["local_steps"],
-                                recipe.get("partition", "balanced"), recipe.get("lookahead_roles"))
+    if has_interval:
+        settings = interval_settings(recipe["mode"], recipe["local_steps"],
+                                     recipe.get("partition", "balanced"), recipe.get("lookahead_roles"),
+                                     recipe["optimizer"])
         rounds = settings["rounds"]
         versions = rounds or 32
         for record in (selected, recipe):
-            require_sgd(record, **settings, steps=32)
-        require_sgd(selected, rate_selection="sync-sgd", selected=selected_trial(selected["trials"]))
-        require_sgd(manifest, replicas=4, layout_steps=0 if rounds else 32, layout_rounds=rounds,
+            require_interval(record, **settings, steps=32)
+        adaptive = recipe["optimizer"] == "local-adamw"
+        require_interval(selected, rate_selection="local-adamw" if adaptive else "sync-sgd",
+                         selected=selected_trial(selected["trials"], adaptive))
+        require_interval(manifest, replicas=4, layout_steps=0 if rounds else 32, layout_rounds=rounds,
                     **{key: value for key, value in settings.items() if key != "rounds"})
         # The original K=32 manifest used whole shards without an explicit table.
-        whole = (rounds == 1 and "partition" not in settings and
+        whole = (not adaptive and rounds == 1 and "partition" not in settings and
                  all(role["step_ranges"] == [] for role in manifest["roles"]))
         for i, rows in enumerate(settings.get("role_batch_rows", [2] * 4)):
             role = manifest["roles"][i]
@@ -869,13 +903,14 @@ def export(args):
             ranges = [dict(begin=j * width, count=width) for j in range(versions)]
             if (role["role_index"] != i or role["shard"]["rows"] != rows * 32 or
                     (not whole and role["step_ranges"] != ranges)):
-                raise ValueError("Qwen SGD shard or range mismatch")
+                raise ValueError("Qwen interval shard or range mismatch")
         if (schema != BLOCK_SCHEMA or [len(s) for s in recipe["shards"]] != [128, 128] or
+                (adaptive and manifest.get("hierarchical", False)) or
                 manifest["geometry"]["batch_rows"] != 2 or
                 manifest["geometry"]["sample_capacity"] != 4 or
                 selected["validation_sha256"] != file_digest(root / "validation.json") or
                 "training_pairs_sha256" not in selected):
-            raise ValueError("Qwen SGD layout or source mismatch")
+            raise ValueError("Qwen interval layout or source mismatch")
     elif (manifest.get("mode", "sync-dp") != "sync-dp" or
           any(k in manifest for k in ("optimizer", "local_steps", "partition", "role_batch_rows",
                                       "lookahead_roles")) or
@@ -913,7 +948,7 @@ def export(args):
             result["schema"] != "ndnsf-di-training-result-v1" or result["member_count"] != members or
             type(result["final_version"]) is not int or
             result["final_version"] != versions or
-            ("optimizer_digest" in result if use_sgd else not result.get("optimizer_digest")) or
+            ("optimizer_digest" in result if has_interval else not result.get("optimizer_digest")) or
             any(manifest[key] != result[key] for key in bindings) or
             len(result["parameters"]) != count or len(ports) != count):
         raise ValueError("unexpected training result binding")
@@ -944,8 +979,9 @@ def export(args):
         metrics = evaluate(args, stage, recipe)
         receipt = dict(result_digest=digest, parameter_digest=result["parameter_digest"],
                        member_count=members, steps=result["final_version"],
+                       learning_rate=recipe["learning_rate"],
                        program_digest=result["program_digest"],
-                       **(settings if use_sgd else dict(optimizer_digest=result["optimizer_digest"])),
+                       **(settings if has_interval else dict(optimizer_digest=result["optimizer_digest"])),
                        base_sha256=manifest["base_sha256"], recipe_digest=manifest["recipe_digest"],
                        weights_sha256=file_digest(stage / "adapter_model.safetensors"),
                        config_sha256=file_digest(stage / "adapter_config.json"),
@@ -960,9 +996,12 @@ def validate_adapter(directory):
     receipt = read_json(directory / "routing.json")
     if any(key in receipt for key in ("optimizer", "mode", "local_steps", "rounds", "partition",
                                       "role_batch_rows", "lookahead_roles")):
-        settings = sgd_schedule(receipt["mode"], receipt["local_steps"],
-                                receipt.get("partition", "balanced"), receipt.get("lookahead_roles"))
-        require_sgd(receipt, **settings, member_count=4, steps=settings["rounds"] or 32)
+        settings = interval_settings(receipt["mode"], receipt["local_steps"],
+                                     receipt.get("partition", "balanced"), receipt.get("lookahead_roles"),
+                                     receipt["optimizer"])
+        require_interval(receipt, **settings, member_count=4, steps=settings["rounds"] or 32)
+        if receipt["optimizer"] == "local-adamw" and receipt.get("learning_rate") not in INTERVAL_RATES:
+            raise ValueError("local AdamW rate is outside the validation sweep")
     if (receipt["base_sha256"] != MODEL["files"]["sourceModel"]["sha256"] or
             receipt["weights_sha256"] != file_digest(directory / "adapter_model.safetensors") or
             receipt["config_sha256"] != file_digest(directory / "adapter_config.json") or
@@ -1061,6 +1100,8 @@ def main():
                               help="ordered members computing the next interval one version early")
     federate_cli.add_argument("--partition", choices=PARTITIONS, default="balanced",
                               help="role label or sample distribution (changes require K=32)")
+    federate_cli.add_argument("--local-adamw", action="store_true",
+                              help="use fresh local AdamW moments in each FedAvg round")
     federate_cli.add_argument("--sync-sgd", action="store_true",
                               help="use synchronous eight-row SGD (local interval 1)")
     federate_cli.set_defaults(two_blocks=True, up_down=False)

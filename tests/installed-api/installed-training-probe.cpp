@@ -1401,7 +1401,7 @@ runPrepare(const PrepareArguments& options)
   const bool fedAvg = options.mode == "fedavg";
   if (isQwen && (options.dataDirectory.empty() || !qwen_probe::supportsReplicas(replicas) ||
                  options.adamwResume ||
-                 (fedAvg && (replicas != 4 || !qwen_probe::dividesSgdSteps(options.rounds)))))
+                 (fedAvg && (replicas != 4 || !qwen_probe::dividesLocalSteps(options.rounds)))))
     throw std::invalid_argument("Qwen requires --data-dir and DP-1/2/4 or FedAvg-4");
   if (options.hierarchical && replicas != 4)
     throw std::invalid_argument("--hierarchical requires four Providers");
@@ -1433,8 +1433,10 @@ runPrepare(const PrepareArguments& options)
     recipe = qwen_probe::readRecipe(options.dataDirectory, replicas);
     if (options.hierarchical && recipe->reference.count("lookahead_roles"))
       throw std::invalid_argument("Qwen lookahead requires flat FedAvg");
-    if ((recipe->sgd && recipe->reference.at("mode") != options.mode) ||
-        (fedAvg && (!recipe->sgd || recipe->reference.at("rounds") != options.rounds)))
+    if (options.hierarchical && recipe->reference.value("optimizer", std::string{}) == "local-adamw")
+      throw std::invalid_argument("Qwen local AdamW requires flat FedAvg");
+    if ((recipe->hasInterval && recipe->reference.at("mode") != options.mode) ||
+        (fedAvg && (!recipe->hasInterval || recipe->reference.at("rounds") != options.rounds)))
       throw std::invalid_argument("Qwen recipe and --mode or --rounds disagree");
   }
   const bool twoBlocks = recipe && recipe->schema == qwen_probe::TWO_BLOCK_SCHEMA;
@@ -1786,7 +1788,7 @@ runPrepare(const PrepareArguments& options)
       supportedSteps.push_back(layout.steps);
   }
   const auto batchRows = !isQwen ? BATCH_ROWS :
-                         recipe->sgd ? qwen_probe::SGD_BATCH_ROWS : qwen_probe::BATCH;
+                         recipe->hasInterval ? qwen_probe::LOCAL_BATCH_ROWS : qwen_probe::BATCH;
   NativeJson manifest{
     {"schema", kManifestSchema},
     {"training_model_key", kTrainingModelKey},
@@ -1838,8 +1840,10 @@ runPrepare(const PrepareArguments& options)
       manifest["global_batch"] = layout.rowsPerStep;
     manifest["base_sha256"] = qwen_probe::BASE_SHA256;
     manifest["learning_rate"] = recipe->learningRate;
-    if (recipe->sgd) {
+    if (recipe->hasInterval) {
       manifest["optimizer"] = reference.at("optimizer");
+      if (reference.count("adam_epsilon"))
+        manifest["adam_epsilon"] = reference.at("adam_epsilon");
       manifest["local_steps"] = reference.at("local_steps");
       if (reference.count("lookahead_roles"))
         manifest["lookahead_roles"] = reference.at("lookahead_roles");
@@ -2410,9 +2414,10 @@ runVerify(const VerifyArguments& options)
   if (isQwen)
     qwen_probe::checkLayout(manifest, options.replicas, fedAvg ? options.rounds : options.steps,
                             fedAvg);
-  const bool qwenSgd = isQwen && manifest.count("optimizer");
-  if (qwenSgd && options.binaryOptimizerDigest)
-    throw std::invalid_argument("--binary-optimizer-digest requires Qwen AdamW");
+  const bool qwenHasInterval = isQwen && manifest.count("optimizer");
+  const bool localAdam = isQwen && manifest.value("optimizer", std::string{}) == "local-adamw";
+  if (qwenHasInterval && options.binaryOptimizerDigest)
+    throw std::invalid_argument("--binary-optimizer-digest requires synchronous Qwen AdamW");
   const auto roles = fedAvg ? manifestFedAvgRoles(manifest, options.replicas, options.rounds)
                             : manifestRoles(manifest, options.replicas, options.steps);
   const auto baselinePath = root / "adamw-continuous.json";
@@ -2524,7 +2529,11 @@ runVerify(const VerifyArguments& options)
   spec.optimizer.learningRate = kLearningRate;
   if (isQwen) {
     spec.optimizer.learningRate = manifest.at("learning_rate").get<double>();
-    if (!qwenSgd) {
+    if (localAdam) {
+      spec.optimizer.kind = TrainingOptimizerKind::LocalAdamW;
+      spec.optimizer.epsilon = qwen_probe::BLOCK_ADAM_EPSILON;
+    }
+    else if (!qwenHasInterval) {
       spec.optimizer.kind = TrainingOptimizerKind::AdamW;
       spec.optimizer.epsilon = twoBlocks ? qwen_probe::BLOCK_ADAM_EPSILON : 1e-8;
     }
@@ -2762,10 +2771,10 @@ runVerify(const VerifyArguments& options)
                  trained.frozenBaseDigest == program.frozenBaseDigest() &&
                  reloaded.frozenBaseDigest == trained.frozenBaseDigest,
                  "Qwen training result does not match the frozen base");
-    if (qwenSgd) {
-      report.check("qwen-sgd-stateless",
+    if (qwenHasInterval) {
+      report.check(localAdam ? "qwen-local-adamw-stateless" : "qwen-sgd-stateless",
                    trained.optimizerDigest.empty() && reloaded.optimizerDigest.empty(),
-                   "SGD result contains AdamW state");
+                   "interval result contains persistent optimizer state");
     }
     else {
       report.check("qwen-adamw-state",
@@ -2785,7 +2794,8 @@ runVerify(const VerifyArguments& options)
         layers += (layers.empty() ? "" : ",") + port.loraLayer;
     }
     report.note("qwen-update layer=" + layers + " plan=" + trained.planDigest +
-                (qwenSgd ? " optimizer_kind=sgd" : " optimizer=" + trained.optimizerDigest) +
+                (qwenHasInterval ? " optimizer_kind=" + manifest.at("optimizer").get<std::string>()
+                                 : " optimizer=" + trained.optimizerDigest) +
                 " frozen-base=" + trained.frozenBaseDigest);
   }
   else if (!options.adamwResume && expectedVersion >= 2) {
@@ -3087,17 +3097,21 @@ runVerify(const VerifyArguments& options)
       const auto rows = roles[index].rows;
       if (isQwen) {
         const auto& shard = plan.spec.roles.at(index).shard;
-        if (plan.spec.optimizer.kind != TrainingOptimizerKind::Sgd ||
-            plan.spec.optimizer.weightDecay != 0.0 || shard.begin != 0 || shard.count != rows ||
+        const auto& optimizer = plan.spec.optimizer;
+        const auto kind = localAdam ? TrainingOptimizerKind::LocalAdamW : TrainingOptimizerKind::Sgd;
+        if (optimizer.kind != kind || optimizer.learningRate != manifest.at("learning_rate") ||
+            (localAdam && (optimizer.beta1 != 0.9 || optimizer.beta2 != 0.999 ||
+                           optimizer.epsilon != qwen_probe::BLOCK_ADAM_EPSILON)) ||
+            optimizer.weightDecay != 0.0 || shard.begin != 0 || shard.count != rows ||
             shard.batchRows != qwen_probe::roleBatchRows(manifest, index, batchRows) ||
-            rows != qwen_probe::SGD_STEPS * shard.batchRows)
-          localBoundary = "Qwen role does not cover 32 local SGD updates at its declared width";
+            rows != qwen_probe::LOCAL_STEPS * shard.batchRows)
+          localBoundary = "Qwen role does not cover 32 local updates at its declared width";
         const auto perRound = rows / options.rounds;
         for (const auto& round : plan.spec.steps) {
           const auto& range = round.ranges.at(index).range;
           if (range.begin != round.stepIndex * perRound || range.count != perRound ||
               range.batchRows != shard.batchRows)
-            localBoundary = "Qwen role does not consume its sealed local SGD interval";
+            localBoundary = "Qwen role does not consume its sealed local interval";
         }
       }
       else if (rows <= 2 * BATCH_ROWS)
@@ -3415,7 +3429,7 @@ printUsage()
     << "  fixture. --adamw-resume requires synthetic DP-2 with four steps.\n"
     << "  --dataset qwen prepares recipe.json, train.onnx and predict.onnx from\n"
     << "  --data-dir for DP-1/2/4 or four Providers with --mode fedavg and the prepared\n"
-    << "  --rounds count (1, 2, 4, 8, 16 or 32). Both SGD modes require four Providers.\n"
+    << "  --rounds count (1, 2, 4, 8, 16 or 32). Interval recipes require four Providers.\n"
     << "  --compact-shards requires qwen-two-block-lora-v1 and defaults to --shard-version v2.\n"
     << "  --binary-optimizer-digest requires --dataset qwen --hierarchical during verify.\n"
     << "  Pass the continuous run's restore-digest to --restore in a new process.\n";
@@ -3596,7 +3610,7 @@ main(int argc, char** argv)
       }
       if (options.dataset == "qwen") {
         if (options.mode == "fedavg"
-              ? options.replicas != 4 || !qwen_probe::dividesSgdSteps(options.rounds)
+              ? options.replicas != 4 || !qwen_probe::dividesLocalSteps(options.rounds)
               : !qwen_probe::supportsReplicas(options.replicas) || options.steps < 2)
           throw std::invalid_argument("Qwen requires DP-1/2/4 or FedAvg-4 matching the recipe");
         options.printResultDigest = true;

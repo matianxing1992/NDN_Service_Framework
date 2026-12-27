@@ -2,6 +2,7 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-private-checkpoint-file.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/training-bindings.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/protected-kv-checkpoint.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-decision-log.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-provider-session.hpp"
@@ -239,7 +240,7 @@ contractJson(const TrainingCheckpointContract& contract)
     {"roles", std::move(roles)},
     {"steps", std::move(steps)},
     {"optimizer", NativeJson{
-      {"kind", contract.optimizer.kind == TrainingOptimizerKind::Sgd ? "SGD" : "AdamW"},
+      {"kind", detail::trainingOptimizerName(contract.optimizer.kind)},
       {"learning_rate", contract.optimizer.learningRate},
       {"beta1", contract.optimizer.beta1},
       {"beta2", contract.optimizer.beta2},
@@ -376,6 +377,8 @@ TrainingCheckpointContract::validate() const
   require(totalSteps >= 1, "training snapshot contract has no step");
   require(accumulation >= 1, "training snapshot contract accumulation is invalid");
   geometry.validate();
+  require(optimizer.kind != TrainingOptimizerKind::LocalAdamW,
+          "LocalAdamW does not support training checkpoints");
   optimizer.validate();
   for (std::size_t index = 0; index < roles.size(); ++index) {
     require(roles[index].roleIndex == index, "training snapshot contract role order is invalid");

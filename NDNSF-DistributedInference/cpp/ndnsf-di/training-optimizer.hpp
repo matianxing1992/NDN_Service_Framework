@@ -11,6 +11,8 @@ enum class TrainingOptimizerKind
 {
   Sgd,
   AdamW,
+  /** Per-Provider FedAvg moments and bias step reset at the start of every round. */
+  LocalAdamW,
 };
 
 struct AdamWState

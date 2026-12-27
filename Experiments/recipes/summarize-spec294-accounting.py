@@ -701,13 +701,13 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
     phase_by_round = {item["round"]: item for item in phases.get("rounds", [])}
     round_count = record.get("verify_repeat") or len(phase_by_round) or len(round_discovery) or 1
     shard_rows = sum(item["rows"] for item in prepare["shards"])
-    # Qwen SGD partitions one pass across commits. The synthetic FedAvg
+    # Qwen partitions one pass across commits. The synthetic FedAvg
     # fixture still reads the entire shard in each round.
     local = record.get("local_steps")
     samples = shard_rows
     if mode == "fedavg":
         if record.get("dataset") == "qwen":
-            if (record.get("optimizer") != "sgd" or type(local) is not int or
+            if (record.get("optimizer") not in ("sgd", "local-adamw") or type(local) is not int or
                     rounds * local != 32 or rounds != prepare["layout_rounds"] or
                     replicas != 4 or shard_rows != 256):
                 samples = None
@@ -984,6 +984,8 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
             "rounds": rounds,
             "localSteps": local,
             "optimizer": record.get("optimizer"),
+            "learningRate": record.get("learning_rate"),
+            "adamEpsilon": record.get("adam_epsilon"),
             "adamwResume": recovery,
             "checkCli": record.get("check_cli"),
             "verifyRepeat": record.get("verify_repeat"),
