@@ -11,6 +11,9 @@
 namespace ndnsf::di {
 namespace {
 std::string hash(const NativeJson& value) { return nativePlanningDigest(nativeCanonicalJson(value)); }
+// Tensor protection for a training plan is ecdsa-manifest only; no group MAC,
+// no directional or shared member negotiation.
+constexpr const char* TRAINING_TENSOR_AUTH_CAPABILITY = "tensor-ecdsa-manifest-v1";
 // The initial round identifies its sealed dependency. Equal transfer contracts
 // across producer ranks share one collective operation; different tensors do not.
 std::string transferKey(const NativeTensorEndpointV3& e)
@@ -57,6 +60,7 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
   const NativeGroupKeyAdmission& keys, NativeProjectionContext context, std::uint64_t maxBytes)
 {
   const auto& core = sealed.core;
+  const bool training = core.executionPlan.training.has_value();
   if (!context.dependencies.empty() || !context.groupCapabilitiesByRole.empty() ||
       !maxBytes || maxBytes > (64ULL << 20) || !context.maxSegments || context.maxSegments > (1U << 20) ||
       !context.nowMs || context.nowMs >= core.expiresAtMs || !context.noProgressMs)
@@ -111,6 +115,17 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
       const auto supports = [&](const char* cap) {
         return std::find(caps.begin(), caps.end(), cap) != caps.end();
       };
+      if (training) {
+        // Training tensor Data is certificate-signed with a manifest. Any other
+        // offered profile, or none at all, is refused before negotiation.
+        for (const auto& policy : NATIVE_TENSOR_AUTH_PROFILES) {
+          if (supports(policy.capability) &&
+              std::string(policy.capability) != TRAINING_TENSOR_AUTH_CAPABILITY)
+            throw std::invalid_argument("DI_TRAINING_TENSOR_AUTH_PROFILE_REQUIRED");
+        }
+        if (!supports(TRAINING_TENSOR_AUTH_CAPABILITY))
+          throw std::invalid_argument("DI_TRAINING_TENSOR_AUTH_PROFILE_REQUIRED");
+      }
       const NativeTensorAuthProfile* offered = nullptr;
       for (const auto& policy : NATIVE_TENSOR_AUTH_PROFILES) {
         if (!supports(policy.capability)) continue;
@@ -131,6 +146,12 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
     const bool exact = allowMac && directional && core.generationContract.mode == "TOKEN_FINAL";
     group.directionalMembers = exact && group.providers.size() == 2;
     group.sharedMembers = exact && group.groupMac && shared && group.providers.size() > 2;
+    if (training) {
+      // A training capability never carries a group MAC or member negotiation.
+      group.groupMac = false;
+      group.directionalMembers = false;
+      group.sharedMembers = false;
+    }
     for (const auto& provider : group.providers) {
       group.rank.emplace(provider, group.rank.size()); groupByProvider.emplace(provider, id);
     }
@@ -208,19 +229,29 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
     return count;
   };
   const auto baseEndpointSlots = context.workStatistics ? endpointSlots(false) : 0;
+  // A training edge owns one capability operation, indexed by its sealed dependency order.
+  std::map<std::string, std::set<std::uint64_t>> trainingEdgeRounds;
   for (const auto& role : projections) for (const auto& endpoint : role.second.dataflow.mayPublish) {
     // Feedback's existing signed operation index is installed below.
     if (endpoint.operation == "TOKEN_FEEDBACK") continue;
     auto& group = groups.at(endpoint.groupId);
-    for (const auto* geometry : {&endpoint.segmentManifest, &endpoint.continuationSegmentManifest,
-                                 &endpoint.prefillTailSegmentManifest}) {
-      if (*geometry && (*geometry)->memberBytes) group.usesDirectionalMembers = true;
+    if (!training) {
+      for (const auto* geometry : {&endpoint.segmentManifest, &endpoint.continuationSegmentManifest,
+                                   &endpoint.prefillTailSegmentManifest}) {
+        if (*geometry && (*geometry)->memberBytes) group.usesDirectionalMembers = true;
+      }
     }
     auto& operation = group.operations[transferKey(endpoint)];
     operation.kind = endpoint.operation; operation.source = endpoint.layoutDigest; operation.target = endpoint.targetLayoutDigest;
     operation.producers.insert(std::to_string(group.rank.at(core.assignment.providerByRole.at(endpoint.producerRole))));
     for (const auto& consumer : endpoint.consumerRoles)
       operation.consumers.insert(std::to_string(group.rank.at(core.assignment.providerByRole.at(consumer))));
+    if (training) {
+      // The endpoint round is the sealed dependency index, so the capability keeps
+      // the sealed edge order instead of a re-sorted transport index.
+      trainingEdgeRounds[endpoint.groupId].insert(endpoint.round);
+      operation.sealedIndex = endpoint.round;
+    }
   }
   for (const auto& dependency : core.executionPlan.dependencies) {
     if (dependency.operationKind != "TOKEN_FEEDBACK") continue;
@@ -249,6 +280,18 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
     operation.producers.insert(producerRank);
     operation.consumers.insert(std::to_string(group.rank.at(consumer)));
     operation.sealedIndex = dependency.collectiveOperationIndex;
+  }
+  if (training) {
+    // Every sealed training edge must own exactly one capability operation; two edges
+    // collapsing into one key, or an edge with no operation at all, is refused here.
+    std::size_t edges = 0;
+    for (const auto& item : trainingEdgeRounds) {
+      if (groups.at(item.first).operations.size() != item.second.size())
+        throw std::invalid_argument("DI_TRAINING_EDGE_OPERATION_COLLISION");
+      edges += item.second.size();
+    }
+    if (edges != core.executionPlan.dependencies.size())
+      throw std::invalid_argument("DI_TRAINING_EDGE_OPERATION_MISSING");
   }
   for (auto& pair : groups) {
     auto& group = pair.second;
@@ -316,7 +359,7 @@ NativeGroupProjectionBuilder::buildFromValidatedSealed(
     for (const auto& provider : group.providers)
       members.push_back({provider, group.rank.at(provider),
                          keys.offer(provider).observation().offerDigest, keys.endpoint(provider),
-                         group.groupMac || group.usesDirectionalMembers});
+                         training ? false : (group.groupMac || group.usesDirectionalMembers)});
     auto options = keys.options(); options.maxSegments = context.maxSegments; options.maxInflightBytes = maxBytes;
     options.groupMac = group.groupMac;
     options.workStatistics = context.workStatistics;

@@ -185,6 +185,8 @@ std::string preparationIdentityDigest(const PreparationSpec& spec)
     {"input_layout_digest", spec.inputLayoutDigest},
     {"max_source_bytes", spec.maxSourceBytes},
     {"max_assembled_bytes", spec.maxAssembledBytes}};
+  if (!spec.trainingBindingDigest.empty())
+    identity["training_binding_digest"] = spec.trainingBindingDigest;
   if (spec.sourceFreeStoredModel) {
     const auto& handle = *spec.storedModelHandle;
     const auto& target = *spec.storedRepositoryTarget;
@@ -831,6 +833,22 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
     addSize(retained, value.size());
   for (const auto& value : capabilities.outputModes)
     addSize(retained, value.size());
+  if (spec.trainingBinding) {
+    addSize(retained, spec.trainingBinding->programDigest.size() +
+                      spec.trainingBinding->layoutDigest.size() +
+                      spec.trainingBinding->initializerDigest.size() +
+                      spec.trainingBinding->frozenBaseDigest.size() +
+                      spec.trainingBinding->trainingModelKey.size() +
+                      spec.trainingBinding->trainingSourceDigest.size() +
+                      spec.trainingBinding->trainingGraphDigest.size() +
+                      spec.trainingBinding->predictionModelKey.size() +
+                      spec.trainingBinding->predictionSourceDigest.size() +
+                      spec.trainingBinding->predictionGraphDigest.size() +
+                      spec.trainingBinding->programCanonicalJson.size() +
+                      sizeof(TrainingPreparedBinding));
+    for (const auto& values : spec.trainingBinding->initialValues)
+      addSize(retained, values.size() * sizeof(float));
+  }
   addSize(retained, spec.baseDirectory.string().size() + spec.key.size() +
                     spec.configurationJson.size() + spec.configurationDigest.size() +
                     spec.taskName.size() + spec.taskContractDigest.size() + spec.inputLayoutDigest.size());
@@ -958,7 +976,8 @@ std::shared_ptr<const PreparedModelPackage> ModelPreparationCache::buildPackage(
                          std::move(capabilities), keyDigest, retained,
                          std::make_shared<NativePreSplitFirstPlacement>(),
                          spec.runtimeBinding, std::move(modelReference),
-                         preparedPublication, std::move(storedBinding)});
+                         preparedPublication, std::move(storedBinding),
+                         spec.trainingBinding});
   logSpec220PreparationStage("package-construction.complete");
   // Catalog construction and prepare-time publication may transiently need
   // the canonical bytes. The published package carries only identity,

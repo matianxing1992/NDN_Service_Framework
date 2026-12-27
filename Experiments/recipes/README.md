@@ -729,3 +729,375 @@ The explicit text-only source is
 `download-deepseek-v41-flash-1017-gguf.sh`. It records the frozen HF revision,
 six `IQ2_XXS`/Engram file identities and the Tiger target path. It is not a
 default install input; full execution/staging must select this recipe explicitly.
+
+<a id="qwen-routing"></a>
+## Train and use the Qwen3-0.6B-INT4 routing adapter
+
+This recipe learns a private codebook from Chinese service requests. A means translation,
+B summarization, C text recognition and D object detection. The prompt lists the four
+letters without their meanings. A prediction selects one service by comparing the next-token
+scores for A through D. The test also measures the top token across the whole vocabulary.
+
+Prepare the pinned Qwen asset with the model-tools environment above. Use a CPU Waf tree with
+examples, tests, ONNX and ONNX Runtime enabled. Build the offline host tool and use the matching
+installed DI library, applications and test probe for MiniNDN. Keep the work root outside the
+source tree and the preparation directory. Use new paths for the preparation and export.
+
+```sh
+scripts/build-safe.sh build --targets=qwen-lora-forward
+PY=/path/to/model-tools/bin/python
+MODEL=/persistent/models/qwen3-0.6b-int4-v1
+PREFIX=/path/to/installed/prefix
+HOST=$(mktemp -d)
+DATA="$HOST/prepared"
+RUN=/var/lib/ndnsf-experiments/qwen-routing
+ADAPTER="$HOST/routing"
+umask 077
+qwen_routing() {
+  OPENBLAS_NUM_THREADS=1 LD_LIBRARY_PATH="$PWD/build" "$PY" -B Experiments/recipes/qwen-lora.py \
+    --asset-root "$MODEL" --forward "$PWD/build/qwen-lora-forward" "$@"
+}
+qwen_routing prepare --data-dir "$DATA"
+sudo python3 -B Experiments/NDNSF_DI_InstalledTraining_Minindn.py \
+  --prefix "$PREFIX" --providers 2 --dataset qwen --data-dir "$DATA" \
+  --actor-log '*=INFO' --check-progress --work-root "$RUN" --keep-work-root
+```
+
+After both verification and evaluation pass, copy just the manifest and the three result
+files from the private run to the host. Export checks the training result against its
+receipt and runs two fresh CPU processes on the original INT4 model, first with its original
+weights and then with the saved adapter. To use an existing verified export, set
+`ADAPTER` to its directory and run only the prediction command after defining the function.
+
+```sh
+mkdir -p "$HOST/probe/result"
+for file in probe-manifest.json result/training-result.bin result/expected-digest.txt result/logits.json
+do
+  sudo cat "$RUN/probe/$file" > "$HOST/probe/$file"
+done
+qwen_routing export --data-dir "$DATA" --probe-root "$HOST/probe" --adapter "$ADAPTER"
+qwen_routing predict --adapter "$ADAPTER" --text '请把这份日程翻译成英文。'
+```
+
+By default the trainable weights are FP32 LoRA factors for `model.layers.27.mlp.down_proj` with rank 2
+and alpha 4. The offline tool extracts the two inputs to the last projection and residual
+from the full model at the final prompt token. Each Provider runs the packed 4-bit projection,
+LoRA, RMSNorm and four tied vocabulary rows. One synchronous request updates both factors.
+All other weights stay frozen. The shared origin of the prefix activations makes this a
+data-parallel experiment on prepared shards.
+
+The fixed [corpus](qwen-lora-routing.json) has 128 training, 24 validation and 32 test
+requests. With seed 294 the reference shuffles each class and splits it evenly into two
+shards. Each step takes four examples from each shard, one per class. A starts uniform in
+±1/√3072 and B starts at zero. Validation selects the lowest conditional cross-entropy from
+the FP64 AdamW reference at 16, 32 or 48 steps and rates 0.001, 0.003, 0.01 or 0.03.
+The independent reference uses the original quantized projection output. Only the
+parameters read from the distributed result go into the PEFT files. Keep
+`adapter_config.json`, `adapter_model.safetensors` and `routing.json` together. The export
+also saves the exact program, result and expected digest under `native/` for SDK reload.
+Archive statistics before retiring the run credentials, temporary shards and activation files.
+
+### Compare training layouts and routing prompts
+
+Reuse the prepared directory with `--providers 1`, `2` or `4` and fresh run, probe and
+export paths for each layout. One Provider accumulates both four-row microbatches.
+Two Providers each handle four rows. Four Providers each handle two consecutive rows
+and mask the other two slots. Compare `phases.prepare.globalBatchDigests` across layouts.
+Check each version, the final optimizer digest and the exported weights across repeats
+of one layout. Changing the reduction order can affect floating-point results. Compare
+parameters and logits with the FP64 reference and check predictions after full reload.
+
+Use `--verify-repeat 4` for one cold request and three warm requests per deployment.
+Compare the median warm `training_us` in the verify records. Each request starts with
+fresh weights. Evaluation runs between requests and falls outside this interval.
+Reserve `--check-progress` and detailed actor logging for separate diagnostic runs.
+
+To trace gradient sharing, run the four-Provider launcher once per fresh work root
+with `--verify-repeat 1 --actor-log '*=INFO' --check-progress --keep-work-root`.
+Add `--gradient-trace on` for the first run and `--gradient-trace off` for the second.
+Only the central NFD changes cache admission and serving. Both runs keep the leaf
+caches enabled and record the actual settings before and after the workload.
+Run `sudo python3 Experiments/check-minindn-star.py "$RUN/evidence" --trace` on
+each root before removing it. The `gradients` section joins published names and
+reader receipts to router faces. It counts manifest packets separately from Data
+segments. A segment embedded in a manifest contributes no separate segment fetch.
+Check `incomplete` before interpreting `pitSaved` and `csSaved`. These count extra
+readers served by a pending Interest or by a later cache hit, respectively.
+For complete names, `netSaved` subtracts all upstream Data arrivals from distinct
+reader deliveries. This accounts for late returns even if NFD dropped them.
+`retries` counts repeated Interests on the same reader face. `refetches` counts
+subsequent upstream Data that served another pending group.
+
+Run the following command on the two-Provider export. It starts a fresh full-model
+process for each combination of weights and prompt. The mapped prompt adds the four
+service definitions. The [32 paired scenes](qwen-lora-pairs.json) stay outside model
+selection. The report counts correct A–D choices, correct first tokens across the
+vocabulary, scenes with two correct choices and wins on the same requests. Confusion
+matrices use actual services as rows and predictions as columns, both in A–D order.
+
+```sh
+qwen_routing benchmark --adapter "$ADAPTER" --output "$HOST/paired-results.json"
+```
+
+### Add matched training requests
+
+Use `qwen_routing prepare --paired --data-dir "$DATA"` in a fresh directory. This recipe
+uses the 128 original training examples and [64 new pairs](qwen-lora-pairs-train.json)
+once each. It fixes the original update budget of 32 steps at learning rate 0.01 and
+reports validation metrics for that single setting. Each pair asks for different
+operations on the same material. Preparation checks for duplicate requests across
+the original corpus and all four sets of pairs after Unicode normalization.
+
+Run the same two-Provider launcher and export steps above with fresh paths. Keep the
+original export as `PREVIOUS`. Set `ADAPTER` to the new export. The following commands
+compare both adapters and the base model on [independent scenes](qwen-lora-pairs-test.json)
+and run the original paired benchmark again.
+
+```sh
+qwen_routing benchmark --adapter "$ADAPTER" --baseline-adapter "$PREVIOUS" \
+  --fresh --output "$HOST/fresh.json"
+qwen_routing benchmark --adapter "$ADAPTER" --output "$HOST/regression.json"
+```
+
+The `--paired` control shuffles the four classes independently. To keep both requests
+from each scene in one microbatch, use `--group-pairs` in a new preparation directory.
+At each step one Provider processes a translation/summary pair and a recognition/detection
+pair. The other takes one original example per class. They alternate every step.
+The two schedules have the same 256 training examples and 32 updates.
+
+Save the independently shuffled export as `SHUFFLED`. After training and exporting the
+grouped recipe to `GROUPED`, compare the three adapters on the [audit scenes](qwen-lora-pairs-audit.json).
+The report uses `previous` and `previous2` in the order of the baseline arguments.
+
+```sh
+qwen_routing prepare --group-pairs --data-dir "$HOST/grouped"
+# Train with DATA="$HOST/grouped" and export to GROUPED using the commands above.
+qwen_routing benchmark --audit --adapter "$GROUPED" \
+  --baseline-adapter "$PREVIOUS" --baseline-adapter "$SHUFFLED" --output "$HOST/audit.json"
+```
+
+### Train both projections in the final MLP on CPU
+
+Use `qwen_routing prepare --group-pairs --up-down --data-dir "$HOST/joint"`.
+Repeat the training and export commands above with the new data directory, fresh output
+paths and one or four Providers. The grouped order, 32 updates, eight examples per update,
+learning rate and initial down-projection factors stay fixed. Both projections use
+rank 2 and alpha 4. The four factors contain 16,384 FP32 values in one 64 KiB gradient bucket.
+
+Each row holds the final token's normalized MLP input, activated gate and residual.
+The Provider computes the adapted `up_proj`, multiplies by the gate and applies the
+adapted `down_proj`. Its backward pass includes the frozen INT4 down projection and
+the trained down branch when differentiating the up projection. These are two linear
+layers in Transformer block 27. The other blocks remain frozen. Export runs both
+projections at every position in the original 28-block model and checks the final
+token against the installed prediction graph.
+
+### Train down projections in Transformer blocks 26 and 27
+
+Use `qwen_routing prepare --group-pairs --two-blocks --data-dir "$HOST/blocks"`.
+Use this directory for training and export. The two adapters share the previous
+recipe's rank, alpha and parameter count. By default each of 32 updates uses eight rows.
+This recipe sets AdamW epsilon to 0.0001 to limit the effect of FP32 rounding
+on near-zero gradients. Both single-block recipes retain 1e-8.
+Preparation chooses the lowest validation cross-entropy among learning rates
+0.001, 0.003 and 0.01 before scoring the held-out prompts.
+
+Each training row contains the residual after block 26 attention at every token,
+right-padded to 64 tokens, followed by the actual length. Longer prompts fail
+preparation. The Provider recomputes block 26's MLP and block 27's last query
+over every valid key and value. Both adapters receive gradients from the same
+loss. The launcher sets a 180-second Provider lease for this recipe in all
+layouts. The FP64 check measures the error caused by dropping gradients at earlier
+positions. Export loads the two down projections into the full 28-block model
+and checks the resulting logits for all 32 held-out prompts.
+
+For a four-Provider scaling comparison, prepare a separate directory with
+`qwen_routing prepare --group-pairs --two-blocks --global-batch 16 --data-dir "$HOST/b16"`.
+This groups consecutive four-row microbatches into 16 updates in the original
+256-row order. One Provider accumulates four microbatches per update. With four
+Providers, each computes one full microbatch. Preparation repeats the validation
+sweep and computes a new FP64 reference because the update schedule changed.
+
+Use that same directory for both layouts. For a matched star run, pass
+`--placement fixed --compact-shards --verify-repeat 4` to both launches. Use
+`--providers 1` for the control and `--providers 4 --hierarchical --binary-optimizer-digest`
+for the parallel run. Compare the first SDK training interval separately from
+the median of the next three requests. Each request starts from the original factors.
+
+To keep the original 32 updates, use
+`qwen_routing prepare --group-pairs --two-blocks --trim-padding --data-dir "$HOST/trimmed"`.
+Use the same prepared directory for the single- and four-Provider runs.
+The training graph keeps the four-row interface and skips rows after the last
+nonzero mask entry. A completely masked batch retains one zero-weight row.
+At the default global batch of eight, each of four Providers computes two rows.
+The prediction graph and the order of the training examples stay fixed.
+
+For a single-Provider control use `--providers 1`. For both four-Provider runs
+use `--providers 4 --sites constrained --placement fixed`. Add
+`--hierarchical --binary-optimizer-digest` to the second four-Provider run.
+Use separate work roots and adapter directories for all three runs.
+
+For four-Provider FedAvg, generate a second directory with
+`qwen_routing federate --source-dir "$HOST/trimmed" --data-dir "$HOST/fed"`.
+The recipe keeps the same eight examples per input group and rotates pairs
+between Providers. Each Provider processes 64 examples in 32 local SGD steps.
+One round averages the four factor updates by sample count. The learning rate
+comes from a synchronous SGD sweep on the validation split. Launch with
+`--dataset qwen --data-dir "$HOST/fed" --compact-shards --placement fixed
+--providers 4 --mode fedavg --rounds 1 --verify-repeat 2`.
+Use the same directory for export. The stateless SGD result has no optimizer
+digest. Report both routing scores even if the adapter loses accuracy.
+
+To vary the synchronization interval, derive each new directory from the same
+`--source-dir "$HOST/trimmed"`. Add `--reference-dir "$HOST/fed"` to reuse
+the validation split and learning rate. Set `--local-steps K` for K in
+1, 2, 4, 8, 16, 32. Pass `--mode fedavg --rounds "$((32 / K))"` when launching.
+The plan binds a consecutive range per role and round. For K=4 the second
+round uses rows [8, 16) of each shard. All 32 batches together still cover
+256 examples. The synthetic FedAvg fixture continues to repeat the full shard
+in each round. For the synchronous SGD control, prepare with `--sync-sgd`
+and launch with `--mode sync-dp --steps 32` on the same four Providers.
+Compare the 32-commit control with K=1 within floating-point tolerance.
+
+To compare local AdamW with SGD, prepare a fresh directory using
+`qwen_routing federate --source-dir "$HOST/trimmed" --data-dir "$HOST/local-adamw"
+--local-steps 8 --local-adamw`. The recipe chooses the rate with the lowest
+final validation cross-entropy from 0.001, 0.003 and 0.01. Launch the same
+four-Provider command with this directory and `--rounds 4`. Use balanced
+shards and flat aggregation without lookahead. Each Provider resets its
+moments and step counter at the start of each round, applies eight mean-gradient
+updates (β₁ = 0.9, β₂ = 0.999, ε = 0.0001, zero decay), and contributes its
+parameter delta and sample count. The final adapter has no persistent optimizer
+state. Compare against SGD at the same K and check the input-group digests.
+
+For the interval sweep, run one cold and one warm request per directory
+with fresh work roots. Keep the installed executables, CPU sets, topology,
+optimizer and 32 input-group digests fixed. Check the numerical reference
+and export each adapter before scoring it with `qwen_routing benchmark`.
+Compare `selection.json` entries in `validation_curve` at equal cumulative
+sample counts. These are offline FP64 estimates at commit boundaries.
+The SDK clock covers a full training request, so it measures the cost of
+the 256-example budget only. Report the validation loss, test confusion matrix
+and paired-scene scores alongside the measured time. Sum router TX once per
+interface in each verification window and report the per-role wait separately.
+
+At K=32, use `federate --partition balanced`, `mild`, `severe` or `unequal`
+to compare label and sample-count skew. Each group still contains the same
+eight examples. Mild gives each Provider two classes and severe gives it one.
+Unequal uses one, two, two and three rows per local update, preserving the
+class proportions on each Provider. The sealed ranges and sample counts set
+the aggregation weights to 1/8, 1/4, 1/4 and 3/8 in this case. Inspect
+`selection.json` for per-role class counts and the offline comparison of
+averaging A and B separately with averaging the resulting BA matrices.
+Only the rank-two factor updates are exchanged and exported.
+
+To compare local shard formats, run the same layout twice with fresh work roots
+and `--verify-repeat 3`. Add `--compact-shards` to the second run. The launcher
+defaults to JSON. The compact option applies only to this two-block recipe.
+It writes two row-major FP32 matrices (features and labels) in a little-endian
+NDITB001 bundle, with shard version `v2` by default. Each Provider checks its
+grant and hashes the complete local file at every step. On the first load it
+also checks the matrix names, dimensions and values before using any row.
+Compare `training-shard-read` across all steps and sum `training-shard-parse`,
+`training-shard-canonical` and `training-shard-rows` for first-load processing.
+Each new request admits its own shards, even when the actors stay warm.
+
+Use `summarize-spec294-accounting.py` to inspect synchronization. Each trainer's
+`trainingWait.byKind` groups parked waits by the requested object or shard
+admission. Check `coverageMatches` against the total wait count. A batch of
+reads can wake a worker several times. The per-kind timers run just inside
+`role-training-wait`. The decision log timer (`training-decision-record-ns`)
+likewise runs inside `training-commit`. Compare `trainer0SpanMs` (first entry
+through last exit, including suspension) with `outsideTrainer0Ms` (the rest of
+the SDK training interval). Adding the waits to that span would count them twice.
+
+### Measure communication between two emulated sites
+
+Use the four-Provider command with the same joint recipe. Run once with `--sites fast`
+and once with `--sites constrained`, using fresh work roots. Omit progress checks and
+verbose logging for timing. The launcher pins trainers 0 and 1 to the first site's
+Providers and trainers 2 and 3 to the second site's Providers. It uses the ordinary
+selection and lease path. The Requester, Controller and Authority stay at the first
+site. Both routers and all five leaves have separate NFD processes on one host.
+
+All leaf links use 1000 Mbps and 0.05 ms one way. The inter-router link uses the same
+settings in the fast profile and 100 Mbps and 2 ms in the constrained profile. Compare
+these as two joint link conditions. In each verify record, sum the two directional
+`siteBytes` TX values once. Peer RX is a separate observation. These counters include
+model traffic, control, retries and link headers across the entire verify process.
+They exclude the subsequent evaluation. Use a fresh diagnostic run with
+`--gradient-trace on --actor-log '*=INFO' --check-progress` and the checker above
+to compare named gradient Data on the inter-router face with logical reader counts.
+
+### Compare flat and hierarchical reduction
+
+For FedAvg, generate a balanced `--local-steps 8` directory and use
+`--providers 4 --mode fedavg --rounds 4 --sites constrained --placement fixed
+--dataset qwen --compact-shards --verify-repeat 2` with that directory.
+Run a second deployment with `--hierarchical`. Roles 1 and 3 publish their
+DELTA only to their respective leaders, 0 and 2. Role 2 sends a single
+DELTA_GROUP to 0 with the sample-weighted sum for roles 2 and 3 and evidence
+of both contributions. Role 0 divides the four-role sum by the total sample
+count and publishes one CANDIDATE. The leaders are trusted to compute the sums.
+The grant for role 3 must allow its local leader. Only the endpoints of each
+delta transfer receive its edge key. Check the two directions of the inter-site
+link, per-role object counts and the exported factors. The gradient trace
+applies only to synchronous DP.
+
+For the slow-member control, repeat the flat four-Provider Qwen FedAvg run
+with `--slow-provider-index 3`. The zero-based index selects one Provider
+under fixed placement. It keeps its first logical CPU and one ONNX thread.
+Check the measured process affinities, the other three assignments and the
+per-role compute and wait times against the unmodified run. Keep the recipe,
+link profile, placement and number of commits identical.
+
+To test one-version lookahead, prepare another directory using the same
+`federate` command with `--local-steps 8 --lookahead-roles 1 2`. Run it with
+the same flat topology and `--slow-provider-index 3`. The recipe seals an
+ordered list of non-coordinator members. Each listed member can compute one
+future slice after publishing its current delta. It can publish the next
+delta only after admitting the matching START. The first update starts at
+version zero for everyone. Thereafter the listed members use the previous
+version and the other members use the current one. Each update subtracts
+its own starting parameters before weighting by its sample count. Every
+commit requires all members. Checkpoints and restore are disabled in this
+mode.
+
+Check the per-version `base_versions` in the FP64 validation curve against
+the schedule. Each listed member should record three `training-lookahead-calls`
+in four rounds. On a single MiniNDN host, intersect each first lookahead
+span (`training-first-lookahead`) with the slow member's first computation
+(`training-initial-local`) using the monotonic start and finish times.
+Compare the two runs' wall times and reloaded model quality separately.
+
+For synchronous DP, use the following procedure.
+Run the constrained profile twice with fresh work roots and `--verify-repeat 4`.
+For the second deployment also pass `--hierarchical`. This selects four synchronous
+replicas with ordered pairs (0, 1) and (2, 3). Each member sends its gradient sum to
+its leader. The leaders exchange pair sums, add them in the same order and send the
+global sum to their local members. Each replica divides by the global valid sample
+count and runs its own optimizer. The leaders perform trusted arithmetic. Per-edge
+keys limit each gradient transfer to the two named roles.
+
+Compare warm medians separately from the first request. For each profile also run
+one diagnostic request as above. The first router can observe both directions of
+the inter-site link. Local transfers at the second site have Provider receipts only.
+Use the same export command for either strategy. For a short installed smoke test,
+use `--dataset synthetic --providers 4 --steps 2 --hierarchical --verify-repeat 2`
+on the default star.
+
+### Measure the AdamW state check
+
+Repeat the hierarchical Qwen deployment with `--binary-optimizer-digest`.
+The launcher passes this option to verification. Both runs use the same
+prepared data and weights. The default READY digest hashes the canonical JSON
+state. The opt-in digest binds the step, length and separate hashes of both
+ordered FP32 moment vectors in little-endian byte order. Every participant must
+agree on the sealed plan. Public results and checkpoints keep their original
+encoding.
+
+For each trainer and request, compare `training-ready-optimizer-digest` with
+`training-parameter-digest` and the single `training-result-optimizer-digest`.
+The first two phases were previously combined under the parameter phase.
+Use per-request observations for warm repeats and verify each committed
+parameter version and the final optimizer digest before comparing costs.

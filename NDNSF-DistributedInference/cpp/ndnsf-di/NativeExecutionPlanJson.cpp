@@ -9,6 +9,8 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanProjectionBuilder.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/training-bindings.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
@@ -170,12 +172,18 @@ void visitRoleFields(const NativeSelectionRoleV3& value, Sink&& sink)
   sink("postprocess_output_name", value.postprocessOutputName);
   sink("postprocess_confidence_threshold", value.postprocessConfidenceThreshold);
   sink("postprocess_sort", value.postprocessSort);
+  // Training role view. Omitted for every inference role so legacy bytes and
+  // digests stay identical; bound by plan/spec digest when present.
+  if (value.trainingBinding)
+    sink("training_binding", *value.trainingBinding);
 }
 
 template<typename T>
 NativeJson roleFieldJson(const T& value) { return NativeJson(value); }
 NativeJson roleFieldJson(const std::vector<NativeAssemblyTensorContractV3>& value)
 { return jsonArray(value); }
+NativeJson roleFieldJson(const NativeTrainingRoleBindingV1& value)
+{ return nativeParseJson(value.canonicalJson()); }
 
 NativeJson jsonValue(const NativeSelectionRoleV3& value)
 {
@@ -231,6 +239,17 @@ bool roleFieldMatches(const NativeJson& json, const std::vector<T>& value)
   for (std::size_t i = 0; i < value.size(); ++i)
     if (!roleFieldMatches(json[i], value[i])) return false;
   return true;
+}
+
+bool roleFieldMatches(const NativeJson& json, const NativeTrainingRoleBindingV1& value)
+{
+  try {
+    return json.is_object() &&
+      nativeCanonicalJson(json) == value.canonicalJson();
+  }
+  catch (const std::exception&) {
+    return false;
+  }
 }
 
 bool assemblyJsonMatches(const NativeSelectionRoleV3& role, const NativeJson& value)
@@ -848,6 +867,120 @@ validateSelectionRoleFields(const NativeSelectionRoleV3& role,
     throw std::invalid_argument(
       "V3 Selection projection contains an incomplete assembly identity");
   }
+  if (role.trainingBinding) {
+    const auto& binding = *role.trainingBinding;
+    binding.validate();
+    if (!role.automaticContractDigest.empty() || validNativePostprocess ||
+        !role.mergeKind.empty() || !role.tensorShardV1.empty() ||
+        !role.sourceTransformV1.empty() || !role.ggufMaterialIndexDigest.empty() ||
+        role.rank != 0 || role.tensorParallelDegree != 0 || role.tensorParallelRank != 0 ||
+        role.role != "trainer-" + std::to_string(binding.roleIndex))
+      throw std::invalid_argument("training role carries a conflicting inference contract");
+  }
+}
+
+NativeTrainingRoleBindingV1
+trainingBindingFromLegacyTree(const boost::property_tree::ptree& node)
+{
+  // PropertyTree cannot retain scalar JSON types. Rebuild the exact typed
+  // value from the fixed binding schema and then require canonical bytes.
+  std::set<std::string> keys{"schema", "program_digest", "layout_digest",
+    "initializer_digest", "frozen_base_digest", "training_source_digest",
+    "training_graph_digest", "spec_digest", "plan_digest", "role_index",
+    "replicas", "mode", "accumulation", "optimizer", "checkpoint_every", "shards",
+    "geometry", "training_host_bytes", "training_staging_bytes"};
+  if (node.get_child_optional("restore_bytes"))
+    keys.insert("restore_bytes");
+  if (node.get_child_optional("hierarchical"))
+    keys.insert("hierarchical");
+  if (node.size() != keys.size())
+    throw std::invalid_argument("training role binding field cover is invalid");
+  // `shards` and `geometry` are the only structured members; every other field
+  // must be a scalar leaf so a nested value cannot smuggle extra identity.
+  const std::set<std::string> structured{"shards", "geometry"};
+  for (const auto& item : node) {
+    if (keys.count(item.first) == 0 ||
+        (structured.count(item.first) == 0 && !item.second.empty()))
+      throw std::invalid_argument("training role binding carries an unknown or nested field");
+  }
+  const auto child = [&node] (const char* key) -> const boost::property_tree::ptree& {
+    const auto found = node.get_child_optional(key);
+    if (!found)
+      throw std::invalid_argument("training role binding omits a field");
+    return *found;
+  };
+  const auto text = [&child] (const char* key) -> std::string {
+    return child(key).get_value<std::string>();
+  };
+  const auto number = [&child] (const char* key) -> std::uint64_t {
+    const auto& value = child(key).get_value<std::string>();
+    std::size_t consumed = 0;
+    if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+      throw std::invalid_argument("training role binding integer is not canonical");
+    const auto parsed = std::stoull(value, &consumed);
+    if (consumed != value.size())
+      throw std::invalid_argument("training role binding integer is not canonical");
+    return parsed;
+  };
+  auto shards = NativeJson::array();
+  const auto& shardNode = child("shards");
+  if (shardNode.empty())
+    throw std::invalid_argument("training role binding shards are missing");
+  for (const auto& entry : shardNode) {
+    // A canonical shard row is a JSON array element: PropertyTree keeps its key
+    // empty, and the row itself must carry exactly the three scalar identities.
+    if (!entry.first.empty() || entry.second.size() != 3)
+      throw std::invalid_argument("training role binding shard entry is invalid");
+    for (const auto& field : entry.second)
+      if (!field.second.empty())
+        throw std::invalid_argument("training role binding shard entry is invalid");
+    shards.push_back(NativeJson{{"id", entry.second.get<std::string>("id")},
+      {"version", entry.second.get<std::string>("version")},
+      {"digest", entry.second.get<std::string>("digest")}});
+  }
+  const auto& geometryNode = child("geometry");
+  if (geometryNode.size() != 4)
+    throw std::invalid_argument("training role binding geometry is invalid");
+  for (const auto& field : geometryNode)
+    if (!field.second.empty())
+      throw std::invalid_argument("training role binding geometry is invalid");
+  const auto geometryNumber = [&geometryNode] (const char* key) -> std::uint64_t {
+    // ptree::empty() reports "no children", so a scalar leaf is empty by
+    // definition. Nested geometry members are already refused above; here the
+    // member only has to exist and carry a canonical unsigned integer.
+    const auto found = geometryNode.get_child_optional(key);
+    if (!found)
+      throw std::invalid_argument("training role binding geometry is incomplete");
+    const auto value = found->get_value<std::string>();
+    if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos)
+      throw std::invalid_argument("training role binding geometry integer is not canonical");
+    return std::stoull(value);
+  };
+  auto value = NativeJson{{"schema", text("schema")},
+    {"program_digest", text("program_digest")}, {"layout_digest", text("layout_digest")},
+    {"initializer_digest", text("initializer_digest")},
+    {"frozen_base_digest", text("frozen_base_digest")},
+    {"training_source_digest", text("training_source_digest")},
+    {"training_graph_digest", text("training_graph_digest")},
+    {"spec_digest", text("spec_digest")}, {"plan_digest", text("plan_digest")},
+    {"role_index", number("role_index")}, {"replicas", number("replicas")},
+    {"mode", text("mode")}, {"accumulation", number("accumulation")},
+    {"optimizer", text("optimizer")}, {"checkpoint_every", number("checkpoint_every")},
+    {"shards", std::move(shards)},
+    {"geometry", NativeJson{{"parameter_count", geometryNumber("parameter_count")},
+      {"sample_capacity", geometryNumber("sample_capacity")},
+      {"feature_width", geometryNumber("feature_width")},
+      {"label_width", geometryNumber("label_width")}}},
+    {"training_host_bytes", number("training_host_bytes")},
+    {"training_staging_bytes", number("training_staging_bytes")}};
+  if (keys.count("restore_bytes"))
+    value["restore_bytes"] = number("restore_bytes");
+  if (keys.count("hierarchical")) {
+    if (text("hierarchical") != "true")
+      throw std::invalid_argument("invalid training hierarchy flag");
+    value["hierarchical"] = true;
+  }
+  return NativeTrainingRoleBindingV1::fromCanonicalJson(nativeCanonicalJson(value));
 }
 
 NativeSelectionRoleV3
@@ -916,6 +1049,8 @@ selectionRoleFromV3Json(const boost::property_tree::ptree& node,
     role.maxAssembledBytes = envelope->get<std::uint64_t>("maxAssembledBytes", 0);
     role.maxNodes = envelope->get<std::uint64_t>("maxNodes", 0);
   }
+  if (const auto binding = node.get_child_optional("training_binding"))
+    role.trainingBinding = trainingBindingFromLegacyTree(*binding);
   validateSelectionRoleFields(role, role.postprocessConfidenceThreshold);
   return role;
 }
@@ -967,7 +1102,10 @@ sameAssembly(const NativeSelectionRoleV3& left,
          left.postprocessSort == right.postprocessSort &&
          left.maxSourceBytes == right.maxSourceBytes &&
          left.maxAssembledBytes == right.maxAssembledBytes &&
-         left.maxNodes == right.maxNodes;
+         left.maxNodes == right.maxNodes &&
+         left.trainingBinding.has_value() == right.trainingBinding.has_value() &&
+         (!left.trainingBinding ||
+          left.trainingBinding->canonicalJson() == right.trainingBinding->canonicalJson());
 }
 
 NativeExecutionRoleV3
@@ -1596,7 +1734,7 @@ redistributionIdentity(const RedistributionSpec& spec)
 }
 
 NativeDependencySpec
-dependencyFromV3Json(const boost::property_tree::ptree& dep)
+dependencyFromV3Json(const boost::property_tree::ptree& dep, bool trainingEdge = false)
 {
   NativeDependencySpec spec;
   spec.producers = stringArrayFromJson(dep, "producers");
@@ -1667,8 +1805,12 @@ dependencyFromV3Json(const boost::property_tree::ptree& dep)
         "V3 redistribution does not bind the dependency rank/layout contract");
     }
   }
+  // A training edge is a broadcast: the writer publishes one immutable object
+  // per bucket and every sealed reader fetches that same object, so a fan-out
+  // needs no redistribution. A training plan cannot carry one either, so the
+  // degree rule does not apply to it.
   const bool degreeChanges = spec.producers.size() != spec.consumers.size() &&
-                             !isSharedTensorPartial(spec);
+                             !isSharedTensorPartial(spec) && !trainingEdge;
   const bool layoutChanges =
     !spec.collectiveSourceLayoutDigest.empty() &&
     !spec.collectiveTargetLayoutDigest.empty() &&
@@ -2383,6 +2525,13 @@ NativeSelectionProjectionV3 decodeSelectionProjectionV3(
   projection.plan.executionPolicy = "DATA_DRIVEN_V2";
   if (!fixedAssignment && typedRoot.contains("step_template_v2"))
     readV2StepTemplate(typedRoot.at("step_template_v2"), projection.plan);
+  if (typedRoot.contains("training_template")) {
+    if (typedRoot.contains("step_template_v2")) {
+      throw std::invalid_argument(
+        "training Selection cannot combine a training template with a step template");
+    }
+    projection.plan.training = nativeTrainingPlanFromJson(typedRoot.at("training_template"));
+  }
   std::set<std::string> roleSet;
   const auto appendRole = [&] (const std::string& role) {
     if (!role.empty() && roleSet.insert(role).second) {
@@ -2402,7 +2551,8 @@ NativeSelectionProjectionV3 decodeSelectionProjectionV3(
   }
   else if (const auto dependencies = root.get_child_optional("dependencies")) {
     for (const auto& item : *dependencies) {
-      auto dependency = dependencyFromV3Json(item.second);
+      auto dependency = dependencyFromV3Json(item.second,
+                                             projection.plan.training.has_value());
       for (const auto& role : dependency.producers) {
         appendRole(role);
       }
@@ -2922,6 +3072,22 @@ NativeSelectionProjectionV3 decodeSelectionProjectionV3(
     }
   }
 
+  if (projection.plan.training) {
+    // Every role this projection carries must bind the sealed training template
+    // exactly; a role without a binding or with a foreign one is rejected here.
+    const detail::TrainingRoleBindings bindings(*projection.plan.training);
+    const auto validateRole = [&](const NativeSelectionRoleV3& contract) {
+      if (!contract.trainingBinding) {
+        throw std::invalid_argument("training Selection role has no training binding");
+      }
+      bindings.validate(*contract.trainingBinding, planRole);
+    };
+    const auto& selected = projection.selectedRoleContract();
+    const auto& assemblyRole = projection.assemblyContract();
+    validateRole(selected);
+    if (&assemblyRole != &selected)
+      validateRole(assemblyRole);
+  }
   if (!sameAssembly(projection.selectedRoleContract(), projection.assemblyContract()) ||
       projection.executionRole.roleId != planRole ||
       projection.executionRole.stageId != projection.selectedRoleContract().role ||
@@ -3002,18 +3168,14 @@ NativeSelectionProjectionV3 detail::decodeNativeSelectionProjectionV3WithLegacyT
 }
 
 namespace {
-// Only the local serializer constructs a root and validates it with generatedHere.
-// External value validation always retains the exact typed JSON comparison.
-void validateGeneratedSelectionValue(
-  const NativeJson& value, const NativeSelectionProjectionV3& generated, bool generatedHere)
+boost::property_tree::ptree
+legacySelectionTree(const NativeJson& value, bool generatedHere)
 {
-  if (std::locale() != std::locale::classic()) {
-    decodeSelectionProjectionV3(value, legacyTreeFromValue(value), generated.executionRole.roleId,
-      nullptr, false, nullptr, generated.dataflow.endpointRange.has_value());
-    return;
-  }
   boost::property_tree::ptree root;
   for (auto it = value.begin(); it != value.end(); ++it) {
+    // The decoder reads and validates the full training template only from typedRoot.
+    if (generatedHere && it.key() == "training_template")
+      continue;
     const auto child = root.push_back({it.key(), {}});
     if (it.key() == "roles" && it.value().is_array()) {
       for (const auto& role : it.value()) {
@@ -3030,6 +3192,20 @@ void validateGeneratedSelectionValue(
       fillLegacyTreeFromValue(it.value(), child->second);
     }
   }
+  return root;
+}
+
+// Only the local serializer constructs a root and validates it with generatedHere.
+// External value validation always retains the exact typed JSON comparison.
+void validateGeneratedSelectionValue(
+  const NativeJson& value, const NativeSelectionProjectionV3& generated, bool generatedHere)
+{
+  if (std::locale() != std::locale::classic()) {
+    decodeSelectionProjectionV3(value, legacyTreeFromValue(value), generated.executionRole.roleId,
+      nullptr, false, nullptr, generated.dataflow.endpointRange.has_value());
+    return;
+  }
+  const auto root = legacySelectionTree(value, generatedHere);
   decodeSelectionProjectionV3(value, root, generated.executionRole.roleId, &generated, generatedHere,
     nullptr, generated.dataflow.endpointRange.has_value());
 }
@@ -3369,7 +3545,8 @@ NativeFixedExecutionTemplateV1 normalizeExecutionTemplate(NativeFixedExecutionTe
   return value;
 }
 
-NativeFixedExecutionTemplateV1 fixedTemplateFromJson(const NativeJson& value)
+NativeFixedExecutionTemplateV1 fixedTemplateFromJson(const NativeJson& value,
+                                                    bool trainingTemplate = false)
 {
   NativeFixedExecutionTemplateV1 result;
   const bool withSteps = value.is_object() && value.contains("steps");
@@ -3406,7 +3583,7 @@ NativeFixedExecutionTemplateV1 fixedTemplateFromJson(const NativeJson& value)
     }
   }
   for (const auto& item : value.at("dependencies")) {
-    auto dependency = dependencyFromV3Json(legacyTreeFromValue(item));
+    auto dependency = dependencyFromV3Json(legacyTreeFromValue(item), trainingTemplate);
     const auto& naming = item.at("segment_naming");
     dependency.segmentNaming.mode = naming.at("mode").get<std::string>();
     dependency.segmentNaming.staticSegmentCount = naming.at("static_segment_count").get<std::size_t>();
@@ -3729,6 +3906,11 @@ NativeJson selectionInvocationFields(const NativeSelectionProjectionV3& value,
   }
   if (value.generationContract.enabled) root["generation_contract"] = referenceExecutionRole
     ? generationBindingsJson(value.generationContract) : jsonValue(value.generationContract);
+  // Optional sealed training template. Omitted for every inference Selection so
+  // legacy bytes and digests stay identical. `canonicalJson()` already returns
+  // the typed template object.
+  if (value.plan.training)
+    root["training_template"] = value.plan.training->canonicalJson();
   if (value.conversationStateReference) root["conversation_state_reference"] = jsonValue(*value.conversationStateReference);
   if (value.conversationTurnBinding) root["conversation_turn_binding"] = jsonValue(*value.conversationTurnBinding);
   if (value.protectedKvRestore) root["protected_kv_restore"] = *value.protectedKvRestore;
@@ -4321,8 +4503,11 @@ nativeFixedRoleAssignmentV1FromWire(std::string_view payload)
   // Compare canonical wire identity, retaining numeric versus symbolic types.
   if (nativeCanonicalJson(jsonValue(role)) != nativeCanonicalJson(roleJson))
     throw std::invalid_argument("fixed role source contains a noncanonical role contract");
+  // The training flag is known from the role's sealed binding; the template's
+  // dependency decoder needs it so a fan-out training edge needs no
+  // redistribution.
   auto executionTemplate = std::make_shared<const NativeFixedExecutionTemplateV1>(
-    fixedTemplateFromJson(root.at("execution_template")));
+    fixedTemplateFromJson(root.at("execution_template"), role.trainingBinding.has_value()));
   if (packed && !hasCanonicalOnnxEntries(*executionTemplate))
     throw std::invalid_argument("packed fixed role source requires canonical ONNX entries");
   NativeExecutionPlan plan;
@@ -4595,7 +4780,7 @@ makeSelectionInvocationValue(
     root["schema_version"] = 5;
   }
   // No role expansion or typed role parse on this path.
-  decodeSelectionProjectionV3(root, legacyTreeFromValue(root),
+  decodeSelectionProjectionV3(root, legacySelectionTree(root, true),
     projection.executionRole.roleId, nullptr, false, &fixedAssignment);
   return root;
 }
@@ -5301,6 +5486,47 @@ validateNativeSelectionProjectionSetV3(
     return;
   }
 
+  // Training edge classes are legitimately cyclic -- a replica both writes and
+  // reads several classes of the same round -- so a training set never runs the
+  // pipeline role-DAG cycle check. It is instead bound end to end to one sealed
+  // training template, which is what decides its execution edges.
+  const auto training = std::find_if(projections.begin(), projections.end(),
+    [] (const auto& projection) { return projection.plan.training.has_value(); });
+  if (training != projections.end()) {
+    const auto& plan = *training->plan.training;
+    for (const auto& projection : projections) {
+      if (!projection.plan.training ||
+          projection.plan.training->canonicalJson() != plan.canonicalJson()) {
+        throw std::invalid_argument("projection set has inconsistent training templates");
+      }
+      const auto& binding = projection.selectedRoleContract().trainingBinding;
+      if (!binding) {
+        throw std::invalid_argument("training projection role has no training binding");
+      }
+      validateNativeTrainingRoleBinding(plan, *binding, projection.executionRole.roleId);
+      if (projection.plan.dependencies.size() != plan.edges.size()) {
+        throw std::invalid_argument(
+          "training projection dependencies differ from its sealed template");
+      }
+      for (std::size_t index = 0; index < plan.edges.size(); ++index) {
+        const auto& edge = plan.edges[index];
+        const auto& dependency = projection.plan.dependencies[index];
+        if (dependency.operationKind != edge.operationKind ||
+            dependency.producers != edge.writers ||
+            dependency.consumers != edge.readers) {
+          throw std::invalid_argument(
+            "training projection dependency differs from its sealed edge class");
+        }
+      }
+      if (projection.dataflow.terminalResponseOwner &&
+          projection.executionRole.roleId != plan.coordinatorRole()) {
+        throw std::invalid_argument(
+          "training terminal Response owner is not the sealed coordinator role");
+      }
+    }
+    return;
+  }
+
   std::vector<std::string> ready;
   for (const auto& item : incoming) {
     if (item.second == 0) {
@@ -5664,6 +5890,19 @@ roleSpecFromSelectionProjectionV3Impl(
       spec.steps = std::make_shared<const std::vector<NativeExecutionStepSpec>>(
         std::move(owned));
     }
+  }
+  // The sealed training template travels with the role for the same reason the
+  // step template does: the Provider reconstructs the bounded training
+  // computation from the admitted role alone. The local role's binding must
+  // agree with that template exactly.
+  if (projection.plan.training) {
+    const auto& plan = *projection.plan.training;
+    const auto& binding = projection.selectedRoleContract().trainingBinding;
+    if (!binding) {
+      throw std::invalid_argument("training role has no training binding: " + spec.role);
+    }
+    validateNativeTrainingRoleBinding(plan, *binding, spec.role);
+    spec.training = std::make_shared<const NativeTrainingPlanV1>(plan);
   }
   return spec;
 }

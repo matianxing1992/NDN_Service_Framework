@@ -6,6 +6,7 @@
 #include "detail/conflict-admission-order.hpp"
 #include "detail/conflict-permit.hpp"
 #include "detail/placement-host-memory.hpp"
+#include "training.hpp"
 
 #include <ndn-cxx/name.hpp>
 
@@ -119,11 +120,25 @@ NativeLeaseResourceCharge::deductFrom(NativeDeviceResourceObservationV3& device)
 NativeLeaseResourceCharge
 nativeLeaseResourceCharge(const NativeSelectionRoleV3& role, std::uint32_t onnxCpuThreads)
 {
-  const auto memory = detail::roleHostMemoryBytes(role.maxSourceBytes, role.maxAssembledBytes,
-                                                  role.backend, role.requiredDeviceMemoryMb);
-  if (!memory || *memory == 0)
-    throw std::invalid_argument("leased role requires a bounded host memory charge");
-  NativeLeaseResourceCharge result{*memory, role.maxAssembledBytes, {},
+  std::uint64_t hostBytes = 0;
+  std::uint64_t stagingBytes = role.maxAssembledBytes;
+  if (role.trainingBinding) {
+    // Placement, the lease proof and the Provider recheck must charge the same
+    // sealed training total; the shared function owns the overflow check.
+    const auto charge = nativeTrainingRoleTotalCharge(role, role.backend);
+    if (!charge || charge->hostBytes == 0)
+      throw std::invalid_argument("leased training role requires a bounded host memory charge");
+    hostBytes = charge->hostBytes;
+    stagingBytes = charge->stagingBytes;
+  }
+  else {
+    const auto memory = detail::roleHostMemoryBytes(role.maxSourceBytes, role.maxAssembledBytes,
+                                                    role.backend, role.requiredDeviceMemoryMb);
+    if (!memory || *memory == 0)
+      throw std::invalid_argument("leased role requires a bounded host memory charge");
+    hostBytes = *memory;
+  }
+  NativeLeaseResourceCharge result{hostBytes, stagingBytes, {},
                                    detail::roleCpuMillicores(role.backend, onnxCpuThreads),
                                    role.nicBytesPerSecond};
   for (const auto& device : role.deviceSet) {

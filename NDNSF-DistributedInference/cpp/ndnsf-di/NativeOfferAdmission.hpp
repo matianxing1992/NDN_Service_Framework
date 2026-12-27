@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeObservedOfferV3.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeObservedOfferV4.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include <array>
 #include <cstdint>
 #include <map>
@@ -66,6 +67,9 @@ struct NativeOfferBindingContext {
   bool requireTensorRecipient = false;
   /** Trusted publication receipt for residency only. Prepared roles retain package identity. */
   std::string residencyManifestDigest;
+  /** Authenticated training request projection and sealed plan for admission. */
+  std::optional<NativeTrainingDiscoveryV1> trainingDiscovery;
+  std::optional<NativeTrainingPlanV1> trainingPlan;
 };
 /** Only the admission owner constructs verified observations; no lease authority. */
 class NativeAdmittedOfferV3 {

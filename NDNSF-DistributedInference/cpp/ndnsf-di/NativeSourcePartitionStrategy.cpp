@@ -820,9 +820,12 @@ NativeSourcePartitionStrategy::enumerateCandidate(
       if (step.inputSlots.empty())
         step.inputSlots.push_back(contractSlot(sourceInput, {"", m_profile.activationDtype, {}, {}},
                                                "EPOCH_INPUT", "", ""));
-      step.outputSlots.push_back(graph.modelOutputs.empty()
-        ? contractSlot(sourceOutput, {"", m_profile.activationDtype, {}, {}}, "LOCAL_STEP", "", "")
-        : contractSlot(sourceOutput, graph.modelOutputs.front(), "LOCAL_STEP", "", ""));
+      if (graph.modelOutputs.empty())
+        step.outputSlots.push_back(contractSlot(sourceOutput,
+          {"", m_profile.activationDtype, {}, {}}, "LOCAL_STEP", "", ""));
+      else
+        for (const auto& output : graph.modelOutputs)
+          step.outputSlots.push_back(contractSlot(output.name, output, "LOCAL_STEP", "", ""));
       candidate.executionPlan.steps.push_back(std::move(step));
       candidate.executionPlan.stageLayout.push_back(
         {m_profile.roles.front() + "/stage",

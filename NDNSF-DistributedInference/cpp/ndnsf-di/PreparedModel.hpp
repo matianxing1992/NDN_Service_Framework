@@ -2,6 +2,7 @@
 #define NDNSF_DI_PREPARED_MODEL_HPP
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/PreparedModelTypes.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ConversationTypes.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeConversationContinuation.hpp"
 #include "ndn-service-framework/OperationRuntime.hpp"
@@ -28,6 +29,11 @@ class User;
 namespace wan { struct VideoRequest; }
 struct NativeApplicationInput;
 struct NativeRequestOptions;
+struct NativeTrainingRequestBinding;
+struct TrainingResult;
+struct TrainingRequest;
+struct TrainingSpec;
+class CooperativeModelSplitStrategy;
 class DiError;
 class Conversation;
 struct ConversationOptions;
@@ -78,6 +84,7 @@ private:
   DataRef m_reference;
 
   friend class PreparedModel;
+  friend struct TrainingResult;
 };
 
 class PlacementStrategy
@@ -139,12 +146,51 @@ struct RequestOptions
   bool enableRemoteCancellation = false;
 };
 
+/** Requester-owned expectation used to validate one encoded training result.
+ * Every value is derived from the prepared training package and the sealed
+ * request description; nothing here comes from the Provider. */
+struct TrainingResultExpectation
+{
+  struct Parameter
+  {
+    std::string name;
+    std::vector<std::int64_t> shape;
+  };
+
+  std::string programDigest;
+  std::string layoutDigest;
+  std::string initializerDigest;
+  std::string frozenBaseDigest;
+  /** True when frozenBaseDigest is the program's own pinned value rather than
+   *  the sealed binding's source-computed authority. A loaded result carries
+   *  the sealed value, so that field is not comparable in that case. */
+  bool frozenBaseFromProgram = false;
+  /** Digest of the sealed training plan template the Provider reports in the
+   *  result. Empty when no plan is pinned, as for a reloaded result. */
+  std::string trainingPlanDigest;
+  /** Total committed global steps of the sealed plan. */
+  std::uint64_t totalSteps = 0;
+  /** Replica count of the sealed plan. */
+  std::uint64_t memberCount = 0;
+  /** Save interval for newly committed versions. Zero disables saving. */
+  std::uint64_t checkpointEvery = 0;
+  bool expectsAdamW = false;
+  bool expectsRestore = false;
+  /** Encoded result bound of the request description. */
+  std::uint64_t maxResultBytes = 0;
+  /** Trainable parameters in training layout order. */
+  std::vector<Parameter> parameters;
+};
+
 struct Result
 {
   std::vector<std::uint8_t> payload;
   std::string requestId;
   std::string modelDigest;
   std::string planDigest;
+  /** Present only for a training request; the sealed expectation this result
+   * must satisfy. Ordinary inference results leave it empty. */
+  std::shared_ptr<const TrainingResultExpectation> trainingExpectation;
 
   /** Validate a native float32 tensor oracle without exposing codec internals. */
   bool matchesFloat32Tensor(const std::string& tensorName,
@@ -180,6 +226,10 @@ struct Result
                                 double coordinateTolerance,
                                 double scoreTolerance,
                                 double iouFloor) const;
+
+  /** Validate the encoded training result against the prepared model and the
+   * sealed plan of this request. Throws DiError on any mismatch. */
+  TrainingResult training() const;
 };
 
 enum class RequestStatus { Pending, Succeeded, Failed, Cancelled };
@@ -303,6 +353,9 @@ public:
   ModelCapabilities capabilities() const;
   /** Maximum encoded input or result accepted by the verified adapter. */
   std::size_t maxPayloadBytes() const;
+  /** Training binding when this view was created by User::prepareTraining;
+   * empty for ordinary inference preparation. */
+  const std::optional<TrainingPreparedBinding>& trainingBinding() const noexcept;
 
 private:
   // A prepared view owns its lazily materialized native client while the
@@ -327,6 +380,22 @@ private:
   RequestHandle requestInternal(Input input, const RequestOptions& options) const;
   RequestHandle requestInternal(Input input, const RequestOptions& options,
                                 std::optional<NativeConversationContinuation> continuation) const;
+  /** Training submission owned by one request. The binding is derived from this
+   * package and the caller's spec; the splitter stays the prepared package's
+   * default until the native client installs the training replica strategy. */
+  struct TrainingSubmission
+  {
+    std::shared_ptr<const NativeTrainingRequestBinding> binding;
+    std::shared_ptr<const TrainingResultExpectation> expectation;
+    std::optional<std::string> programMaterial;
+  };
+  RequestHandle requestInternal(Input input, const RequestOptions& options,
+                                std::optional<NativeConversationContinuation> continuation,
+                                std::optional<TrainingSubmission> training) const;
+  /** Submit one training request through the maintained native request path. */
+  RequestHandle requestTrainingInternal(const TrainingSpec& spec,
+                                        const NativeRequestOptions& options,
+                                        std::shared_ptr<const PlacementStrategy> placement = {}) const;
   Conversation openConversationInternal(const ConversationOptions& options) const;
 
   std::shared_ptr<const PreparedModelPackage> m_package;

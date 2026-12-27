@@ -13,6 +13,8 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-cancellation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-training-session.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-replica-strategy.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/DecodeStateIdentity.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
@@ -934,6 +936,32 @@ struct NativeInferenceHandle::Operation
   std::uint64_t deliveryOverflows = 0; // reliable stream publication failures (internal)
   std::uint64_t nextEventSequence = 0;
 
+  /** One member's last accepted training progress sample. */
+  struct TrainingProgressRole
+  {
+    std::uint64_t expiresAtMs = 0;
+    std::uint64_t sequence = 0;
+    std::uint64_t completed = 0;
+    std::string phase;
+    std::string failureBoundary;
+  };
+
+  /** Training progress consumed from authenticated Provider status. A status
+   * message is an observation only; it never decides a commit. Guarded by
+   * `mutex`. */
+  struct TrainingProgress
+  {
+    /** Committed plan roles and their Provider identities. */
+    std::map<std::string, std::string> providerByRole;
+    /** Core's authoritative Selection digest per Provider, fixed on first sight. */
+    std::map<std::string, std::string> selectionDigestByProvider;
+    std::map<std::string, TrainingProgressRole> roles;
+    /** Providers with one outstanding QuerySelectionStatus. */
+    std::set<std::string> queriesInFlight;
+    bool queriesDisabled = false;
+  } trainingProgress;
+  std::function<void()> cancelTrainingProgressRefresh;
+
   // Requester acceptance is process-local state, not a Provider commit or a
   // durable conversation checkpoint. Only the serial request worker accepts
   // events; the mutex also fences concurrent cancel/deadline transitions.
@@ -1137,6 +1165,278 @@ makeTerminalEvent(const NativeInferenceHandle::Operation& operation)
   return event;
 }
 
+// ---------------------------------------------------------------------------
+// Training progress consumption.
+// ---------------------------------------------------------------------------
+
+constexpr std::chrono::milliseconds NATIVE_TRAINING_PROGRESS_INTERVAL{1000};
+constexpr int NATIVE_TRAINING_PROGRESS_QUERY_TIMEOUT_MS = 500;
+
+std::uint64_t
+nativeWallClockMs()
+{
+  const auto value = std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count();
+  return value > 0 ? static_cast<std::uint64_t>(value) : 0;
+}
+
+/** Consume one authenticated status row of a training request. Runs on the
+ * Face I/O thread. Every Provider, Selection, attempt, sequence and validity
+ * binding is checked; a rejected or expired sample never moves a role
+ * backwards and never decides a commit. */
+void
+consumeTrainingProgressStatus(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
+                              const ndn_service_framework::SelectionExecutionStatus& status,
+                              std::uint64_t attempt)
+{
+  std::string coreRequestId;
+  {
+    std::lock_guard<std::mutex> lock(operation->mutex);
+    if (operation->cancelled->load() || operation->attempt != attempt ||
+        operation->phase == DiRequestPhase::Terminal || !operation->planned)
+      return;
+    coreRequestId = operation->coreRequestId;
+  }
+  if (status.requestId.toUri() != coreRequestId)
+    return;
+  const auto provider = status.providerName.toUri();
+  {
+    std::lock_guard<std::mutex> lock(operation->mutex);
+    auto& progress = operation->trainingProgress;
+    const auto known = progress.selectionDigestByProvider.find(provider);
+    if (known == progress.selectionDigestByProvider.end()) {
+      // Only a Provider of the committed plan may contribute, and its Selection
+      // digest is fixed on first sight.
+      bool committed = false;
+      for (const auto& [role, name] : progress.providerByRole) {
+        if (name == provider) {
+          committed = true;
+          break;
+        }
+      }
+      if (!committed || status.selectionDigest.empty())
+        return;
+      progress.selectionDigestByProvider.emplace(provider, status.selectionDigest);
+    }
+    else if (status.selectionDigest != known->second) {
+      return;
+    }
+  }
+  const auto nowMs = nativeWallClockMs();
+  for (const auto& member : status.memberStatuses) {
+    if (!member.providerName.equals(status.providerName) ||
+        member.requestId.toUri() != coreRequestId ||
+        member.selectionDigest != status.selectionDigest || member.attempt != attempt ||
+        member.operation != "training" ||
+        member.detailsSchema != NATIVE_TRAINING_PROGRESS_SCHEMA_V1 ||
+        member.detailsPayload.empty() || member.expiresAtMs <= nowMs)
+      continue;
+    NativeJson details;
+    try {
+      details = nativeParseJson(std::string(member.detailsPayload.begin(),
+                                            member.detailsPayload.end()));
+    }
+    catch (const std::exception&) {
+      continue;
+    }
+    std::lock_guard<std::mutex> lock(operation->mutex);
+    if (operation->cancelled->load() || operation->attempt != attempt ||
+        operation->phase == DiRequestPhase::Terminal || !operation->planned)
+      return;
+    const auto& core = operation->planned->sealed.core;
+    const auto& plan = core.executionPlan.training;
+    const auto& role = member.role;
+    auto& progress = operation->trainingProgress;
+    const auto owner = progress.providerByRole.find(role);
+    const auto contract = core.roleContracts().find(role);
+    if (!plan || owner == progress.providerByRole.end() || owner->second != provider ||
+        contract == core.roleContracts().end() || !contract->second.trainingBinding ||
+        !NativeTrainingProgressReport::matchesPlan(details, role, *plan) ||
+        details.at("request_id") != coreRequestId ||
+        details.at("plan_digest") != contract->second.trainingBinding->planDigest ||
+        details.at("sequence") != member.sequence)
+      continue;
+
+    const auto completed = details.at("completed").get<std::uint64_t>();
+    auto& entry = progress.roles[role];
+    if (member.sequence <= entry.sequence || completed < entry.completed)
+      continue;
+    entry.expiresAtMs = member.expiresAtMs;
+    entry.sequence = member.sequence;
+    entry.completed = completed;
+    entry.phase = details.at("phase").get<std::string>();
+    entry.failureBoundary = details.at("failure_boundary").get<std::string>();
+  }
+}
+
+/** Read the authenticated status snapshot and refresh every member that has no
+ * valid sample, with at most one in-flight query per member. Runs on the Face
+ * I/O thread. */
+void
+refreshTrainingProgress(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
+                        std::uint64_t attempt)
+{
+  std::string coreRequestId;
+  std::string serviceName;
+  {
+    std::lock_guard<std::mutex> lock(operation->mutex);
+    if (operation->cancelled->load() || operation->attempt != attempt ||
+        operation->phase == DiRequestPhase::Terminal || !operation->runtime)
+      return;
+    coreRequestId = operation->coreRequestId;
+    serviceName = operation->runtime->contract.serviceName;
+  }
+  if (serviceName.empty())
+    return;
+  const auto statuses = operation->user->GetCollaborationStatusSnapshot(ndn::Name(coreRequestId));
+  for (const auto& status : statuses)
+    consumeTrainingProgressStatus(operation, status, attempt);
+
+  std::vector<std::pair<std::string, std::string>> pending;
+  {
+    std::lock_guard<std::mutex> lock(operation->mutex);
+    auto& progress = operation->trainingProgress;
+    if (progress.queriesDisabled || operation->cancelled->load())
+      return;
+    if (std::chrono::steady_clock::now() >= operation->deadline) {
+      progress.queriesDisabled = true;
+      return;
+    }
+    for (const auto& [role, provider] : progress.providerByRole) {
+      if (progress.queriesInFlight.count(provider) != 0)
+        continue;
+      const auto digest = progress.selectionDigestByProvider.find(provider);
+      if (digest == progress.selectionDigestByProvider.end() || digest->second.empty())
+        continue;
+      const auto entry = progress.roles.find(role);
+      if (entry != progress.roles.end() && entry->second.expiresAtMs > nativeWallClockMs())
+        continue;
+      pending.emplace_back(provider, digest->second);
+      progress.queriesInFlight.insert(provider);
+    }
+  }
+  for (const auto& [provider, digest] : pending) {
+    const auto weak = std::weak_ptr<NativeInferenceHandle::Operation>(operation);
+    try {
+      operation->user->QuerySelectionStatus(
+        ndn::Name(provider), ndn::Name(serviceName), digest,
+        [weak, attempt, provider] (const ndn_service_framework::SelectionExecutionStatus& status) {
+          const auto current = weak.lock();
+          if (!current)
+            return;
+          {
+            std::lock_guard<std::mutex> lock(current->mutex);
+            current->trainingProgress.queriesInFlight.erase(provider);
+          }
+          consumeTrainingProgressStatus(current, status, attempt);
+        },
+        [weak, provider] (const ndn::Name&) {
+          if (const auto current = weak.lock()) {
+            std::lock_guard<std::mutex> lock(current->mutex);
+            current->trainingProgress.queriesInFlight.erase(provider);
+          }
+        },
+        NATIVE_TRAINING_PROGRESS_QUERY_TIMEOUT_MS);
+    }
+    catch (const std::exception&) {
+      std::lock_guard<std::mutex> lock(operation->mutex);
+      operation->trainingProgress.queriesInFlight.erase(provider);
+    }
+  }
+}
+
+/** Schedule the next bounded training progress refresh. The refresh stops at
+ * the request deadline, at a terminal transition and after cancellation, so no
+ * query outlives its request. */
+void
+scheduleTrainingProgressRefresh(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
+                                std::uint64_t attempt) noexcept
+{
+  try {
+    std::lock_guard<std::mutex> lock(operation->mutex);
+    if (!operation->options.training || operation->cancelled->load() ||
+        operation->attempt != attempt || operation->phase != DiRequestPhase::Committed ||
+        operation->trainingProgress.queriesDisabled || !operation->planned)
+      return;
+    auto& progress = operation->trainingProgress;
+    if (progress.providerByRole.empty()) {
+      progress.providerByRole = operation->planned->sealed.core.assignment.providerByRole;
+    }
+    if (progress.providerByRole.empty())
+      return;
+    const auto due = std::min(operation->deadline,
+                              std::chrono::steady_clock::now() + NATIVE_TRAINING_PROGRESS_INTERVAL);
+    if (due >= operation->deadline)
+      return;
+    auto ticket = operation->operationRuntime->acquire();
+    const auto weak = std::weak_ptr<NativeInferenceHandle::Operation>(operation);
+    operation->cancelTrainingProgressRefresh = operation->operationRuntime->scheduleAt(
+      ticket, due, [weak, attempt] {
+        const auto current = weak.lock();
+        if (!current)
+          return;
+        {
+          std::lock_guard<std::mutex> guard(current->mutex);
+          current->cancelTrainingProgressRefresh = {};
+          if (current->cancelled->load() || current->attempt != attempt ||
+              current->phase != DiRequestPhase::Committed)
+            return;
+        }
+        try {
+          current->user->postToIo([current, attempt] {
+            refreshTrainingProgress(current, attempt);
+          });
+        }
+        catch (const std::exception&) {
+          return;
+        }
+        scheduleTrainingProgressRefresh(current, attempt);
+      });
+  }
+  catch (const std::exception&) {
+    // A stopping scheduler cannot invalidate an already committed request.
+  }
+}
+
+/** Overlay the last accepted training progress on the request lifecycle
+ * snapshot. A status message never decides a terminal phase. */
+void
+applyTrainingProgress(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
+                      RequestProgress& snapshot)
+{
+  std::lock_guard<std::mutex> lock(operation->mutex);
+  if (!operation->options.training || !operation->planned)
+    return;
+  const auto& plan = operation->planned->sealed.core.executionPlan.training;
+  if (!plan)
+    return;
+  snapshot.total = plan->totalSteps();
+  if (snapshot.phase == RequestPhase::SUCCEEDED) {
+    snapshot.completed = snapshot.total;
+    return;
+  }
+  // Only the coordinator can report an all-member Applied boundary. Keep
+  // sequence numbers after expiry to reject stale observations.
+  const auto& roles = operation->trainingProgress.roles;
+  const auto found = roles.find(plan->coordinatorRole());
+  if (found == roles.end() || found->second.expiresAtMs <= nativeWallClockMs())
+    return;
+  const auto& progress = found->second;
+  snapshot.completed = progress.completed;
+  if (snapshot.phase == RequestPhase::FAILED || snapshot.phase == RequestPhase::CANCELLED)
+    return;
+  if (progress.phase != "start" && snapshot.phase == RequestPhase::AWAITING_EXECUTION)
+    snapshot.phase = RequestPhase::EXECUTING;
+  if (progress.phase == "failed" && snapshot.failureCode.empty()) {
+    snapshot.failureCode = "NATIVE_TRAINING_MEMBER_FAILED";
+    snapshot.failureBoundary = progress.failureBoundary;
+  }
+}
+
+/** Request lifecycle snapshot without any training overlay. */
+RequestProgress
+lifecycleProgress(const std::shared_ptr<NativeInferenceHandle::Operation>& operation);
+
 void
 publishEvent(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
              NativeInferenceEvent event, bool requirePending = false);
@@ -1253,6 +1553,7 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
   bool cancelCore = false;
   std::function<void()> cancelRecoveryRetry;
   std::function<void()> cancelProbeRefresh;
+  std::function<void()> cancelTrainingProgressRefresh;
   RecoveryExpectations cancelledRecovery;
   NativeCancellationTargets cancellationTargets;
   bool fenceBeforeRemote = false;
@@ -1353,6 +1654,11 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
     cancelBootstrapRetry = std::move(operation->cancelBootstrapRetry);
     cancelRecoveryRetry = std::move(operation->cancelRecoveryRetry);
     cancelProbeRefresh = std::move(operation->cancelProbeRefresh);
+    cancelTrainingProgressRefresh = std::move(operation->cancelTrainingProgressRefresh);
+    // No status query may outlive its request: a cancelled or terminal
+    // training request leaves no dangling query behind.
+    operation->trainingProgress.queriesDisabled = true;
+    operation->trainingProgress.queriesInFlight.clear();
   }
   // Conversation rollback is part of the internal terminal transition. It
   // must finish before either the event reader or result waiter can observe a
@@ -1452,6 +1758,7 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
   if (cancelBootstrapRetry) cancelBootstrapRetry();
   if (cancelRecoveryRetry) cancelRecoveryRetry();
   if (cancelProbeRefresh) cancelProbeRefresh();
+  if (cancelTrainingProgressRefresh) cancelTrainingProgressRefresh();
   if (cancelCore && !deferConversationCleanup) {
     const auto user = operation->user;
     const auto id = ndn::Name(operation->coreRequestId);
@@ -3268,6 +3575,10 @@ awaitCoreRequestBootstrap(
       ready();
     }
     catch (const NativeDiError& error) { failOperation(operation, error, sourceAttempt); }
+    catch (const std::exception& error) { failOperation(operation, NativeDiError(
+      "NATIVE_REQUEST_BEGIN_FAILED", "runtime", "bootstrap",
+      std::string("Core bootstrap wait failed: ") + error.what(),
+      operation->requestId, sourceAttempt), sourceAttempt); }
     catch (...) { failOperation(operation, NativeDiError(
       "NATIVE_REQUEST_BEGIN_FAILED", "runtime", "bootstrap", "Core bootstrap wait failed",
       operation->requestId, sourceAttempt), sourceAttempt); }
@@ -3596,6 +3907,7 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
                 }
               }
               scheduleProbeRefresh(operation, sourceAttempt);
+              scheduleTrainingProgressRefresh(operation, sourceAttempt);
               if (recover) enqueueOperation(operation, [operation, sourceAttempt] {
                 pollConversationRecovery(operation, sourceAttempt);
               }, "recovery-ready");
@@ -3738,7 +4050,15 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
               "response lacks the terminal Provider transport binding", operation->requestId, sourceAttempt);
           auto adapter = operation->adapters->find(operation->model.adapterId);
           NativeInferenceResult result;
-          result.payload = adapter->decodeResult(message.getPayload());
+          if (operation->options.training) {
+            // The Provider returns the encoded training result through the
+            // terminal response path; the requester stores it verbatim.
+            const auto payload = message.getPayload();
+            result.payload.assign(payload.begin(), payload.end());
+          }
+          else {
+            result.payload = adapter->decodeResult(message.getPayload());
+          }
           if (operation->options.generation &&
               !operation->validateGenerationFinal(sourceAttempt, result.payload))
             return;
@@ -3922,6 +4242,10 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
         operation->controlStatistics, discoveryPayload, operation->forceExternalInput);
     }
     catch (const NativeDiError& error) { failOperation(operation, error, sourceAttempt); }
+    catch (const std::exception& error) { failOperation(operation, NativeDiError(
+      "NATIVE_REQUEST_BEGIN_FAILED", "runtime", "begin",
+      std::string("Core request start failed: ") + error.what(),
+      operation->requestId, sourceAttempt), sourceAttempt); }
     catch (...) { failOperation(operation, NativeDiError(
       "NATIVE_REQUEST_BEGIN_FAILED", "runtime", "begin", "Core request start failed",
       operation->requestId, sourceAttempt), sourceAttempt); }
@@ -4091,7 +4415,11 @@ dispatchOperation(const std::shared_ptr<NativeInferenceHandle::Operation>& opera
                                    operation->options.providerNames),
         operation->runtime ? operation->runtime->requesterIdentity : std::string{},
     operation->runtime ? operation->runtime->optionsTransport : std::string("INLINE"),
-    operation->options.workStatistics, operation->preparedInput->automaticShapeSeed);
+    operation->options.workStatistics, operation->preparedInput->automaticShapeSeed,
+    operation->options.training
+      ? std::optional<NativeTrainingRequestBinding>(*operation->options.training)
+      : std::nullopt,
+    operation->options.trainingProgramMaterial);
     }
     catch (const std::exception& error) {
       std::string detail = "native request contract encoding failed";
@@ -4279,15 +4607,27 @@ NativeInferenceHandle::progress() const
 {
   if (!m_operation)
     throw NativeDiError("INVALID_HANDLE", "local", "handle", "native inference handle is empty");
+  auto snapshot = lifecycleProgress(m_operation);
+  // A training request adds its validated, monotone Provider progress to the
+  // unchanged request lifecycle snapshot.
+  applyTrainingProgress(m_operation, snapshot);
+  return snapshot;
+}
+
+namespace {
+
+RequestProgress
+lifecycleProgress(const std::shared_ptr<NativeInferenceHandle::Operation>& operation)
+{
   RequestProgress snapshot;
   {
-    std::lock_guard<std::mutex> lock(m_operation->mutex);
-    if (m_operation->maxGenerationTokens != 0) {
-      if (m_operation->options.stream || !m_operation->acceptedTokenIds.empty())
-        snapshot.completed = m_operation->acceptedTokenIds.size();
-      snapshot.total = m_operation->maxGenerationTokens;
+    std::lock_guard<std::mutex> lock(operation->mutex);
+    if (operation->maxGenerationTokens != 0) {
+      if (operation->options.stream || !operation->acceptedTokenIds.empty())
+        snapshot.completed = operation->acceptedTokenIds.size();
+      snapshot.total = operation->maxGenerationTokens;
     }
-    switch (m_operation->phase) {
+    switch (operation->phase) {
       case DiRequestPhase::New:
         return snapshot;
       case DiRequestPhase::PreparingInput:
@@ -4301,9 +4641,9 @@ NativeInferenceHandle::progress() const
         return snapshot;
       case DiRequestPhase::Committed:
         snapshot.phase = RequestPhase::AWAITING_EXECUTION;
-        if (m_operation->acceptedTerminalHint != "NONE")
+        if (operation->acceptedTerminalHint != "NONE")
           snapshot.phase = RequestPhase::FINALIZING;
-        else if (!m_operation->acceptedTokenIds.empty())
+        else if (!operation->acceptedTokenIds.empty())
           snapshot.phase = RequestPhase::EXECUTING;
         return snapshot;
       case DiRequestPhase::Terminal:
@@ -4313,18 +4653,18 @@ NativeInferenceHandle::progress() const
 
   // The internal terminal phase fences callbacks. Core publishes the result after rollback.
   // Read Core outside the request mutex, since Core's event gate takes both in the other order.
-  if (m_operation->coreState->isPending()) {
+  if (operation->coreState->isPending()) {
     snapshot.phase = RequestPhase::FINALIZING;
     return snapshot;
   }
-  if (m_operation->coreState->succeeded()) {
+  if (operation->coreState->succeeded()) {
     snapshot.phase = RequestPhase::SUCCEEDED;
     return snapshot;
   }
   snapshot.phase = RequestPhase::FAILED;
   snapshot.failureCode = "NATIVE_REQUEST_FAILED";
   snapshot.failureBoundary = "request";
-  if (const auto failure = m_operation->coreState->failure()) {
+  if (const auto failure = operation->coreState->failure()) {
     try {
       std::rethrow_exception(failure);
     }
@@ -4337,6 +4677,7 @@ NativeInferenceHandle::progress() const
   }
   return snapshot;
 }
+} // namespace
 
 NativeInferenceDiagnostics NativeInferenceHandle::diagnostics() const
 {
@@ -4708,7 +5049,56 @@ NativeInferenceClient::requestCooperative(
   if (!cooperativeSplitter || !cooperativePlacement)
     throw NativeDiError("INVALID_REQUEST", "local", "request",
                         "cooperative request strategies are required");
-  auto splitterIdentity = cooperativeSplitter->identity();
+  // A training request is planned by the bounded full-replica strategy from a
+  // request-owned runtime copy. The shared client runtime stays unchanged, so
+  // every ordinary inference request keeps its exact meaning.
+  NativeRequestOptions requestOptions = options;
+  std::shared_ptr<const CooperativeModelSplitStrategy> requestSplitter = cooperativeSplitter;
+  std::shared_ptr<const NativeRequestRuntime> requestRuntime = m_runtime;
+  if (options.training) {
+    if (!m_runtime)
+      throw NativeDiError("INVALID_CLIENT_CONFIGURATION", "local", "request",
+                          "training requests require native request planning");
+    if (options.stream || options.generation || options.conversation)
+      throw NativeDiError("DI_TRAINING_OPTIONS_CONFLICT", "local", "request",
+                          "training requests reject generation, conversation and streaming");
+    if (m_runtime->trainingSealerCertificateName.empty() ||
+        m_runtime->trainingSealerKeyChain == nullptr)
+      throw NativeDiError("DI_TRAINING_SEALER_REQUIRED", "local", "request",
+                          "training requires this requester's ECDSA sealer certificate and key chain");
+    const auto& spec = options.training->spec;
+    if ((!spec.restoreReference.empty() && !spec.restore) ||
+        (spec.restore &&
+         spec.restore->originalAttemptEpoch == std::numeric_limits<std::uint64_t>::max()))
+      throw NativeDiError("DI_TRAINING_RESTORE_INVALID", "local", "request",
+                          "restore requires a protected reference and a fresh attempt epoch");
+    auto binding = *options.training;
+    binding.requesterIdentity = m_runtime->requesterIdentity;
+    try {
+      binding.validate();
+    }
+    catch (const std::exception& error) {
+      throw NativeDiError("DI_TRAINING_REQUEST_BINDING_INVALID", "local", "request", error.what());
+    }
+    if (!m_runtime->planningCache || m_runtime->planningCache->candidates.size() != 1 ||
+        m_runtime->planningCache->candidates.front().roles.size() != 1)
+      throw NativeDiError("DI_TRAINING_TEMPLATE_UNAVAILABLE", "local", "request",
+                          "prepared planning cache has no single FULL source candidate");
+    try {
+      requestSplitter = std::make_shared<const TrainingReplicaStrategy>(
+        binding, m_runtime->planningCache->candidates.front().candidate);
+    }
+    catch (const std::exception& error) {
+      throw NativeDiError("DI_TRAINING_SPLITTER_REQUIRED", "local", "request", error.what());
+    }
+    auto bound = std::make_shared<const NativeTrainingRequestBinding>(std::move(binding));
+    auto configured = *m_runtime;
+    configured.training = bound;
+    requestRuntime = std::make_shared<const NativeRequestRuntime>(std::move(configured));
+    requestOptions.training = bound;
+    requestOptions.enableRemoteCancellation = true;
+  }
+  auto splitterIdentity = requestSplitter->identity();
   validateNativePlacementRoster(options, cooperativePlacement->identity());
   std::shared_ptr<NativeInferenceHandle::Operation> operation;
   {
@@ -4778,7 +5168,7 @@ NativeInferenceClient::requestCooperative(
     operation->ownerLease = m_ownerLease;
     operation->model = model;
     operation->input = input;
-    operation->options = options;
+    operation->options = requestOptions;
     if (options.workStatistics) {
       try {
         operation->controlStatistics =
@@ -4789,11 +5179,11 @@ NativeInferenceClient::requestCooperative(
       }
     }
     operation->splitterIdentity = std::move(splitterIdentity);
-    operation->cooperativeSplitter = std::move(cooperativeSplitter);
+    operation->cooperativeSplitter = std::move(requestSplitter);
     operation->cooperativePlacement = std::move(cooperativePlacement);
     operation->preparation = m_preparation;
     operation->requestContract = m_requestContract;
-    operation->runtime = m_runtime;
+    operation->runtime = requestRuntime;
     operation->admission = m_admission;
     operation->adapters = m_adapters;
     operation->ioCleanupState = m_ioCleanupState;
@@ -4824,7 +5214,8 @@ NativeInferenceClient::requestCooperative(
       std::to_string(NEXT_REQUEST_ID.fetch_add(1));
     operation->requestId = ndn::Name("/NDNSF/DI/REQUEST").append(operation->publicRequestId).toUri();
     operation->coreRequestId = operation->requestId;
-    operation->attempt = 1;
+    operation->attempt = options.training && options.training->spec.restore
+      ? options.training->spec.restore->originalAttemptEpoch + 1 : 1;
     // Compute both deadlines at submission. Waits and cancels never re-arm them.
     const auto submittedAt = m_now();
     // Freeze the wire wall-clock expiry at the same submission boundary.

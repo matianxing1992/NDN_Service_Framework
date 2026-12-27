@@ -706,6 +706,11 @@ std::string NativeSplitCandidate::canonicalJson() const
       executionPlanJson["stage_layout"] = std::move(stages);
     }
   }
+  // A sealed training template changes what the request means, so it is bound
+  // into the candidate identity. Only a training candidate carries one, so every
+  // existing candidate's canonical bytes and digest stay exactly as before.
+  if (executionPlan.training)
+    executionPlanJson["training_template"] = nativeTrainingPlanJson(*executionPlan.training);
   auto value = NativeJson{
     {"source", source}, {"splitter", {{"name", splitter.name}, {"version", splitter.version},
       {"state_digest", splitter.configurationDigest}, {"deterministic", splitter.deterministic}}},
@@ -769,6 +774,34 @@ void NativeSplitCandidate::validateImpl(const NativeGraphSnapshot& graph,
       fragmentsByRole.size() != roles.size() || artifactsByRole.size() != roles.size() ||
       requirementsByRole.size() != roles.size()) {
     throw std::invalid_argument("split candidate role cover is incomplete");
+  }
+  // A training candidate carries no step template, no state values and no stage
+  // layout, and every role is a full replica of the same source graph.
+  const bool training = executionPlan.training.has_value();
+  if (training) {
+    if (!executionPlan.steps.empty() || !executionPlan.stepPlanVersion.empty() ||
+        !executionPlan.stageLayout.empty() || !executionPlan.stateInitialValues.empty() ||
+        executionPlan.tensorDegree != 1) {
+      throw std::invalid_argument("training candidate cannot carry a step or state template");
+    }
+    if (executionPlan.roles != executionPlan.training->roles()) {
+      throw std::invalid_argument("training candidate roles differ from its sealed template");
+    }
+    std::set<std::string> nodeIds;
+    for (const auto& node : graph.nodes) nodeIds.insert(node.id);
+    if (roleNodeIdsByRole.size() != roles.size()) {
+      throw std::invalid_argument("training candidate role cover is incomplete");
+    }
+    for (const auto& role : roles) {
+      const auto found = roleNodeIdsByRole.find(role);
+      if (found == roleNodeIdsByRole.end()) {
+        throw std::invalid_argument("training candidate role has no node cover");
+      }
+      const std::set<std::string> cover(found->second.begin(), found->second.end());
+      if (found->second.size() != nodeIds.size() || cover != nodeIds) {
+        throw std::invalid_argument("training candidate role is not a full graph replica");
+      }
+    }
   }
   // Every declared source transform must bind an existing role and carry a
   // complete, self-consistent bounded descriptor. A malformed transform would
@@ -848,9 +881,18 @@ void NativeSplitCandidate::validateImpl(const NativeGraphSnapshot& graph,
       throw std::invalid_argument("split candidate artifact or resource requirement is invalid");
     }
   }
-  if (inputIngressRole.empty() != resultEgressRole.empty() ||
-      (!inputIngressRole.empty() && (!roles.count(inputIngressRole) || !roles.count(resultEgressRole))))
+  if (training) {
+    // A training plan has no source ingress role, and the coordinator is the
+    // only terminal response owner.
+    if (!inputIngressRole.empty() ||
+        resultEgressRole != executionPlan.training->coordinatorRole()) {
+      throw std::invalid_argument("split candidate ingress/egress role is undeclared");
+    }
+  }
+  else if (inputIngressRole.empty() != resultEgressRole.empty() ||
+      (!inputIngressRole.empty() && (!roles.count(inputIngressRole) || !roles.count(resultEgressRole)))) {
     throw std::invalid_argument("split candidate ingress/egress role is undeclared");
+  }
   std::set<std::string> ownedRoles;
   if (nodeRoles.size() != graph.nodes.size())
     throw std::invalid_argument("split candidate does not partition every graph node");
@@ -865,13 +907,16 @@ void NativeSplitCandidate::validateImpl(const NativeGraphSnapshot& graph,
   // which subgraph, so ownership of the source graph no longer has to cover the role
   // set. What must still hold is that every node has exactly one declared owner, which
   // the loop above checks. Without steps the original cover rule is unchanged, so a
-  // pipeline candidate still cannot declare a role that owns nothing.
-  if (executionPlan.steps.empty()) {
+  // pipeline candidate still cannot declare a role that owns nothing. A training
+  // candidate keeps `nodeRoles` single-valued and pointing at the coordinator; its
+  // per-role full replica cover is `roleNodeIdsByRole`, checked above, so the
+  // single-valued owner cover is not required to reach every role.
+  if (!training && executionPlan.steps.empty()) {
     if (ownedRoles != roles)
       throw std::invalid_argument("split candidate has a role without graph nodes");
   }
-  else if (!std::includes(roles.begin(), roles.end(),
-                          ownedRoles.begin(), ownedRoles.end())) {
+  else if (!training && !std::includes(roles.begin(), roles.end(),
+                                       ownedRoles.begin(), ownedRoles.end())) {
     // A node owner must be one of the candidate's roles; `roles` is a set here.
     throw std::invalid_argument("split candidate node owner is undeclared");
   }
@@ -932,14 +977,25 @@ void NativeSplitCandidate::validateImpl(const NativeGraphSnapshot& graph,
   // dependency instead carries a partial produced inside a step, which has no
   // source-graph edge at all; requiring it to be a legal cut would reject every
   // valid TP plan. Source cuts stay validated as a subset of legal cuts above.
-  if (executionPlan.steps.empty() && dependencyTensors != cuts)
+  // A training plan declares no source cut at all: its dependencies are the
+  // sealed training edge classes, not source-graph cuts.
+  if (training) {
+    if (!crossPartitionTensors.empty())
+      throw std::invalid_argument("training candidate declares a source cut");
+  }
+  else if (executionPlan.steps.empty() && dependencyTensors != cuts) {
     throw std::invalid_argument("split candidate dependency tensors do not match its cuts");
+  }
   // A step template legitimately makes the coarse role graph cyclic: two
   // tensor-parallel units exchange partials in both directions while the
   // token-local step DAG stays acyclic. When the plan carries steps, that DAG
   // is the authority; otherwise the original role-level check still applies
-  // unchanged.
-  if (executionPlan.steps.empty()) {
+  // unchanged. Training edge classes are legitimately cyclic too, so the sealed
+  // training template is the authority for a training plan.
+  if (training) {
+    executionPlan.validateSteps();
+  }
+  else if (executionPlan.steps.empty()) {
     std::vector<std::string> ready;
     for (const auto& role : incoming) if (!role.second) ready.push_back(role.first);
     std::size_t visited = 0;
@@ -953,7 +1009,18 @@ void NativeSplitCandidate::validateImpl(const NativeGraphSnapshot& graph,
   else {
     executionPlan.validateSteps();
   }
-  if (!tensorDegreesByRole.empty() || !rankArtifactDigestsByRole.empty()) {
+  if (training) {
+    // Every training role is one degree-one full replica, so it carries no
+    // per-rank artifact list of its own.
+    if (tensorDegreesByRole.size() != roles.size() || !rankArtifactDigestsByRole.empty())
+      throw std::invalid_argument("training candidate rank metadata cover is incomplete");
+    for (const auto& role : roles) {
+      const auto found = tensorDegreesByRole.find(role);
+      if (found == tensorDegreesByRole.end() || found->second != 1)
+        throw std::invalid_argument("training candidate role is not a degree-one replica");
+    }
+  }
+  else if (!tensorDegreesByRole.empty() || !rankArtifactDigestsByRole.empty()) {
     if (tensorDegreesByRole.size() != roles.size() || rankArtifactDigestsByRole.size() != roles.size())
       throw std::invalid_argument("split candidate rank metadata cover is incomplete");
     for (const auto& role : roles) {
@@ -1071,6 +1138,10 @@ void NativePlacementProposal::validate(const NativePlanningSnapshot& snapshot,
 std::vector<std::string>
 nativePlanRequiredCapabilities(const NativeExecutionPlan& plan)
 {
+  // A training template never combines with a step template, so it requires
+  // exactly the training capability and the manifest-protected tensor profile.
+  if (plan.training)
+    return {NATIVE_TRAINING_CAPABILITY_V1, "tensor-ecdsa-manifest-v1"};
   // A plan without a step template needs nothing beyond the legacy path, so an
   // old Provider stays admissible for ordinary pipeline execution.
   if (plan.steps.empty()) return {};
@@ -1097,6 +1168,8 @@ nativePlanRequiredCapabilities(const NativeExecutionPlan& plan)
 std::vector<std::string>
 nativePlanRequiredCapabilities(const NativeSplitCandidate& candidate)
 {
+  if (candidate.executionPlan.training)
+    return {NATIVE_TRAINING_CAPABILITY_V1, "tensor-ecdsa-manifest-v1"};
   auto required = nativePlanRequiredCapabilities(candidate.executionPlan);
   if (std::any_of(candidate.tensorIdentityByRole.begin(), candidate.tensorIdentityByRole.end(),
                   [] (const auto& item) { return !item.second.tensorShardV1.empty(); })) {
@@ -1135,6 +1208,17 @@ nativePlanRequiredCapabilities(const NativeSplitCandidate& candidate)
 std::vector<std::pair<std::string, std::string>>
 nativeDistinctProviderPairs(const NativeSplitCandidate& candidate)
 {
+  if (candidate.executionPlan.training) {
+    // Every training role is a full replica of the same program, so each pair of
+    // distinct roles must execute on distinct admitted Providers. The sealed
+    // role order (`trainer-0 .. trainer-{replicas-1}`) fixes the pair order.
+    const auto roles = candidate.executionPlan.training->roles();
+    std::vector<std::pair<std::string, std::string>> pairs;
+    for (std::size_t left = 0; left < roles.size(); ++left)
+      for (std::size_t right = left + 1; right < roles.size(); ++right)
+        pairs.emplace_back(roles[left], roles[right]);
+    return pairs;
+  }
   std::set<std::string> unbound;
   for (const auto& [id, transform] : candidate.sourceTransformByRole) {
     const auto recipe = nativeParseJson(transform);

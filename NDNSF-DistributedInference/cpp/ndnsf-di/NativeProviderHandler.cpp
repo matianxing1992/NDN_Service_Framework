@@ -1,6 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-training-session.hpp"
 
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-catalog.hpp"
@@ -354,6 +355,8 @@ decodeNativeProviderAssignment(const ndn::Buffer& payload,
     assign("securityPolicySnapshotDigest",
            "security_policy_snapshot_digest");
     assign("groupCapabilityV1", "group_capability_v1");
+    if (projection.plan.training)
+      fields["trainingManifestAuthentication"] = "ecdsa-manifest";
     const auto attempt = root.get_optional<std::uint64_t>("attempt");
     if (attempt) {
       fields["executionAttemptEpoch"] = std::to_string(*attempt);
@@ -2025,6 +2028,19 @@ static std::optional<std::vector<uint8_t>>
 finalResponsePayloadForRole(const RoleSpec& roleSpec, const ProviderRoleResult& result,
   const std::string& finalResponseScope, std::optional<bool> sealedTerminalOwner)
 {
+  if (roleSpec.training) {
+    // Only the sealed terminal owner returns the canonical training result, and
+    // only from the session's terminal scope, which the session fills once after
+    // the final Advance. No ordinary role output can answer instead.
+    if (!roleMayAnswerRequester(roleSpec, sealedTerminalOwner)) return std::nullopt;
+    const auto found = result.outputsByScope.find(NATIVE_TRAINING_RESULT_SCOPE);
+    if (found == result.outputsByScope.end()) return std::nullopt;
+    auto payload = terminalBundlePayload(found->second);
+    if (payload.size() > roleSpec.training->spec.maxResultBytes) {
+      throw std::runtime_error("training result exceeds the sealed result bound");
+    }
+    return payload;
+  }
   if (!roleMayAnswerRequester(roleSpec, sealedTerminalOwner) || finalResponseScope.empty()) {
     return std::nullopt;
   }
@@ -4536,6 +4552,25 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
         failInvocation("DI_SELECTION_GROUP_MAC_UNSUPPORTED");
         return;
       }
+      if (executionPlan.training) {
+        const auto& keys = ctx.assignment().scopeKeys;
+        for (std::size_t i = 0; i < executionPlan.dependencies.size(); ++i) {
+          const auto& edge = executionPlan.dependencies[i];
+          if (!ProviderGroupCoordinator::usesTrainingEdgeKey(edge.operationKind))
+            continue;
+          const bool participates = edge.producers.front() == role || edge.consumers.front() == role;
+          const auto key = keys.find(edge.keyScope);
+          if (!groupCoordinator || participates != (key != keys.end())) {
+            const bool delta = edge.operationKind == "DELTA" ||
+                               edge.operationKind == "DELTA_GROUP";
+            failInvocation(delta ? "DI_TRAINING_DELTA_SCOPE_MISMATCH"
+                                 : "DI_TRAINING_GRADIENT_SCOPE_MISMATCH");
+            return;
+          }
+          if (participates)
+            groupCoordinator->installTrainingEdgeKey(i, key->second);
+        }
+      }
       logProviderBoundaryStdout("POST_PROTECTED_GRANT_DONE", stageRequestId,
                                 ctx.localProvider().toUri(), role);
       const bool collectWorkerDiagnostics =
@@ -4887,6 +4922,120 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
       }
       logProviderBoundaryStdout("ROLE_SPEC_READY", stageRequestId,
                                 ctx.localProvider().toUri(), role);
+      const bool trainingRole = roleSpec.training != nullptr;
+      const std::string trainingPlanDigest = trainingRole
+        ? nativePlanningDigest(nativeCanonicalJson(roleSpec.training->canonicalJson()))
+        : std::string{};
+      std::optional<NativeTrainingRoleBindingV1> trainingBinding;
+      std::string trainingProgramMaterial;
+      bool trainingRoleAnswers = false;
+      if (trainingRole) {
+        // A training role is admitted before any runner starts and before any
+        // sample is read: the attempt must still be current, the role must
+        // carry no inference contract, the sealed plan must be the one this
+        // Selection binds, and a training adapter must be configured.
+        const bool attemptCurrent = ctx.hasCurrentWorkAuthority() &&
+          (!executionAttempt || state->attemptAuthority.isAuthoritative(*executionAttempt)) &&
+          std::chrono::steady_clock::now() < ctx.assignment().workDeadline &&
+          (!ctx.isStreamed() || !ctx.streamCancelled());
+        if (!attemptCurrent) {
+          completeExecutionLease();
+          failInvocation("DI_TRAINING_ATTEMPT_EXPIRED");
+          return;
+        }
+        // A multi-replica training role carries its sealed training edges in the
+        // ordinary input/output sets, because the worker builds the delivery
+        // port from them. Only an edge that is not a sealed training edge of
+        // this role's own plan conflicts; a step template or an authenticated
+        // generation still does.
+        bool trainingContractConflict =
+          roleSpec.steps != nullptr || authenticatedGeneration.enabled;
+        if (roleSpec.training) {
+          const auto& sealedEdges = roleSpec.training->edges;
+          const auto isSealedEdge = [&sealedEdges, &roleSpec] (const DependencyEdge& edge,
+                                                                bool output) {
+            return std::any_of(sealedEdges.begin(), sealedEdges.end(),
+              [&edge, &roleSpec, output] (const NativeTrainingPlanEdgeV1& sealed) {
+                if (sealed.operationKind != edge.operationKind ||
+                    sealed.writers.front() != edge.producerRole) {
+                  return false;
+                }
+                if (output) return edge.producerRole == roleSpec.role;
+                return edge.consumerRole == roleSpec.role &&
+                  std::find(sealed.readers.begin(), sealed.readers.end(), roleSpec.role) !=
+                    sealed.readers.end();
+              });
+          };
+          for (const auto& edge : roleSpec.inputs)
+            if (!isSealedEdge(edge, false)) trainingContractConflict = true;
+          for (const auto& edge : roleSpec.outputs)
+            if (!isSealedEdge(edge, true)) trainingContractConflict = true;
+        }
+        else if (!roleSpec.inputs.empty() || !roleSpec.outputs.empty()) {
+          trainingContractConflict = true;
+        }
+        if (trainingContractConflict) {
+          completeExecutionLease();
+          failInvocation("DI_TRAINING_ROLE_CONTRACT_CONFLICT");
+          return;
+        }
+        if (selectionProjection) {
+          const auto& contract = selectionProjection->selectedRoleContract();
+          if (!contract.trainingBinding ||
+              contract.trainingBinding->planDigest != trainingPlanDigest) {
+            completeExecutionLease();
+            failInvocation("DI_TRAINING_FOREIGN_PLAN");
+            return;
+          }
+          trainingBinding = contract.trainingBinding;
+          trainingRoleAnswers = selectionProjection->dataflow.terminalResponseOwner;
+        }
+        if (!trainingBinding) {
+          completeExecutionLease();
+          failInvocation("DI_TRAINING_FOREIGN_PLAN");
+          return;
+        }
+        if (config.executionPolicy != "DATA_DRIVEN_V2" || !config.runnerPreparationFactory ||
+            !config.training || !config.trainingSessionPreparationFactory) {
+          completeExecutionLease();
+          failInvocation("DI_TRAINING_ADAPTER_MISSING");
+          return;
+        }
+        // The Requester checked the signed offers during placement. Independently
+        // enforce this Provider's permission before preparing a runner or opening a shard.
+        const auto& owners = selectionProjection->grantLeaseScope
+          ? selectionProjection->grantLeaseScope->providerByRole : assignment.providerByRole;
+        if (!config.training->authorizesRole(ctx.requesterName().toUri(), *trainingBinding,
+                                             owners)) {
+          completeExecutionLease();
+          failInvocation("DI_TRAINING_ROLE_NOT_AUTHORIZED");
+          return;
+        }
+        // The program material is protected request input. It is read from the
+        // admitted request envelope, which the parser already verified against
+        // the request's own training binding, and never from an ACK or a
+        // discovery projection.
+        const auto trainingRequest = parseNativeRequestEnvelope(requestPayloadText);
+        const auto delivered = trainingRequest
+          ? nativeRequestTrainingProgramMaterial(*trainingRequest) : std::nullopt;
+        if (delivered) {
+          if (delivered->size() > config.training->maxProgramMaterialBytes) {
+            completeExecutionLease();
+            failInvocation("DI_TRAINING_PROGRAM_MATERIAL_TOO_LARGE");
+            return;
+          }
+          trainingProgramMaterial = *delivered;
+        }
+        else if (config.training->programMaterialSource) {
+          trainingProgramMaterial =
+            config.training->programMaterialSource(trainingBinding->programDigest);
+        }
+        if (trainingProgramMaterial.empty()) {
+          completeExecutionLease();
+          failInvocation("DI_TRAINING_PROGRAM_MATERIAL_MISSING");
+          return;
+        }
+      }
       const auto localWorkCurrent = [&ctx, state, executionAttempt] {
         return ctx.hasCurrentWorkAuthority() &&
                (!executionAttempt || state->attemptAuthority.isAuthoritative(*executionAttempt)) &&
@@ -5244,6 +5393,141 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
       else {
         reportStatus(readinessOperationId, "ensure-deployment", "DONE", 1,
                      1.0, "READY");
+      }
+
+      if (trainingRole && prepareRunner) {
+        // A training role is prepared by the configured adapter, and the
+        // prepared runner must be a training session bound to exactly this
+        // Selection's plan, request, attempt, role and adapter. A wrong adapter
+        // or a foreign plan is rejected here, before the session starts and
+        // before any sample is read.
+        auto trainingPreparation = std::move(prepareRunner);
+        const auto expectedAdapter = selectionProjection
+          ? selectionProjection->selectedRoleContract().adapterId : std::string{};
+        const auto expectedRequestId = roleExecutionAttempt
+          ? roleExecutionAttempt->requestId : ctx.sessionId();
+        const auto expectedAttempt = roleExecutionAttempt
+          ? roleExecutionAttempt->attemptEpoch : std::uint64_t{1};
+        const auto trainingStatusSequence =
+          std::make_shared<std::atomic<std::uint64_t>>(0);
+        const auto trainingStatusAttempt = expectedAttempt;
+        // Every wait of the session is bounded by the earliest of the request
+        // validity of the authenticated Selection, the execution lease and the
+        // local fence. The lease deadline already carries the tighter local
+        // execution fence, so it is also the local bound; a request deadline
+        // beyond it cannot extend anything and is clamped to it.
+        const auto trainingLeaseDeadline = ctx.assignment().workDeadline;
+        std::optional<std::chrono::steady_clock::time_point> trainingRequestDeadline;
+        if (selectionProjection && selectionProjection->deadlineMs != 0) {
+          const auto trainingSteadyNow = std::chrono::steady_clock::now();
+          const auto trainingNowEpoch =
+            static_cast<std::uint64_t>(std::max<long long>(0, epochMs()));
+          const auto trainingLeaseRemainingMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+              trainingLeaseDeadline - trainingSteadyNow).count();
+          const auto trainingRemainingMs = selectionProjection->deadlineMs > trainingNowEpoch
+            ? std::min<std::int64_t>(
+                static_cast<std::int64_t>(std::min<std::uint64_t>(
+                  selectionProjection->deadlineMs - trainingNowEpoch,
+                  static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))),
+                std::max<std::int64_t>(0, trainingLeaseRemainingMs))
+            : std::int64_t{0};
+          trainingRequestDeadline =
+            trainingSteadyNow + std::chrono::milliseconds(trainingRemainingMs);
+        }
+        if (roleSpec.training && !roleSpec.training->spec.restoreReference.empty()) {
+          const auto& restore = roleSpec.training->spec.restore;
+          if (!restore || (role == roleSpec.training->coordinatorRole() &&
+                           restore->saverIdentity != ctx.localProvider().toUri()))
+            throw std::runtime_error("DI_TRAINING_RESTORE_SAVER_MISMATCH");
+        }
+        const auto trainingStatus = [this, role, executionOperationId, trainingStatusSequence,
+                                     trainingStatusAttempt, trainingPlanDigest]
+          (const NativeTrainingProgressReport& entry) {
+          auto& ctx = this->ctx;
+          ndn_service_framework::ServiceProvider::ServiceOperationStatus status;
+          // A member status is keyed by (role, operation id), and the handler
+          // already published its own execution status under this operation id
+          // at epoch 1 / sequence 1. Training progress therefore carries its
+          // own operation id so the two can never collide; the requester
+          // selects training progress by its details schema, not by this id.
+          status.operationId = executionOperationId + "/training";
+          status.operation = "training";
+          status.role = role;
+          status.attempt = trainingStatusAttempt;
+          status.epoch = 1;
+          status.sequence = trainingStatusSequence->fetch_add(1, std::memory_order_relaxed) + 1;
+          status.state = entry.phase == "complete" ? "DONE"
+            : (entry.phase == "failed" ? "FAILED" : "RUNNING");
+          status.progressKnown = entry.total != 0;
+          status.progress = entry.total == 0 ? 0.0
+            : static_cast<double>(entry.completed) / static_cast<double>(entry.total);
+          status.createdAtMs = static_cast<std::uint64_t>(
+            std::max<long long>(0, epochMs()));
+          status.updatedAtMs = status.createdAtMs;
+          status.expiresAtMs = status.createdAtMs + 120000;
+          status.detailsSchema = NATIVE_TRAINING_PROGRESS_SCHEMA_V1;
+          status.detailsPayload = ndn::Buffer(
+            reinterpret_cast<const std::uint8_t*>(entry.details.data()),
+            entry.details.size());
+          logRuntimeEvidence(
+            std::string("NDNSF_DI_TRAINING_PROGRESS_REPORT provider=") +
+            ctx.localProvider().toUri() + " requestId=" + stageRequestId +
+            " role=" + role + " operationId=" + status.operationId +
+            " phase=" + entry.phase + " completed=" + std::to_string(entry.completed) +
+            " total=" + std::to_string(entry.total) +
+            " sequence=" + std::to_string(status.sequence) +
+            " planDigest=" + trainingPlanDigest);
+          ctx.reportOperationStatus(std::move(status));
+        };
+        prepareRunner = [trainingPreparation, trainingStatus, role, trainingPlanDigest,
+                         expectedAdapter, expectedRequestId, expectedAttempt,
+                         trainingSessionFactory = config.trainingSessionPreparationFactory,
+                         trainingPlan = roleSpec.training, trainingBinding,
+                         trainingProgramMaterial, trainingRoleAnswers, executionGuard,
+                         trainingRequestDeadline, trainingLeaseDeadline,
+                         trainingRequester = ctx.requesterName().toUri(),
+                         trainingDeadlineMs = selectionProjection->deadlineMs]
+          () -> NativePreparedRunner {
+          auto prepared = trainingPreparation();
+          if (!trainingPlan || !trainingBinding) {
+            throw std::runtime_error("DI_TRAINING_FOREIGN_PLAN");
+          }
+          // The bound session runner comes from the configured Provider-local
+          // owner; the prepared runner is the training-graph runner it wraps.
+          NativeTrainingRoleAdmission admission;
+          admission.plan = trainingPlan;
+          admission.binding = *trainingBinding;
+          admission.role = role;
+          admission.requestId = expectedRequestId;
+          admission.attemptEpoch = expectedAttempt;
+          admission.adapterId = expectedAdapter;
+          admission.programMaterial = trainingProgramMaterial;
+          admission.trainingRunner = prepared.runner;
+          admission.executionGuard = executionGuard;
+          admission.answers = trainingRoleAnswers;
+          admission.deadlines.request = trainingRequestDeadline;
+          admission.deadlines.lease = trainingLeaseDeadline;
+          admission.requesterIdentity = trainingRequester;
+          admission.requestDeadlineMs = trainingDeadlineMs;
+          auto sessionRunner = trainingSessionFactory(std::move(admission));
+          if (!sessionRunner) {
+            throw std::runtime_error("DI_TRAINING_ADAPTER_MISMATCH");
+          }
+          prepared.runner = std::move(sessionRunner);
+          const auto session = nativeTrainingSessionOf(prepared.runner);
+          if (!session) {
+            throw std::runtime_error("DI_TRAINING_ADAPTER_MISMATCH");
+          }
+          if (session->role() != role || session->planDigest() != trainingPlanDigest ||
+              session->requestId() != expectedRequestId ||
+              session->attemptEpoch() != expectedAttempt ||
+              (!expectedAdapter.empty() && session->adapterId() != expectedAdapter)) {
+            throw std::runtime_error("DI_TRAINING_SESSION_BINDING_MISMATCH");
+          }
+          session->setProgressSink(trainingStatus);
+          return prepared;
+        };
       }
 
       if (selectionProjection && selectionProjection->protectedKvRestore) {
@@ -6249,6 +6533,14 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
             return !lhs.inputs.empty() && rhs.inputs.empty();
           });
         for (auto& spec : localRoleSpecs) {
+          if (spec.training) {
+            // A training role disables backend tensor capture and sample
+            // dumping, keeps its counters and timings, and bounds its own wait
+            // by the admitted work horizon.
+            spec.captureBackendTensors = false;
+            spec.workStatistics = workStatistics;
+            spec.executionDeadline = ctx.assignment().workDeadline;
+          }
           if (selectionProjection && !authenticatedGeneration.enabled && !kvBinding &&
               spec.steps && !spec.steps->empty() &&
               spec.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2) {
@@ -6314,8 +6606,10 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           if (cancellable) cancellable->drainPendingPrefetches();
         };
         for (auto& localRoleSpec : localRoleSpecs) {
-          auto roleInputs = localRoleSpec.inputs.empty()
-            ? initialInputs : std::map<std::string, TensorBundle>{};
+          // A training role carries no application input and never streams.
+          auto roleInputs = localRoleSpec.training || !localRoleSpec.inputs.empty()
+            ? std::map<std::string, TensorBundle>{}
+            : initialInputs;
           for (const auto& edge : localRoleSpec.inputs) {
             if (edge.operationKind != "APPLICATION_INPUT") {
               continue;
@@ -6334,7 +6628,7 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           localRoles.emplace_back(localRoleSpec, std::future<ProviderRoleResult>{});
           localRoles.back().second = state->runtime.submitRole(
             executionSessionId, localRoleSpec, io, prepareRunner, std::move(roleInputs),
-            nativeProviderRoleAnswersRequester(localRoleSpec)
+            !localRoleSpec.training && nativeProviderRoleAnswersRequester(localRoleSpec)
               ? eventSink : RoleExecutionContext::StreamEventSink{},
             roleGuard);
         }
@@ -6349,7 +6643,11 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           auto result = localRole.second.get();
           roleWait.finish();
           const auto& executedRoleSpec = localRole.first;
-          if (result.runner && selectionProjection &&
+          // A training session runner is request-scoped and is never published
+          // to the reuse cache: two requests on the same model must not share
+          // mutable state, and a warm round starts from the sealed initial
+          // values.
+          if (result.runner && selectionProjection && !executedRoleSpec.training &&
               config.runnerReusePublisher) {
             config.runnerReusePublisher(
               *selectionProjection, protectedRuntime, result.runner);

@@ -26,6 +26,30 @@ def build(bld):
                         'PROTOBUF NAC-ABE NDNSD BOOST OPENSSL ZLIB DL ONNX ONNXRUNTIME',
                     cxxflags=['-std=c++17', '-O0', '-g0'], rpath=[bld.env.LIBDIR],
                     install_path='${PREFIX}/libexec/ndnsf-tests')
+        bld.program(target='../rehearse-optdigits-training',
+                    name='rehearse-optdigits-training',
+                    source=['../Experiments/recipes/rehearse-optdigits-training.cpp'],
+                    includes=['..', '../ndn-service-framework'],
+                    use='ndnsf-distributed-inference ndn-service-framework NDN_CXX NDN_SVS '
+                        'PROTOBUF NAC-ABE NDNSD BOOST OPENSSL ZLIB DL ONNX ONNXRUNTIME',
+                    cxxflags=['-std=c++17', '-O0', '-g0'],
+                    rpath=[bld.bldnode.abspath()], install_path=None)
+        bld.program(target='../qwen-lora-forward',
+                    name='qwen-lora-forward',
+                    source=['../Experiments/recipes/qwen-lora-forward.cpp'],
+                    includes=['..', '../ndn-service-framework'],
+                    use='ndnsf-distributed-inference ndn-service-framework NDN_CXX NDN_SVS '
+                        'PROTOBUF NAC-ABE NDNSD BOOST OPENSSL ZLIB DL ONNX ONNXRUNTIME',
+                    cxxflags=['-std=c++17', '-O0', '-g0'],
+                    rpath=[bld.bldnode.abspath()], install_path=None)
+        bld.program(target='../di-training-probe',
+                    name='di-training-probe',
+                    source=['installed-api/installed-training-probe.cpp'],
+                    includes=['..', '../ndn-service-framework'],
+                    use='ndnsf-distributed-inference ndn-service-framework NDN_CXX NDN_SVS '
+                        'PROTOBUF NAC-ABE NDNSD BOOST OPENSSL ZLIB DL ONNX ONNXRUNTIME',
+                    cxxflags=['-std=c++17', '-O0', '-g0'], rpath=[bld.env.LIBDIR],
+                    install_path='${PREFIX}/libexec/ndnsf-tests')
         bld.program(target='../onnx-source', name='onnx-source',
                     source=['main.cpp', 'unit-tests/onnx-source.t.cpp',
                             'unit-tests/automatic-shapes.t.cpp',
@@ -44,7 +68,21 @@ def build(bld):
                             'unit-tests/di-native-planning.t.cpp',
                             'unit-tests/di-native-canonical-publisher.t.cpp',
                             'unit-tests/di-native-assembly.t.cpp',
-                            'unit-tests/deepseek-v41-gguf.t.cpp'] +
+                            'unit-tests/deepseek-v41-gguf.t.cpp',
+                            'unit-tests/di-training-program.t.cpp',
+                            'unit-tests/di-training-numerics.t.cpp',
+                            'unit-tests/di-training-admission.t.cpp',
+                            'unit-tests/di-training-plan.t.cpp',
+                            'unit-tests/di-training-session.t.cpp',
+                            'unit-tests/di-training-operation.t.cpp',
+                            'unit-tests/di-training-handler.t.cpp',
+                            'unit-tests/di-training-object-delivery.t.cpp',
+                            'unit-tests/di-training-provider-session.t.cpp',
+                            'unit-tests/di-training-dp.t.cpp',
+                            'unit-tests/di-training-transport.t.cpp',
+                            'unit-tests/di-training-fedavg.t.cpp',
+                            'unit-tests/di-training-protected-checkpoint.t.cpp',
+                            'unit-tests/di-training-recovery.t.cpp'] +
                            (['unit-tests/repo-lookup-reuse.t.cpp'] if spec233_has_repo else []),
                     includes=['..', '../ndn-service-framework'] +
                              (['../NDNSF-DistributedRepo/include'] if spec233_has_repo else []),
@@ -72,8 +110,24 @@ def build(bld):
                             'unit-tests/di-native-planning.t.cpp',
                             'unit-tests/di-native-canonical-publisher.t.cpp',
                             'unit-tests/di-native-assembly.t.cpp',
+                            'unit-tests/di-training-program.t.cpp',
+                            'unit-tests/di-training-numerics.t.cpp',
+                            'unit-tests/di-training-admission.t.cpp',
+                            'unit-tests/di-training-plan.t.cpp',
+                            'unit-tests/di-training-session.t.cpp',
+                            'unit-tests/di-training-operation.t.cpp',
+                            'unit-tests/di-training-handler.t.cpp',
+                            'unit-tests/di-training-object-delivery.t.cpp',
+                            'unit-tests/di-training-provider-session.t.cpp',
+                            'unit-tests/di-training-dp.t.cpp',
+                            'unit-tests/di-training-transport.t.cpp',
+                            'unit-tests/di-training-fedavg.t.cpp',
+                            'unit-tests/di-training-protected-checkpoint.t.cpp',
+                            'unit-tests/di-training-recovery.t.cpp',
                             'unit-tests/tensor-types.t.cpp',
-                            'unit-tests/deepseek-v41-gguf.t.cpp',
+                            'unit-tests/deepseek-v41-gguf.t.cpp'] +
+                           # A sanitized DI library already owns these implementations.
+                           ([] if bld.env.sanitize_di else [
                             '../NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.cpp',
                             '../NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.cpp',
                             '../NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanSealer.cpp',
@@ -113,15 +167,14 @@ def build(bld):
                             '../NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-inference.cpp',
                             '../NDNSF-DistributedInference/cpp/adapters/onnx/onnx-tensor-type.cpp',
                             '../NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.cpp',
-                            '../NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.cpp'] +
+                            '../NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.cpp']) +
                            (['unit-tests/repo-lookup-reuse.t.cpp'] if spec233_has_repo else []),
                     includes=['..', '../ndn-service-framework'] +
                              (['../NDNSF-DistributedRepo/include'] if spec233_has_repo else []),
-                    use='NDN_CXX NDN_SVS PROTOBUF NAC-ABE NDNSD BOOST OPENSSL ZLIB DL ONNX ONNXRUNTIME' +
-                        (' sqlite3' if spec233_has_repo else ''),
-                    lib=['ndnsf-distributed-inference', 'ndn-service-framework'] +
-                        (['ndnsf-distributed-repo'] if spec233_has_repo else []),
-                    libpath=[bld.env.LIBDIR], rpath=[bld.env.LIBDIR],
+                    use='ndnsf-distributed-inference ndn-service-framework NDN_CXX NDN_SVS '
+                        'PROTOBUF NAC-ABE NDNSD BOOST OPENSSL ZLIB DL ONNX ONNXRUNTIME' +
+                        (' ndnsf-distributed-repo sqlite3' if spec233_has_repo else ''),
+                    rpath=[bld.bldnode.abspath()],
                     cxxflags=['-std=c++17', '-O0', '-g0', '-fno-omit-frame-pointer',
                               '-fsanitize=address,undefined'],
                     linkflags=['-fsanitize=address,undefined'],
@@ -1823,7 +1876,8 @@ def build(bld):
 
     bld.program(target='../di-execution-lease', name='di-execution-lease',
                 source=[bld.path.parent.find_node('tests/main.cpp'),
-                        bld.path.find_node('unit-tests/di-execution-lease-service.t.cpp')],
+                        bld.path.find_node('unit-tests/di-execution-lease-service.t.cpp'),
+                        bld.path.find_node('unit-tests/di-training-lease.t.cpp')],
                 includes=framework_includes,
                 use='ndnsf-distributed-inference ndn-service-framework ' + framework_use,
                 defines=['HAVE_TESTS'], cxxflags=['-fPIC', '-O0', '-g0'],

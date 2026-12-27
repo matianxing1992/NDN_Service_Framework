@@ -1744,8 +1744,13 @@ ProviderRegistration Provider::serve(const ServiceDefinition& service)
     ? m_state->keyChain.get() : m_state->borrowedKeyChain;
   const auto recipient =
     ndn_service_framework::getRsaEncryptionCertificateOrThrow(*keyChain, providerCert);
+  // The group coordinator signs manifest receipts with this Provider's ECDSA
+  // certificate; the recipient certificate above only unwraps epoch keys.
+  const auto manifestSigner =
+    ndn_service_framework::getEcdsaSigningCertificateOrFallback(*keyChain, providerCert);
   installNativeProviderGroupCoordinatorFactory(
-    nativeConfig, providerIdentity, recipient.getName().toUri(), keyChain);
+    nativeConfig, providerIdentity, recipient.getName().toUri(), keyChain,
+    manifestSigner.getName().toUri());
   nativeConfig.runnerReuseLookup =
     [runnerReuseCache, providerIdentity, providerBootId] (
       const NativeSelectionProjectionV3& projection,

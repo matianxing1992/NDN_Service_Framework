@@ -2,6 +2,7 @@
 #define NDNSF_DISTRIBUTED_INFERENCE_NATIVE_EXECUTION_PLAN_HPP
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/dataflow-types.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 
 #include <ndn-cxx/encoding/block.hpp>
 #include <ndn-cxx/encoding/buffer.hpp>
@@ -588,6 +589,10 @@ struct NativeExecutionPlan
   // input tensor name.  Empty keeps every legacy plan's canonical bytes and
   // digest unchanged; a DeepSeek plan declares every facts state slot here.
   std::map<std::string, NativeStateInitialValue> stateInitialValues;
+  // Bounded distributed-training template. Mutually exclusive with a token
+  // generation contract and with a step template; the training template owns
+  // the dependency-edge classes that a training plan executes.
+  std::optional<NativeTrainingPlanV1> training;
 
   /** Reject malformed step templates, dependency bindings and version skew. */
   void validateSteps() const;

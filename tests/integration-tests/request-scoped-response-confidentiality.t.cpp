@@ -376,7 +376,8 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
                            std::string expectedResponseError = {},
                            StagingPolicy stagingPolicy = StagingPolicy::NONE,
                            bool signedManifest = false,
-                           bool checkExactReservationAfterResponse = false)
+                           bool checkExactReservationAfterResponse = false,
+                           size_t expectedWindowOnLoss = 0)
 {
   // Callback dependencies outlive the environment and all of its worker teardown.
   std::atomic<bool> releaseSegment{terminalDuringFetch.empty()};
@@ -386,6 +387,9 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
   std::set<ndn::Name> manifestRoots;
   std::set<ndn::Name> manifestPages;
   std::set<ndn::Name> manifestSources;
+  std::optional<ndn::Name> lostSource;
+  size_t retries = 0;
+  size_t windowBeforeRecovery = 0;
   std::atomic<bool> responseReceived{false};
   std::atomic<bool> requestTimedOut{false};
   std::atomic<size_t> requestExecutions{0};
@@ -417,6 +421,14 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
   test::FaultProfile faults;
   faults.dropDataPredicate = [&] (const ndn::Data& data) {
     const auto& name = data.getName();
+    if (expectedWindowOnLoss && name.size() >= 2 && name[-1].isSegment() &&
+        name[-1].toSegment() == 0 && name[-2].toUri() == "DATA" && isLargeResponse(name)) {
+      // The bridge offers each Data to the User and the peer Provider. Drop
+      // both copies of the first send until the User repeats the exact Interest.
+      if (!lostSource) lostSource = data.getFullName();
+      if (retries == 0) return true;
+      if (windowBeforeRecovery == 0) windowBeforeRecovery = manifestSources.size();
+    }
     if (invalidIndex && !name.empty() && name[-1].isVersion() && isLargeResponse(name)) {
       heldIndex = data;
       return true;
@@ -458,8 +470,10 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
         }
         else {
           BOOST_REQUIRE(name.at(-1).isImplicitSha256Digest());
-          if (name.at(-3).toUri() == "DATA")
+          if (name.at(-3).toUri() == "DATA") {
+            if (lostSource && name == *lostSource) ++retries;
             manifestSources.insert(name);
+          }
           else
             manifestPages.insert(name);
         }
@@ -838,10 +852,21 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
     BOOST_CHECK(responseReceived);
     BOOST_CHECK_EQUAL(indexes.size(), useLargeResponse ? 1 : 0);
     if (signedManifest) {
-      const auto count = largeResponseBytes == 8194 ? 4097 : 3;
+      const auto count = largeResponseBytes == 8194 ? 4097 : 1 + (largeResponseBytes - 1) / 4096;
       BOOST_CHECK_EQUAL(manifestRoots.size(), count == 4097 ? 2 : 1);
       BOOST_CHECK_EQUAL(manifestSources.size(), count);
-      BOOST_CHECK_EQUAL(manifestPages.size(), count == 4097 ? 32 : 0);
+      const auto firstGroup = std::min<size_t>(count, 4096);
+      BOOST_CHECK_EQUAL(manifestPages.size(), firstGroup <= 128 ? 0 : (firstGroup + 127) / 128);
+      if (expectedWindowOnLoss) {
+        BOOST_REQUIRE(lostSource);
+        BOOST_CHECK_EQUAL(windowBeforeRecovery, expectedWindowOnLoss);
+        BOOST_CHECK_EQUAL(retries, 1U);
+        BOOST_CHECK_EQUAL(segmentInterests.load(), indexes.size() + manifestRoots.size() +
+                          manifestPages.size() + manifestSources.size() + 1);
+        BOOST_CHECK_EQUAL(requestExecutions.load(), 1U);
+        BOOST_CHECK_EQUAL(responseCallbacks.load(), 1U);
+        BOOST_CHECK_EQUAL(timeoutCallbacks.load(), 0U);
+      }
     }
   }
   if (checkExactReservationAfterResponse) {
@@ -899,6 +924,30 @@ BOOST_AUTO_TEST_CASE(NormalResponseCompletesThroughProductionOnResponse)
 BOOST_AUTO_TEST_CASE(LargeResponseCompletesThroughProductionOnResponse)
 {
   runFullRuntimeResponseCase(true);
+}
+
+BOOST_AUTO_TEST_CASE(SignedManifestResponseBoundsWindowAndRetriesOnlyTheLostSource)
+{
+  const auto configure = [] (const char* key, const char* value) {
+    const char* previous = std::getenv(key);
+    const auto saved = previous ? std::optional<std::string>(previous) : std::nullopt;
+    BOOST_REQUIRE_EQUAL(value ? ::setenv(key, value, 1) : ::unsetenv(key), 0);
+    return ndn::make_scope_exit([key, saved] {
+      if (saved) ::setenv(key, saved->c_str(), 1);
+      else ::unsetenv(key);
+    });
+  };
+  const auto chunk = configure("NDNSF_REQUEST_SCOPED_RESPONSE_CHUNK_BYTES", "4096");
+  const auto lifetime = configure("NDNSF_RESPONSE_LARGE_INTEREST_LIFETIME_MS", "1000");
+  for (size_t window : {16U, 64U}) {
+    const auto setting = configure("NDNSF_RESPONSE_LARGE_FETCH_INIT_CWND",
+                                   window == 16 ? nullptr : "64");
+    runFullRuntimeResponseCase(true, false, {}, 85 * 4096, {}, StagingPolicy::NONE,
+                               true, false, window);
+  }
+  const auto setting = configure("NDNSF_RESPONSE_LARGE_FETCH_INIT_CWND", nullptr);
+  runFullRuntimeResponseCase(true, false, {}, 129 * 4096, {}, StagingPolicy::NONE,
+                             true, false, 64);
 }
 
 BOOST_AUTO_TEST_CASE(SignedManifestResponseAuthenticatesMultipleGroupsThroughProductionOnResponse)

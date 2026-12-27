@@ -15,6 +15,7 @@ import shutil
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -2854,6 +2855,140 @@ def test_native_qualification_barriers_reject_unsafe_inputs(ops, minindn_deploym
         parser.load_deployment(write_config(root, config))
 
 
+def training_forwarding_case(sites, fedavg=False):
+    """Build independent RIB/FIB, face and interface receipts for the five leaves."""
+    checker = runpy.run_path(str(ROOT / 'Experiments/check-minindn-star.py'))
+    providers = [f'provider{i}' for i in range(4)]
+    leaves = ['requester', *providers]
+    routers = ['router', 'router2'] if sites else ['router']
+    links = {name: [] for name in leaves + routers}
+    edges = [(leaf, 'router2' if sites and leaf in providers[2:] else 'router')
+             for leaf in leaves]
+    if sites:
+        edges.append(('router', 'router2'))
+    for i, (left, right) in enumerate(edges, 1):
+        slow = sites == 'constrained' and left == 'router'
+        for src, dst, side in ((left, right, 1), (right, left, 2)):
+            links[src].append(dict(
+                peer=dst, interface=f'{src}-{dst}', ip=f'10.0.{i}.{side}', peer_ip=f'10.0.{i}.{3-side}',
+                rxBytes=0, txBytes=0, delay='2ms' if slow else '0.05ms', bw=100 if slow else 1000,
+                qdisc='netem delay 1.999ms' if slow else 'netem delay 49us',
+                **{'class': 'htb rate 100Mbit' if slow else 'htb rate 1Gbit'}))
+    identities = dict(controller='/c', authority='/a', requester='/requester',
+                      providers=['/' + n for n in providers], group='/g')
+    actors = [dict(role=i, node=n, identity='/' + n, pid=100 + i) for i, n in enumerate(providers)]
+    record = dict(schema='ndnsf-di-installed-training-minindn-v1', dataset='qwen', providers=4,
+                  mode='sync-dp', placement='fixed', scenario='normal', verify_repeat=1,
+                  topology_nodes=list(links), identities=identities, phases=dict(providers=actors))
+    if fedavg:
+        record.update(mode='fedavg', optimizer='sgd', steps=0, rounds=4, local_steps=8)
+    origins = {'/c': ['router'], '/a': ['router'], **{'/' + n: [n] for n in leaves}}
+    origins.update({prefix + '/KEY': owners for prefix, owners in origins.items()})
+    origins['/g'] = leaves
+    strategies = ['prefix=/g/v=3 strategy=/localhost/nfd/strategy/multicast/v=1']
+    strategies += [f'prefix={prefix} strategy=/localhost/nfd/strategy/best-route/v=5'
+                   for prefix in origins]
+    before = {}
+    for i, (node, adj) in enumerate(links.items(), 1):
+        sock = f'/run/nfd/{node}.sock'
+        peers = {link['peer']: j for j, link in enumerate(adj, 1)}
+        faces = [f'faceid=99 remote=fd://4 local=unix://{sock} ']
+        for link in adj:
+            faces.append(f"faceid={peers[link['peer']]} remote=udp4://{link['peer_ip']}:6363 "
+                         f"local=udp4://{link['ip']}:6363 in={{0i 0d 0n 0B}} out={{0i 0d 0n 0B}}")
+        rib, fib = [], []
+        for prefix, owners in origins.items():
+            hops = set()
+            for owner in set(owners) - {node}:
+                if node in leaves:
+                    hops.add(1)
+                elif owner in peers:
+                    hops.add(peers[owner])
+                else:
+                    hops.add(peers['router2' if node == 'router' else 'router'])
+            rib.extend(f'prefix={prefix} nexthop={h}' for h in hops)
+            fib.append(prefix + ' nexthops={' + ' '.join(f'faceid={h}' for h in hops) + '}')
+        before[node] = dict(host=node, socket=sock, pid=i, netns=f'net:[{i}]', status='running',
+                            links=adj, face='\n'.join(faces), route='\n'.join(rib),
+                            fib='\n'.join(fib), strategy='\n'.join(strategies))
+    after = copy.deepcopy(before)
+    for row in after.values():
+        row['face'] = row['face'].replace('0i 0d 0n 0B', '1i 2d 0n 300B')
+        for link in row['links']:
+            link.update(rxBytes=1000, txBytes=1000)
+    if sites:
+        path = ROOT / 'Experiments/Topology' / f'qwen-cpu-sites-{sites}.conf'
+        record.update(sites=sites, topology_sha256='sha256:' + hashlib.sha256(path.read_bytes()).hexdigest())
+        pids = {'nfd/' + n: dict(pid=row['pid']) for n, row in before.items()}
+        pids.update({p['node']: dict(pid=p['pid']) for p in actors})
+        counters = {link['interface'] + '/' + k: 0 for n in routers for link in links[n]
+                    for k in ('rx', 'tx')}
+        empty = {edge: dict(txBytes=0, rxBytes=0) for edge in ('router/router2', 'router2/router')}
+        evaluate = dict(routerBytes=counters.copy(), siteBytes=empty, actors=pids)
+        counters.update({'router-router2/tx': 501, 'router2-router/rx': 500,
+                         'router2-router/tx': 403, 'router-router2/rx': 400})
+        measured = {'router/router2': dict(txBytes=501, rxBytes=500),
+                    'router2/router': dict(txBytes=403, rxBytes=400)}
+        record['phases']['rounds'] = [dict(round=1, routerBytes=counters, siteBytes=measured,
+                                           actors=pids, evaluate=evaluate)]
+    return checker, record, before, after
+
+
+@pytest.mark.parametrize('sites,fedavg', [
+    (None, False), ('fast', False), ('constrained', False), ('fast', True), ('constrained', True)])
+def test_training_forwarding_verifies_each_tree_edge(sites, fedavg):
+    checker, record, before, after = training_forwarding_case(sites, fedavg)
+    delta = checker['check'](checker['training_config'](record), before, after)
+    assert len(delta) == (12 if sites else 10)
+    edge = 'router2/provider3' if sites else 'router/provider3'
+    assert delta[edge]['txBytes'] == 1000 and delta[edge]['outData'] == 2
+
+
+def test_two_site_fedavg_requires_fixed_qwen_and_one_pass():
+    checker, record, _, _ = training_forwarding_case('fast', fedavg=True)
+    checker['training_config'](dict(record, optimizer='local-adamw', adam_epsilon=1e-4))
+    ids = record['identities']
+    for change in (dict(mode='other'), dict(dataset='synthetic'), dict(placement='dynamic'),
+                   dict(providers=2, identities=dict(ids, providers=ids['providers'][:2]))):
+        with pytest.raises(ValueError, match='four fixed Qwen'):
+            checker['training_config'](dict(record, **change))
+    for change in (dict(optimizer='adamw'), dict(steps=32), dict(steps=False), dict(rounds=3),
+                   dict(rounds=4.0), dict(local_steps=8.0), dict(rounds=True, local_steps=32),
+                   dict(rounds=32, local_steps=True), dict(rounds=-4, local_steps=-8)):
+        with pytest.raises(ValueError, match='invalid two-site FedAvg schedule'):
+            checker['training_config'](dict(record, **change))
+
+
+@pytest.mark.parametrize('fedavg', [False, True])
+@pytest.mark.parametrize('change,message', [
+    (lambda s, r: s['provider2']['links'][0].update(peer='router'), 'bypass|asymmetric'),
+    (lambda s, r: s['router2'].update(face=s['router2']['face'].replace(
+        'local=udp4://10.0.6.2', 'local=udp4://10.0.4.2')), 'wrong local face'),
+    (lambda s, r: s['router'].update(route=s['router']['route'].replace(
+        'prefix=/provider3 nexthop=4', 'prefix=/provider3 nexthop=2')), 'next hop'),
+    (lambda s, r: s['router2'].update(fib=s['router2']['fib'].replace(
+        '/g nexthops=', '/missing nexthops=')), 'next hop'),
+    (lambda s, r: s['router2']['links'][-1].update(qdisc='netem delay 49us'), 'link parameters'),
+    (lambda s, r: s['router']['links'][-1].update({'class': 'htb rate 1Gbit'}), 'link parameters'),
+    (lambda s, r: s['provider1']['links'][0].pop('txBytes'), 'missing training link'),
+    (lambda s, r: r['providers'][2].update(role=1), 'Provider assignment'),
+    (lambda s, r: r['rounds'][0].pop('siteBytes'), 'site byte direction'),
+    (lambda s, r: r['rounds'][0]['routerBytes'].pop('router2-router/tx'), 'interface cover'),
+    (lambda s, r: r['rounds'][0]['routerBytes'].update({'router-router2/rx': 0}),
+     'missing site traffic'),
+    (lambda s, r: r['rounds'][0]['siteBytes']['router/router2'].update(rxBytes=400),
+     'site byte direction'),
+    (lambda s, r: r['rounds'][0]['evaluate']['routerBytes'].update({'router-router2/tx': 500}),
+     'interface byte window'),
+])
+def test_two_site_training_rejects_wrong_or_missing_evidence(change, message, fedavg):
+    checker, record, before, after = training_forwarding_case('constrained', fedavg)
+    config = checker['training_config'](record)
+    change(after, record['phases'])
+    with pytest.raises(ValueError, match=message):
+        checker['check'](config, before, after)
+
+
 @pytest.mark.parametrize('late,refetch,shared', [('3', False, True), ('2', False, False),
                                                 ('3', True, False)])
 def test_tensor_cs_trace_requires_another_consumer_without_refetch(tmp_path, monkeypatch,
@@ -2875,6 +3010,747 @@ def test_tensor_cs_trace_requires_another_consumer_without_refetch(tmp_path, mon
     if shared:
         assert result['cs']['original_consumers'] == ['p2']
         assert result['cs']['consumers'] == ['p3']
+
+
+def test_gradient_events_keep_segments_and_cs_nonces_separate():
+    star = runpy.run_path(str(ROOT / 'Experiments/check-minindn-star.py'))
+    peers = {str(i + 1): f'provider{i}' for i in range(4)}
+    name = '/provider0/NDNSF-DI/tensor/request/r1/op/GRADIENT/rank/0/DATA/seg=0'
+    other = name.replace('seg=0', 'seg=1')
+    control = name.replace('/GRADIENT/', '/DECISION/')
+    interest = name + '/sha256digest=' + 'a' * 64
+    lines = [f'onIncomingInterest in=(2, 10.0.0.2:6363) interest={interest} nonce=abcd0001',
+             f'onOutgoingInterest out=1 interest={interest} nonce=abcd0001',
+             f'onIncomingInterest in=3 interest={interest} nonce=abcd0002',
+             f'onIncomingData in=1 data={control}',
+             f'onIncomingData in=1 data={name}',
+             f'onOutgoingData out=2 data={name}',
+             f'onOutgoingData out=3 data={name}',
+             f'onIncomingInterest in=4 interest={interest} nonce=abcd0003',
+             f'onContentStoreHit interest={interest} nonce=abcd0003',
+             f'onOutgoingData out=4 data={name}']
+
+    def parse(expected):
+        trace = (f'1700000000.123456 DEBUG: [nfd.Forwarder] {line}\n' for line in lines)
+        return star['gradient_events'](trace, peers, expected)
+
+    events = parse({name, other})
+    assert set(events) == {name}
+    assert events[name][-2] == ('ContentStoreHit', None, 'abcd0003')
+    readers = {'provider1', 'provider2', 'provider3'}
+    result = star['gradient_packet'](events[name], 'provider0', readers)
+    assert result['complete'] and result['arrivals'] == 1 and result['retries'] == 0
+    assert result['pitSaved'] == 1 and result['csSaved'] == 1
+
+    lines[-1] = f'onOutgoingData out=4 data={other}'
+    with pytest.raises(ValueError):
+        parse({name})
+    split = parse({name, other})
+    assert split[other] == [('OutgoingData', 'provider3', None)]
+    assert not star['gradient_packet'](split[name], 'provider0', readers)['complete']
+    lines[2] = lines[2].replace('a' * 64, 'b' * 64)
+    with pytest.raises(ValueError):
+        parse({name, other})
+
+
+def test_gradient_trace_separates_site_readers_from_named_data(tmp_path, monkeypatch):
+    verify = runpy.run_path(str(ROOT / 'Experiments/check-minindn-star.py'))['verify_gradients']
+    faces = {('router', peer): (face, []) for face, peer in
+             [('1', 'provider0'), ('2', 'provider1'), ('3', 'router2')]}
+    monkeypatch.setitem(verify.__globals__, 'check_snapshot', lambda *_: faces)
+    providers = [f'/test/p{i}' for i in range(4)]
+    request = '/requester/r1'
+    record = dict(sites='constrained', steps=1, identities=dict(providers=providers),
+                  phases=dict(rounds=[dict(training_request_id=request, exit=0,
+                                           evaluate=dict(exit=0))]))
+    logs = [[] for _ in providers]
+    lines = []
+    for i, producer in enumerate(providers):
+        role = f'trainer-{i}'
+        name = (producer + '/NDNSF-DI/tensor/request/r1/attempt/1/round/0/phase/execute/'
+                f'role/{role}/step/role-execution/layers/none/none/op/GRADIENT/rank/{i}/'
+                f'batch/0/port/role-execution%2Fstep%2F0/rep/test{i}')
+        envelope = dict(operation='GRADIENT', dataName=name, requestId=request, role=role,
+                        segments=2, inlineFirstSegment=False, segmentManifest=False,
+                        publishedDataPackets=3)
+        logs[i].append('NDNSF_DI_TENSOR_ENVELOPE ' + json.dumps(envelope))
+        for j, log in enumerate(logs):
+            direction = 'publish-exact-ndn' if i == j else 'fetch-exact-ndn'
+            log.append(f'NDNSF_DI_DEPENDENCY_OBJECT planned_name={name} session={request} '
+                       f'status=ok producer={role} consumer=trainer-{j} direction={direction}')
+        # A sees each B-side Producer and both B-side readers on face 3.
+        owner = ['1', '2', '3', '3'][i]
+        first, second = sorted({'1', '2', '3'} - {owner})
+        for suffix in ('/MANIFEST', '/DATA/seg=0', '/DATA/seg=1'):
+            packet = name + suffix
+            lines.extend([f'onIncomingInterest in={first} interest={packet} nonce=01',
+                          f'onOutgoingInterest out={owner} interest={packet} nonce=01',
+                          f'onIncomingInterest in={second} interest={packet} nonce=02'])
+            extra = i == 2 and suffix == '/MANIFEST'
+            if extra:
+                lines.append(f'onOutgoingInterest out=3 interest={packet} nonce=02')
+            lines.extend([f'onIncomingData in={owner} data={packet}',
+                          f'onOutgoingData out={first} data={packet}',
+                          f'onOutgoingData out={second} data={packet}'])
+            if extra:
+                lines.extend([f'onIncomingData in=3 data={packet}',
+                              f'onDataUnsolicited in=3 data={packet} decision=drop'])
+            if i == 0 and suffix == '/DATA/seg=0':
+                lines.extend([f'onIncomingInterest in=3 interest={packet} nonce=03',
+                              f'onContentStoreHit interest={packet} nonce=03',
+                              f'onOutgoingData out=3 data={packet}'])
+    for i, log in enumerate(logs):
+        (tmp_path / f'provider-{i}.log').write_text('\n'.join(log))
+
+    def check(trace):
+        data = '\n'.join(trace).encode()
+        (tmp_path / 'nfd.router.log').write_bytes(data)
+        record['gradientTrace'] = dict(complete=True, bytes=len(data), maxBytes=1 << 20,
+                                       sha256='sha256:' + hashlib.sha256(data).hexdigest(),
+                                       routerCs='on')
+        return verify(tmp_path, {}, {}, record)
+
+    result = check(lines)
+    assert result['publications'] == 4 and result['fetches'] == 12
+    assert result['siteTraffic'] == {
+        'router/router2': dict(objects=2, logicalReads=4, manifest=dict(names=2, dataPackets=2),
+                               segments=dict(names=4, dataPackets=5)),
+        'router2/router': dict(objects=2, logicalReads=4, manifest=dict(names=2, dataPackets=3),
+                               segments=dict(names=4, dataPackets=4))}
+    with pytest.raises(ValueError, match='incomplete inter-site gradient'):
+        check(lines[:-1])
+    with pytest.raises(ValueError, match='incomplete inter-site gradient'):
+        check([line.replace('IncomingData in=3', 'IncomingData in=2') for line in lines])
+    with pytest.raises(ValueError, match='unexpected gradient name'):
+        check([lines[0].replace('rep/test0', 'rep/unpublished')] + lines[1:])
+    (tmp_path / 'provider-3.log').write_text('\n'.join(logs[3][1:]))
+    with pytest.raises(ValueError, match='gradient reader cover'):
+        check(lines)
+
+
+def test_hierarchical_gradient_trace_requires_each_edge_and_only_group_crossings(tmp_path,
+                                                                              monkeypatch):
+    verify = runpy.run_path(str(ROOT / 'Experiments/check-minindn-star.py'))['verify_gradients']
+    faces = {('router', peer): (face, []) for face, peer in
+             [('1', 'provider0'), ('2', 'provider1'), ('3', 'router2')]}
+    monkeypatch.setitem(verify.__globals__, 'check_snapshot', lambda *_: faces)
+    providers = [f'/test/p{i}' for i in range(4)]
+    request = '/requester/r1'
+    record = dict(sites='constrained', hierarchical=True, steps=1, identities=dict(providers=providers),
+                  phases=dict(rounds=[dict(training_request_id=request, exit=0,
+                                           evaluate=dict(exit=0))]))
+    logs = [[] for _ in providers]
+    names = {}
+    lines = []
+    for writer, reader, stage in [(1, 0, 'UP'), (3, 2, 'UP'), (0, 2, 'GROUP'),
+                                  (2, 0, 'GROUP'), (0, 1, 'DOWN'), (2, 3, 'DOWN')]:
+        op = 'GRADIENT_' + stage
+        role = f'trainer-{writer}'
+        name = (providers[writer] + '/NDNSF-DI/tensor/request/r1/attempt/1/round/0/phase/execute/'
+                f'role/{role}/step/role-execution/layers/none/none/op/{op}/rank/{writer}/'
+                f'batch/0/port/role-execution%2Fstep%2F0/rep/test{writer}')
+        names[writer, reader] = name
+        envelope = dict(operation=op, dataName=name, requestId=request, role=role,
+                        segments=1, inlineFirstSegment=False, segmentManifest=False,
+                        publishedDataPackets=2)
+        logs[writer].append('NDNSF_DI_TENSOR_ENVELOPE ' + json.dumps(envelope))
+        receipt = (f'NDNSF_DI_DEPENDENCY_OBJECT planned_name={name} session={request} '
+                   f'status=ok producer={role} consumer=trainer-{reader} direction=')
+        logs[writer].append(receipt + 'publish-exact-ndn')
+        logs[reader].append(receipt + 'fetch-exact-ndn')
+        if writer >= 2 and reader >= 2:
+            continue
+        source, target = (min(i + 1, 3) for i in (writer, reader))
+        for suffix in ('/MANIFEST', '/DATA/seg=0'):
+            packet = name + suffix
+            lines.extend([f'onIncomingInterest in={target} interest={packet} nonce=01',
+                          f'onOutgoingInterest out={source} interest={packet} nonce=01',
+                          f'onIncomingData in={source} data={packet}',
+                          f'onOutgoingData out={target} data={packet}'])
+
+    def check(trace):
+        for i, log in enumerate(logs):
+            (tmp_path / f'provider-{i}.log').write_text('\n'.join(log))
+        data = '\n'.join(trace).encode()
+        (tmp_path / 'nfd.router.log').write_bytes(data)
+        record['gradientTrace'] = dict(complete=True, bytes=len(data), maxBytes=1 << 20,
+                                       sha256='sha256:' + hashlib.sha256(data).hexdigest(),
+                                       routerCs='on')
+        return verify(tmp_path, {}, {}, record)
+
+    result = check(lines)
+    assert result['publications'] == result['fetches'] == 6
+    for direction in ('router/router2', 'router2/router'):
+        assert result['siteTraffic'][direction] == dict(
+            objects=1, logicalReads=1, manifest=dict(names=1, dataPackets=1),
+            segments=dict(names=1, dataPackets=1))
+    assert result['totals']['segments']['names'] == 4
+    for edge in ((2, 3), (3, 2)):
+        obj = result['objects'][names[edge]]
+        assert obj['observation'] == 'provider-receipts-only' and obj['packets'] == {}
+    with pytest.raises(ValueError, match='B-local gradient'):
+        check(lines + [f'onIncomingData in=3 data={names[2, 3]}/MANIFEST'])
+    with pytest.raises(ValueError, match='A-local gradient'):
+        check(lines + [f'onOutgoingData out=3 data={names[1, 0]}/MANIFEST'])
+    with pytest.raises(ValueError, match='incomplete inter-site gradient'):
+        check([line for line in lines if names[2, 0] not in line])
+    with pytest.raises(ValueError, match='incomplete gradient'):
+        check(lines[:-1])
+    record['hierarchical'] = False
+    with pytest.raises(ValueError, match='unexpected gradient writer'):
+        check(lines)
+    record['hierarchical'] = True
+    # Move a B-local fetch receipt to another role, keeping all packet names intact.
+    receipt = logs[3].pop()
+    logs[1].append(receipt.replace('consumer=trainer-3', 'consumer=trainer-1'))
+    with pytest.raises(ValueError, match='gradient reader cover'):
+        check(lines)
+
+
+@pytest.mark.parametrize('options, reason', [
+    (['--dataset', 'qwen'], '--binary-optimizer-digest requires'),
+    (['--hierarchical'], '--binary-optimizer-digest requires'),
+    (['--dataset', 'qwen', '--hierarchical', '--providers', '2'], '--hierarchical requires'),
+    (['--dataset', 'qwen', '--hierarchical', '--mode', 'fedavg'],
+     '--binary-optimizer-digest requires'),
+])
+def test_binary_optimizer_digest_rejects_incompatible_launcher_options(tmp_path, monkeypatch,
+                                                                     options, reason):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    launch = runpy.run_path(str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['main']
+    work = tmp_path / 'run'
+    with pytest.raises(SystemExit, match=reason):
+        launch(['--work-root', str(work), '--providers', '4', '--binary-optimizer-digest', *options])
+    assert not work.exists()
+
+
+def test_slow_provider_keeps_other_cpu_sets_unchanged(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    allocate = runpy.run_path(
+        str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['provider_cpu_sets']
+    # Two sockets, each with four SMT cores. Siblings are eight CPU IDs apart.
+    for cpu in range(16):
+        topology = tmp_path / f'cpu{cpu}/topology'
+        topology.mkdir(parents=True)
+        (topology / 'physical_package_id').write_text(str(cpu % 8 // 4))
+        (topology / 'core_id').write_text(str(cpu % 4))
+    monkeypatch.setattr(os, 'sched_getaffinity', lambda pid: set(range(16)), raising=False)
+    monkeypatch.setitem(allocate.__globals__, 'Path',
+                        lambda path: tmp_path / Path(path).relative_to('/sys/devices/system/cpu'))
+    normal = [[0, 1, 8, 9], [2, 3, 10, 11], [4, 5, 12, 13], [6, 7, 14, 15]]
+    assert allocate(2) == normal[:2]
+    assert allocate(4) == normal
+    for slow in range(4):
+        expected = normal.copy()
+        expected[slow] = normal[slow][:1]
+        assert allocate(4, slow_provider_index=slow) == expected
+    assert allocate(4, slow_provider_index=None) == normal
+
+
+@pytest.mark.parametrize('options', [
+    ['--slow-provider-index', '-1'],
+    ['--slow-provider-index', '4'],
+    ['--dataset', 'synthetic'],
+    ['--dataset', 'digits'],
+    ['--providers', '3'],
+    ['--mode', 'sync-dp'],
+    ['--placement', 'dynamic'],
+    ['--sites', 'fast', '--placement', 'dynamic'],
+    ['--scenario', 'cancel'],
+    ['--scenario', 'missing-member'],
+])
+def test_slow_provider_rejects_incompatible_options(tmp_path, monkeypatch, options):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    launch = runpy.run_path(str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['main']
+    monkeypatch.setattr(os, 'geteuid', lambda: 1000)
+    work = tmp_path / 'run'
+    with pytest.raises(SystemExit, match='--slow-provider-index'):
+        launch(['--work-root', str(work), '--dataset', 'qwen', '--mode', 'fedavg',
+                '--providers', '4', '--placement', 'fixed', '--slow-provider-index', '0', *options])
+    assert not work.exists()
+
+
+def test_slow_provider_requires_fixed_placement_or_sites(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    launch = runpy.run_path(str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['main']
+    monkeypatch.setattr(os, 'geteuid', lambda: 1000)
+    args = ['--work-root', str(tmp_path / 'run'), '--dataset', 'qwen', '--mode', 'fedavg',
+            '--providers', '4', '--slow-provider-index', '3']
+    with pytest.raises(SystemExit, match='--slow-provider-index'):
+        launch(args)
+    # Valid options reach the privilege check without starting MiniNDN.
+    for options in (['--placement', 'fixed'], ['--sites', 'fast'], ['--sites', 'constrained']):
+        with pytest.raises(SystemExit, match='MiniNDN requires root'):
+            launch(args + options)
+
+
+def test_compact_shards_require_two_block_qwen(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    launcher = runpy.run_path(str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))
+    with pytest.raises(SystemExit, match='--compact-shards requires --dataset qwen'):
+        launcher['main'](['--work-root', str(tmp_path), '--compact-shards'])
+    for schema in ('qwen-down-lora-v1', 'qwen-up-down-lora-v1'):
+        with pytest.raises(SystemExit, match='requires the two-block Qwen recipe'):
+            launcher['audit_qwen_batches'](dict(schema=schema), [tmp_path], compact_shards=True)
+
+
+def test_qwen_global_batch_matches_prepared_manifest(monkeypatch):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    batch = runpy.run_path(
+        str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['qwen_global_batch']
+    legacy = dict(schema='qwen-up-down-lora-v1', steps=16)
+    assert batch(legacy, {}) == batch(dict(legacy, global_batch=8), {}) == 8
+    with pytest.raises(SystemExit, match='global_batch'):
+        batch(dict(legacy, global_batch=16))
+    full = dict(schema='qwen-two-block-lora-v1', steps=16, global_batch=16)
+    assert batch(full, dict(global_batch=16)) == 16
+    for value in (None, True, '16', 16.0, 4, 12, 32):
+        with pytest.raises(SystemExit, match='global_batch'):
+            batch(dict(full, global_batch=value))
+    for steps in (15, 17, 32):
+        with pytest.raises(SystemExit, match='global_batch'):
+            batch(dict(full, steps=steps))
+    for manifest in ({}, dict(global_batch=8), dict(global_batch=16.0)):
+        with pytest.raises(SystemExit, match='global_batch'):
+            batch(full, manifest)
+
+
+def test_qwen_fedavg_recipe_separates_local_steps_from_global_rounds(monkeypatch):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    check = runpy.run_path(
+        str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['check_qwen_recipe']
+    # Source row contents are checked separately against the prepared shard files.
+    sources = [[{}] * 128 for _ in range(2)]
+    recipe = dict(schema='qwen-two-block-lora-v1', steps=32, shards=sources)
+    legacy = dict(recipe, adam_epsilon=1e-4)
+    fed = dict(recipe, optimizer='sgd', mode='fedavg', local_steps=32, rounds=1)
+    assert check(legacy, 'sync-dp', 4, 3) == (32, 0)
+    for k in (1, 2, 4, 8, 16, 32):
+        r = 32 // k
+        assert check(dict(fed, local_steps=k, rounds=r), 'fedavg', 4, r) == (0, r)
+    sync = dict(fed, mode='sync-dp', rounds=0, local_steps=1)
+    assert check(sync, 'sync-dp', 4, 3) == (32, 0)
+    adaptive = dict(fed, optimizer='local-adamw', local_steps=8, rounds=4, adam_epsilon=1e-4)
+    assert check(adaptive, 'fedavg', 4, 4) == (0, 4)
+    for change in [dict(adam_epsilon=None), dict(adam_epsilon=1e-8), dict(lookahead_roles=[1]),
+                   dict(optimizer_digest='state'), dict(mode='sync-dp')]:
+        with pytest.raises(SystemExit):
+            check(dict(adaptive, **change), 'fedavg', 4, 4)
+    with pytest.raises(SystemExit):
+        check(dict(sync, optimizer='local-adamw', adam_epsilon=1e-4), 'sync-dp', 4, 3)
+    ahead = dict(fed, local_steps=8, rounds=4, lookahead_roles=[1, 2])
+    assert check(ahead, 'fedavg', 4, 4) == (0, 4)
+    for roles in [None, 1, [], [0], [4], [2, 1], [1, 1], [True], [1.0]]:
+        with pytest.raises(SystemExit, match='lookahead'):
+            check(dict(ahead, lookahead_roles=roles), 'fedavg', 4, 4)
+    for base in [legacy, sync, fed]:
+        with pytest.raises(SystemExit, match='lookahead'):
+            check(dict(base, lookahead_roles=[1]), base.get('mode', 'sync-dp'), 4, 1)
+    for partition in ('mild', 'severe', 'unequal'):
+        widths = [1, 2, 2, 3] if partition == 'unequal' else [2] * 4
+        layout = dict(partition=partition, role_batch_rows=widths)
+        assert check(dict(fed, **layout), 'fedavg', 4, 1) == (0, 1)
+        for base in (legacy, sync):
+            with pytest.raises(SystemExit):
+                check(dict(base, **layout), 'sync-dp', 4, 3)
+        with pytest.raises(SystemExit):
+            check(dict(fed, local_steps=16, rounds=2, **layout), 'fedavg', 4, 2)
+    for layout in (dict(partition='unequal'), dict(role_batch_rows=[2] * 4),
+                   dict(partition='balanced', role_batch_rows=[2] * 4),
+                   dict(partition='mild', role_batch_rows=[1, 2, 2, 3]),
+                   dict(partition='severe', role_batch_rows=[2, 2, 2, 2.0])):
+        with pytest.raises(SystemExit):
+            check(dict(fed, **layout), 'fedavg', 4, 1)
+    for widths in (None, [2] * 4, [3, 2, 2, 1], [1, 2, 2], [True, 2, 2, 3]):
+        with pytest.raises(SystemExit):
+            check(dict(fed, partition='unequal', role_batch_rows=widths), 'fedavg', 4, 1)
+    for change in (dict(local_steps=2), dict(rounds=1), dict(optimizer_digest='state')):
+        with pytest.raises(SystemExit):
+            check(dict(sync, **change), 'sync-dp', 4, 3)
+    for mode, providers, rounds in [('sync-dp', 4, 1), ('fedavg', 2, 1),
+                                    ('fedavg', 4, None), ('fedavg', 4, 2)]:
+        with pytest.raises(SystemExit):
+            check(fed, mode, providers, rounds)
+    with pytest.raises(SystemExit):
+        check(legacy, 'fedavg', 4, 1)
+    with pytest.raises(SystemExit):
+        check(dict(legacy, local_steps=32), 'sync-dp', 4, 3)
+    for key in ('mode', 'optimizer', 'steps', 'local_steps', 'rounds'):
+        incomplete = fed.copy()
+        del incomplete[key]
+        with pytest.raises(SystemExit):
+            check(incomplete, 'fedavg', 4, 1)
+    for change in (dict(schema='qwen-up-down-lora-v1'), dict(optimizer='adamw'),
+                   dict(mode='sync-dp'), dict(adam_epsilon=1e-4), dict(global_batch=8),
+                   dict(steps=31), dict(local_steps=16), dict(local_steps=32.0),
+                   dict(local_steps=0), dict(local_steps=3), dict(local_steps=True),
+                   dict(rounds=True), dict(rounds=2), dict(shards=sources[:1]),
+                   dict(shards=[sources[0], sources[1][:-1]])):
+        with pytest.raises(SystemExit):
+            check(dict(fed, **change), 'fedavg', 4, 1)
+
+
+def test_qwen_single_pass_ranges(monkeypatch):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    check = runpy.run_path(
+        str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['check_qwen_ranges']
+    roles = [dict(shard=dict(rows=64),
+                  step_ranges=[dict(begin=i * 8, count=8) for i in range(8)]) for _ in range(4)]
+    manifest = dict(roles=roles, geometry=dict(batch_rows=2))
+    recipe = dict(local_steps=4)
+    check(recipe, manifest)
+    check(dict(recipe, adam_epsilon=1e-4), dict(manifest, adam_epsilon=1e-4))
+    for changed in (manifest, dict(manifest, adam_epsilon=1e-8)):
+        with pytest.raises(SystemExit, match='epsilon'):
+            check(dict(recipe, adam_epsilon=1e-4), changed)
+    ahead = dict(recipe, lookahead_roles=[1, 2])
+    check(ahead, dict(manifest, lookahead_roles=[1, 2]))
+    for changed in [manifest, dict(manifest, lookahead_roles=[1, 3]),
+                    dict(manifest, lookahead_roles=[True, 2])]:
+        with pytest.raises(SystemExit, match='lookahead'):
+            check(ahead, changed)
+    for begin, count in [(0, 8), (9, 8), (8, 7), (8, 8.0)]:
+        roles[2]['step_ranges'][1] = dict(begin=begin, count=count)
+        with pytest.raises(SystemExit, match='ranges'):
+            check(recipe, manifest)
+    roles[2]['step_ranges'][1] = dict(begin=8, count=8)
+    roles[3]['step_ranges'].pop()
+    with pytest.raises(SystemExit, match='ranges'):
+        check(recipe, manifest)
+
+    def partition_case(partition, widths):
+        layout = dict(partition=partition, role_batch_rows=widths)
+        recipe = dict(local_steps=32, **layout)
+        roles = [dict(shard=dict(rows=32 * width), step_ranges=[dict(begin=0, count=32 * width)])
+                 for width in widths]
+        manifest = dict(roles=roles, geometry=dict(batch_rows=2), **layout)
+        check(recipe, manifest)
+        for key in layout:
+            with pytest.raises(SystemExit):
+                check(recipe, {k: v for k, v in manifest.items() if k != key})
+        with pytest.raises(SystemExit):
+            check(dict(local_steps=32), manifest)
+        return recipe, manifest
+
+    mild, _ = partition_case('mild', [2] * 4)
+    _, severe = partition_case('severe', [2] * 4)
+    with pytest.raises(SystemExit):
+        check(mild, severe)
+    recipe, manifest = partition_case('unequal', [1, 2, 2, 3])
+    roles = manifest['roles']
+    for change in (dict(role_batch_rows=[2] * 4),
+                   dict(role_batch_rows=[True, 2, 2, 3]), dict(geometry=dict(batch_rows=1)),
+                   dict(geometry=dict(batch_rows=2.0)),
+                   dict(roles=roles[::-1])):
+        with pytest.raises(SystemExit):
+            check(recipe, dict(manifest, **change))
+    for change in (dict(shard=dict(rows=64)), dict(shard=dict(rows=32.0)),
+                   dict(step_ranges=[dict(begin=0, count=64)])):
+        with pytest.raises(SystemExit):
+            check(recipe, dict(manifest, roles=[dict(roles[0], **change), *roles[1:]]))
+
+
+def test_qwen_round_binds_stateless_sgd_and_preserves_adamw(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    check = runpy.run_path(
+        str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['check_qwen_round']
+    result = tmp_path / 'result/training-result.bin'
+    result.parent.mkdir()
+    parameter = 'sha256:' + '1' * 64
+    optimizer = 'sha256:' + '2' * 64
+    report = 'REPORT total=1 passed=1 failed=0 first_failure=none'
+    evaluation = dict(command=['probe', 'evaluate'], timeout=False, parameter_digest=parameter,
+                      checks=['CHECK new-process-result-load PASS', report])
+
+    def prepare(**fields):
+        # Recompute the wire digest even for forged state, so the state check must reject it.
+        payload = dict(request_id='/request', parameter_digest=parameter, **fields)
+        wire = json.dumps(payload).encode()
+        result.write_bytes(wire)
+        return dict(command=['probe', 'verify'], round=1, timeout=False, training_us=10,
+                    training_request_id='/request', parameter_digest=parameter,
+                    result_digest='sha256:' + hashlib.sha256(wire).hexdigest(),
+                    checks=['CHECK result-reload PASS', report])
+
+    training = prepare()
+    check(tmp_path, training, evaluation, optimizer='sgd')
+    check(tmp_path, training, evaluation, optimizer='local-adamw')
+    assert 'optimizer_digest' not in training
+    with pytest.raises(RuntimeError):
+        check(tmp_path, training, evaluation)
+    for forged in (None, '', optimizer):
+        with pytest.raises(RuntimeError):
+            check(tmp_path, prepare(optimizer_digest=forged), evaluation, optimizer='local-adamw')
+        with pytest.raises(RuntimeError):
+            check(tmp_path, prepare(optimizer_digest=forged), evaluation, optimizer='sgd')
+    training = prepare()
+    for receipt in (training, evaluation):
+        receipt['optimizer_digest'] = optimizer
+        with pytest.raises(RuntimeError):
+            check(tmp_path, training, evaluation, optimizer='sgd')
+        del receipt['optimizer_digest']
+    with pytest.raises(RuntimeError):
+        check(tmp_path, training, dict(evaluation, parameter_digest=optimizer), optimizer='sgd')
+    with pytest.raises(RuntimeError):
+        check(tmp_path, dict(training, training_request_id='/old'), evaluation, optimizer='sgd')
+    training = prepare(optimizer_digest=optimizer)
+    check(tmp_path, training, evaluation)
+    assert training['optimizer_digest'] == optimizer
+
+
+@pytest.mark.parametrize('compact,batch,unequal', [
+    (False, 8, False), (True, 8, False), (True, 16, False), (False, 8, True), (True, 8, True)])
+def test_qwen_two_block_batch_oracle_checks_sequence_and_role_order(tmp_path, monkeypatch,
+                                                                    compact, batch, unequal):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    audit = runpy.run_path(
+        str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['audit_qwen_batches']
+    rows, prepared, wires = [], [], []
+    for i in range(batch):
+        length = 1 if i < 4 else 64
+        values = [i + 1] + [0] * 65535 + [length]
+        labels = [int(j == i % 4) for j in range(4)]
+        rows.append(dict(x=values, label=i % 4))
+        prepared.append(dict(features=values, labels=labels))
+        wires.append(struct.pack('<f', i + 1) + bytes(4 * 65535) +
+                     struct.pack('<5f', length, *labels))
+    # Rotate the rows so a repeated or skipped step changes the expected digest.
+    steps = 16 if batch == 16 else (2 if unequal else 1)
+    order = [[(step + i) % batch for i in range(batch)] for step in range(steps)]
+    digests = ['sha256:' + hashlib.sha256(b''.join(wires[i] for i in step)).hexdigest()
+               for step in order]
+    sources = [[rows[i] for step in order for i in step[start:start + 4]]
+               for start in range(0, batch, 4)]
+    recipe = dict(schema='qwen-two-block-lora-v1', steps=steps, shards=sources)
+    if batch == 16:
+        recipe['global_batch'] = batch
+    if unequal:
+        recipe.update(partition='unequal', role_batch_rows=[1, 2, 2, 3])
+    for replicas in ((4,) if unequal else (1, 4)):
+        paths = []
+        start = 0
+        for local in recipe.get('role_batch_rows', [batch // replicas] * replicas):
+            samples = [prepared[i] for step in order for i in step[start:start + local]]
+            count = len(samples)
+            if compact:
+                path = tmp_path / f'shard-{replicas}-{start}' / 'v2.shard'
+                path.parent.mkdir()
+                with path.open('wb') as stream:
+                    stream.write(b'NDITB001\x02\0\0\0')
+                    for field in ('features', 'labels'):
+                        name = f'ndnsf-di-training-shard-f32le-v2/{path.parent.name}/v2/{field}'
+                        width = len(samples[0][field])
+                        stream.write(struct.pack(f'<I{len(name)}sIIqqQ', len(name), name.encode(),
+                                                 1, 2, count, width, count * width * 4))
+                        for row in samples:
+                            stream.write(struct.pack(f'<{width}f', *row[field]))
+            else:
+                path = tmp_path / f'{start}.shard'
+                path.write_text(json.dumps(dict(samples=samples)))
+            paths.append(path)
+            start += local
+        assert audit(recipe, paths, compact) == digests
+    if unequal:
+        with pytest.raises(SystemExit):
+            audit(recipe, paths[::-1], compact)
+        with pytest.raises(SystemExit, match='differs from recipe'):
+            audit(recipe, [paths[0], paths[2], paths[1], paths[3]], compact)
+        return
+    with pytest.raises(SystemExit, match='differs from recipe'):
+        audit(recipe, paths[::-1], compact)
+    if batch == 16:
+        for invalid in (sources[:2], sources + sources[:1], [sources[0][1:], *sources[1:]]):
+            with pytest.raises(SystemExit, match='source shards'):
+                audit(dict(recipe, shards=invalid), paths, compact)
+        return
+    if compact:
+        path = paths[0]
+        data = path.read_bytes()
+        for invalid in (data[:-1], data + b'x', data.replace(b'/v2/', b'/v1/', 1),
+                        data.replace(b'/features', b'/switched', 1),
+                        data.replace(struct.pack('<q', 65537), struct.pack('<q', 65536), 1)):
+            path.write_bytes(invalid)
+            with pytest.raises(SystemExit, match='compact Qwen shard'):
+                audit(recipe, paths, compact)
+        path.write_bytes(data[:-1] + b'\x01')
+        with pytest.raises(SystemExit, match='differs from recipe'):
+            audit(recipe, paths, compact)
+        path.write_bytes(data)
+    for index, value in [(-1, 0), (-1, 1.5), (-1, 65), (1024, 1), (32, float('inf'))]:
+        original = rows[0]['x'][index]
+        rows[0]['x'][index] = value
+        with pytest.raises(SystemExit, match='invalid Qwen two-block feature'):
+            audit(recipe, paths, compact)
+        rows[0]['x'][index] = original
+    rows[0]['x'].pop()
+    with pytest.raises(SystemExit, match='invalid Qwen batch layout'):
+        audit(recipe, paths, compact)
+
+
+def test_fedavg_accounting_distinguishes_single_pass_and_repeated_epochs(tmp_path):
+    summarize = runpy.run_path(
+        str(ROOT / 'Experiments/recipes/summarize-spec294-accounting.py'))['summarize_work_root']
+    evidence = tmp_path / 'evidence'
+    evidence.mkdir()
+    (evidence / 'probe-prepare.log').write_text('LAYOUT_ROUNDS 8\n' + ''.join(
+        f'SHARD_ROLE role={i} id=s{i} version=v2 rows=64 digest=d{i}\n' for i in range(4)))
+    (evidence / 'probe-verify.log').write_text('REPORT total=1 passed=1 failed=0\n')
+    for dataset, local, samples in [('synthetic', None, 2048), ('qwen', 4, 256),
+                                    ('qwen', None, None), ('qwen', 8, None)]:
+        record = dict(mode='fedavg', rounds=8, providers=4, dataset=dataset,
+                      phases=dict(verify=dict(exit=0)))
+        if local is not None:
+            record.update(optimizer='sgd', local_steps=local)
+            adaptive = dict(record, optimizer='local-adamw', adam_epsilon=1e-4)
+            (evidence / 'record.json').write_text(json.dumps(adaptive))
+            assert summarize(tmp_path)['samples']['effectiveSamples'] == samples
+        (evidence / 'record.json').write_text(json.dumps(record))
+        assert summarize(tmp_path)['samples']['effectiveSamples'] == samples
+
+
+@pytest.mark.parametrize('binary,compact', [(None, False), (False, True), (True, False)])
+def test_training_accounting_keeps_ready_and_final_optimizer_digests_separate(tmp_path, binary,
+                                                                            compact):
+    summarize = runpy.run_path(
+        str(ROOT / 'Experiments/recipes/summarize-spec294-accounting.py'))['summarize_work_root']
+    evidence = tmp_path / 'evidence'
+    evidence.mkdir()
+    record = dict(mode='sync-dp', providers=4, dataset='qwen', hierarchical=True)
+    if compact:
+        record['compact_shards'] = True
+    phases = {'training-parameter-digest': dict(exclusiveWallNs=1100000, wallNs=9900000)}
+    if binary is not None:
+        record['configuration'] = dict(binaryOptimizerDigest=binary)
+        phases['training-ready-optimizer-digest'] = dict(exclusiveWallNs=2300000)
+        phases['training-result-optimizer-digest'] = dict(exclusiveWallNs=4100000)
+    (evidence / 'record.json').write_text(json.dumps(record))
+    row = dict(type='request', role='trainer-0', provider='/test/provider0',
+               workStatistics=dict(phases=phases))
+    (evidence / 'provider-statistics-provider0.jsonl').write_text(json.dumps(row) + '\n')
+    summary = summarize(tmp_path)
+    assert summary['configuration']['binaryOptimizerDigest'] is (binary is True)
+    assert summary['configuration']['compactShards'] is compact
+    split = summary['phaseSplitMs']['trainer-0']
+    assert split['training-parameter-digest'] == 1.1
+    assert split['training-ready-optimizer-digest'] == (None if binary is None else 2.3)
+    assert split['training-result-optimizer-digest'] == (None if binary is None else 4.1)
+
+
+def test_training_wait_counts_require_complete_kinds_and_preserve_legacy_totals():
+    script = ROOT / 'Experiments/recipes/summarize-spec294-accounting.py'
+    wait = runpy.run_path(str(script))['summarize_training_wait']
+    work = dict(phaseComplete=True, phases={'role-training': dict(calls=4)})
+    assert wait({})['calls'] is None
+    assert wait(work)['calls'] == 0 and wait(work)['byKind'] == {}
+    work['phases']['role-training-wait'] = dict(calls=3, exclusiveWallNs=110)
+    legacy = wait(work)
+    assert legacy['calls'] == 3 and legacy['byKind'] is None and legacy['coverageMatches'] is None
+    work['counts'] = {'training-wait-GRADIENT_DOWN-calls': 2, 'training-wait-GRADIENT_DOWN-ns': 70,
+                      'training-wait-READY-calls': 1, 'training-wait-READY-ns': 32}
+    result = wait(work)
+    assert result['coverageMatches'] and result['scopeMinusClassifiedNs'] == 8
+    assert result['byKind']['GRADIENT_DOWN'] == {'calls': 2, 'ns': 70}
+    work['counts']['training-wait-READY-calls'] = 2
+    assert wait(work)['coverageMatches'] is False
+    work['counts']['training-wait-READY-calls'] = 1
+    del work['counts']['training-wait-READY-ns']
+    assert wait(work)['coverageMatches'] is False
+
+
+def test_training_accounting_uses_matching_trainer_zero_interval_once_per_round(tmp_path):
+    summarize = runpy.run_path(
+        str(ROOT / 'Experiments/recipes/summarize-spec294-accounting.py'))['summarize_work_root']
+    evidence = tmp_path / 'evidence'
+    evidence.mkdir()
+    (evidence / 'record.json').write_text(json.dumps(dict(verify_repeat=2)))
+    history = ''
+    for index, span in enumerate((7, 11), 1):
+        (evidence / f'probe-verify-{index}.log').write_text(
+            f'NOTE training-request-id=req{index}\nNOTE training-us=20000\n')
+        directory = evidence / f'round-{index}'
+        directory.mkdir()
+        for role, request, duration in [('trainer-0', f'req{index}', span),
+                                        ('trainer-1', f'req{index}', 13),
+                                        ('trainer-0', f'other{index}', 17)]:
+            phases = {'role-training': dict(firstStartedSteadyNs=10, exclusiveWallNs=300,
+                                            lastFinishedSteadyNs=10 + duration * 1000000),
+                      'role-training-wait': dict(calls=1, exclusiveWallNs=5000000)}
+            history += json.dumps(dict(type='request', role=role, requestId=request,
+                                       workStatistics=dict(phases=phases))) + '\n'
+        (directory / 'provider-statistics.jsonl').write_text(history)
+    rounds = summarize(tmp_path)['rounds']
+    assert [(r['verify']['trainer0SpanMs'], r['verify']['outsideTrainer0Ms'])
+            for r in rounds] == [(7, 13), (11, 9)]
+    assert rounds[-1]['providerRequests'][-1]['trainingWait']['calls'] == 1
+
+
+def test_training_objects_include_both_leaders_and_one_final_confirmation_per_member():
+    import runpy
+    estimate = runpy.run_path(
+        str(ROOT / 'Experiments/recipes/summarize-spec294-accounting.py'))['c4_expectation']
+    flat = estimate('sync-dp', 4, 32, 0)
+    assert (flat['total_pub'], flat['total_recv']) == (419, 867)
+    tree = estimate('sync-dp', 4, 32, 0, hierarchical=True)
+    assert (tree['total_pub'], tree['total_recv']) == (483, 675)
+    assert (tree['coordinator_pub'], tree['coordinator_recv']) == (160, 259)
+    assert (tree['leader_pub'], tree['leader_recv']) == (129, 160)
+    assert (tree['member_pub'], tree['member_recv']) == (97, 128)
+    fed = estimate('fedavg', 4, 0, 4, hierarchical=True)
+    assert (fed['total_pub'], fed['total_recv'], fed['remote_contributions']) == (55, 87, 12)
+    assert (fed['coordinator_pub'], fed['coordinator_recv']) == (16, 35)
+    assert (fed['leader_pub'], fed['leader_recv']) == (13, 20)
+    assert (fed['member_pub'], fed['member_recv']) == (13, 16)
+    for mode, count in [('fedavg', 4), ('sync-dp', 2)]:
+        with pytest.raises(ValueError):
+            estimate(mode, count, 32, 0, hierarchical=True)
+
+
+def test_gradient_packet_counts_distinct_readers_per_arrival():
+    packet = runpy.run_path(str(ROOT / 'Experiments/check-minindn-star.py'))['gradient_packet']
+    owner, first, second, last = (f'provider{i}' for i in range(4))
+
+    def measure(events):
+        return packet(events, owner, {first, second, last})
+
+    pending = [('IncomingInterest', first, 'abcd0001'), ('OutgoingInterest', owner, 'abcd0001'),
+               ('IncomingInterest', second, 'abcd0002')]
+    delivery = [('IncomingData', owner, None), ('OutgoingData', first, None),
+                ('OutgoingData', second, None)]
+    late = [('IncomingInterest', last, 'abcd0003')]
+    sent = [('OutgoingData', last, None)]
+    refetch = [('OutgoingInterest', owner, 'abcd0003'), ('IncomingData', owner, None)]
+    result = measure(pending + delivery + late + refetch + sent)
+    assert result['complete'] and result['arrivals'] == 2
+    assert result['pitSaved'] == 1 and result['csSaved'] == 0
+
+    hit = [('ContentStoreHit', None, 'abcd0003')]
+    retry = [('IncomingInterest', first, 'abcd0004')]
+    repeated = measure(pending + retry + delivery + late + hit + sent)
+    assert repeated['complete'] and repeated['retries'] == 1
+    assert repeated['pitSaved'] == 1 and repeated['csSaved'] == 1
+    cached = late + hit + sent
+    reissued = retry + [('OutgoingInterest', owner, 'abcd0004')] + delivery[:2]
+    row = measure(pending + delivery + reissued + cached)
+    assert row['complete'] and row['arrivals'] == 2 and row['repeated'] == 1
+    assert row['duplicates'] == row['pitSaved'] == row['csSaved'] == 1
+    overlap = pending + [('OutgoingInterest', owner, 'abcd0002')] + delivery + cached
+    extra = overlap + [('IncomingData', owner, None)]
+    assert not measure(extra)['complete']
+    for receipt in [('DataUnsolicited', owner, None), ('PitMatch', None, None)]:
+        row = measure(extra + [receipt])
+        assert row['complete'] and row['arrivals'] == 2 and row['redundant'] == 1
+        assert row['discarded'] == int(receipt[0] == 'DataUnsolicited')
+        assert row['pitSaved'] == row['csSaved'] == 1
+    for invalid in (pending[:1] + pending[2:] + delivery + cached,
+                    pending[:1] + [('OutgoingInterest', owner, 'bad')] + pending[2:] + delivery + cached,
+                    pending + [('IncomingData', second, None)] + delivery[1:] + cached,
+                    pending + delivery[:2] + delivery[1:] + cached,
+                    pending + delivery + late + [('ContentStoreHit', None, 'abcd0002')] + sent,
+                    pending + delivery + late + sent,
+                    cached + pending + delivery):
+        result = measure(invalid)
+        assert not result['complete'], invalid
+        assert result['pitSaved'] == result['csSaved'] == 0
 
 
 @pytest.mark.parametrize('port', [True, 0, 65536, '6364', 6364])
@@ -7286,7 +8162,14 @@ def test_allocation_owner_orders_real_steps_and_keeps_failure_boundaries(
             assert result['failure'] == 'ALLOCATION_ROLE_STOP_GRACE_EXPIRED:p1'
             assert result['role_stop_requests'] == [dict(role_id='p1', status='GRACE_EXPIRED')]
     assert all(item['status'] == 'ZERO' for item in result['cleanup'])
-    assert all(module.cluster.owned_state(row['proof']) == 'EXITED' for row in result['launches'])
+    for row in result['launches']:
+        # The deadline can expire after durable launch intent but before Popen.
+        if row.get('spawn_failed'):
+            assert mode == 'timeout' and result['failure'] == 'ALLOCATION_TIMEOUT'
+            assert row is result['launches'][-1] and 'proof' not in row
+            assert dict(id=row['id'], status='ZERO') in result['cleanup']
+        else:
+            assert module.cluster.owned_state(row['proof']) == 'EXITED'
     assert all(child.poll() is not None for child in children)
     target = args.deployment.parent / 'allocation.json'
     before = target.read_bytes()

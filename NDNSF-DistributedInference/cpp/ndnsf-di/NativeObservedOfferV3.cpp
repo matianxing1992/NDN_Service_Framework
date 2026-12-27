@@ -146,7 +146,8 @@ NativeObservedProviderOfferV3 decodeNativeProviderOfferV3(const std::string& wir
       "topology", "resources", "residency", "accepted_roles", "backends", "queue_depth",
       "estimated_wait_ms", "rtt_ms", "bandwidth_mbps", "boot_epoch", "captured_at_ms",
       "expires_at_ms", "signer_key_id", "signature", "ack_reservation", "can_provision", "has_model",
-      "capabilities", "tensor_recipient_v1", "tensor_retention_bytes", "onnx_cpu_threads"});
+      "capabilities", "tensor_recipient_v1", "tensor_retention_bytes", "onnx_cpu_threads",
+      "training"});
     require(field<std::string>(value, "schema") == "DI_PLACEMENT_V3" &&
             field<std::uint64_t>(value, "schema_version") == 3, "Provider offer schema mismatch");
     NativeObservedProviderOfferV3 result;
@@ -202,6 +203,18 @@ NativeObservedProviderOfferV3 decodeNativeProviderOfferV3(const std::string& wir
         require(!capability.empty() && unique.insert(capability).second,
                 "offer capability is empty or duplicated");
       }
+    }
+    if (value.contains("training")) {
+      result.training = NativeTrainingOfferBlockV1::fromCanonicalJson(
+        nativeCanonicalJson(value.at("training")));
+      result.training->validate();
+      const auto hasCapability = [&result] (const char* capability) {
+        return std::find(result.capabilities.begin(), result.capabilities.end(), capability) !=
+          result.capabilities.end();
+      };
+      require(hasCapability(NATIVE_TRAINING_CAPABILITY_V1) &&
+              hasCapability("tensor-ecdsa-manifest-v1"),
+              "training offer omits a required execution capability");
     }
     if (std::count(result.capabilities.begin(), result.capabilities.end(),
                    NATIVE_SELECTION_ROLE_PREPARATION_V1) != 0) {

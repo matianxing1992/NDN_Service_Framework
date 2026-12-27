@@ -25,6 +25,7 @@ namespace ndnsf::di {
 // to carry a borrowed view of them, so they are declared here rather than
 // including the planner from this shared value header.
 struct NativeExecutionStepSpec;
+struct NativeTrainingPlanV1;
 struct NamedTensorView;
 struct RoleExecutionContext;
 class AutomaticOnnxRequestBinding;
@@ -367,6 +368,11 @@ struct RoleSpec
   // tensors or slot names.
   std::shared_ptr<const std::vector<NativeExecutionStepSpec>> steps;
   std::string stepPlanVersion;
+  // Sealed bounded training template this role executes. Present only for a
+  // training role, which carries no step template; the immutable template
+  // travels with the role so the Provider can reconstruct the training
+  // computation from the admitted role alone.
+  std::shared_ptr<const NativeTrainingPlanV1> training;
   // Provider-local qualification, never part of a plan or artifact cache key.
   NativeReductionObserver observeReduction;
   bool captureBackendTensors = false;

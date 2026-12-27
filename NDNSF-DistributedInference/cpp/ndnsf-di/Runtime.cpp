@@ -1,8 +1,10 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Runtime.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/api.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/conflict-permit.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-model.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 
@@ -1583,6 +1585,28 @@ std::shared_ptr<NativeInferenceClient> makeRuntimeClient(
   runtime.conflictAdmission = registration->second.conflictAdmission;
   runtime.chatCacheHints = registration->second.chatCacheHints;
   runtime.conversationOwner = state->conversations;
+  // A training request seals its group capability with the requester's own
+  // ECDSA certificate. Resolve that signer from the Runtime-owned KeyChain
+  // that created the Core signing certificate. When no usable ECDSA signer
+  // exists for this requester identity the sealer stays unbound, so the
+  // training path fails with a clear error before planning instead of
+  // planning a request it cannot seal.
+  if (state->coreOwner->keyChain &&
+      !state->coreOwner->requesterSigningCertificate.getName().empty() &&
+      state->coreOwner->requesterSigningCertificate.getIdentity() ==
+        ndn::Name(runtime.requesterIdentity)) {
+    try {
+      const auto& certificate = state->coreOwner->requesterSigningCertificate;
+      if (ndn_service_framework::getCertificateKeyType(certificate) == ndn::KeyType::EC &&
+          state->coreOwner->keyChain->getTpm().hasKey(certificate.getKeyName())) {
+        runtime.trainingSealerCertificateName = certificate.getName().toUri();
+        runtime.trainingSealerKeyChain = state->coreOwner->keyChain.get();
+      }
+    }
+    catch (const std::exception&) {
+      // Leave the sealer unbound; the training path rejects the request.
+    }
+  }
   if (state->conversations && state->coreOwner->keyChain &&
       !state->coreOwner->requesterEncryptionCertificate.getName().empty())
     runtime.kvOwnerKeys = makeKvOwnerKeyOperations(state->coreOwner);
@@ -1949,6 +1973,53 @@ RequestHandle User::request(const PreparedModel& model, const Input& input,
 {
   requirePreparedModel(model, "request");
   return model.requestInternal(input, options);
+}
+
+RequestHandle
+User::request(TrainingRequest training) const
+{
+  // Model ownership and cross-Runtime reuse are checked by the same boundary
+  // every other User operation uses.
+  requirePreparedModel(training.model, "training-request");
+  if (!training.model.trainingBinding())
+    throw DiError("INVALID_TRAINING_MODEL", "local", "training-request",
+                  "prepared model is not a prepared training model");
+  // A training request never mixes token generation, conversation state or
+  // token streaming; the native planner would reject it later, so reject it
+  // here before anything is sent.
+  if (training.options.generation)
+    throw DiError("INVALID_TRAINING_OPTIONS", "local", "training-request",
+                  "training requests do not accept generation options");
+  if (training.options.conversation)
+    throw DiError("INVALID_TRAINING_OPTIONS", "local", "training-request",
+                  "training requests do not accept conversation options");
+  if (training.options.stream)
+    throw DiError("INVALID_TRAINING_OPTIONS", "local", "training-request",
+                  "training requests do not accept streaming options");
+  if (training.options.outputMode != "FULL")
+    throw DiError("INVALID_TRAINING_OPTIONS", "local", "training-request",
+                  "training requests require the FULL output mode");
+  // An unbounded or otherwise invalid description is rejected before the
+  // requester plans, publishes or sends anything.
+  try {
+    training.spec.validate();
+  }
+  catch (const std::exception& error) {
+    throw DiError("INVALID_TRAINING_SPEC", "local", "training-request", error.what());
+  }
+  // The request budget must cover the ACK window and a bounded execution
+  // window; a request that expires before a Provider can commit is refused
+  // instead of being sent and abandoned.
+  constexpr std::uint64_t minimumTrainingExecutionMs = 1000;
+  if (training.options.timeoutMs == 0 || training.options.ackTimeoutMs == 0 ||
+      training.options.ackTimeoutMs >= training.options.timeoutMs ||
+      training.options.timeoutMs > static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
+      training.options.timeoutMs - training.options.ackTimeoutMs < minimumTrainingExecutionMs)
+    throw DiError("INVALID_TRAINING_TIMEOUT", "local", "training-request",
+                  "training request timeout must exceed the ACK window by the minimum "
+                  "execution budget");
+  return training.model.requestTrainingInternal(training.spec, training.options,
+                                                std::move(training.placement));
 }
 
 RequestHandle
@@ -2522,13 +2593,19 @@ PreparedModel User::prepare(const std::string& modelKey, const PrepareOptions& o
 PreparedModel
 User::prepareWithSpec(const FrozenConfig& frozen, const std::string& modelKey,
                       const std::shared_ptr<ModelPreparationCache>& cache,
-                      const PrepareOptions& options) const
+                      const PrepareOptions& options,
+                      const TrainingPreparedBinding* trainingBinding,
+                      const std::string& trainingBindingDigest) const
 {
   auto spec = preparationSpec(frozen, modelKey, m_state->config.repositorySourceLoader,
                               m_state->config.repositorySourceProvider,
                               m_state->config.repositoryArtifactPublisher);
   logSpec220PreparationStage("spec-built");
   spec.runtimeBinding = m_state->runtimeBinding;
+  if (trainingBinding) {
+    spec.trainingBinding = *trainingBinding;
+    spec.trainingBindingDigest = trainingBindingDigest;
+  }
   if (m_state->config.repositorySourceProvider) {
     const auto provider = m_state->config.repositorySourceProvider;
     spec.lookupPrepared = [provider, state = m_state](const PreparationSpec& current,
@@ -2741,6 +2818,239 @@ User::prepareOnnx(const std::filesystem::path& source, const PrepareOptions& opt
   adjusted.timeout = remaining;
   logSpec220PreparationStage("onnx-derived");
   return prepareWithSpec(derived, key, cache, adjusted);
+}
+
+PreparedModel
+User::prepareTraining(const TrainingProgram& program, const PrepareOptions& options) const
+{
+  if (!m_state)
+    throw DiError("RUNTIME_CLOSED", "local", "preparation", "User has no Runtime state");
+  if (m_state->coreOwner && m_state->coreOwner->operationRuntime &&
+      m_state->coreOwner->operationRuntime->isWorkerThread())
+    throw DiError("WOULD_DEADLOCK", "local", "preparation",
+                  "blocking preparation from Core worker would deadlock");
+  if (program.trainingModelKey().empty() || program.predictionModelKey().empty())
+    throw DiError("INVALID_TRAINING_PROGRAM", "local", "preparation",
+                  "training program requires training and prediction model keys");
+  if (options.timeout.count() <= 0)
+    throw DiError("INVALID_ARGUMENT", "local", "preparation",
+                  "preparation timeout must be positive");
+  const auto deadline = std::chrono::steady_clock::now() + options.timeout;
+
+  FrozenConfig trainingFrozen;
+  FrozenConfig predictionFrozen;
+  std::shared_ptr<ModelPreparationCache> cache;
+  {
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    if (m_state->phase != detail::RuntimeState::Phase::Open)
+      throw DiError("RUNTIME_CLOSED", "local", "preparation", "Runtime is closed");
+    const auto training = m_state->models.find(program.trainingModelKey());
+    if (training == m_state->models.end())
+      throw DiError("MODEL_NOT_FOUND", "local", "preparation",
+                    "training model key is not registered");
+    const auto prediction = m_state->models.find(program.predictionModelKey());
+    if (prediction == m_state->models.end())
+      throw DiError("MODEL_NOT_FOUND", "local", "preparation",
+                    "prediction model key is not registered");
+    trainingFrozen = training->second;
+    predictionFrozen = prediction->second;
+    cache = m_state->preparationCache;
+  }
+  if (!cache)
+    throw DiError("RUNTIME_CLOSED", "local", "preparation", "preparation owner is unavailable");
+  const auto trainingRoot = nativeParseJson(trainingFrozen.canonicalJson);
+  const auto predictionRoot = nativeParseJson(predictionFrozen.canonicalJson);
+  const auto trainingCatalogJson = nativeCanonicalJson(trainingRoot.at("catalog"));
+  const auto predictionCatalogJson = nativeCanonicalJson(predictionRoot.at("catalog"));
+  try {
+    validateTrainingSourceCatalogJson(trainingCatalogJson);
+    validateTrainingSourceCatalogJson(predictionCatalogJson);
+  }
+  catch (const std::invalid_argument& error) {
+    throw DiError("INVALID_TRAINING_PROGRAM", "local", "preparation", error.what());
+  }
+  if (trainingFrozen.modelInputMode != "source" ||
+      predictionFrozen.modelInputMode != "source")
+    throw DiError("MODEL_INPUT_MODE_MISMATCH", "local", "preparation",
+                  "training preparation is available only in source mode");
+
+  // Validate the registered sources against the program before publishing a
+  // package: trainable ports, gradients, inline frozen-base bytes and the
+  // paired prediction graph's shared frozen base and parameter mapping.
+  auto trainingSpec = preparationSpec(trainingFrozen, program.trainingModelKey(),
+                                      m_state->config.repositorySourceLoader,
+                                      m_state->config.repositorySourceProvider,
+                                      m_state->config.repositoryArtifactPublisher);
+  auto predictionSpec = preparationSpec(predictionFrozen, program.predictionModelKey(),
+                                        m_state->config.repositorySourceLoader,
+                                        m_state->config.repositorySourceProvider,
+                                        m_state->config.repositoryArtifactPublisher);
+  const auto trainingControl = NativeAssemblyControl{deadline,
+    [state = m_state, deadline] {
+      if (std::chrono::steady_clock::now() >= deadline)
+        throw DiError("PREPARATION_TIMEOUT", "local", "preparation",
+                      "training validation deadline expired");
+      std::lock_guard<std::mutex> lock(state->mutex);
+      if (state->phase != detail::RuntimeState::Phase::Open)
+        throw DiError("RUNTIME_CLOSED", "local", "preparation",
+                      "Runtime closed during training validation");
+    }, trainingSpec.maxSourceBytes, trainingSpec.maxAssembledBytes};
+  std::string frozenBaseDigest;
+  std::string trainingSourceDigest;
+  std::string predictionSourceDigest;
+  std::string trainingGraphDigest;
+  std::string predictionGraphDigest;
+  try {
+    if (!trainingSpec.loadSource || !predictionSpec.loadSource)
+      throw DiError("PREPARATION_SOURCE_UNAVAILABLE", "local", "preparation",
+                    "training source loader is unavailable");
+    const auto trainingSource = trainingSpec.loadSource(trainingSpec, deadline);
+    trainingControl.requireActive();
+    const auto predictionSource = predictionSpec.loadSource(predictionSpec, deadline);
+    trainingControl.requireActive();
+    trainingSourceDigest = nativePlanningDigest(trainingSource.modelBytes.data(),
+                                                trainingSource.modelBytes.size());
+    predictionSourceDigest = nativePlanningDigest(predictionSource.modelBytes.data(),
+                                                  predictionSource.modelBytes.size());
+    frozenBaseDigest = program.validateSource(trainingSource.modelBytes,
+                                              &predictionSource.modelBytes);
+    trainingGraphDigest = canonicalOnnxSourceIdentity(trainingSource, trainingControl).graphDigest;
+    predictionGraphDigest = canonicalOnnxSourceIdentity(predictionSource,
+                                                        trainingControl).graphDigest;
+  }
+  catch (const DiError&) {
+    throw;
+  }
+  catch (const std::exception& error) {
+    throw DiError("INVALID_TRAINING_PROGRAM", "local", "preparation", error.what());
+  }
+
+  // Bind the program, initial values and layout into the immutable package and
+  // its cache identity.  Changing initial values, target layer, scaling or ports
+  // therefore cannot hit a stale training package.
+  // The sealed frozen-base digest is computed from the actual source and is the
+  // authority a Provider checks; the program's own pinned value stays part of
+  // the program identity, which the binding keeps exactly as the caller built it.
+  TrainingPreparedBinding binding;
+  binding.programDigest = program.digest();
+  binding.layoutDigest = program.layoutDigest();
+  binding.initializerDigest = program.initializerDigest();
+  binding.frozenBaseDigest = frozenBaseDigest;
+  binding.trainingModelKey = program.trainingModelKey();
+  binding.trainingSourceDigest = trainingSourceDigest;
+  binding.trainingGraphDigest = trainingGraphDigest;
+  binding.predictionModelKey = program.predictionModelKey();
+  binding.predictionSourceDigest = predictionSourceDigest;
+  binding.predictionGraphDigest = predictionGraphDigest;
+  binding.inputPorts.reserve(program.layout().inputs.size() + program.layout().parameters.size());
+  for (const auto& input : program.layout().inputs) binding.inputPorts.push_back(input.name);
+  for (const auto& parameter : program.layout().parameters)
+    binding.inputPorts.push_back(parameter.name);
+  binding.outputPorts = program.layout().outputNames;
+  for (const auto& input : program.layout().predictionInputs)
+    binding.predictionInputPorts.push_back(input.name);
+  for (const auto& parameter : program.layout().parameters)
+    binding.predictionInputPorts.push_back(parameter.name);
+  binding.predictionOutputPorts = program.layout().predictionOutputNames;
+  binding.initialValues = program.initialValues();
+  binding.frozenInitializers = program.layout().frozenInitializers;
+  binding.programCanonicalJson = program.canonicalJson();
+  // A training request delivers this encoding and the Provider rebuilds the
+  // program from it, so a non-round-tripping program must fail at preparation
+  // instead of at the first request.
+  try {
+    const auto rebuilt = TrainingProgram::fromCanonicalJson(binding.programCanonicalJson);
+    if (rebuilt.digest() != binding.programDigest)
+      throw std::invalid_argument("training program encoding does not round-trip its digest");
+    if (rebuilt.layoutDigest() != binding.layoutDigest)
+      throw std::invalid_argument("training program encoding does not round-trip its layout digest");
+    if (rebuilt.initializerDigest() != binding.initializerDigest)
+      throw std::invalid_argument("training program encoding does not round-trip its initializer digest");
+
+  }
+  catch (const std::exception& error) {
+    throw DiError("INVALID_TRAINING_PROGRAM", "local", "preparation", error.what());
+  }
+  const auto bindingDigest = nativePlanningDigest(nativeCanonicalJson(NativeJson{
+    {"schema", "ndnsf-di-training-binding-v1"},
+    {"program_digest", binding.programDigest}, {"layout_digest", binding.layoutDigest},
+    {"program_canonical_json_digest", nativePlanningDigest(binding.programCanonicalJson)},
+    {"initializer_digest", binding.initializerDigest},
+    {"frozen_base_digest", binding.frozenBaseDigest},
+    {"training_model_key", binding.trainingModelKey},
+    {"training_source_digest", binding.trainingSourceDigest},
+    {"training_graph_digest", binding.trainingGraphDigest},
+    {"prediction_model_key", binding.predictionModelKey},
+    {"prediction_source_digest", binding.predictionSourceDigest},
+    {"prediction_graph_digest", binding.predictionGraphDigest},
+    {"input_ports", binding.inputPorts}, {"output_ports", binding.outputPorts},
+    {"prediction_input_ports", binding.predictionInputPorts},
+    {"prediction_output_ports", binding.predictionOutputPorts},
+    {"frozen_initializers", binding.frozenInitializers}}));
+
+  auto adjusted = options;
+  const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+    deadline - std::chrono::steady_clock::now());
+  if (remaining.count() <= 0)
+    throw DiError("PREPARATION_TIMEOUT", "local", "preparation",
+                  "training preparation deadline expired before preparation");
+  adjusted.timeout = remaining;
+  auto prepared = [&]() {
+    try {
+      return prepareWithSpec(trainingFrozen, program.trainingModelKey(), cache, adjusted,
+                             &binding, bindingDigest);
+    }
+    catch (const DiError& error) {
+      if (error.code() == "INVALID_ARGUMENT" || error.code() == "INVALID_RUNTIME_CONFIGURATION")
+        throw DiError("INVALID_TRAINING_PROGRAM", "local", "preparation", error.what());
+      throw;
+    }
+  }();
+  // Recheck the maintained FULL catalog ports against the program and confirm
+  // the package carries the exact binding digest created above.
+  const auto& package = prepared.m_package;
+  if (!package || !package->trainingBinding ||
+      package->trainingBinding->programDigest != binding.programDigest ||
+      package->trainingBinding->layoutDigest != binding.layoutDigest)
+    throw DiError("INVALID_TRAINING_PROGRAM", "local", "preparation",
+                  "prepared training package lost its program binding");
+  const auto& catalog = package->catalog;
+  if (!catalog.planningCache || catalog.planningCache->candidates.size() != 1 ||
+      catalog.planningCache->candidates.front().roles.size() != 1)
+    throw DiError("INVALID_TRAINING_PROGRAM", "local", "preparation",
+                  "training requires exactly one ONNX_SOURCE FULL role");
+  const auto& candidate = catalog.planningCache->candidates.front();
+  const auto& role = candidate.roles.front();
+  if (role.expectedInputs.empty() || role.expectedOutputs.empty())
+    throw DiError("INVALID_TRAINING_PROGRAM", "local", "preparation",
+                  "training role has no source ports");
+  // The maintained FULL plan must preserve every training input and output.
+  const auto portsCover = [&] (const std::vector<NativeAssemblyTensorContractV3>& expected,
+                               const std::vector<std::string>& declared) {
+    if (expected.size() != declared.size())
+      return false;
+    for (const auto& name : declared) {
+      if (std::none_of(expected.begin(), expected.end(),
+                       [&name] (const auto& port) { return port.name == name; }))
+        return false;
+    }
+    return true;
+  };
+  if (candidate.candidate.executionPlan.steps.size() != 1 ||
+      !portsCover(role.expectedInputs, binding.inputPorts) ||
+      !portsCover(role.expectedOutputs, binding.outputPorts))
+    throw DiError("INVALID_TRAINING_PROGRAM", "local", "preparation",
+                  "ONNX_SOURCE FULL plan did not preserve the training ports");
+  if (catalog.model.canonicalGraphDigest != binding.trainingGraphDigest)
+    throw DiError("INVALID_TRAINING_PROGRAM", "local", "preparation",
+                  "prepared training graph differs from the validated source");
+  try {
+    program.validate(catalog.model);
+  }
+  catch (const std::exception& error) {
+    throw DiError("INVALID_TRAINING_PROGRAM", "local", "preparation", error.what());
+  }
+  return prepared;
 }
 
 PreparationHandle User::prepareAsync(const std::string& modelKey,

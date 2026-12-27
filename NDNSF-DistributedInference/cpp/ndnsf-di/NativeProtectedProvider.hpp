@@ -41,7 +41,8 @@ std::string nativeProtectedFencingToken(
 void installNativeProtectedGrantFactory(NativeProviderHandlerConfig& config);
 void installNativeProviderGroupCoordinatorFactory(
   NativeProviderHandlerConfig& config, const std::string& localProvider,
-  const std::string& providerCertificateName, ndn::security::KeyChain* keyChain);
+  const std::string& providerCertificateName, ndn::security::KeyChain* keyChain,
+  const std::string& manifestSignerCertificateName = {});
 
 namespace detail {
 

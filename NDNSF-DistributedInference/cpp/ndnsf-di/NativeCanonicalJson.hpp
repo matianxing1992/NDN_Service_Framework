@@ -78,41 +78,8 @@ inline bool appendUnescapedAsciiString(std::string& output, const std::string& t
   return true;
 }
 
-inline std::string floatingUncached(double value)
+inline std::string formatDecimal(double value, const std::string& digits, int exponent)
 {
-  if (!std::isfinite(value)) throw std::invalid_argument("canonical JSON requires finite numbers");
-  if (value == 0) return std::signbit(value) ? "-0.0" : "0.0";
-  // Below 2^53, integral doubles are exact decimal integers with exponent <16.
-  // Their existing fixed representation needs no precision search. Keep zero
-  // and larger/scientific values on their original paths.
-  if (std::abs(value) < 9007199254740992.0 && std::trunc(value) == value)
-    return std::to_string(static_cast<std::int64_t>(value)) + ".0";
-  std::string digits;
-  int exponent = 0;
-  // Select the shortest round-tripping, nearest decimal at each precision.
-  // Classic locale prevents process locale from changing the identity bytes.
-  std::ostringstream stream;
-  stream.imbue(std::locale::classic());
-  std::istringstream input;
-  input.imbue(std::locale::classic());
-  for (int precision = 1; precision <= 17; ++precision) {
-    // Reuse only this call's streams; an earlier parse may leave eof/fail set.
-    stream.str(std::string{});
-    stream.clear();
-    stream << std::scientific << std::setprecision(precision - 1) << std::abs(value);
-    const auto candidate = stream.str();
-    input.str(candidate);
-    input.clear();
-    double parsed = 0;
-    input >> parsed;
-    if (!input || parsed != std::abs(value)) continue;
-    const auto e = candidate.find('e');
-    digits = candidate.substr(0, e);
-    digits.erase(std::remove(digits.begin(), digits.end(), '.'), digits.end());
-    exponent = std::stoi(candidate.substr(e + 1));
-    break;
-  }
-  if (digits.empty()) throw std::invalid_argument("canonical float cannot round trip");
   std::string result;
   if (exponent < -4 || exponent >= 16) {
     result = digits.substr(0, 1);
@@ -130,6 +97,114 @@ inline std::string floatingUncached(double value)
     else result = digits.substr(0, point) + "." + digits.substr(point);
   }
   return std::signbit(value) ? "-" + result : result;
+}
+
+#if defined(__SIZEOF_INT128__)
+// An exact binary32 significand promoted to binary64 has 29 trailing zero
+// bits. Away from powers of two its rounding interval is symmetric and both
+// midpoints round to it. Search the same decimal grids as the stream path.
+inline std::string formatPromotedFraction(double value, double fraction, int binaryExponent)
+{
+  const double scaled = fraction * 0x1p24;
+  const auto significand = static_cast<std::uint32_t>(scaled);
+  if (scaled != significand)
+    return {};
+
+  // With frexp exponent e in [-63, 0], x * 10^k = M * 5^k / 2^(24-e-k).
+  // Start at k=17, then normalize to 17 significant digits. At most k=36
+  // is needed, so the numerator and every decimal step fit in 128 bits.
+  using Wide = __uint128_t;
+  Wide fives = 762939453125ULL; // 5^17
+  Wide step = Wide{1} << (24 - binaryExponent - 17);
+  Wide numerator = significand * fives;
+  int exponent = -1;
+  while (numerator < step * 10000000000000000ULL) {
+    numerator *= 5;
+    fives *= 5;
+    step >>= 1;
+    --exponent;
+  }
+
+  // Half a binary64 ulp in numerator units is 5^k / 2^30. Each distance
+  // is integral. Round the original rational at every precision to avoid
+  // double rounding. Once a grid misses, all coarser grids miss as well.
+  const Wide tolerance = fives >> 30;
+  std::uint64_t best = 0;
+  for (int precision = 17; precision > 0; --precision, step *= 10) {
+    const auto lower = static_cast<std::uint64_t>(numerator / step);
+    const Wide remainder = numerator - lower * step;
+    const Wide gap = step - remainder;
+    if (std::min(remainder, gap) > tolerance)
+      break;
+    best = lower + (gap < remainder || (gap == remainder && (lower & 1)));
+  }
+  return formatDecimal(value, std::to_string(best), exponent);
+}
+#endif
+
+inline std::string floatingUncached(double value)
+{
+  if (!std::isfinite(value)) throw std::invalid_argument("canonical JSON requires finite numbers");
+  if (value == 0) return std::signbit(value) ? "-0.0" : "0.0";
+  // Below 2^53, integral doubles are exact decimal integers with exponent <16.
+  // Their existing fixed representation needs no precision search. Keep zero
+  // and larger/scientific values on their original paths.
+  if (std::abs(value) < 9007199254740992.0 && std::trunc(value) == value)
+    return std::to_string(static_cast<std::int64_t>(value)) + ".0";
+  const auto magnitude = std::abs(value);
+  // Decimal grids are nested. Under round-to-nearest, increasing precision
+  // cannot move the nearest decimal farther away. Thus a successful round trip
+  // stays successful when the binary rounding interval is symmetric. Retain
+  // the ascending search at powers of two and near the limits of double.
+  int binaryExponent = 0;
+  const double fraction = std::frexp(magnitude, &binaryExponent);
+  const bool monotone = std::numeric_limits<double>::is_iec559 &&
+                        std::fegetround() == FE_TONEAREST &&
+                        magnitude >= 2 * std::numeric_limits<double>::min() &&
+                        magnitude <= std::numeric_limits<double>::max() / 2 &&
+                        fraction != 0.5;
+#if defined(__SIZEOF_INT128__)
+  if (monotone && std::numeric_limits<double>::digits == 53 &&
+      binaryExponent >= -63 && binaryExponent <= 0) {
+    auto result = formatPromotedFraction(value, fraction, binaryExponent);
+    if (!result.empty())
+      return result;
+  }
+#endif
+  // Select the shortest round-tripping, nearest decimal at each precision.
+  // Classic locale prevents process locale from changing the identity bytes.
+  std::ostringstream stream;
+  stream.imbue(std::locale::classic());
+  std::istringstream input;
+  input.imbue(std::locale::classic());
+  std::string shortest;
+  int low = 1;
+  int high = 17;
+  while (low <= high) {
+    const int precision = monotone ? (low + high) / 2 : low;
+    // Reuse only this call's streams; an earlier parse may leave eof/fail set.
+    stream.str(std::string{});
+    stream.clear();
+    stream << std::scientific << std::setprecision(precision - 1) << magnitude;
+    auto candidate = stream.str();
+    input.str(candidate);
+    input.clear();
+    double parsed = 0;
+    input >> parsed;
+    if (input && parsed == magnitude) {
+      shortest.swap(candidate);
+      high = precision - 1;
+    }
+    else {
+      low = precision + 1;
+    }
+  }
+  if (shortest.empty()) throw std::invalid_argument("canonical float cannot round trip");
+  const auto e = shortest.find('e');
+  auto digits = shortest.substr(0, e);
+  digits.erase(std::remove(digits.begin(), digits.end(), '.'), digits.end());
+  const int exponent = std::stoi(shortest.substr(e + 1));
+  return formatDecimal(value, digits, exponent);
 }
 
 inline std::string floating(double value)

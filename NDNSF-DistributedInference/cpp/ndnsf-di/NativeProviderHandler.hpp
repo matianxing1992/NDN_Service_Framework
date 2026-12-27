@@ -8,6 +8,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeStandaloneTokenizer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ProtectedRuntime.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-kv-handoff.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training-provider-session.hpp"
 
 #include "ndn-service-framework/ServiceProvider.hpp"
 #include "ndn-service-framework/ExecutionLease.hpp"
@@ -165,6 +166,11 @@ struct NativeProviderHandlerConfig
       const std::string& tokenizerDigest)>;
   using GenerationDecodersFactory = std::function<
     NativeGenerationTextDecoders(const std::string& tokenizerDigest)>;
+  /** Provider-local owner of one admitted training role. It builds the bound
+   *  training session runner; the handler keeps its own binding checks and
+   *  installs the progress sink afterwards. */
+  using TrainingSessionPreparationFactory = std::function<
+    std::shared_ptr<NativeModelRunner>(NativeTrainingRoleAdmission)>;
 
   // Only explicitly configured native deployments may omit raw options.
   bool allowSelectionGenerationOptions = false;
@@ -314,6 +320,10 @@ struct NativeProviderHandlerConfig
   // Response while an upstream role fails asynchronously.
   std::shared_ptr<EpochCoordinatorCompletionObserver>
     epochCoordinatorCompletionObserver;
+  // Provider-local training owner. Absent means this Provider serves no
+  // training role and advertises no training capability.
+  std::optional<NativeTrainingProviderConfig> training;
+  TrainingSessionPreparationFactory trainingSessionPreparationFactory;
   std::shared_ptr<NativeFailureObserver> nativeFailureObserver;
   NativeCommittedEpochObserver ggufCommittedEpochObserver;
   // Nonzero selects bounded, private GGUF observation files for this provider.

@@ -25,6 +25,8 @@
 namespace ndnsf::di {
 
 class ModelPreparationCache;
+class TrainingProgram;
+struct TrainingRequest;
 namespace wan { struct VideoRequest; }
 
 class RepositorySourceProvider;
@@ -299,6 +301,12 @@ public:
   PreparedModel prepareOnnx(const std::filesystem::path& source,
                             const PrepareOptions& options = {}) const;
 
+  /** Prepare the registered training graph bound to a validated training
+   * program.  The program's model keys must name registered ONNX_SOURCE FULL
+   * source configurations; the prediction graph is prepared separately. */
+  PreparedModel prepareTraining(const TrainingProgram& program,
+                                const PrepareOptions& options = {}) const;
+
   /** Store this User's prepared original Data in an independent Repo.
    * This confirms storage, not key delegation or permission for another User.
    * Partial failure retains existing Repo objects for Owner reconciliation.
@@ -356,6 +364,13 @@ public:
   RequestHandle request(const PreparedModel& model, const Input& input,
                         const RequestOptions& options = {}) const;
 
+  /** Submit one training request on behalf of this User. The model must be a
+   * prepared training model of this Runtime; the spec must be bounded and
+   * valid; generation, conversation and stream options are rejected and remote
+   * cancellation is always enabled. Every rejection happens before anything is
+   * sent. */
+  RequestHandle request(TrainingRequest training) const;
+
   /** Submit one complete video with a single result and cancellation handle. */
   RequestHandle request(wan::VideoRequest video) const;
 
@@ -376,7 +391,9 @@ private:
   PreparedModel prepareWithSpec(const detail::FrozenConfig& frozen,
                                 const std::string& modelKey,
                                 const std::shared_ptr<ModelPreparationCache>& cache,
-                                const PrepareOptions& options) const;
+                                const PrepareOptions& options,
+                                const TrainingPreparedBinding* trainingBinding = nullptr,
+                                const std::string& trainingBindingDigest = {}) const;
 
   explicit User(std::shared_ptr<detail::RuntimeState> state,
                 std::string profileName);

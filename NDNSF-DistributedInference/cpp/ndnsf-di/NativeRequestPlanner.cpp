@@ -467,6 +467,23 @@ bool sameStrategyIdentity(const NativeStrategyIdentity& left,
     left.deterministic == right.deterministic;
 }
 
+bool sameTrainingDiscovery(const std::optional<NativeTrainingDiscoveryV1>& left,
+                           const std::optional<NativeTrainingDiscoveryV1>& right)
+{
+  if (left.has_value() != right.has_value())
+    return false;
+  return !left.has_value() || left->canonicalJson() == right->canonicalJson();
+}
+
+bool sameTrainingPlan(const std::optional<NativeTrainingPlanV1>& left,
+                      const std::optional<NativeTrainingPlanV1>& right)
+{
+  if (left.has_value() != right.has_value())
+    return false;
+  return !left.has_value() ||
+    nativeCanonicalJson(left->canonicalJson()) == nativeCanonicalJson(right->canonicalJson());
+}
+
 bool sameOfferBindingContext(const NativeOfferBindingContext& left,
                              const NativeOfferBindingContext& right)
 {
@@ -493,7 +510,9 @@ bool sameOfferBindingContext(const NativeOfferBindingContext& left,
     left.distinctProviderPairs == right.distinctProviderPairs &&
     left.requireResourceEvidence == right.requireResourceEvidence &&
     left.requireTensorRecipient == right.requireTensorRecipient &&
-    left.placementCandidateDigest == right.placementCandidateDigest;
+    left.placementCandidateDigest == right.placementCandidateDigest &&
+    sameTrainingDiscovery(left.trainingDiscovery, right.trainingDiscovery) &&
+    sameTrainingPlan(left.trainingPlan, right.trainingPlan);
 }
 
 NativeJson placementProbePairsJson(
@@ -1819,6 +1838,37 @@ NativePlannedRequest planNativeRequestImpl(
   runtime.budget.validate();
   ports.splitterIdentity.validate();
   ports.placementIdentity.validate();
+  // A training request is planned only by the bounded full-replica strategy and
+  // never mixes generation, streaming or conversation state.
+  const bool trainingRequest = encoded.training.has_value();
+  if (trainingRequest) {
+    if (!runtime.training ||
+        runtime.training->canonicalJson() != encoded.training->canonicalJson())
+      throw std::invalid_argument("DI_TRAINING_REQUEST_BINDING_MISMATCH");
+    if ((options.generation && options.generation->enabled) || options.stream ||
+        options.conversation)
+      throw std::invalid_argument("DI_TRAINING_OPTIONS_CONFLICT");
+    // TrainingReplicaStrategy::identity() name; the ordinary source-partition
+    // strategy must never plan a training request.
+    if (ports.splitterIdentity.name != "training-replica")
+      throw std::invalid_argument("DI_TRAINING_SPLITTER_REQUIRED");
+    if (!encoded.trainingDiscovery)
+      throw std::invalid_argument("DI_TRAINING_DISCOVERY_REQUIRED");
+    encoded.trainingDiscovery->validate();
+    // The training group capability is sealed by the requester's own ECDSA
+    // certificate. Fail at the planning boundary instead of inside projection.
+    if (runtime.trainingSealerCertificateName.empty() ||
+        runtime.trainingSealerKeyChain == nullptr)
+      throw std::invalid_argument("DI_TRAINING_SEALER_REQUIRED");
+  }
+  else if (runtime.training) {
+    throw std::invalid_argument("DI_TRAINING_RUNTIME_BINDING_UNBOUND");
+  }
+  // The prepared FULL planning cache and the V4 placement snapshot are bound to
+  // the source-partition splitter identity, which a training request never uses.
+  if (trainingRequest && runtime.planningCache &&
+      sameStrategyIdentity(runtime.planningCache->splitter, ports.splitterIdentity))
+    throw std::invalid_argument("DI_TRAINING_PLANNING_CACHE_FORBIDDEN");
   if (model.descriptor.adapterId == GGUF_CHAT_ADAPTER &&
       ((options.generation && options.generation->enabled) || options.stream)) {
     throw std::invalid_argument("DI_GGUF_CHAT_REQUIRES_FULL_RESULT");
@@ -1889,6 +1939,7 @@ NativePlannedRequest planNativeRequestImpl(
   context.candidateSetDigest = encoded.candidateSetDigest;
   context.probeScopeDigest = encoded.probeScopeDigest;
   context.requesterIdentity = encoded.requesterIdentity;
+  context.trainingDiscovery = encoded.trainingDiscovery;
   context.requireResourceEvidence = runtime.requireResourceEvidence;
   context.allowedRttPairs = encoded.allowedRttPairs;
   context.allowedGoodputEdges = encoded.allowedGoodputEdges;
@@ -2223,6 +2274,14 @@ NativePlannedRequest planNativeRequestImpl(
       (!candidate.executionPlan.dependencies.empty() || !stateless);
     context.distinctProviderPairs = nativeDistinctProviderPairs(candidate);
     context.placementCandidateDigest = candidate.candidateDigest;
+    if (trainingRequest) {
+      if (!candidate.executionPlan.training)
+        throw std::invalid_argument("DI_TRAINING_CANDIDATE_REQUIRED");
+      if (roles.size() != encoded.trainingDiscovery->replicas)
+        throw std::invalid_argument("DI_TRAINING_ROLE_COUNT_MISMATCH");
+    }
+    // A non-training candidate always clears the sealed training template.
+    context.trainingPlan = candidate.executionPlan.training;
     if (runtime.queryChatCacheHint && candidateCount == 1 && !conversationTurn &&
         !encoded.recovery && roles.size() == 1 &&
         !roles.front().ggufMaterialIndexDigest.empty() &&
@@ -2821,6 +2880,16 @@ NativePlannedRequest planNativeRequestImpl(
         " strategy=" + proposal.strategy.name +
         " decisionJson=" + nativeCanonicalJson(*proposal.placementDecisionV4));
     }
+    else {
+      // Fixed and other non-V4 strategies seal their identity into the plan core
+      // digest; record which strategy and role map was accepted as evidence.
+      logRuntimeEvidence(
+        "NDNSF_DI_NATIVE_PLACEMENT_SELECTED requestId=" + control.requestId +
+        " strategy=" + proposal.strategy.name +
+        " version=" + proposal.strategy.version +
+        " state=" + proposal.strategy.configurationDigest +
+        " providerByRoleJson=" + nativeCanonicalJson(proposal.providerByRole));
+    }
     logPlanPhase(control.requestId, "placement_evidence_render", evidenceRenderTiming);
     std::optional<NativeGrantLeaseScope> grantLeaseScope;
     std::optional<NativeGrantLease> grantLease;
@@ -2980,8 +3049,12 @@ NativePlannedRequest planNativeRequestImpl(
       std::vector<ndn_service_framework::AckSelectionCandidate> selectedAcks;
       for (const auto& ack : closure.candidates)
         if (core.offerDigestByProvider.count(ack.providerName.toUri())) selectedAcks.push_back(ack);
+      // A manifest-authenticated (training) capability is sealed by the
+      // requester's own ECDSA certificate. Ordinary inference keeps the
+      // request-scoped default authenticator and passes no sealer.
       recipientKeys = std::make_unique<NativeGroupKeyAdmission>(admission, selectedAcks,
-        context, epochMs());
+        context, epochMs(), runtime.trainingSealerCertificateName,
+        runtime.trainingSealerKeyChain);
     }
     if (execution.dependencies.empty())
       projections = NativePlanProjectionBuilder::build(ownedSealed, candidate, offers, projection);

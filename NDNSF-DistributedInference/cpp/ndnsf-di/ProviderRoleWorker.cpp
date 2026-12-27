@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/DiTimelineTrace.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-training-session.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/pipeline-activation.hpp"
 #include "gguf-capture-blocks.hpp"
 #include "request-work-statistics.hpp"
@@ -11,9 +12,12 @@
 #endif
 
 #include <ndn-cxx/name.hpp>
+#include <ndn-cxx/util/scope.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
 #include <future>
@@ -895,6 +899,14 @@ ProviderRoleWorker::executeAsyncImpl(
 
   std::vector<PendingInput> pendingInputs;
   pendingInputs.reserve(item.role.inputs.size());
+  // A training role must not wait at startup on this round's Decision/Advance
+  // objects: its session reads only the local shards its sealed role binding
+  // authorizes and resumes through its own wait. Nothing is prefetched here, so
+  // the unit enters the ready queue immediately.
+  if (item.role.training) {
+    enqueueReady(std::move(item));
+    return future;
+  }
   const auto* cancellable = dynamic_cast<const PromptCancellableDependencyIo*>(item.io.get());
   const bool finiteStepProgram = item.role.stepPlanVersion == NATIVE_STEP_PLAN_VERSION_V2 &&
                                  !item.role.generationLineage;
@@ -1771,6 +1783,205 @@ ProviderRoleWorker::executePreparation(const PreparationItem& item)
 void
 ProviderRoleWorker::execute(WorkItem& item)
 {
+  if (item.role.training) {
+    // Dispatch a training role before the token epoch loop, KV and streaming
+    // generation, and before runSealedSteps: the session owns its own steps,
+    // its own authorized shard reads and its own terminal result.
+    NativeWorkScope trainingWork(item.role.workStatistics, "role-training",
+                                 NativeWorkKind::UNCLASSIFIED, item.role.inferenceEpoch);
+    const auto promise = item.promise;
+    std::shared_ptr<NativeTrainingSession> session;
+    try {
+      // A training role publishes only the sealed training edges of its own
+      // plan; an ordinary role output edge is still refused.
+      const std::vector<NativeTrainingPlanEdgeV1> emptyEdges;
+      const auto& sealedEdges = item.role.training ? item.role.training->edges : emptyEdges;
+      const auto isSealedEdge = [&sealedEdges, &item] (const DependencyEdge& edge, bool output) {
+        return std::any_of(sealedEdges.begin(), sealedEdges.end(),
+          [&edge, &item, output] (const NativeTrainingPlanEdgeV1& sealed) {
+            if (sealed.operationKind != edge.operationKind ||
+                sealed.writers.front() != edge.producerRole) {
+              return false;
+            }
+            if (output) return edge.producerRole == item.role.role;
+            return edge.consumerRole == item.role.role &&
+                   std::find(sealed.readers.begin(), sealed.readers.end(), item.role.role) !=
+                     sealed.readers.end();
+          });
+      };
+      for (const auto& edge : item.role.outputs) {
+        if (!isSealedEdge(edge, true)) {
+          throw std::runtime_error(
+            "training role must not declare an ordinary output edge");
+        }
+      }
+      // Training roles never capture backend tensors and never dump samples;
+      // counters and timings stay on.
+      item.role.captureBackendTensors = false;
+      if (item.executionGuard) item.executionGuard();
+      auto runner = item.runner;
+      if (!runner) {
+        auto prepared = item.prepareRunner();
+        runner = std::move(prepared.runner);
+        item.runner = runner;
+      }
+      if (!runner) {
+        throw std::runtime_error(
+          "training role preparation returned no NativeModelRunner");
+      }
+      const auto admitted = nativeTrainingSessionOf(runner);
+      if (!admitted) {
+        throw std::runtime_error(
+          "DI_TRAINING_ADAPTER_MISMATCH: a training role requires a training session runner");
+      }
+      session = admitted;
+      if (session->role() != item.role.role) {
+        throw std::runtime_error("training session role differs from the admitted role");
+      }
+      // The session honors cancellation and an expired attempt through the same
+      // fence the ordinary role path uses, before it reads any sample.
+      if (!session->started()) {
+        session->setExecutionGuard(item.executionGuard);
+        session->setWorkStatistics(item.role.workStatistics);
+        if (item.role.training && item.role.training->spec.replicas > 1) {
+          // A multi-replica role carries its sealed edges on the existing
+          // protected dependency path. Only the sealed training edges travel;
+          // the session never reads another projected input.
+          NativeTrainingTransport transport;
+          transport.io = item.io;
+          transport.sessionId = item.sessionId;
+          for (const auto& edge : item.role.inputs) {
+            if (isSealedEdge(edge, false)) transport.inputs.push_back(edge);
+          }
+          transport.outputs = item.role.outputs;
+          session->attachTransport(std::move(transport));
+        }
+      }
+      const bool collectDiagnostics = item.role.collectWorkerDiagnostics;
+      const auto workerStartedAt = collectDiagnostics ? std::chrono::steady_clock::now() :
+        std::chrono::steady_clock::time_point{};
+      while (true) {
+        auto advance = session->advance();
+        if (advance.state == NativeTrainingAdvance::LocalExecution) continue;
+        if (advance.state == NativeTrainingAdvance::Terminal) {
+          ProviderRoleResult result;
+          result.runner = runner;
+          result.transferBudget.snapshotIdentity = item.sessionId + "|" +
+            item.role.requestId + "|" + std::to_string(item.role.inferenceEpoch) +
+            "|" + std::to_string(item.role.attemptEpoch);
+          if (collectDiagnostics) {
+            result.timing.role = item.role.role;
+            result.timing.queuedAt = item.queuedAt;
+            result.timing.workerStartedAt = workerStartedAt;
+            result.timing.startedAt = workerStartedAt;
+            result.timing.finishedAt = std::chrono::steady_clock::now();
+          }
+          // The canonical training result travels through the existing terminal
+          // response path. No loss and no gradient ever becomes a role output.
+          TensorBundle terminal;
+          terminal.name = NATIVE_TRAINING_RESULT_SCOPE;
+          terminal.payload = session->terminalResult();
+          terminal.expectedBytes = terminal.payload.size();
+          result.outputsByScope.emplace(NATIVE_TRAINING_RESULT_SCOPE, std::move(terminal));
+          // The finalizer and the waiting caller may use the returned runner
+          // immediately. Drain the session before either can observe completion.
+          session->release();
+          if (!session->releaseFailure().empty())
+            throw std::runtime_error("training release failed: " + session->releaseFailure());
+          promise->settle(std::move(result));
+          return;
+        }
+        // Wait: park this unit on the bounded dependency wait scheduler and
+        // return the thread. The completion re-enqueues it through the ready
+        // queue, so the Face only delivers events and never submits and blocks
+        // on this pool.
+        struct TrainingWaitState
+        {
+          WorkItem item;
+          NativeTrainingAdvanceResult advance;
+          std::shared_ptr<NativeTrainingSession> session;
+        };
+        auto state = std::make_shared<TrainingWaitState>(
+          TrainingWaitState{std::move(item), std::move(advance), session});
+        item = {};
+        const auto waitId = state->item.sessionId + "|" + state->item.role.role +
+          "|training|" + std::to_string(m_nextDependencyWaitId.fetch_add(1));
+        const auto submitted = submitDependencyWait(
+          waitId,
+          stepInputDeadline(state->item),
+          [state] (const DependencyWaitControl& control) {
+            const auto& stats = state->item.role.workStatistics;
+            NativeWorkScope waitScope(stats, "role-training-wait", NativeWorkKind::WAIT);
+            // A nested phase would subtract the wait from the existing exclusive total.
+            const auto started = std::chrono::steady_clock::now();
+            const auto countWait = ndn::make_scope_exit([&] {
+              if (!stats) return;
+              const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - started).count();
+              waitScope.finish();
+              // Only fixed training kinds reach this point. Avoid throwing on key allocation.
+              char key[96];
+              const auto* kind = state->advance.waitKind.c_str();
+              std::snprintf(key, sizeof(key), "training-wait-%s-calls", kind);
+              stats->addCount(key, 1);
+              std::snprintf(key, sizeof(key), "training-wait-%s-ns", kind);
+              stats->addCount(key, elapsed);
+            });
+            while (true) {
+              if (control.isCancelled()) return DependencyWaitStatus::Cancelled;
+              if (control.deadlineExpired()) return DependencyWaitStatus::DeadlineExpired;
+              if (state->item.executionGuard) state->item.executionGuard();
+              if (state->advance.resume.wait_for(DEPENDENCY_GUARD_INTERVAL) ==
+                  std::future_status::ready) {
+                return DependencyWaitStatus::Completed;
+              }
+            }
+          },
+          [this, state] (const DependencyWaitResult& waitResult) mutable {
+            if (waitResult.status != DependencyWaitStatus::Completed) {
+              // A failed wait releases every retained object before it settles
+              // the failure, exactly as the catch path and the terminal path do.
+              if (state->session) {
+                try { state->session->release(); }
+                catch (...) { }
+              }
+              failPromise(state->item.promise, std::make_exception_ptr(std::runtime_error(
+                std::string("training wait failed: ") + toString(waitResult.status))));
+              return;
+            }
+            const auto resumed = state->item.promise;
+            try { enqueueReady(std::move(state->item)); }
+            catch (...) {
+              if (state->session) {
+                try { state->session->release(); }
+                catch (...) { }
+              }
+              failPromise(resumed, std::current_exception());
+            }
+          });
+        if (submitted != DependencyWaitSubmitResult::Accepted) {
+          if (state->session) {
+            try { state->session->release(); }
+            catch (...) { }
+          }
+          failPromise(state->item.promise, std::make_exception_ptr(std::runtime_error(
+            std::string("training wait admission failed: ") + toString(submitted))));
+        }
+        return;
+      }
+    }
+    catch (...) {
+      // A rejected, cancelled or expired training role leaves no retained
+      // object behind and never settles a result.
+      if (session) {
+        try { session->release(); }
+        catch (...) { }
+      }
+      failPromise(promise, std::current_exception());
+      return;
+    }
+  }
+
   std::atomic<bool> watchdogDone{false};
   std::thread watchdog;
   if (item.collective.has_value()) {

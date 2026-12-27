@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeInferenceClient.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-automatic-shape-seed.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/training.hpp"
 
 namespace ndnsf::di {
 
@@ -82,6 +83,11 @@ struct NativeEncodedRequest
   std::optional<NativeGenerationRecovery> recovery;
   std::optional<NativeAutomaticShapeSeed> automaticShapeSeed;
   std::optional<std::vector<std::uint8_t>> discoveryPayload;
+  std::optional<NativeTrainingRequestBinding> training;
+  std::optional<NativeTrainingDiscoveryV1> trainingDiscovery;
+  /** Encoded training program material of a training request. It is protected
+   *  request input: it is never projected into a discovery summary or an ACK. */
+  std::optional<std::string> trainingProgramMaterial;
 };
 
 /** Classify native requests before any legacy fallback. Invalid or unsupported
@@ -96,6 +102,12 @@ parseNativeRequestOffer(const std::string& wire);
 /** Recompute the public offer fields from the admitted private request. */
 bool
 matchesNativeRequestDiscovery(const std::string& wire, const std::string& discovery);
+
+/** Return the encoded training program material of a parsed complete envelope,
+ *  or nothing when the request carries none. The value is already validated
+ *  against the request's own training binding by the parser. */
+std::optional<std::string>
+nativeRequestTrainingProgramMaterial(const NativeJson& envelope);
 
 /** Validate the version boundary and read the portable automatic shape seed. */
 std::optional<NativeAutomaticShapeSeed>
@@ -152,6 +164,25 @@ NativeEncodedRequest encodeNativeRequestEnvelope(
   const std::optional<NativeCandidateArtifactInventoryV4>& candidateArtifactInventory = std::nullopt,
   const std::optional<NativePlacementProbeAllowlistV4>& probeAllowlist = std::nullopt,
   std::string requesterIdentity = {},
-  const std::optional<NativeAutomaticShapeSeed>& automaticShapeSeed = std::nullopt);
+  const std::optional<NativeAutomaticShapeSeed>& automaticShapeSeed = std::nullopt,
+  const std::optional<NativeTrainingRequestBinding>& training = std::nullopt,
+  const std::optional<std::string>& trainingProgramMaterial = std::nullopt);
+
+namespace detail {
+/** Runtime encoder variant carrying an optional authenticated training binding. */
+NativeEncodedRequest encodeNativeRequestEnvelopeForRuntime(
+  const NativeModelDescriptor& model, const NativeApplicationInput& input,
+  const NativeRequestContract& contract, const std::string& requestId,
+  std::uint64_t attempt, std::uint64_t deadlineMs,
+  const std::optional<NativeGenerationRecovery>& recovery,
+  const std::vector<std::string>& candidateProviders,
+  const std::optional<NativeCandidateArtifactInventoryV4>& candidateArtifactInventory,
+  const std::optional<NativePlacementProbeAllowlistV4>& probeAllowlist,
+  std::string requesterIdentity, const std::string& optionsTransport,
+  const std::shared_ptr<NativeWorkStatistics>& statistics,
+  const std::optional<NativeAutomaticShapeSeed>& automaticShapeSeed,
+  const std::optional<NativeTrainingRequestBinding>& training,
+  const std::optional<std::string>& trainingProgramMaterial = std::nullopt);
+} // namespace detail
 
 } // namespace ndnsf::di
