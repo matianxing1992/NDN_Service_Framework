@@ -6,6 +6,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ProviderRoleWorker.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-private-checkpoint-file.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/gguf-capture-blocks.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -178,13 +179,18 @@ public:
     NativeJson qualification{{"modelDigest", state.modelDigest},
       {"artifactDigest", state.artifactDigest}, {"tokenizerDigest", state.tokenizerDigest},
       {"layerBegin", state.layerBegin}, {"layerEnd", state.layerEnd}};
+    if (static_cast<bool>(result.backendBlocks) != (role.ggufBlockCaptureBytes != 0) ||
+        (result.backendBlocks && !result.backendTensors.empty())) {
+      throw std::invalid_argument("GGUF observation format mismatch");
+    }
     NativeJson layerTensors = NativeJson::object();
     for (const auto& tensor : result.backendTensors) {
       if (layerTensors.contains(tensor.name))
         throw std::invalid_argument("duplicate GGUF layer tensor");
       layerTensors[tensor.name] = captureGgufLayerTensor(tensor);
     }
-    qualification["layerTensors"] = std::move(layerTensors);
+    if (!result.backendBlocks)
+      qualification["layerTensors"] = std::move(layerTensors);
     // Runtime scopes are group-qualified even though the tensors keep local names.
     const auto& edges = token ? role.inputs : role.outputs;
     const auto edge = std::find_if(edges.begin(), edges.end(),
@@ -216,6 +222,7 @@ public:
     }
 
     std::vector<OnnxKvStateSample> samples;
+    std::set<std::string> captured;
     for (auto tensor : decodeTensorBundleViews(result.outputsByScope.at(bundleName))) {
       if (expected.count(tensor.name) == 0)
         continue;
@@ -229,9 +236,17 @@ public:
         tensor.payload = tensor.payload.subspan(tensor.payload.size() - rowBytes);
         tensor.shape[1] = 1;
       }
-      samples.push_back(floatSample(std::move(tensor), MAX_GGUF_CAPTURE_ELEMENTS));
+      if (!captured.insert(tensor.name).second)
+        throw std::invalid_argument("duplicate GGUF output tensor");
+      if (result.backendBlocks) {
+        result.backendBlocks->appendBytes(tensor.name, "float32", tensor.shape,
+                                          tensor.payload.data(), tensor.payload.size());
+      }
+      else {
+        samples.push_back(floatSample(std::move(tensor), MAX_GGUF_CAPTURE_ELEMENTS));
+      }
     }
-    if (samples.size() != expected.size())
+    if (captured != expected)
       throw std::invalid_argument("GGUF qualification output tensor missing");
     RoleExecutionContext context;
     context.requestId = role.requestId;
@@ -241,7 +256,8 @@ public:
     context.attemptEpoch = role.attemptEpoch;
     context.inferenceEpoch = role.inferenceEpoch;
     context.generationLineage = lineage;
-    recordTensors(context, std::move(samples), true, std::move(qualification));
+    recordTensors(context, std::move(samples), true, std::move(qualification),
+                  result.backendBlocks.get());
   }
 
 private:
@@ -298,9 +314,10 @@ private:
 
   void
   recordTensors(const RoleExecutionContext& context, std::vector<OnnxKvStateSample> samples,
-                bool logits, NativeJson ggufQualification = nullptr)
+                bool logits, NativeJson ggufQualification = nullptr,
+                const GgufBlockWriter* blocks = nullptr)
   {
-    if (!wants(context) || samples.empty() || samples.size() > 256 ||
+    if (!wants(context) || (!blocks && samples.empty()) || samples.size() > 256 ||
         context.requestId.empty() || context.providerBootId.empty() || context.attemptEpoch == 0)
       throw std::invalid_argument("invalid qualification KV observation");
     for (const auto* text : {&context.requestId, &context.sessionId, &context.role,
@@ -376,6 +393,25 @@ private:
     std::lock_guard<std::mutex> lock(m_mutex);
     const EpochKey key{context.requestId, context.attemptEpoch, context.role,
                        context.inferenceEpoch, logits};
+    if (blocks) {
+      if (m_completeRecords >= MAX_COMPLETE_KV_CAPTURE_RECORDS || m_completeKeys.count(key))
+        throw std::runtime_error("duplicate or excessive GGUF block record");
+      const auto used = m_requestBytes.find(context.requestId);
+      auto remaining = MAX_COMPLETE_KV_CAPTURE_BYTES - m_completeBytes;
+      if (m_maxRequestBytes) {
+        const auto charged = used == m_requestBytes.end() ? 0 : used->second;
+        remaining = std::min(remaining, m_maxRequestBytes - charged);
+      }
+      const NativeJson document{{"schema", "ndnsf-di-gguf-provider-blocks-v1"},
+                                {"provider", m_provider}, {"record", std::move(observation)}};
+      const auto file = m_destination / (std::to_string(m_completeRecords) + ".ggcap");
+      const auto bytes = blocks->publish(file, document, remaining);
+      m_completeKeys.emplace(key, m_outputNames);
+      m_requestBytes[context.requestId] += bytes;
+      ++m_completeRecords;
+      m_completeBytes += bytes;
+      return;
+    }
     if (m_captureComplete || !m_outputNames.empty()) {
       // Stateful child entries may observe disjoint tensors for the same epoch.
       batches.push_back(std::move(tensors));

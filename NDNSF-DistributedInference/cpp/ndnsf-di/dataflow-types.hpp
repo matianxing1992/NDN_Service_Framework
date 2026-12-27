@@ -370,6 +370,8 @@ struct RoleSpec
   // Provider-local qualification, never part of a plan or artifact cache key.
   NativeReductionObserver observeReduction;
   bool captureBackendTensors = false;
+  // Nonzero selects bounded, private GGUF observation files for this provider.
+  std::uint64_t ggufBlockCaptureBytes = 0;
   std::string providerBootId;
   // Process-local scheduling policy for ordinary sealed roles.
   bool stepScopedDependencyReads = false;

@@ -9,6 +9,7 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeEpochCoordinator.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/gguf-capture-blocks.hpp"
 #include "tests/fixtures/owned-test-process.hpp"
 #include "tests/fixtures/test-resource-paths.hpp"
 
@@ -18,6 +19,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <functional>
@@ -279,7 +281,6 @@ public:
     save(path, original);
   }
 
-private:
   Path root;
 };
 
@@ -727,6 +728,116 @@ BOOST_AUTO_TEST_CASE(LaterRequesterDisagreementDoesNotHideAnEarlierDifference)
                  0.01, 0, "logit 2 is outside tolerance");
   capture.reject("earlier-stage", "right/1.json", "/record/gguf/layerBegin",
                  0, 1, "stage boundary differs");
+}
+
+BOOST_AUTO_TEST_CASE(BlockCaptureChecksTheFrozenVocabularyBeforeOpeningEpochs)
+{
+  PrefixCaptures fixture;
+  fixture.prepare(127, true);
+  std::ifstream input(fixture.root / "policy");
+  auto policy = PrefixCaptures::Json::parse(input);
+  policy["captureFormat"] = "blocks-v1";
+  policy["layerCount"] = 40;
+  policy["vocabularySize"] = 129279;
+  fixture.save("policy", policy);
+  fixture.check("short-vocabulary", false, -1, "requires the full vocabulary");
+}
+
+BOOST_AUTO_TEST_CASE(BlockCaptureSpansPhysicalChunksAndChargesTheWholeFile)
+{
+  using namespace ndnsf::di;
+  PrefixCaptures files;
+  const auto path = files.root / "epoch.ggcap";
+  const NativeJson doc{{"epoch", 0}};
+  GgufBlockWriter writer;
+  std::vector<std::int32_t> table(129);
+  for (std::size_t i = 0; i < table.size(); ++i)
+    table[i] = static_cast<std::int32_t>(i);
+  writer.appendBytes("table", "int32", {129, 1}, table.data(), table.size() * 4);
+  // Nine rows at the largest permitted width exceed the old 32 MiB budget.
+  writer.append("large", "float32", {9, 1 << 20},
+    [&](std::size_t first, std::size_t rows, void* dst, std::size_t bytes) {
+      BOOST_REQUIRE_EQUAL(rows, 1u);
+      BOOST_REQUIRE_EQUAL(bytes, 4U << 20);
+      std::memset(dst, 0, bytes);
+      const float sentinel = first + 1;
+      std::memcpy(static_cast<char*>(dst) + bytes - 4, &sentinel, 4);
+    });
+  BOOST_CHECK(!std::filesystem::exists(path));
+  BOOST_CHECK_THROW(writer.publish(path, doc, 32ULL << 20), std::runtime_error);
+  BOOST_CHECK(!std::filesystem::exists(path));
+  const auto bytes = writer.publish(path, doc, 40ULL << 20);
+  BOOST_CHECK_GT(bytes, (36ULL << 20) + table.size() * 4);
+  BOOST_CHECK_EQUAL(bytes, std::filesystem::file_size(path));
+  BOOST_CHECK(std::filesystem::status(path).permissions() ==
+              (std::filesystem::perms::owner_read | std::filesystem::perms::owner_write));
+  GgufBlockReader capture(path);
+  BOOST_CHECK_EQUAL(capture.size(), bytes);
+  BOOST_CHECK(capture.document() == doc);
+  BOOST_CHECK_EQUAL(capture.tensors().size(), 2u);
+  const auto span = capture.readRows("table", 31, 98);
+  BOOST_REQUIRE_EQUAL(span.size(), 98 * 4);
+  BOOST_CHECK_EQUAL(std::memcmp(span.data(), table.data() + 31, span.size()), 0);
+  auto row = capture.readRows("large", 8, 1);
+  const float nine = 9;
+  BOOST_CHECK_EQUAL(std::memcmp(row.data() + row.size() - 4, &nine, 4), 0);
+  BOOST_CHECK_THROW(capture.readRows("large", 0, 2), std::exception);
+  BOOST_CHECK_THROW(capture.readRows("table", 128, 2), std::exception);
+  BOOST_CHECK_THROW(capture.readRows("table", 0, 0), std::exception);
+  BOOST_CHECK_THROW(capture.readRows("absent", 0, 1), std::exception);
+  BOOST_TEST_MESSAGE("block capture bytes=" << bytes);
+  std::fstream file(path, std::ios::binary | std::ios::out | std::ios::in);
+  file.seekp(-1, std::ios::end);
+  file.put(0);
+  file.close();
+  BOOST_REQUIRE(file.good());
+  BOOST_CHECK_THROW(capture.readRows("large", 8, 1), std::runtime_error);
+  BOOST_CHECK_THROW(GgufBlockReader{path}, std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(BlockCaptureCannotPublishAPartialTensor)
+{
+  using namespace ndnsf::di;
+  PrefixCaptures files;
+  const auto path = files.root / "epoch.ggcap";
+  const NativeJson doc{{"epoch", 0}};
+  const std::int32_t first = 1;
+  GgufBlockWriter writer;
+  BOOST_CHECK_THROW(writer.publish(path, doc, 4096), std::runtime_error);
+  writer.appendBytes("first", "int32", {1, 1}, &first, 4);
+  BOOST_CHECK_THROW(writer.append("second", "float32", {33, 2},
+    [](std::size_t start, std::size_t, void* dst, std::size_t count) {
+      if (start)
+        throw std::runtime_error("interrupted second chunk");
+      std::memset(dst, 0, count);
+    }), std::runtime_error);
+  BOOST_CHECK_THROW(writer.publish(path, doc, 4096), std::runtime_error);
+  BOOST_CHECK(!std::filesystem::exists(path));
+  GgufBlockWriter shortFill;
+  BOOST_CHECK_THROW(shortFill.append("gap", "float32", {1, 2},
+    [](std::size_t, std::size_t, void* dst, std::size_t) {
+      std::memset(dst, 0, 4);
+    }), std::runtime_error);
+  BOOST_CHECK_THROW(shortFill.publish(path, doc, 4096), std::runtime_error);
+  GgufBlockWriter duplicate;
+  duplicate.appendBytes("ids", "int32", {1, 1}, &first, 4);
+  BOOST_CHECK_THROW(duplicate.appendBytes("ids", "int32", {1, 1}, &first, 4), std::exception);
+  BOOST_CHECK_THROW(duplicate.publish(path, doc, 4096), std::runtime_error);
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+  const std::int32_t negative = -1;
+  BOOST_CHECK_THROW(GgufBlockWriter().appendBytes("n", "float32", {1, 1}, &nan, 4),
+                    std::exception);
+  BOOST_CHECK_THROW(GgufBlockWriter().appendBytes("i", "int32", {1, 1}, &negative, 4),
+                    std::exception);
+  BOOST_CHECK_THROW(GgufBlockWriter().appendBytes("i", "int32", {1, 2}, &first, 4),
+                    std::exception);
+  BOOST_CHECK_THROW(GgufBlockWriter().appendBytes("i", "int32", {513, 1}, &first, 4),
+                    std::exception);
+  BOOST_REQUIRE(std::filesystem::is_empty(files.root));
+  std::ofstream(path).put('x');
+  std::filesystem::resize_file(path, (256ULL << 20) + 1);
+  BOOST_CHECK_EXCEPTION(GgufBlockReader{path}, std::runtime_error,
+    [](const auto& e) { return std::string(e.what()).find("256 MiB") != std::string::npos; });
 }
 
 BOOST_AUTO_TEST_SUITE_END()

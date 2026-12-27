@@ -6121,8 +6121,10 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
         }
         coordinatorConfig.eventSink = std::move(eventSink);
         coordinatorConfig.finalOnly = selectionProjection->generationContract.mode == "TOKEN_FINAL";
-        if (!selectionProjection->assemblyContract().ggufMaterialIndexDigest.empty())
+        if (!selectionProjection->assemblyContract().ggufMaterialIndexDigest.empty()) {
           coordinatorConfig.committedEpochObserver = config.ggufCommittedEpochObserver;
+          coordinatorConfig.ggufBlockCaptureBytes = config.ggufBlockCaptureBytes;
+        }
         auto completion = makeCompletion();
         auto projection = std::make_shared<const NativeSelectionProjectionV3>(
           std::move(*selectionProjection));

@@ -3100,11 +3100,51 @@ expectedStageScores(GgufStageSignal signal, const std::vector<std::uint32_t>& to
   return {scores.at(offset), scores.at(offset + 1), scores.at(offset + 2)};
 }
 
+
+// Check every stored value, including diagnostics that carry no pass threshold.
+void
+checkBlockRecord(const std::filesystem::path& file, NativeJson original)
+{
+  GgufBlockReader capture(file);
+  const auto& tensors = capture.tensors();
+  auto& record = original.at("record");
+  auto& gguf = record.at("gguf");
+  std::size_t count = 0;
+  const auto check = [&](const std::string& name, const NativeJson& tensor, const char* type) {
+    const auto& meta = tensors.at(name);
+    BOOST_REQUIRE(meta.at("dtype") == tensor.at(type));
+    BOOST_REQUIRE(meta.at("shape") == tensor.at("shape"));
+    const auto bytes = capture.readRows(name, 0, tensor.at("shape").front().get<std::size_t>());
+    const auto same = [&](const auto& values) {
+      BOOST_REQUIRE_EQUAL(bytes.size(), values.size() * sizeof(values.front()));
+      BOOST_CHECK_EQUAL(std::memcmp(bytes.data(), values.data(), bytes.size()), 0);
+    };
+    if (tensor.at(type) == "int32")
+      same(tensor.at("values").get<std::vector<std::int32_t>>());
+    else
+      same(tensor.at("values").get<std::vector<float>>());
+    ++count;
+  };
+  for (const auto& [name, tensor] : gguf.at("layerTensors").items())
+    check(name, tensor, "dtype");
+  for (const auto& tensor : record.at("logits"))
+    check(tensor.at("inputName").get<std::string>(), tensor, "elementType");
+  BOOST_CHECK_EQUAL(count, tensors.size());
+  gguf.erase("layerTensors");
+  record.erase("logits");
+  original["schema"] = "ndnsf-di-gguf-provider-blocks-v1";
+  BOOST_CHECK(capture.document() == original);
+  BOOST_TEST_MESSAGE("block record " << record.at("role") << " epoch="
+                     << record.at("inferenceEpoch") << " tensors=" << count
+                     << " bytes=" << capture.size());
+}
+
 // Build each reference solely from the input IDs and the known fixture weights.
 void
 checkStagePrefixes(const TempDirectory& directory, std::vector<std::uint32_t> prefix,
                    const NativeJson& final, const std::string& request,
-                   GgufStageSignal signal, const std::string& fixture)
+                   GgufStageSignal signal, const std::string& fixture,
+                   std::vector<NativeJson>* baseline, bool blocks)
 {
   const auto write = [](const auto& path, const NativeJson& doc) {
     std::ofstream out(path);
@@ -3134,6 +3174,10 @@ checkStagePrefixes(const TempDirectory& directory, std::vector<std::uint32_t> pr
                      {"sharedExpertAbsoluteTolerance", 1e-4},
                      {"engramRowsAbsoluteTolerance", 1e-4},
                      {"engramOutputAbsoluteTolerance", 1e-4}}}});
+  if (blocks) {
+    policy["captureFormat"] = "blocks-v1";
+    policy["positionPolicyDigest"] = nativePlanningDigest("position");
+  }
   write(directory.path("policy"), policy);
   write(directory.path("final"), final);
   for (std::size_t epoch = 0; epoch < 3; ++epoch) {
@@ -3141,10 +3185,16 @@ checkStagePrefixes(const TempDirectory& directory, std::vector<std::uint32_t> pr
     const auto current = epoch == 0 ? rows : 1;
     for (const bool left : {true, false}) {
       const auto file = directory.path(left ? "left" : "right") /
-                        (std::to_string(epoch) + ".json");
+                        (std::to_string(epoch) + (blocks ? ".ggcap" : ".json"));
+      if (blocks) {
+        checkBlockRecord(file, baseline->at(2 * epoch + (left ? 0 : 1)));
+        continue;
+      }
       std::ifstream input(file);
       BOOST_REQUIRE_MESSAGE(input.good(), file);
       const auto doc = NativeJson::parse(input);
+      if (baseline)
+        baseline->push_back(doc);
       const auto& record = doc.at("record");
       BOOST_REQUIRE(record.at("inferenceEpoch") == epoch);
       const auto& tensors = record.at("gguf").at("layerTensors");
@@ -3165,7 +3215,7 @@ checkStagePrefixes(const TempDirectory& directory, std::vector<std::uint32_t> pr
                          << " bytes=" << std::filesystem::file_size(file));
     }
     const auto path = ref / ("prefix-" + std::to_string(epoch));
-    std::filesystem::create_directories(path / "layers");
+    std::filesystem::create_directories(blocks ? path : path / "layers");
     const auto scores = expectedStageScores(signal, prefix, rows - 1);
     const auto best = std::max_element(scores.begin(), scores.end());
     const auto chosen = std::distance(scores.begin(), best);
@@ -3201,9 +3251,6 @@ checkStagePrefixes(const TempDirectory& directory, std::vector<std::uint32_t> pr
     add("engram_ids-0", "int32", {rows, 1}, table);
     add("engram_rows-0", "float32", {rows, 1, 32}, std::vector<float>(rows * 32));
     add("engram_out-0", "float32", {rows, 4, 32}, hidden);
-    write(path / "layers/epoch-0.json",
-          {{"schema", "ndnsf-di-gguf-layer-oracle-v1"}, {"modelDigest", model},
-           {"sourceRevision", revision}, {"epoch", 0}, {"tensors", layers}});
     NativeJson ids;
     for (const auto& name : {"h.2", "pre_mix.2"}) {
       NativeJson shape = {rows, 4};
@@ -3214,10 +3261,37 @@ checkStagePrefixes(const TempDirectory& directory, std::vector<std::uint32_t> pr
     }
     const NativeJson states{{"h.2", hidden},
                             {"pre_mix.2", std::vector<float>(rows * 4, 0.500001f)}};
-    write(path / "epoch-0.json", {{"schema", "ndnsf-di-deepseek-v41-oracle-capture-v3"},
-          {"modelDigest", model}, {"sourceRevision", revision}, {"stateIdentities", ids},
-          {"rounds", {{{"tokens", {chosen}}, {"logits", scores},
-                       {"states", states}}}}});
+    if (blocks) {
+      GgufBlockWriter writer;
+      const auto put = [&](const std::string& name, const NativeJson& shape, const auto& values,
+                           const char* type) {
+        writer.appendBytes(name, type, shape.get<std::vector<std::int64_t>>(), values.data(),
+                           values.size() * sizeof(values.front()));
+      };
+      for (const auto& [name, item] : layers.items()) {
+        const auto& data = item.at("values");
+        if (item.at("dtype") == "int32")
+          put(name, item.at("shape"), data.get<std::vector<std::int32_t>>(), "int32");
+        else
+          put(name, item.at("shape"), data.get<std::vector<float>>(), "float32");
+      }
+      for (const auto& [name, item] : states.items())
+        put(name, ids.at(name).at("shape"), item.get<std::vector<float>>(), "float32");
+      put("logits", {1, 1, 3}, scores, "float32");
+      writer.publish(path / "epoch-0.ggcap",
+        {{"schema", "ndnsf-di-gguf-reference-blocks-v1"}, {"modelDigest", model},
+         {"sourceRevision", revision}, {"stateIdentities", ids}, {"epoch", 0}, {"token", chosen}},
+        MAX_COMPLETE_KV_CAPTURE_REQUEST_BYTES);
+    }
+    else {
+      write(path / "layers/epoch-0.json",
+            {{"schema", "ndnsf-di-gguf-layer-oracle-v1"}, {"modelDigest", model},
+             {"sourceRevision", revision}, {"epoch", 0}, {"tensors", layers}});
+      write(path / "epoch-0.json", {{"schema", "ndnsf-di-deepseek-v41-oracle-capture-v3"},
+            {"modelDigest", model}, {"sourceRevision", revision}, {"stateIdentities", ids},
+            {"rounds", {{{"tokens", {chosen}}, {"logits", scores},
+                         {"states", states}}}}});
+    }
     prefix.push_back(static_cast<std::uint32_t>(chosen));
   }
 
@@ -3240,6 +3314,15 @@ checkStagePrefixes(const TempDirectory& directory, std::vector<std::uint32_t> pr
     BOOST_CHECK(result.at("reason").get<std::string>().find(reason) != std::string::npos);
   };
   compare("analytical", 3, {});
+  if (blocks) {
+    const auto original = policy;
+    policy["positionPolicyDigest"] = nativePlanningDigest("different-position");
+    write(directory.path("policy"), policy);
+    compare("wrong-position", 0, "position digest differs from the frozen policy");
+    write(directory.path("policy"), original);
+    compare("restored", 3, {});
+    return;
+  }
   const auto last = ref / "prefix-2/layers/epoch-0.json";
   std::ifstream input(last);
   const auto original = NativeJson::parse(input);
@@ -3256,8 +3339,9 @@ checkStagePrefixes(const TempDirectory& directory, std::vector<std::uint32_t> pr
 }
 
 void
-runStageAcrossWindow(std::optional<std::size_t> marker)
+runStageAcrossWindow(std::optional<std::size_t> marker, std::vector<NativeJson>* baseline = nullptr)
 {
+  const bool blocks = baseline && !baseline->empty();
   const auto signal = marker ? GgufStageSignal::WindowMarker : GgufStageSignal::Residual;
   const std::string fixture = marker ? "window-marker" : "cpu-stage";
   const std::string label = marker ? "marker-" + std::to_string(*marker) : "full-prefix";
@@ -3389,6 +3473,8 @@ runStageAcrossWindow(std::optional<std::size_t> marker)
     config.role = role;
     config.localProvider = provider;
     config.maxEpochs = 3;
+    if (blocks)
+      config.ggufBlockCaptureBytes = MAX_COMPLETE_KV_CAPTURE_REQUEST_BYTES;
     config.eosTokenIds = {1};
     config.executionDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(120);
     config.positionPolicyDigest = nativePlanningDigest("position");
@@ -3512,9 +3598,18 @@ runStageAcrossWindow(std::optional<std::size_t> marker)
                        << prediction.logits.size() << " maxError=" << maxError);
     tokens.push_back(events[epoch].at("tokenId").get<std::uint32_t>());
   }
-  checkStagePrefixes(directory, {prompt.begin(), prompt.end()}, final, request, signal, fixture);
+  checkStagePrefixes(directory, {prompt.begin(), prompt.end()}, final, request, signal,
+                     fixture, baseline, blocks);
   BOOST_CHECK(!leftRunner->stateHandleSnapshot(session));
   BOOST_CHECK(!rightRunner->stateHandleSnapshot(session));
+}
+
+BOOST_AUTO_TEST_CASE(CpuStageCapturesWindowInBlocks)
+{
+  std::vector<NativeJson> baseline;
+  runStageAcrossWindow(0, &baseline);
+  BOOST_REQUIRE_EQUAL(baseline.size(), 6u);
+  runStageAcrossWindow(0, &baseline);
 }
 
 BOOST_AUTO_TEST_CASE(CpuStageCapturesFullPrefixAcrossWindow)

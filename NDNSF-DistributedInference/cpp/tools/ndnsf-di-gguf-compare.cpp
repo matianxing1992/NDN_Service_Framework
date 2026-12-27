@@ -4,15 +4,19 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeEpochCoordinator.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/gguf-capture-blocks.hpp"
+
 #include <ndn-cxx/name.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -91,11 +95,72 @@ tensorShape(const NativeJson& value)
   return value.get<std::vector<std::int64_t>>();
 }
 
+using EpochBlocks = std::map<std::size_t, std::unique_ptr<GgufBlockReader>>;
+
+// A range of a whole-prefix reference can straddle its on-disk block boundary.
+// Keep the absolute element index for diagnostics even on a one-token append.
+void
+compareRows(const GgufBlockReader& reference, const GgufBlockReader& candidate,
+            const std::string& name, std::size_t offset, std::size_t rows,
+            std::size_t stride, std::size_t integerBound, double tolerance,
+            bool state = false)
+{
+  require(stride && stride <= (1U << 20), "invalid block stride");
+  const auto batch = std::min<std::size_t>(32, (1U << 20) / stride);
+  for (std::size_t first = 0; first < rows; first += batch) {
+    const auto n = std::min(batch, rows - first);
+    const auto a = reference.readRows(name, offset + first, n);
+    const auto b = candidate.readRows(name, first, n);
+    require(a.size() == n * stride * 4 && b.size() == a.size(), "block size differs: " + name);
+    for (std::size_t i = 0; i < n * stride; ++i) {
+      if (integerBound) {
+        std::uint32_t expected;
+        std::uint32_t actual;
+        std::memcpy(&expected, a.data() + i * 4, 4);
+        std::memcpy(&actual, b.data() + i * 4, 4);
+        if (expected == actual && expected < integerBound)
+          continue;
+      }
+      else {
+        float expected;
+        float actual;
+        std::memcpy(&expected, a.data() + i * 4, 4);
+        std::memcpy(&actual, b.data() + i * 4, 4);
+        // The original layer comparator uses doubles, the state comparator floats.
+        const auto gap = state ? std::abs(expected - actual)
+                               : std::abs(static_cast<double>(expected) - actual);
+        if (std::isfinite(gap) && gap <= tolerance)
+          continue;
+      }
+      const auto position = (offset + first) * stride + i;
+      const char* reason = integerBound ? "layer integer differs: " :
+                           state ? "state outside tolerance: " : "layer value outside tolerance: ";
+      throw std::invalid_argument(reason + name + " at " + std::to_string(position));
+    }
+  }
+}
+
+std::vector<float>
+blockLogits(const GgufBlockReader& capture, std::size_t vocabulary)
+{
+  const auto& logits = capture.tensors().at("logits");
+  require(logits.at("dtype") == "float32" && tensorShape(logits.at("shape")) ==
+            std::vector<std::int64_t>{1, 1, static_cast<std::int64_t>(vocabulary)},
+          "logits shape or dtype differs");
+  const auto bytes = capture.readRows("logits", 0, 1);
+  std::vector<float> result(vocabulary);
+  require(bytes.size() == vocabulary * sizeof(float), "logits payload is incomplete");
+  std::memcpy(result.data(), bytes.data(), bytes.size());
+  return result;
+}
+
 void
 compareLayerTensors(const NativeJson& profile, const NativeJson& reference,
                     const NativeJson& ingress, const NativeJson& terminal,
                     std::size_t count, std::size_t cut, std::int64_t rows, std::int64_t width,
-                    std::int64_t referenceRows, std::int64_t offset)
+                    std::int64_t referenceRows, std::int64_t offset,
+                    const GgufBlockReader* ref, const GgufBlockReader* in,
+                    const GgufBlockReader* out)
 {
   require(rows > 0 && offset >= 0 && offset + rows <= referenceRows,
           "layer chunk outside reference");
@@ -162,6 +227,10 @@ compareLayerTensors(const NativeJson& profile, const NativeJson& reference,
     for (const auto dim : shape)
       elements *= dim;
     const auto stride = elements / rows;
+    if (ref) {
+      compareRows(*ref, *(layer < cut ? in : out), name, offset, rows, stride, integerBound, error);
+      return;
+    }
     const auto& values = expected.at("values");
     const auto& candidate = actual.at("values");
     require(values.is_array() && candidate.is_array() && values.size() == referenceRows * stride &&
@@ -203,19 +272,33 @@ compareLayerTensors(const NativeJson& profile, const NativeJson& reference,
 
 std::map<std::size_t, NativeJson>
 readCandidate(const Path& directory, const NativeJson& participant, const std::string& request,
-              const char* role, std::size_t rounds)
+              const char* role, std::size_t rounds, EpochBlocks* captures)
 {
   std::map<std::size_t, NativeJson> records;
   std::size_t count = 0;
   std::size_t totalBytes = 0;
   for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-    require(++count <= 4 * MAX_ROUNDS && entry.path().extension() == ".json",
+    const auto& path = entry.path();
+    require(++count <= 4 * MAX_ROUNDS && path.extension() == (captures ? ".ggcap" : ".json"),
             "unexpected file in candidate capture directory");
-    const auto wire = readFile(entry.path());
-    totalBytes += wire.size();
+    const auto available = (256U << 20) - totalBytes;
+    require(std::filesystem::is_regular_file(entry.symlink_status()) &&
+            entry.file_size() <= available, "candidate capture directory exceeds its bound");
+    NativeJson doc;
+    std::unique_ptr<GgufBlockReader> blocks;
+    if (captures) {
+      blocks = std::make_unique<GgufBlockReader>(path);
+      totalBytes += blocks->size();
+      doc = blocks->document();
+    }
+    else {
+      const auto wire = readFile(path);
+      totalBytes += wire.size();
+      doc = nativeParseJson(wire, 16);
+    }
     require(totalBytes <= (256U << 20), "candidate capture directory exceeds its bound");
-    auto doc = nativeParseJson(wire, 16);
-    require(doc.at("schema") == "ndnsf-di-kv-complete-v1" &&
+    require(doc.at("schema") == (captures ? "ndnsf-di-gguf-provider-blocks-v1" :
+                                            "ndnsf-di-kv-complete-v1") &&
             doc.at("provider") == participant.at("provider"), "candidate Provider mismatch");
     auto value = std::move(doc.at("record"));
     if (value.at("requestId") != request)
@@ -224,6 +307,22 @@ readCandidate(const Path& directory, const NativeJson& participant, const std::s
             value.at("gguf").at("artifactDigest") == participant.at("artifactDigest"),
             "candidate role, attempt or artifact mismatch");
     const auto epoch = bounded(value, "inferenceEpoch", rounds - 1);
+    if (blocks) {
+      auto& gguf = value.at("gguf");
+      require(!value.contains("logits") && !gguf.contains("layerTensors"),
+              "mixed inline and block observations");
+      auto layers = blocks->tensors();
+      if (std::string_view(role) == "Stage0") {
+        const auto cut = std::to_string(bounded(gguf, "layerEnd", 40));
+        require(layers.erase("h." + cut) == 1 && layers.erase("pre_mix." + cut) == 1,
+                "missing cut tensor in block file");
+      }
+      else {
+        require(layers.erase("logits") == 1, "missing block logits");
+      }
+      gguf["layerTensors"] = std::move(layers);
+      captures->emplace(epoch, std::move(blocks));
+    }
     require(records.emplace(epoch, std::move(value)).second, "duplicate committed epoch");
   }
   require(records.size() == rounds, "missing committed epoch for " + std::string(role));
@@ -269,15 +368,16 @@ struct FullPrefixReference
 FullPrefixReference
 readFullPrefixReference(const Path& reference, const std::vector<std::int64_t>& initialPrompt,
                         std::size_t vocabulary, std::size_t context, std::size_t cut,
-                        std::size_t eos, std::size_t maximum)
+                        std::size_t eos, std::size_t maximum, bool blocks)
 {
   requireDirectory(reference, "full-prefix reference directory is missing");
   auto prompt = initialPrompt;
   FullPrefixReference result;
   for (std::size_t index = 0; index < maximum; ++index) {
     const auto directory = reference / ("prefix-" + std::to_string(index));
-    requireEntryCount(directory, 3);
-    requireEntryCount(directory / "layers", 1);
+    requireEntryCount(directory, blocks ? 2 : 3);
+    if (!blocks)
+      requireEntryCount(directory / "layers", 1);
     const auto complete = nativeParseJson(readFile(directory / "complete.json", 65536), 8);
     require(tokens(complete.at("promptTokens"), vocabulary, context) == prompt &&
             complete.at("cut") == cut && complete.at("context") == context &&
@@ -335,6 +435,17 @@ compare(const NativeJson& policy, const Path& reference, const Path& ingress, co
   require(prompt.size() + maximum - 1 <= context,
           "oracle workload exceeds context");
 
+  const bool blocks = policy.contains("captureFormat");
+  std::string positionPolicy;
+  if (blocks) {
+    require(layers != 40 || vocabulary == 129280,
+            "40-layer block capture requires the full vocabulary");
+    positionPolicy = policy.at("positionPolicyDigest").get<std::string>();
+    require(decode_state_identity_detail::isSha256Digest(positionPolicy),
+            "invalid position policy digest");
+    require(policy.at("captureFormat") == "blocks-v1" && policy.contains("layerOracle"),
+            "unsupported capture format or missing layer profile");
+  }
   bool fullPrefix = false;
   const auto mode = policy.find("referenceMode");
   if (mode != policy.end()) {
@@ -352,7 +463,7 @@ compare(const NativeJson& policy, const Path& reference, const Path& ingress, co
   bool endedByEos = false;
   if (fullPrefix) {
     fullReference = readFullPrefixReference(reference, prompt, vocabulary, context, cut, eos,
-                                            maximum);
+                                            maximum, blocks);
     generated = fullReference.generatedTokens;
     endedByEos = !generated.empty() && static_cast<std::size_t>(generated.back()) == eos;
   }
@@ -378,15 +489,16 @@ compare(const NativeJson& policy, const Path& reference, const Path& ingress, co
             "Requester final result differs from the reference");
     std::size_t referenceFiles = 0;
     for (const auto& entry : std::filesystem::directory_iterator(reference)) {
-      if (entry.path().filename() == "layers" &&
+      if (!blocks && entry.path().filename() == "layers" &&
           std::filesystem::is_directory(entry.symlink_status())) {
         continue;
       }
-      require(++referenceFiles <= generated.size() + 1 && entry.path().extension() == ".json",
+      const auto ext = blocks && entry.path().filename() != "complete.json" ? ".ggcap" : ".json";
+      require(++referenceFiles <= generated.size() + 1 && entry.path().extension() == ext,
               "unexpected file in reference capture directory");
     }
     require(referenceFiles == generated.size() + 1, "reference epoch files are incomplete");
-    if (layerProfile != policy.end()) {
+    if (!blocks && layerProfile != policy.end()) {
       std::size_t records = 0;
       for (const auto& entry : std::filesystem::directory_iterator(reference / "layers")) {
         require(++records <= generated.size() && entry.path().extension() == ".json",
@@ -395,8 +507,12 @@ compare(const NativeJson& policy, const Path& reference, const Path& ingress, co
       require(records == generated.size(), "missing layer oracle epoch");
     }
   }
-  const auto left = readCandidate(ingress, participants[0], request, "Stage0", delivered.size());
-  const auto right = readCandidate(terminal, participants[1], request, "Stage1", delivered.size());
+  EpochBlocks leftFiles;
+  EpochBlocks rightFiles;
+  const auto left = readCandidate(ingress, participants[0], request, "Stage0", delivered.size(),
+                                  blocks ? &leftFiles : nullptr);
+  const auto right = readCandidate(terminal, participants[1], request, "Stage1", delivered.size(),
+                                   blocks ? &rightFiles : nullptr);
 
   DeepSeekV41OraclePolicy tolerances;
   tolerances.logitsAbsoluteTolerance = policy.at("logitsAbsoluteTolerance").get<float>();
@@ -438,6 +554,13 @@ compare(const NativeJson& policy, const Path& reference, const Path& ingress, co
                 prefix, prompt.size(), tokenizer),
               "execution lineage differs from the frozen prefix");
 
+      if (blocks) {
+        const auto logical = source.at("logicalPrefixDigest").get<std::string>();
+        require(source.at("positionDigest") ==
+                  nativeGenerationStatePositionDigest(positionPolicy, logical, prefix.size()),
+                "position digest differs from the frozen policy");
+      }
+
       const auto& src = source.at("gguf");
       const auto& dst = sink.at("gguf");
       require(src.at("modelDigest") == model && dst.at("modelDigest") == model &&
@@ -454,12 +577,42 @@ compare(const NativeJson& policy, const Path& reference, const Path& ingress, co
       // keeps its original epoch and lineage, verified above.
       const auto refEpoch = fullPrefix ? 0 : epoch;
       const auto& directory = fullPrefix ? fullReference.directories.at(epoch) : reference;
-      const auto filename = "epoch-" + std::to_string(refEpoch) + ".json";
+      const auto filename = "epoch-" + std::to_string(refEpoch) + (blocks ? ".ggcap" : ".json");
       const auto first = fullPrefix ? 0 : epoch;
       const auto rows = static_cast<std::int64_t>(first == 0 ? prefix.size() : 1);
       checkingLineage = false;
-      auto expected = nativeBindOracleCaptureToManifest(readFile(directory / filename),
-                                                        model, revision);
+      std::unique_ptr<GgufBlockReader> ref;
+      DeepSeekV41OracleTypedCapture expected;
+      if (blocks) {
+        ref = std::make_unique<GgufBlockReader>(directory / filename);
+        const auto& doc = ref->document();
+        require(doc.size() == 6 && doc.at("schema") == "ndnsf-di-gguf-reference-blocks-v1" &&
+                doc.at("modelDigest") == model && doc.at("sourceRevision") == revision &&
+                bounded(doc, "epoch", MAX_ROUNDS) == refEpoch,
+                "reference block identity differs");
+        DeepSeekV41OracleRound step;
+        step.tokens = tokens(NativeJson::array({doc.at("token")}), vocabulary, 1);
+        step.logits = blockLogits(*ref, vocabulary);
+        expected.rounds.push_back(std::move(step));
+        const auto& ids = doc.at("stateIdentities");
+        require(ids.is_object() && ids.size() == 2, "cut tensor set differs");
+        for (const auto& name : tolerances.requiredStateSlices) {
+          const auto& id = ids.at(name);
+          const auto& tensor = ref->tensors().at(name);
+          require(id.size() == 5 && id.at("role") == "Stage0" &&
+                  bounded(id, "rank", 0) == 0 &&
+                  bounded(id, "epoch", MAX_ROUNDS) == refEpoch && id.at("dtype") == "float32" &&
+                  id.at("dtype") == tensor.at("dtype") &&
+                  tensorShape(id.at("shape")) == tensorShape(tensor.at("shape")),
+                  "reference state identity differs: " + name);
+          expected.stateIdentities.emplace(name,
+            DeepSeekV41OracleStateIdentity{"Stage0", 0, refEpoch, "float32",
+                                            tensorShape(id.at("shape"))});
+        }
+      }
+      else {
+        expected = nativeBindOracleCaptureToManifest(readFile(directory / filename), model, revision);
+      }
       require(expected.rounds.size() == 1 &&
               expected.rounds[0].tokens == std::vector<std::int64_t>{generated[epoch]} &&
               expected.rounds[0].logits.size() == vocabulary,
@@ -472,7 +625,17 @@ compare(const NativeJson& policy, const Path& reference, const Path& ingress, co
       require(tolerances.referenceStateIdentities.size() == 2, "cut tensor set differs");
 
       NativeJson layerRecord;
-      if (layerProfile != policy.end()) {
+      if (blocks) {
+        auto layersOnly = ref->tensors();
+        layersOnly.erase("logits");
+        for (const auto& [name, shape] : tolerances.requiredStateShapes) {
+          require(tensorShape(layersOnly.at(name).at("shape")) == shape,
+                  "reference block state shape differs: " + name);
+          layersOnly.erase(name);
+        }
+        layerRecord["tensors"] = std::move(layersOnly);
+      }
+      else if (layerProfile != policy.end()) {
         layerRecord = nativeParseJson(readFile(directory / "layers" / filename), 10);
         require(layerRecord.at("schema") == "ndnsf-di-gguf-layer-oracle-v1" &&
                 layerRecord.at("modelDigest") == model &&
@@ -482,14 +645,19 @@ compare(const NativeJson& policy, const Path& reference, const Path& ingress, co
 
       DeepSeekV41OracleRound actual;
       actual.tokens = tokens(NativeJson::array({dst.at("sampledToken")}), vocabulary, 1);
-      const auto& logits = sink.at("logits");
-      require(logits.is_array() && logits.size() == 1 && logits[0].at("inputName") == "logits" &&
-              logits[0].at("elementType") == "float32" &&
-              tensorShape(logits[0].at("shape")) ==
-                std::vector<std::int64_t>{1, 1, static_cast<std::int64_t>(vocabulary)},
-              "terminal logits shape or dtype differs");
-      actual.logits = floatValues(logits[0].at("values"));
-      if (fullPrefix) {
+      if (blocks) {
+        actual.logits = blockLogits(*rightFiles.at(epoch), vocabulary);
+      }
+      else {
+        const auto& logits = sink.at("logits");
+        require(logits.is_array() && logits.size() == 1 && logits[0].at("inputName") == "logits" &&
+                logits[0].at("elementType") == "float32" &&
+                tensorShape(logits[0].at("shape")) ==
+                  std::vector<std::int64_t>{1, 1, static_cast<std::int64_t>(vocabulary)},
+                "terminal logits shape or dtype differs");
+        actual.logits = floatValues(logits[0].at("values"));
+      }
+      if (fullPrefix || blocks) {
         require(argmaxToken(expected.rounds[0].logits) ==
                   static_cast<std::size_t>(generated[epoch]),
                 "reference greedy token differs from its argmax");
@@ -507,7 +675,25 @@ compare(const NativeJson& policy, const Path& reference, const Path& ingress, co
           compareLayerTensors(*layerProfile, layerRecord.at("tensors"),
                               chunk.at("gguf").at("layerTensors"),
                               right.at(e).at("gguf").at("layerTensors"),
-                              layers, cut, n, width, rows, offset);
+                              layers, cut, n, width, rows, offset, ref.get(),
+                              blocks ? leftFiles.at(e).get() : nullptr,
+                              blocks ? rightFiles.at(e).get() : nullptr);
+        }
+        if (blocks) {
+          const auto& observation = *leftFiles.at(e);
+          for (const auto& [name, shape] : tolerances.requiredStateShapes) {
+            const auto& state = observation.tensors().at(name);
+            auto partShape = shape;
+            partShape.front() = n;
+            require(state.at("dtype") == "float32" &&
+                    tensorShape(state.at("shape")) == partShape,
+                    "cut tensor identity differs: " + name);
+            const auto stride = 4 * (shape.size() == 3 ? width : 1);
+            compareRows(*ref, observation, name, offset, n, stride, 0,
+                        tolerances.stateAbsoluteTolerance, true);
+          }
+          offset += n;
+          continue;
         }
         const auto& states = chunk.at("logits");
         require(states.is_array() && states.size() == 2, "cut tensor set differs");
@@ -532,14 +718,21 @@ compare(const NativeJson& policy, const Path& reference, const Path& ingress, co
         tolerances.candidateStateIdentities.emplace(tensor,
           DeepSeekV41OracleStateIdentity{"Stage0", 0, refEpoch, "float32", shape});
       }
-      auto compared = nativeCompareDeepSeekOracle(expected.rounds, {std::move(actual)}, tolerances);
+      // Block payloads and their full shapes were checked above. Keep both
+      // original identities for the shared identity, token and score comparison.
+      auto checks = tolerances;
+      if (blocks) {
+        checks.requiredStateSlices.clear();
+        checks.requiredStateShapes.clear();
+      }
+      auto compared = nativeCompareDeepSeekOracle(expected.rounds, {std::move(actual)}, checks);
       if (!compared.matched) {
         compared.firstMismatchRound = epoch;
         return compared;
       }
     }
     catch (const std::exception& error) {
-      if (!fullPrefix && checkingLineage)
+      if (!fullPrefix && !blocks && checkingLineage)
         throw;
       return {false, epoch, error.what()};
     }

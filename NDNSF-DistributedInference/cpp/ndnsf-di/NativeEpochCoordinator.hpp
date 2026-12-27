@@ -23,6 +23,12 @@ namespace ndnsf::di {
 std::string nativeGenerationStatePrefixDigest(const std::vector<std::int64_t>& tokens,
   std::size_t initialPromptTokenCount, const std::string& tokenizerDigest);
 
+// Bind observed positions to the frozen position policy and logical prefix.
+std::string
+nativeGenerationStatePositionDigest(const std::string& positionPolicyDigest,
+                                    const std::string& prefixDigest,
+                                    std::uint32_t prefixTokenCount);
+
 enum class NativeEpochStopReason
 {
   Cancelled,
@@ -156,6 +162,8 @@ struct NativeEpochCoordinatorConfig
   // Observes ordinary token epochs after publication and state commit. The
   // terminal role supplies the exact token used for the event and feedback.
   NativeCommittedEpochObserver committedEpochObserver;
+  // Nonzero selects bounded, private GGUF observation files for this provider.
+  std::uint64_t ggufBlockCaptureBytes = 0;
 };
 
 struct NativeEpochCoordinatorResult

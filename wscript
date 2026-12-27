@@ -1491,8 +1491,10 @@ def build(bld):
                     linkflags=['-Wl,-rpath,$ORIGIN/../lib'], install_path='${BINDIR}')
         if bld.env.HAVE_LLAMA_RUNNER:
             bld.program(name='ndnsf-di-gguf-runner', target='ndnsf-di-gguf-runner',
-                        source=['NDNSF-DistributedInference/cpp/tools/ndnsf-di-gguf-runner.cpp'],
-                        use='LLAMA_RUNNER', cxxflags=['-std=c++17'],
+                        source=['NDNSF-DistributedInference/cpp/tools/ndnsf-di-gguf-runner.cpp',
+                                'NDNSF-DistributedInference/cpp/ndnsf-di/gguf-capture-blocks.cpp',
+                                'NDNSF-DistributedInference/cpp/ndnsf-di/NativeCheckpointExport.cpp'],
+                        includes=['.'], use='LLAMA_RUNNER OPENSSL', cxxflags=['-std=c++17'],
                         defines=['NDNSF_DI_LLAMA_RESIDENT_MEMORY']
                             if bld.env.HAVE_LLAMA_RESIDENT_MEMORY else [],
                         rpath=[bld.env.LIBDIR, *bld.env.RPATH_LLAMA_RUNNER],

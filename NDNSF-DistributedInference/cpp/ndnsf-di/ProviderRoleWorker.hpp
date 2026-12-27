@@ -31,6 +31,8 @@
 
 namespace ndnsf::di {
 
+class GgufBlockWriter;
+
 struct InputFetchTiming
 {
   std::string producerRole;
@@ -84,6 +86,8 @@ struct ProviderRoleResult
   std::map<std::string, TensorBundle> outputsByScope;
   // Local qualification only. These tensors never enter an output bundle.
   std::vector<NamedTensor> backendTensors;
+  // Block capture owns the temporary data until the last result copy is released.
+  std::shared_ptr<GgufBlockWriter> backendBlocks;
   // The coordinator skips step outputs already sent before checkpoint finalization.
   std::set<std::string> earlyPublishedScopes;
   // Keep the successfully executed live runner available to the Provider

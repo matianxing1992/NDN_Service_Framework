@@ -34,6 +34,8 @@
  * reply to `clear` also carries a uint64 device allocation in MiB. Zero means
  * the selected SDK does not supply a device allocation observation.
  */
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/gguf-capture-blocks.hpp"
+
 #include "llama.h"
 
 #ifdef NDNSF_DI_LLAMA_RESIDENT_MEMORY
@@ -123,6 +125,8 @@ struct Options
   std::string oracleModelDigest;
   std::string oracleSourceRevision;
   int oracleCut = 0;
+  bool oracleBlocks = false;
+  std::vector<llama_token> oracleTokens;
   bool serve = false;
   bool serveIncremental = false;
   bool reportResidentDeviceMemory = false;
@@ -156,6 +160,7 @@ parse(int argc, char** argv)
     else if (flag == "--tokens") options.tokenList = value();
     else if (flag == "--logits-out") options.logitsOutput = value();
     else if (flag == "--oracle-directory") options.oracleDirectory = value();
+    else if (flag == "--oracle-blocks") options.oracleBlocks = true;
     else if (flag == "--oracle-model-digest") options.oracleModelDigest = value();
     else if (flag == "--oracle-source-revision") options.oracleSourceRevision = value();
     else if (flag == "--oracle-cut") {
@@ -247,8 +252,29 @@ parse(int argc, char** argv)
       throw std::runtime_error("oracle requires a cut, pinned source, explicit tokens, CPU, "
                                "no MoE offload, 1 to 32 generated tokens and context at most 512");
     }
+    // The sealed 40-layer profile has a fixed vocabulary. Check before opening
+    // the model or allocating a context, including all future append positions.
+    std::string_view list = options.tokenList;
+    while (true) {
+      const auto comma = list.find(',');
+      const auto part = list.substr(0, comma);
+      llama_token token = 0;
+      const auto end = part.data() + part.size();
+      const auto parsed = std::from_chars(part.data(), end, token);
+      if (parsed.ec != std::errc{} || parsed.ptr != end || token < 0 || token >= 129280)
+        throw std::runtime_error("invalid oracle input token");
+      options.oracleTokens.push_back(token);
+      if (options.oracleTokens.size() > (options.oracleBlocks ? 129U : 32U) ||
+          options.oracleTokens.size() + options.maxTokens - 1 >
+            static_cast<std::size_t>(options.context)) {
+        throw std::runtime_error("oracle prompt exceeds its capture or context budget");
+      }
+      if (comma == std::string_view::npos)
+        break;
+      list.remove_prefix(comma + 1);
+    }
   }
-  else if (options.oracleCut != 0 || !options.oracleModelDigest.empty() ||
+  else if (options.oracleBlocks || options.oracleCut != 0 || !options.oracleModelDigest.empty() ||
            !options.oracleSourceRevision.empty()) {
     throw std::runtime_error("oracle options require --oracle-directory");
   }
@@ -332,7 +358,8 @@ public:
   {
     if (!std::filesystem::create_directory(m_options.oracleDirectory))
       throw std::runtime_error("oracle output directory already exists");
-    if (!std::filesystem::create_directory(m_options.oracleDirectory / "layers"))
+    if (!m_options.oracleBlocks &&
+        !std::filesystem::create_directory(m_options.oracleDirectory / "layers"))
       throw std::runtime_error("cannot create oracle layer directory");
     for (int layer = 0; layer < 40; ++layer) {
       const auto suffix = "-" + std::to_string(layer);
@@ -353,6 +380,8 @@ public:
   begin(std::int64_t tokens)
   {
     m_tokens = tokens;
+    if (m_options.oracleBlocks)
+      m_blocks = std::make_unique<ndnsf::di::GgufBlockWriter>();
     m_states.clear();
     m_layerTensors.clear();
   }
@@ -383,6 +412,23 @@ public:
     if (m_states.size() != 2 || vocabulary == 0 || vocabulary > (1U << 20) ||
         !std::all_of(logits, logits + vocabulary, [](float value) { return std::isfinite(value); })) {
       throw std::runtime_error("oracle epoch has incomplete or non-finite output");
+    }
+    if (m_layerTensors.size() != m_layerTargets.size() + 2) // two Engram ID tensors
+      throw std::runtime_error("oracle epoch is missing routing or Engram tensors");
+    if (m_blocks) {
+      ndnsf::di::NativeJson identities = ndnsf::di::NativeJson::object();
+      for (const auto& [name, state] : m_states) {
+        identities[name] = {{"role", "Stage0"}, {"rank", 0}, {"epoch", epoch},
+                            {"dtype", "float32"}, {"shape", state.shape}};
+      }
+      m_blocks->appendBytes("logits", "float32", {1, 1, static_cast<std::int64_t>(vocabulary)},
+                            logits, vocabulary * sizeof(float));
+      const ndnsf::di::NativeJson doc{{"schema", "ndnsf-di-gguf-reference-blocks-v1"},
+        {"modelDigest", m_options.oracleModelDigest}, {"sourceRevision", m_options.oracleSourceRevision},
+        {"epoch", epoch}, {"token", token}, {"stateIdentities", std::move(identities)}};
+      const auto file = m_options.oracleDirectory / ("epoch-" + std::to_string(epoch) + ".ggcap");
+      m_blocks->publish(file, doc, 256ULL << 20);
+      return;
     }
     writeLayers(epoch);
     const auto file = m_options.oracleDirectory / ("epoch-" + std::to_string(epoch) + ".json");
@@ -448,17 +494,34 @@ private:
         ggml_nbytes(&tensor) != (rows - 1) * stride + bytes) {
       throw std::runtime_error("unexpected oracle layer tensor layout: " + name);
     }
-    std::vector<T> values(rows * width);
-    for (std::size_t row = 0; row < rows; ++row)
-      ggml_backend_tensor_get(&tensor, values.data() + row * width, row * stride, bytes);
     const auto valid = [&](T value) {
       if constexpr (std::is_same_v<T, float>)
         return std::isfinite(value);
       else
         return value >= 0 && value < (name.rfind("ffn_", 0) == 0 ? 384 : 768'022'850);
     };
-    if (!std::all_of(values.begin(), values.end(), valid))
-      throw std::runtime_error("invalid oracle layer tensor values: " + name);
+    const auto copy = [&](std::size_t first, std::size_t count, void* buffer, std::size_t size) {
+      if (size != bytes * count)
+        throw std::runtime_error("unexpected oracle layer byte count");
+      for (std::size_t row = 0; row < count; ++row) {
+        auto* output = static_cast<std::uint8_t*>(buffer) + row * bytes;
+        ggml_backend_tensor_get(&tensor, output, (first + row) * stride, bytes);
+        for (std::size_t i = 0; i < width; ++i) {
+          T item;
+          std::memcpy(&item, output + i * sizeof(T), sizeof(T));
+          if (!valid(item))
+            throw std::runtime_error("invalid oracle layer tensor values: " + name);
+        }
+      }
+    };
+    std::vector<T> values;
+    if (m_blocks) {
+      m_blocks->append(name, std::is_same_v<T, float> ? "float32" : "int32", shape, copy);
+    }
+    else {
+      values.resize(rows * width);
+      copy(0, rows, values.data(), rows * bytes);
+    }
     if (!m_layerTensors.emplace(std::move(name),
                                 LayerTensor{std::move(shape), std::move(values)}).second) {
       throw std::runtime_error("duplicate oracle layer tensor");
@@ -526,9 +589,6 @@ private:
   void
   writeLayers(int epoch) const
   {
-    constexpr auto EXTRA_ENGRAM_IDS = 2;
-    if (m_layerTensors.size() != m_layerTargets.size() + EXTRA_ENGRAM_IDS)
-      throw std::runtime_error("oracle epoch is missing routing or Engram tensors");
     const auto file = m_options.oracleDirectory / "layers" /
                       ("epoch-" + std::to_string(epoch) + ".json");
     std::ofstream output(file);
@@ -594,20 +654,29 @@ private:
     if (tensor.type != GGML_TYPE_F32 || !ggml_is_contiguous(&tensor) ||
         expectedTokens != m_tokens || tensor.ne[hidden ? 1 : 0] != STREAMS ||
         tensor.ne[3] != 1 || (!hidden && tensor.ne[2] != 1) ||
-        elements <= 0 || elements > MAX_ELEMENTS) {
+        elements <= 0 || (m_blocks ? (hidden && tensor.ne[0] != 5120)
+                                  : elements > MAX_ELEMENTS)) {
       throw std::runtime_error("unexpected oracle cut tensor type or shape");
     }
     State state;
     state.shape = {m_tokens, STREAMS};
     if (hidden)
       state.shape.push_back(tensor.ne[0]);
-    state.values.resize(static_cast<std::size_t>(elements));
-    ggml_backend_tensor_get(&tensor, state.values.data(), 0, state.values.size() * sizeof(float));
-    if (!std::all_of(state.values.begin(), state.values.end(),
-                     [](float value) { return std::isfinite(value); })) {
-      throw std::runtime_error("non-finite oracle cut tensor");
-    }
     const auto name = std::string(hidden ? "h." : "pre_mix.") + std::to_string(m_options.oracleCut);
+    if (m_blocks) {
+      m_blocks->append(name, "float32", state.shape,
+        [&](std::size_t first, std::size_t, void* dst, std::size_t size) {
+          ggml_backend_tensor_get(&tensor, dst, first * (elements / m_tokens) * sizeof(float), size);
+        });
+    }
+    else {
+      state.values.resize(static_cast<std::size_t>(elements));
+      ggml_backend_tensor_get(&tensor, state.values.data(), 0, state.values.size() * sizeof(float));
+      if (!std::all_of(state.values.begin(), state.values.end(),
+                       [](float value) { return std::isfinite(value); })) {
+        throw std::runtime_error("non-finite oracle cut tensor");
+      }
+    }
     if (!m_states.emplace(name, std::move(state)).second)
       throw std::runtime_error("duplicate oracle cut tensor");
     return true;
@@ -623,6 +692,7 @@ private:
   std::map<std::string, State> m_states;
   std::map<std::string, Observation, std::less<>> m_layerTargets;
   std::map<std::string, LayerTensor> m_layerTensors;
+  std::unique_ptr<ndnsf::di::GgufBlockWriter> m_blocks;
   std::exception_ptr m_callbackError;
 };
 
@@ -1048,7 +1118,11 @@ main(int argc, char** argv)
     }
     std::vector<llama_token> tokens;
     int32_t count = 0;
-    if (!options.tokenList.empty()) {
+    if (captureOracle) {
+      tokens = options.oracleTokens;
+      count = static_cast<int32_t>(tokens.size());
+    }
+    else if (!options.tokenList.empty()) {
       std::size_t begin = 0;
       while (begin <= options.tokenList.size()) {
         const auto end = options.tokenList.find(',', begin);
@@ -1056,19 +1130,7 @@ main(int argc, char** argv)
           end == std::string::npos ? std::string::npos : end - begin);
         if (part.empty())
           throw std::runtime_error("invalid --tokens list");
-        if (captureOracle) {
-          llama_token token = 0;
-          const auto end = part.data() + part.size();
-          const auto parsed = std::from_chars(part.data(), end, token);
-          if (parsed.ec != std::errc{} || parsed.ptr != end || token < 0 ||
-              token >= llama_vocab_n_tokens(vocab)) {
-            throw std::runtime_error("invalid oracle input token");
-          }
-          tokens.push_back(token);
-        }
-        else {
-          tokens.push_back(static_cast<llama_token>(std::stol(part)));
-        }
+        tokens.push_back(static_cast<llama_token>(std::stol(part)));
         if (end == std::string::npos) break;
         begin = end + 1;
       }
@@ -1092,9 +1154,6 @@ main(int argc, char** argv)
     tokens.resize(static_cast<std::size_t>(count));
     const auto nVocab = llama_vocab_n_tokens(vocab);
     if (captureOracle) {
-      if (count > 32 || count + options.maxTokens - 1 > options.context) {
-        throw std::runtime_error("oracle expects at most 32 prompt tokens within the context budget");
-      }
       capture.start();
     }
     std::vector<llama_token> generated;
@@ -1102,6 +1161,8 @@ main(int argc, char** argv)
     for (int32_t round = 0; round <= options.maxTokens; ++round) {
       const auto batchSize = round == 0 ? static_cast<int32_t>(tokens.size()) : 1;
       const auto* roundTokens = round == 0 ? tokens.data() : &generated.back();
+      if (captureOracle)
+        capture.begin(batchSize);
       auto batch = llama_batch_init(batchSize, 0, 1);
       for (int32_t index = 0; index < batchSize; ++index) {
         batch.token[index] = roundTokens[index];
@@ -1111,8 +1172,6 @@ main(int argc, char** argv)
         batch.logits[index] = index == batchSize - 1;
       }
       batch.n_tokens = batchSize;
-      if (captureOracle)
-        capture.begin(batchSize);
       const auto status = llama_decode(context, batch);
       llama_batch_free(batch);
       if (captureOracle)

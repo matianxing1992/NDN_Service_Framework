@@ -255,6 +255,7 @@ struct Options
   std::string statisticsFile;
   bool sampleKvStateValues = false;
   bool captureCompleteKvState = false;
+  bool captureGgufBlocks = false;
   std::string captureLogitsOutput;
   // Optional comma-separated named-output capture list and a per-request bound
   // for complete KV capture. Zero means the built-in model-family default.
@@ -959,6 +960,9 @@ parseArgs(int argc, char** argv)
     else if (arg == "--capture-complete-kv-state") {
       options.captureCompleteKvState = true;
     }
+    else if (arg == "--capture-gguf-blocks") {
+      options.captureGgufBlocks = true;
+    }
     else if (arg == "--capture-logits-output") {
       options.captureLogitsOutput = readValue();
     }
@@ -1564,6 +1568,7 @@ printUsage(const char* program)
     << "[--statistics-file <jsonl-path>] [--sample-kv-state-values | --capture-complete-kv-state] "
     << "[--capture-logits-output <name[,name...]>] "
     << "[--capture-max-request-bytes <positive-bytes>] "
+    << "[--capture-gguf-blocks] "
     << "[--repo-fetch-timeout-ms <ms>] [--assembly-timeout-ms <ms>] "
     << "[--conversation-retention-ms <1..3600000>] "
     << "[--repo-ack-timeout-ms <ms>] "
@@ -1930,6 +1935,11 @@ main(int argc, char** argv)
         static_cast<double>(options.assemblyEstimateMsPerMiB) / (1024.0 * 1024.0);
     auto artifactCache = std::make_shared<ProviderArtifactCache>(artifactCacheConfig);
     std::shared_ptr<OnnxKvStateProbe> stateProbe;
+    if (options.captureGgufBlocks &&
+        (!options.captureCompleteKvState || options.captureLogitsOutput.empty() ||
+         plan.modelFamily.rfind("deepseek", 0) != 0)) {
+      throw std::invalid_argument("GGUF blocks require complete DeepSeek capture and outputs");
+    }
     if (options.sampleKvStateValues && options.captureCompleteKvState)
       throw std::invalid_argument("choose one KV qualification mode");
     const bool sampleGeneration = options.sampleKvStateValues && options.captureLogitsOutput == "logits";
@@ -3370,6 +3380,11 @@ main(int argc, char** argv)
                                                        const TensorBundle& output) {
                 stateProbe->recordReduction(context, output);
               };
+              if (options.captureGgufBlocks) {
+                const auto limit = options.captureMaxRequestBytes ? options.captureMaxRequestBytes
+                  : MAX_COMPLETE_KV_CAPTURE_REQUEST_BYTES;
+                config.ggufBlockCaptureBytes = std::min<std::uint64_t>(limit, 256ULL << 20);
+              }
               config.ggufCommittedEpochObserver = [stateProbe] (
                 const RoleSpec& role, const ProviderRoleResult& result,
                 std::optional<std::int64_t> token) {

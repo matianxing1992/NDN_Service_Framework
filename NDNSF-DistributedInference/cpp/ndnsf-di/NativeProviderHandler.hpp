@@ -316,6 +316,8 @@ struct NativeProviderHandlerConfig
     epochCoordinatorCompletionObserver;
   std::shared_ptr<NativeFailureObserver> nativeFailureObserver;
   NativeCommittedEpochObserver ggufCommittedEpochObserver;
+  // Nonzero selects bounded, private GGUF observation files for this provider.
+  std::uint64_t ggufBlockCaptureBytes = 0;
   // Synchronous observation after handler completion/failure cleanup, including
   // conversation promotion waits. The reference is borrowed until return.
   // Exceptions are ignored; observers must not own the runtime or authorize work.

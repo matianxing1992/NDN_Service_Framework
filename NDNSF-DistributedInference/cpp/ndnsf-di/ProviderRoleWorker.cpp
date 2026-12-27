@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/DiTimelineTrace.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/pipeline-activation.hpp"
+#include "gguf-capture-blocks.hpp"
 #include "request-work-statistics.hpp"
 #ifdef NDNSF_DI_EXPERIMENT_FAULTS
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeFaultInjection.hpp"
@@ -3009,7 +3010,19 @@ ProviderRoleWorker::runReadyRole(WorkItem& item)
   else {
     NativeWorkScope inputWork(item.role.workStatistics, "role-input-bind", NativeWorkKind::LOCAL);
     RoleExecutionContext& ctx = localCtx;
-    if (item.role.captureBackendTensors) {
+    if (item.role.captureBackendTensors && item.role.ggufBlockCaptureBytes) {
+      result.backendBlocks = std::make_shared<GgufBlockWriter>(item.role.ggufBlockCaptureBytes);
+      ctx.observeBackendTensor = [blocks = result.backendBlocks] (const NamedTensorView& tensor) {
+        if (tensor.elementType != TensorElementType::Float32 &&
+            tensor.elementType != TensorElementType::Int32) {
+          throw std::invalid_argument("invalid GGUF observation type");
+        }
+        const auto* type = tensor.elementType == TensorElementType::Int32 ? "int32" : "float32";
+        blocks->appendBytes(tensor.name, type, tensor.shape,
+                            tensor.payload.data(), tensor.payload.size());
+      };
+    }
+    else if (item.role.captureBackendTensors) {
       ctx.observeBackendTensor = [&, remaining = std::size_t{32U * 1024U * 1024U}]
         (const NamedTensorView& tensor) mutable {
         if (result.backendTensors.size() == 256 || tensor.payload.empty() ||

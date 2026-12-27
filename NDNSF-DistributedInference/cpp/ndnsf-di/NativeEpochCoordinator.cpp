@@ -274,6 +274,7 @@ executableRoleForEpoch(const NativeEpochCoordinatorConfig& config,
   executable.deferStateCommit = !config.stateInputNames.empty();
   executable.streamingStateExecution = !config.stateInputNames.empty();
   executable.captureBackendTensors = static_cast<bool>(config.committedEpochObserver);
+  executable.ggufBlockCaptureBytes = config.ggufBlockCaptureBytes;
   if (epoch == 0 && config.conversationStateBinding) {
     executable.conversationStateBinding = config.conversationStateBinding;
     executable.conversationStateLookupNowMs =
@@ -994,17 +995,6 @@ appendedPrefixDigest(const GenerationEpochLineageV1& predecessor,
   return digestText(value.str());
 }
 
-std::string
-positionDigest(const std::string& positionPolicyDigest,
-               const std::string& prefixDigest,
-               std::uint32_t prefixTokenCount)
-{
-  std::ostringstream value;
-  value << "NDNSF-DI-POSITION-V1\n" << positionPolicyDigest << "\n"
-        << prefixDigest << "\n" << prefixTokenCount;
-  return digestText(value.str());
-}
-
 GenerationEpochLineageV1
 initialGenerationLineage(const NativeEpochCoordinatorConfig& config,
                          const std::map<std::string, TensorBundle>& inputs)
@@ -1050,7 +1040,7 @@ initialGenerationLineage(const NativeEpochCoordinatorConfig& config,
     lineage.logicalPrefixDigest = initialPrefixDigest(
       *config.stateIdentityTemplate, tokens);
   }
-  lineage.positionDigest = positionDigest(
+  lineage.positionDigest = nativeGenerationStatePositionDigest(
     config.positionPolicyDigest, lineage.logicalPrefixDigest,
     lineage.logicalPrefixTokenCount);
   return lineage;
@@ -1071,7 +1061,7 @@ nextGenerationLineage(const NativeEpochCoordinatorConfig& config,
   lineage.transitionKind = GenerationEpochLineageV1::DECODE;
   ++lineage.logicalPrefixTokenCount;
   lineage.logicalPrefixDigest = appendedPrefixDigest(predecessor, token);
-  lineage.positionDigest = positionDigest(
+  lineage.positionDigest = nativeGenerationStatePositionDigest(
     config.positionPolicyDigest, lineage.logicalPrefixDigest,
     lineage.logicalPrefixTokenCount);
   lineage.producerRole.clear();
@@ -1547,6 +1537,17 @@ makeFinalPayload(const std::vector<std::int64_t>& generated,
 }
 
 } // namespace
+
+std::string
+nativeGenerationStatePositionDigest(const std::string& positionPolicyDigest,
+                                    const std::string& prefixDigest,
+                                    std::uint32_t prefixTokenCount)
+{
+  std::ostringstream value;
+  value << "NDNSF-DI-POSITION-V1\n" << positionPolicyDigest << "\n"
+        << prefixDigest << "\n" << prefixTokenCount;
+  return digestText(value.str());
+}
 
 std::string nativeGenerationStatePrefixDigest(const std::vector<std::int64_t>& tokens,
   std::size_t initialPromptTokenCount, const std::string& tokenizerDigest)
