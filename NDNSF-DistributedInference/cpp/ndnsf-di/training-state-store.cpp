@@ -2,11 +2,11 @@
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-local.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/training-float.hpp"
 
 #include <algorithm>
 #include <cfenv>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -14,18 +14,6 @@
 namespace ndnsf::di {
 
 namespace {
-
-bool
-isSubnormal(float value)
-{
-  // A worker may treat subnormal inputs as zero independently of its rounding
-  // mode. Inspect the FP32 bits before conversion to double or comparison.
-  std::uint32_t bits;
-  static_assert(sizeof(bits) == sizeof(value));
-  std::memcpy(&bits, &value, sizeof(bits));
-  const auto magnitude = bits & 0x7fffffffU;
-  return magnitude != 0 && magnitude < 0x00800000U;
-}
 
 std::uint64_t
 parameterElements(const std::vector<std::int64_t>& shape)
@@ -140,7 +128,7 @@ TrainingStateStore::parameterDigestLocked(const std::vector<float>& parameters)
   if (parameters.size() != m_parameters.size())
     throw std::invalid_argument("training parameter vector differs from the layout");
   if (std::fegetround() != FE_TONEAREST ||
-      std::any_of(parameters.begin(), parameters.end(), isSubnormal))
+      std::any_of(parameters.begin(), parameters.end(), detail::isTrainingSubnormal<float>))
     return nativeTrainingParameterDigest(m_layout, parameters);
 
   // The byte digest is a local lookup key, never a decision or wire identity.

@@ -3,6 +3,7 @@
 // fixtures.  Expected values come from tests/fixtures/spec294/training-oracle.hpp
 // which never calls the product optimizer, aggregation or ONNX gradient code.
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-local.hpp"
 #include "tests/fixtures/spec294/training-constants.hpp"
 #include "tests/fixtures/spec294/training-layouts.hpp"
@@ -13,12 +14,17 @@
 #include <boost/test/unit_test.hpp>
 
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
+
+#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__)) && defined(__SSE__)
+#include <xmmintrin.h>
+#endif
 
 namespace {
 
@@ -182,10 +188,17 @@ BOOST_AUTO_TEST_CASE(ScalarExampleDistinguishesDpFromFedAvg)
   const TrainingProgram program("train", "predict", layout, {{0.0f}});
   (void)runtime->user().prepareTraining(program);
 
-  auto trainRunner = makeRunnerFor(directory, "scalar-train.onnx",
-    {"X", "Y", "mask", "w"}, {"lossSum", "grad_w"}, "training-output");
-  auto predictRunner = makeRunnerFor(directory, "scalar-predict.onnx",
-    {"X", "w"}, {"pred"}, "prediction-output");
+  auto suffix = program.digest().substr(7, 16);
+  const auto observe = [&suffix](std::shared_ptr<NativeModelRunner> runner, std::string prefix) {
+    return makeNativeModelRunner([runner, prefix, &suffix](const RoleExecutionContext& context) {
+      BOOST_CHECK_EQUAL(context.sessionId, prefix + suffix);
+      return runner->run(context);
+    });
+  };
+  auto trainRunner = observe(makeRunnerFor(directory, "scalar-train.onnx",
+    {"X", "Y", "mask", "w"}, {"lossSum", "grad_w"}, "training-output"), "training-local-");
+  auto predictRunner = observe(makeRunnerFor(directory, "scalar-predict.onnx",
+    {"X", "w"}, {"pred"}, "prediction-output"), "training-predict-");
   TrainingLocalExecutor executor(program, trainRunner,
     TrainingOptimizerConfig{TrainingOptimizerKind::Sgd, 0.1}, predictRunner);
 
@@ -245,6 +258,52 @@ BOOST_AUTO_TEST_CASE(ScalarExampleDistinguishesDpFromFedAvg)
                           3.0 * (fedB.parameters.front() - state0.parameters.front())) / 4.0;
   BOOST_CHECK_CLOSE(fedAvgW, 0.63475, 1e-4);
   BOOST_CHECK(std::abs(fedAvgW - dpState.parameters.front()) > 0.3);
+
+  // The same runners serve a second program, then return to the first executor.
+  const TrainingProgram other("train", "predict", layout, {{2.0f}});
+  TrainingLocalExecutor alternate(other, trainRunner, executor.optimizer(), predictRunner);
+  suffix = other.digest().substr(7, 16);
+  BOOST_REQUIRE_NE(suffix, program.digest().substr(7, 16));
+  const auto step = alternate.computeDpRange(alternate.initialState(), shardA, 0, 1, 1);
+  BOOST_CHECK_EQUAL(step.gradients.at(0), 1.0f);
+  const auto logits = alternate.predict(alternate.initialState(), {3, 0, 0, 0}, 4);
+  BOOST_CHECK_EQUAL(logits.at(0), 6.0f);
+
+  // Both temporary inputs have expired before any encoded payload is read.
+  const auto inputs = alternate.encodeBatchInputs(alternate.initialState(),
+    TrainingBatch{4, 1, 1, 1, {3, 0, 0, 0}, {-1, 0, 0, 0}, {1, 0, 0, 0}});
+  const auto checkInput = [&](const std::string& name, const std::vector<float>& values) {
+    const auto tensors = decodeTensorBundle(inputs.at(name).payload);
+    BOOST_REQUIRE_EQUAL(tensors.size(), 1U);
+    BOOST_CHECK_EQUAL(tensors.front().name, name);
+    const auto& bytes = tensors.front().payload;
+    BOOST_REQUIRE_EQUAL(bytes.size(), values.size() * sizeof(float));
+    BOOST_CHECK_EQUAL(std::memcmp(bytes.data(), values.data(), bytes.size()), 0);
+  };
+  checkInput("X", {3, 0, 0, 0});
+  checkInput("Y", {-1, 0, 0, 0});
+  checkInput("mask", {1, 0, 0, 0});
+  checkInput("w", {2});
+
+#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__)) && defined(__SSE__)
+  {
+    struct RestoreControls
+    {
+      unsigned int saved = _mm_getcsr();
+      ~RestoreControls() { _mm_setcsr(saved); }
+    } controls;
+    _mm_setcsr(controls.saved & ~0x0040U);
+    const TrainingProgram tiny("train", "predict", layout,
+                               {{std::numeric_limits<float>::denorm_min()}});
+    TrainingLocalExecutor worker(tiny, trainRunner, executor.optimizer(), predictRunner);
+    for (unsigned mode : {0U, 0x0040U, 0U}) {
+      _mm_setcsr((controls.saved & ~0x0040U) | mode);
+      suffix = tiny.digest().substr(7, 16);
+      worker.predict(worker.initialState(), {1, 0, 0, 0}, 4);
+    }
+  }
+#endif
+  suffix = program.digest().substr(7, 16);
 
   // Prediction through the paired graph reflects each state.
   const std::vector<float> probe{1.0f, 1.0f, 1.0f, 1.0f};

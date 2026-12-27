@@ -3,11 +3,14 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/training-float.hpp"
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <utility>
 
 namespace ndnsf::di {
 namespace {
@@ -59,14 +62,10 @@ encodedInput(const TrainingInputPort& port, const std::vector<float>& values)
   if (values.size() != expected)
     throw std::invalid_argument("training input value count differs from the declared shape: " +
                                 port.name);
-  NamedTensor tensor;
-  tensor.name = port.name;
-  tensor.elementType = TensorElementType::Float32;
-  tensor.shape = port.shape;
-  tensor.payload.resize(values.size() * sizeof(float));
-  if (!values.empty())
-    std::memcpy(tensor.payload.data(), values.data(), tensor.payload.size());
-  return makeEncodedTensorBundle(port.name, {std::move(tensor)});
+  // The encoder consumes the view synchronously and owns the resulting bytes.
+  const auto* data = reinterpret_cast<const std::uint8_t*>(values.data());
+  return makeEncodedTensorBundleViews(port.name, {
+    {port.name, TensorElementType::Float32, port.shape, {data, values.size() * sizeof(float)}}});
 }
 
 const NamedTensor*
@@ -149,6 +148,27 @@ TrainingLocalExecutor::TrainingLocalExecutor(
     throw std::invalid_argument("training local executor requires a training runner");
   if (m_program.initialValues().size() != m_program.layout().parameters.size())
     throw std::invalid_argument("training program initial values differ from its parameters");
+  // Only reuse the program identity when changing workers cannot change its
+  // decimal encoding. Updates change the local state, never the program.
+  if (std::fegetround() != FE_TONEAREST)
+    return;
+  for (const auto& parameter : m_program.layout().parameters) {
+    if (detail::isTrainingSubnormal(parameter.loraAlpha))
+      return;
+  }
+  for (const auto& row : m_program.initialValues()) {
+    if (std::any_of(row.begin(), row.end(), detail::isTrainingSubnormal<float>))
+      return;
+  }
+  m_sessionSuffix = m_program.digest().substr(7, 16);
+}
+
+std::string
+TrainingLocalExecutor::sessionSuffix() const
+{
+  if (!m_sessionSuffix.empty() && std::fegetround() == FE_TONEAREST)
+    return m_sessionSuffix;
+  return m_program.digest().substr(7, 16);
 }
 
 TrainingLocalState
@@ -218,15 +238,14 @@ TrainingLocalExecutor::computeBatch(const TrainingLocalState& state,
   NativeWorkScope work(m_statistics, "training-compute", NativeWorkKind::BACKEND);
   const auto& layout = m_program.layout();
   state.validate(layout.parameterCount());
-  const auto inputs = encodeBatchInputs(state, batch);
   RoleExecutionContext context;
-  context.sessionId = "training-local-" + m_program.digest().substr(7, 16);
+  context.inputsByScope = encodeBatchInputs(state, batch);
+  context.sessionId = "training-local-" + sessionSuffix();
   context.role = "training/full";
   context.requestId = "training-local";
   context.providerBootId = "training-local-boot";
   context.attemptEpoch = 1;
   context.inferenceEpoch = state.updates;
-  context.inputsByScope = inputs;
   const auto outputs = m_trainingRunner->run(context);
   if (outputs.empty())
     throw std::runtime_error("training runner returned no outputs");
@@ -474,13 +493,13 @@ TrainingLocalExecutor::predict(const TrainingLocalState& state,
                    parameters[index]));
   }
   RoleExecutionContext context;
-  context.sessionId = "training-predict-" + m_program.digest().substr(7, 16);
+  context.sessionId = "training-predict-" + sessionSuffix();
   context.role = "training/predict";
   context.requestId = "training-local-predict";
   context.providerBootId = "training-local-boot";
   context.attemptEpoch = 1;
   context.inferenceEpoch = state.updates;
-  context.inputsByScope = inputs;
+  context.inputsByScope = std::move(inputs);
   const auto outputs = m_predictionRunner->run(context);
   std::vector<NamedTensor> tensors;
   if (outputs.size() == 1 && isEncodedTensorBundle(outputs.begin()->second.payload)) {

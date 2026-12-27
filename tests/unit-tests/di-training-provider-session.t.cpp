@@ -807,6 +807,45 @@ BOOST_AUTO_TEST_CASE(CompactShardRechecksCurrentBytesBeforeReusingTheReader)
   BOOST_CHECK_EQUAL(restored.reader->read(1, 1).labels.front(), -1.0f);
 }
 
+BOOST_AUTO_TEST_CASE(CompactShardCacheVerifiesFullBlocksAndThePartialTail)
+{
+  const TempDirectory fixture;
+  constexpr std::size_t BLOCK_BYTES = 64 * 1024;
+  constexpr NativeTrainingGeometryV1 geometry{1, 2, BLOCK_BYTES / sizeof(float), 1};
+  const std::vector<float> features(2 * geometry.featureWidth, 1.0f);
+  const std::vector<float> labels{3.0f, -1.0f};
+  const auto wire = encodeTrainingShardV2("s-1", "v2", geometry, features, labels);
+  BOOST_REQUIRE_GT(wire.size(), 2 * BLOCK_BYTES);
+  const NativeTrainingShardIdentityV1 identity{
+    "s-1", "v2", nativePlanningDigest(wire.data(), wire.size())};
+  const auto path = fixture.root() / identity.id / "v2.shard";
+  const std::string original(wire.begin(), wire.end());
+  writeFile(path, original);
+  NativeTrainingDirectoryShardSource source(fixture.root(), {identity}, geometry, shardLimits());
+  const auto statistics = std::make_shared<NativeWorkStatistics>();
+  BOOST_REQUIRE(source.loadObserved(identity, statistics).reader.has_value());
+
+  const auto reject = [&] (const std::string& bytes) {
+    writeFile(path, bytes);
+    BOOST_CHECK_THROW(source.loadObserved(identity, statistics), std::invalid_argument);
+  };
+  for (const auto index : {BLOCK_BYTES - 1, BLOCK_BYTES, original.size() - 1}) {
+    auto changed = original;
+    changed[index] ^= 1;
+    reject(changed);
+  }
+  reject(original.substr(0, 2 * BLOCK_BYTES));
+  reject(original + '\0');
+
+  writeFile(path, original);
+  const auto restored = source.loadObserved(identity, statistics);
+  BOOST_REQUIRE(restored.reader.has_value());
+  BOOST_CHECK_EQUAL(restored.reader->read(1, 1).labels.front(), -1.0f);
+  const auto work = statistics->snapshot();
+  BOOST_CHECK_EQUAL(work.phases.at("training-shard-read").calls, 7U);
+  BOOST_CHECK_EQUAL(work.phases.at("training-shard-parse").calls, 1U);
+}
+
 BOOST_AUTO_TEST_CASE(CompactShardRejectsInvalidContentEvenWithMatchingDigest)
 {
   const TempDirectory fixture;

@@ -7,7 +7,11 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-checkpoint.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-decision-log.hpp"
 
+#include <ndn-cxx/util/sha256.hpp>
+#include <ndn-cxx/util/string-helper.hpp>
+
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -320,6 +324,7 @@ NativeTrainingDirectoryShardSource::loadObserved(
     throw std::invalid_argument("training shard is not authorized for this Provider");
   if (!isSafeComponent(shard.id) || !isSafeComponent(shard.version))
     throw std::invalid_argument("training shard identity is not a safe path component");
+  std::optional<TrainingShardReader> cached;
   {
     std::lock_guard<std::mutex> lock(m_mutex);
     const auto found = m_admissions.find(shard.id);
@@ -327,6 +332,8 @@ NativeTrainingDirectoryShardSource::loadObserved(
       // The shard is still being admitted: park the session instead of reading.
       return NativeTrainingShardLoad{std::nullopt, found->second->ready()};
     }
+    if (m_last && m_last->first == shard)
+      cached = m_last->second;
   }
 
   NativeWorkScope readWork(statistics, "training-shard-read", NativeWorkKind::LOCAL);
@@ -345,23 +352,45 @@ NativeTrainingDirectoryShardSource::loadObserved(
   // JSON cannot start with the NDITB001 lead byte. Read directly into the
   // chosen parser's storage. The bundle decoder still verifies the full magic.
   const bool compact = stream.peek() == 'N';
+  const auto readExact = [&](char* data, std::streamsize count) {
+    stream.read(data, count);
+    if (stream.gcount() != count || !stream)
+      throw std::invalid_argument("training shard size changed or read failed");
+  };
+  const auto requireEnd = [&] {
+    if (stream.peek() != std::char_traits<char>::eof() || stream.bad())
+      throw std::invalid_argument("training shard size changed or read failed");
+  };
+  // Only the compact format has a unique wire encoding. Recheck the complete
+  // file on every hit without materializing a second copy of the shard.
+  if (compact && cached) {
+    ndn::util::Sha256 digest;
+    std::array<std::uint8_t, 64 * 1024> block;
+    auto remaining = static_cast<std::size_t>(size);
+    while (remaining != 0) {
+      const auto count = std::min(remaining, block.size());
+      readExact(reinterpret_cast<char*>(block.data()), static_cast<std::streamsize>(count));
+      digest.update({block.data(), count});
+      remaining -= count;
+    }
+    requireEnd();
+    const auto hash = digest.computeDigest();
+    if ("sha256:" + ndn::toHex({hash->data(), hash->size()}, false) != shard.digest)
+      throw std::invalid_argument("training shard digest differs from the admitted identity");
+    return NativeTrainingShardLoad{std::move(cached), {}};
+  }
   std::vector<std::uint8_t> bundle;
   std::string json;
   const auto readAndHash = [&](auto& wire) {
     wire.resize(static_cast<std::size_t>(size));
-    stream.read(reinterpret_cast<char*>(wire.data()), static_cast<std::streamsize>(size));
-    if (stream.gcount() != static_cast<std::streamsize>(size) ||
-        stream.peek() != std::char_traits<char>::eof() || stream.bad())
-      throw std::invalid_argument("training shard size changed or read failed");
+    readExact(reinterpret_cast<char*>(wire.data()), static_cast<std::streamsize>(size));
+    requireEnd();
     return nativePlanningDigest(reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size());
   };
   const auto digest = compact ? readAndHash(bundle) : readAndHash(json);
-  if (digest == shard.digest) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_last && m_last->first == shard)
-      return NativeTrainingShardLoad{m_last->second, {}};
-  }
-  else if (compact) {
+  if (digest == shard.digest && cached)
+    return NativeTrainingShardLoad{std::move(cached), {}};
+  if (compact && digest != shard.digest) {
     // A bundle has exactly one encoding. Legacy JSON may contain whitespace.
     throw std::invalid_argument("training shard digest differs from the admitted identity");
   }

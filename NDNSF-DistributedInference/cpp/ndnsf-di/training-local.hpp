@@ -124,7 +124,11 @@ public:
                                                         const TrainingBatch& batch) const;
 
 private:
+  std::string
+  sessionSuffix() const;
+
   TrainingProgram m_program;
+  std::string m_sessionSuffix;
   std::shared_ptr<NativeModelRunner> m_trainingRunner;
   std::shared_ptr<NativeModelRunner> m_predictionRunner;
   TrainingOptimizerConfig m_optimizer;
