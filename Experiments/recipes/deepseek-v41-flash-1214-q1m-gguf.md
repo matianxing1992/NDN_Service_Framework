@@ -98,6 +98,55 @@ and `layers/epoch-0.json` under `REFERENCE_DIR/prefix-i/`.
 
 ### Crossing the 128-position window
 
+Use the following raw completion prompt for the 1214 comparison. Set
+`PREFIX` to the installation root and `TOKENIZER` to the verified tokenizer
+file. Run in a fresh directory. The text ends in `to` with no newline.
+
+```bash
+set -eu
+printf '%s' \
+  'Hello from the field station. Two drones have returned from a survey of the' \
+  ' river. The first drone flew along the north bank and photographed the' \
+  ' bridge. The second followed the south bank and stopped near the old mill.' \
+  ' Both sent a list of image names to the station before landing. A research' \
+  ' team wants to count the boats that passed under the bridge during the' \
+  ' survey. Some images show the same boat from different angles. Others arrived' \
+  ' out of order when the radio link went down. The clocks were five seconds' \
+  ' apart. Before we start counting, we need to match the images to the time and' \
+  ' place of each observation. The first step is to' > prompt.txt
+"$PREFIX/bin/ndnsf-di-tokenize-input" --text-file prompt.txt --no-special-tokens \
+  --tokenizer "$TOKENIZER" \
+  --tokenizer-digest sha256:c90dfa01249db1be4245780a052ede752e1361c612ac6d08e2bdada7d599476b \
+  > tokens.json
+python3 - <<'PY'
+import hashlib, json, pathlib
+p = pathlib.Path
+data = json.loads(p("tokens.json").read_bytes())
+bundle = bytes.fromhex(data["tensorBundleHex"])
+ids = ",".join(map(str, data["tokenIds"]))
+if (len(data["tokenIds"]) != 127 or data["decodedText"].encode() != p("prompt.txt").read_bytes()
+        or hashlib.sha256(ids.encode()).hexdigest() !=
+        "307bc53202cab72c8158e7175b0ba7ac69a37857d95a1c3eece0968d9d1d971d"
+        or hashlib.sha256(bundle).hexdigest() !=
+        "ccf26a98a22cc6f1e4b433fc2ea7ccdd1a91ea16830aef24fa53796604ec36e6"):
+    raise SystemExit("1214 input mismatch")
+p("input.bundle").write_bytes(bundle)
+p("ids.csv").write_text(ids)
+PY
+TOKEN_IDS=$(cat ids.csv)
+```
+
+Pass `input.bundle` to `--input`. Supply the IDs as separate integers to
+the profile renderer and as the comma-separated `TOKEN_IDS` to the reference
+runner. Keep the prompt fixed even if the model stops early.
+
+For the lookup check alone, append the two fixed IDs 4085 and 270
+(` check the`). On the metadata index, run `ndnsf-di-gguf-index --engram-row-ids
+INDEX DIGEST LAYER [HISTORY_TOKEN ...] -- TOKEN...` for layers 1 and 14.
+Compare all 24 indices per layer at each append with the corresponding row
+from one pass over the full input. Retain the last three IDs, oldest first.
+For the inference comparison, append only the actual greedy choices.
+
 Use `render-deepseek-v41-flash-1214-q1m-profile.py` with `--requester`,
 `--prompt-tokens 127`, `--prompt-token-ids` followed by the 127 integer IDs,
 `--context-tokens 256`, and `--block-position-policy-digest` followed by the
@@ -112,6 +161,12 @@ planned model descriptor for these inputs, independently of the captured output.
 The renderer checks the format. The native comparator checks each position.
 Build both the GGML CPU stage and the matching reference runner. Check the
 actual Provider binary for block support before preparing a long request.
+
+Set `--stage-root` to the cache containing `Stage0` and `Stage1` when the
+requester file lives elsewhere. The default is the requester's parent.
+For a private installation set `--prefix`, `--index-tool` and
+`--release-manifest` together. The latter two default to paths under
+`/usr/local` even when the prefix changes.
 
 The renderer uses `--pipeline-material` on the input requester to obtain
 each stage's `sourceBytes` budget. The alternative `--material-index`,
