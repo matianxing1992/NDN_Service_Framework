@@ -937,6 +937,17 @@ use `--providers 4 --sites constrained --placement fixed`. Add
 `--hierarchical --binary-optimizer-digest` to the second four-Provider run.
 Use separate work roots and adapter directories for all three runs.
 
+For four-Provider FedAvg, generate a second directory with
+`qwen_routing federate --source-dir "$HOST/trimmed" --data-dir "$HOST/fed"`.
+The recipe keeps the same eight examples per input group and rotates pairs
+between Providers. Each Provider processes 64 examples in 32 local SGD steps.
+One round averages the four factor updates by sample count. The learning rate
+comes from a synchronous SGD sweep on the validation split. Launch with
+`--dataset qwen --data-dir "$HOST/fed" --compact-shards --placement fixed
+--providers 4 --mode fedavg --rounds 1 --verify-repeat 2`.
+Use the same directory for export. The stateless SGD result has no optimizer
+digest. Report both routing scores even if the adapter loses accuracy.
+
 To compare local shard formats, run the same layout twice with fresh work roots
 and `--verify-repeat 3`. Add `--compact-shards` to the second run. The launcher
 defaults to JSON. The compact option applies only to this two-block recipe.

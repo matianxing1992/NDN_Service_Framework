@@ -3172,6 +3172,84 @@ def test_qwen_global_batch_matches_prepared_manifest(monkeypatch):
             batch(full, manifest)
 
 
+def test_qwen_fedavg_recipe_separates_local_steps_from_global_rounds(monkeypatch):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    check = runpy.run_path(
+        str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['check_qwen_recipe']
+    # Source row contents are checked separately against the prepared shard files.
+    sources = [[{}] * 128 for _ in range(2)]
+    recipe = dict(schema='qwen-two-block-lora-v1', steps=32, shards=sources)
+    legacy = dict(recipe, adam_epsilon=1e-4)
+    fed = dict(recipe, optimizer='sgd', mode='fedavg', local_steps=32, rounds=1)
+    assert check(legacy, 'sync-dp', 4, 3) == (32, 0)
+    assert check(fed, 'fedavg', 4, 1) == (0, 1)
+    for mode, providers, rounds in [('sync-dp', 4, 1), ('fedavg', 2, 1),
+                                    ('fedavg', 4, None), ('fedavg', 4, 2)]:
+        with pytest.raises(SystemExit):
+            check(fed, mode, providers, rounds)
+    with pytest.raises(SystemExit):
+        check(legacy, 'fedavg', 4, 1)
+    with pytest.raises(SystemExit):
+        check(dict(legacy, local_steps=32), 'sync-dp', 4, 3)
+    for key in ('mode', 'optimizer', 'steps', 'local_steps', 'rounds'):
+        incomplete = fed.copy()
+        del incomplete[key]
+        with pytest.raises(SystemExit):
+            check(incomplete, 'fedavg', 4, 1)
+    for change in (dict(schema='qwen-up-down-lora-v1'), dict(optimizer='adamw'),
+                   dict(mode='sync-dp'), dict(adam_epsilon=1e-4), dict(global_batch=8),
+                   dict(steps=31), dict(local_steps=16), dict(local_steps=32.0),
+                   dict(rounds=True), dict(rounds=2), dict(shards=sources[:1]),
+                   dict(shards=[sources[0], sources[1][:-1]])):
+        with pytest.raises(SystemExit):
+            check(dict(fed, **change), 'fedavg', 4, 1)
+
+
+def test_qwen_round_binds_stateless_sgd_and_preserves_adamw(tmp_path, monkeypatch):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    check = runpy.run_path(
+        str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['check_qwen_round']
+    result = tmp_path / 'result/training-result.bin'
+    result.parent.mkdir()
+    parameter = 'sha256:' + '1' * 64
+    optimizer = 'sha256:' + '2' * 64
+    report = 'REPORT total=1 passed=1 failed=0 first_failure=none'
+    evaluation = dict(command=['probe', 'evaluate'], timeout=False, parameter_digest=parameter,
+                      checks=['CHECK new-process-result-load PASS', report])
+
+    def prepare(**fields):
+        # Recompute the wire digest even for forged state, so the state check must reject it.
+        payload = dict(request_id='/request', parameter_digest=parameter, **fields)
+        wire = json.dumps(payload).encode()
+        result.write_bytes(wire)
+        return dict(command=['probe', 'verify'], round=1, timeout=False, training_us=10,
+                    training_request_id='/request', parameter_digest=parameter,
+                    result_digest='sha256:' + hashlib.sha256(wire).hexdigest(),
+                    checks=['CHECK result-reload PASS', report])
+
+    training = prepare()
+    check(tmp_path, training, evaluation, optimizer='sgd')
+    assert 'optimizer_digest' not in training
+    with pytest.raises(RuntimeError):
+        check(tmp_path, training, evaluation)
+    for forged in (None, '', optimizer):
+        with pytest.raises(RuntimeError):
+            check(tmp_path, prepare(optimizer_digest=forged), evaluation, optimizer='sgd')
+    training = prepare()
+    for receipt in (training, evaluation):
+        receipt['optimizer_digest'] = optimizer
+        with pytest.raises(RuntimeError):
+            check(tmp_path, training, evaluation, optimizer='sgd')
+        del receipt['optimizer_digest']
+    with pytest.raises(RuntimeError):
+        check(tmp_path, training, dict(evaluation, parameter_digest=optimizer), optimizer='sgd')
+    with pytest.raises(RuntimeError):
+        check(tmp_path, dict(training, training_request_id='/old'), evaluation, optimizer='sgd')
+    training = prepare(optimizer_digest=optimizer)
+    check(tmp_path, training, evaluation)
+    assert training['optimizer_digest'] == optimizer
+
+
 @pytest.mark.parametrize('compact,batch', [(False, 8), (True, 8), (True, 16)])
 def test_qwen_two_block_batch_oracle_checks_sequence_and_role_order(tmp_path, monkeypatch,
                                                                     compact, batch):

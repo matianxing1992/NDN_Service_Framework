@@ -7,6 +7,7 @@ from importlib import import_module
 import json
 from pathlib import Path
 import resource
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,7 @@ import time
 import unicodedata
 
 import numpy as np
+import onnx
 
 from qwen_lora_graph import BLOCK_TOKENS, load_frozen, write_graphs
 
@@ -32,6 +34,7 @@ UP_TARGET = "model.layers.27.mlp.up_proj"
 PREV_TARGET = "model.layers.26.mlp.down_proj"
 BLOCK_SCHEMA = "qwen-two-block-lora-v1"
 BLOCK_ADAM_EPSILON = 1e-4
+FEDERATED = dict(optimizer="sgd", mode="fedavg", local_steps=32)
 DOWN_SCHEMA = "qwen-down-lora-v1"
 UP_DOWN_SCHEMA = "qwen-up-down-lora-v1"
 FACTORS = {
@@ -258,7 +261,7 @@ class BlockReference(Reference):
 
     schema = BLOCK_SCHEMA
 
-    def __init__(self, root, examples, rows):
+    def __init__(self, root, examples, rows, *, check_from=0):
         self.y = np.array([label for _, label in examples])
         frozen = load_frozen(root, two_blocks=True)
         self.w = {key: val.astype(np.float64) for key, val in frozen.items()
@@ -283,7 +286,8 @@ class BlockReference(Reference):
         self.h = residual + self.u @ w["prev"].T
         zero = [np.zeros(FACTORS[name][2]) for name in LAYOUTS[self.schema]]
         self.base, _ = self.compute(slice(None), *zero, forward_only=True)
-        self.split_error = checked_error(self.base, [r["logits"] for r in rows])
+        self.split_error = checked_error(self.base[check_from:],
+                                         [r["logits"] for r in rows[check_from:]])
 
     def compute(self, index, a, b, prev_a, prev_b, *, omit_adapter_gradient=False,
                 forward_only=False):
@@ -485,6 +489,117 @@ def prepare(args):
     print("recipe_sha256", file_digest(root / "recipe.json"))
 
 
+def sgd(oracle, initial, batches, rate):
+    """Replay plain SGD with the mean gradient of each nonempty batch in FP64."""
+    weights = [p.copy() for p in initial]
+    for batch in batches:
+        _, gradients = oracle.compute(batch, *weights)
+        for weight, gradient in zip(weights, gradients):
+            weight -= rate * gradient
+    if not all(np.isfinite(w).all() for w in weights):
+        raise ValueError("non-finite SGD parameters")
+    return weights
+
+
+def federate(args):
+    """Reuse the grouped eight-row inputs and trimmed graphs for one local epoch."""
+    source = args.source_dir
+    if args.data_dir.exists():
+        raise FileExistsError(args.data_dir)
+    recipe = read_json(source / "recipe.json", 512 << 20)
+    selected = read_json(source / "selection.json")
+    if (recipe["schema"] != BLOCK_SCHEMA or recipe["steps"] != 32 or
+            recipe["base_sha256"] != MODEL["files"]["sourceModel"]["sha256"] or
+            selected["pair_schedule"] != "grouped" or selected["prompt"] != PROMPT or
+            selected["corpus_sha256"] != file_digest(CORPUS) or
+            selected["training_pairs_sha256"] != file_digest(TRAIN_PAIRS) or
+            selected["selected"]["steps"] != 32 or
+            selected["selected"]["rate"] != recipe["learning_rate"] or
+            any(record.get("adam_epsilon") != BLOCK_ADAM_EPSILON or
+                any(k in record for k in ("optimizer", "mode", "local_steps", "rounds",
+                                           "global_batch", "optimizer_digest"))
+                for record in (recipe, selected)) or
+            [len(s) for s in recipe["shards"]] != [128, 128]):
+        raise ValueError("federate requires a grouped two-block batch-8 source")
+    for kind, name in (("train", "qwen3_lora_train_trimmed"), ("predict", "qwen3_lora_predict")):
+        path = source / (kind + ".onnx")
+        if (file_digest(path) != recipe[kind + "_sha256"] or
+                onnx.load(path, load_external_data=False).graph.name != name):
+            raise ValueError(f"unexpected two-block {kind} graph")
+
+    # Rotate intact two-row pairs between roles every two updates. The sources
+    # alternate original and paired rows, giving each role 16 examples per class.
+    rows = [row for step in range(32) for shard in recipe["shards"]
+            for row in shard[4 * step:4 * step + 4]]
+    if [r["label"] for r in rows] != list(range(4)) * 64:
+        raise ValueError("expected two ABCD microbatches per source step")
+    groups = np.arange(len(rows)).reshape(32, 4, 2)
+    schedule = np.stack([np.roll(group, i // 2, axis=0) for i, group in enumerate(groups)])
+    roles = schedule.transpose(1, 0, 2)
+    initial = [np.asarray(recipe["initial"][name], dtype=np.float64).reshape(FACTORS[name][2])
+               for name in LAYOUTS[BLOCK_SCHEMA]]
+    splits = corpus()
+    valid = splits["validation"]
+    validation = forward(args, valid, features=True)
+    # The prepared training rows contain residuals and labels only. Recheck
+    # the frozen split against full-model logits on the fresh validation rows.
+    oracle = BlockReference(args.asset_root, [("", r["label"]) for r in rows] + valid,
+                            rows + validation, check_from=len(rows))
+    counts = [np.bincount(oracle.y[role.ravel()], minlength=4).tolist() for role in roles]
+    if counts != [[16] * 4] * 4:
+        raise ValueError("unbalanced local training shards")
+    validation_index = slice(len(rows), None)
+    labels = oracle.y[validation_index]
+
+    def validate(weights):
+        logits, _ = oracle.compute(validation_index, *weights, forward_only=True)
+        return dict(ce=float(losses(logits, labels).mean()), accuracy=accuracy(logits, labels))
+
+    # Choose one rate on synchronous SGD independently of the aggregation interval.
+    batches = schedule.reshape(32, 8)
+    trials = [dict(rate=rate, steps=32, **validate(sgd(oracle, initial, batches, rate)))
+              for rate in (0.001, 0.003, 0.01)]
+    best = min(trials, key=lambda trial: trial["ce"])
+    local = [sgd(oracle, initial, role, best["rate"]) for role in roles]
+    samples = [role.size for role in roles]
+    weights = [base + sum(n * (w - base) for n, w in zip(samples, factors_i)) / sum(samples)
+               for base, factors_i in zip(initial, zip(*local))]
+    summary = dict(**FEDERATED, steps=32, rounds=1, prompt=PROMPT, pair_schedule="grouped",
+                   corpus_sha256=selected["corpus_sha256"],
+                   training_pairs_sha256=selected["training_pairs_sha256"],
+                   source_recipe_sha256=file_digest(source / "recipe.json"),
+                   role_class_counts=counts, max_split_error=oracle.split_error,
+                   base_ce=float(losses(oracle.base[validation_index], labels).mean()),
+                   rate_selection="sync-sgd", trials=trials, selected=best,
+                   federated_validation=validate(weights))
+    del oracle
+
+    held = recipe["holdout"]
+    if (len(recipe["reference"]["base"]) != len(held) or
+            [r["label"] for r in held] != [label for _, label in splits["test"]]):
+        raise ValueError("unexpected two-block holdout")
+    independent = BlockReference(args.asset_root, splits["test"],
+                                 [dict(row, logits=base) for row, base in
+                                  zip(held, recipe["reference"]["base"])])
+    adapted, _ = independent.compute(slice(None), *weights, forward_only=True)
+    recipe.pop("adam_epsilon")
+    recipe.update(**FEDERATED, rounds=1, learning_rate=best["rate"],
+                  shards=[[rows[i] for i in shard.ravel()]
+                          for shard in schedule.reshape(32, 2, 4).transpose(1, 0, 2)],
+                  reference=dict(**factors(BLOCK_SCHEMA, weights), base=independent.base.tolist(),
+                                 adapted=adapted.tolist()))
+    root = args.data_dir
+    root.mkdir(mode=0o700)
+    for name in ("train.onnx", "predict.onnx"):
+        shutil.copyfile(source / name, root / name)
+    save(root / "validation.json", validation)
+    summary["validation_sha256"] = file_digest(root / "validation.json")
+    save(root / "selection.json", summary)
+    save(root / "recipe.json", recipe)
+    print(json.dumps(summary, ensure_ascii=False))
+    print("recipe_sha256", file_digest(root / "recipe.json"))
+
+
 def write_peft(directory, parameters):
     targets = list(dict.fromkeys(FACTORS[p["name"]][0] for p in parameters))
     config = dict(base_model_name_or_path="Qwen/Qwen3-0.6B", peft_type="LORA",
@@ -537,10 +652,19 @@ def evaluate(args, directory, recipe):
             max_reference_error=checked_error(logits, recipe["reference"][mode]))
         if not np.array_equal(logits.argmax(axis=1), np.argmax(probe[mode], axis=1)):
             raise ValueError("full Qwen and installed tail choose different services")
-    if (metrics["adapted"]["ce"] >= metrics["base"]["ce"] or
+    if recipe.get("optimizer") != "sgd" and (
+            metrics["adapted"]["ce"] >= metrics["base"]["ce"] or
             metrics["adapted"]["correct"] <= metrics["base"]["correct"]):
         raise ValueError(f"routing did not improve: {metrics}")
     return metrics
+
+
+def require_federated(record, **fields):
+    for key, value in dict(**FEDERATED, **fields).items():
+        if type(record.get(key)) is not type(value) or record[key] != value:
+            raise ValueError(f"unexpected federated {key}")
+    if any(key in record for key in ("adam_epsilon", "optimizer_digest", "global_batch")):
+        raise ValueError("unexpected AdamW or batch override in federated recipe")
 
 
 def export(args):
@@ -556,8 +680,23 @@ def export(args):
             any(type(r.get("global_batch", 8)) is not int or r.get("global_batch", 8) != batch
                 for r in (selected, recipe, manifest)) or len(recipe["shards"]) * 4 != batch):
         raise ValueError("Qwen global batch mismatch")
-    if schema == BLOCK_SCHEMA and any(record.get("adam_epsilon") != BLOCK_ADAM_EPSILON
-                                      for record in (selected, recipe, manifest)):
+    federated = any(key in record for record in (selected, recipe)
+                    for key in ("optimizer", "mode", "local_steps", "rounds"))
+    if federated:
+        for record in (selected, recipe):
+            require_federated(record, steps=32, rounds=1)
+        require_federated(manifest, replicas=4, layout_steps=0, layout_rounds=1)
+        if (schema != BLOCK_SCHEMA or [len(s) for s in recipe["shards"]] != [128, 128] or
+                manifest["geometry"]["batch_rows"] != 2 or
+                manifest["geometry"]["sample_capacity"] != 4 or
+                selected["validation_sha256"] != file_digest(root / "validation.json") or
+                "training_pairs_sha256" not in selected):
+            raise ValueError("Qwen federated layout or source mismatch")
+    elif (manifest.get("mode", "sync-dp") != "sync-dp" or "optimizer" in manifest or
+          "local_steps" in manifest or manifest["layout_steps"] != recipe["steps"]):
+        raise ValueError("Qwen training mode mismatch")
+    elif schema == BLOCK_SCHEMA and any(record.get("adam_epsilon") != BLOCK_ADAM_EPSILON
+                                        for record in (selected, recipe, manifest)):
         raise ValueError("Qwen two-block AdamW epsilon mismatch")
     if schema != DOWN_SCHEMA and selected.get("pair_schedule") != "grouped":
         raise ValueError("two-layer recipe requires grouped training pairs")
@@ -568,7 +707,6 @@ def export(args):
             selected["corpus_sha256"] != file_digest(CORPUS) or
             selected["selected"]["steps"] != recipe["steps"] or
             selected["selected"]["rate"] != recipe["learning_rate"] or
-            manifest["layout_steps"] != recipe["steps"] or
             manifest["learning_rate"] != recipe["learning_rate"] or
             manifest["recipe_digest"] != "sha256:" + file_digest(root / "recipe.json") or
             manifest["base_sha256"] != MODEL["files"]["sourceModel"]["sha256"] or
@@ -587,7 +725,9 @@ def export(args):
     count = len(LAYOUTS[schema])
     if (type(members) is not int or members not in (1, 2, 4) or len(manifest["roles"]) != members or
             result["schema"] != "ndnsf-di-training-result-v1" or result["member_count"] != members or
-            result["final_version"] != recipe["steps"] or not result["optimizer_digest"] or
+            type(result["final_version"]) is not int or
+            result["final_version"] != (recipe["rounds"] if federated else recipe["steps"]) or
+            ("optimizer_digest" in result if federated else not result.get("optimizer_digest")) or
             any(manifest[key] != result[key] for key in bindings) or
             len(result["parameters"]) != count or len(ports) != count):
         raise ValueError("unexpected training result binding")
@@ -619,7 +759,8 @@ def export(args):
         receipt = dict(result_digest=digest, parameter_digest=result["parameter_digest"],
                        member_count=members, steps=result["final_version"],
                        program_digest=result["program_digest"],
-                       optimizer_digest=result["optimizer_digest"],
+                       **(dict(**FEDERATED, rounds=recipe["rounds"]) if federated else
+                          dict(optimizer_digest=result["optimizer_digest"])),
                        base_sha256=manifest["base_sha256"], recipe_digest=manifest["recipe_digest"],
                        weights_sha256=file_digest(stage / "adapter_model.safetensors"),
                        config_sha256=file_digest(stage / "adapter_config.json"),
@@ -632,6 +773,8 @@ def export(args):
 
 def validate_adapter(directory):
     receipt = read_json(directory / "routing.json")
+    if any(key in receipt for key in ("optimizer", "mode", "local_steps", "rounds")):
+        require_federated(receipt, member_count=4, steps=1, rounds=1)
     if (receipt["base_sha256"] != MODEL["files"]["sourceModel"]["sha256"] or
             receipt["weights_sha256"] != file_digest(directory / "adapter_model.safetensors") or
             receipt["config_sha256"] != file_digest(directory / "adapter_config.json") or
@@ -718,6 +861,11 @@ def main():
                              help="rows per update (default 8, 16 requires --two-blocks)")
     prepare_cli.add_argument("--trim-padding", action="store_true",
                              help="skip trailing masked batch rows in two-block training")
+    federate_cli = modes.add_parser("federate")
+    federate_cli.add_argument("--source-dir", type=Path, required=True,
+                              help="grouped two-block batch-8 directory with trimmed training graph")
+    federate_cli.add_argument("--data-dir", type=Path, required=True)
+    federate_cli.set_defaults(two_blocks=True, up_down=False)
     export_cli = modes.add_parser("export")
     export_cli.add_argument("--data-dir", type=Path, required=True)
     export_cli.add_argument("--probe-root", type=Path, required=True)
@@ -749,6 +897,8 @@ def main():
     validate_manifest(args.asset_root / "asset-manifest.json", MODEL)
     if args.mode == "prepare":
         prepare(args)
+    elif args.mode == "federate":
+        federate(args)
     elif args.mode == "export":
         export(args)
     elif args.mode == "benchmark":

@@ -307,6 +307,28 @@ def qwen_global_batch(recipe: dict, manifest: dict | None = None) -> int:
     return batch
 
 
+def check_qwen_recipe(recipe: dict, mode: str, providers: int, rounds: int) -> tuple[int, int]:
+    """Resolve the number of DP commits or federated rounds before staging any inputs."""
+    steps = recipe.get("steps")
+    if type(steps) is not int or steps < 2:
+        raise SystemExit("Qwen recipe.json must specify at least two integer steps")
+    if "optimizer" not in recipe:
+        if mode != "sync-dp" or any(k in recipe for k in ("mode", "local_steps", "rounds")):
+            raise SystemExit("Qwen AdamW requires sync-dp")
+        return steps, 0
+    if (recipe["optimizer"] != "sgd" or recipe.get("schema") != "qwen-two-block-lora-v1" or
+            mode != "fedavg" or recipe.get("mode") != mode or providers != 4 or
+            steps != 32 or "global_batch" in recipe or "adam_epsilon" in recipe or
+            type(recipe.get("local_steps")) is not int or recipe["local_steps"] != 32 or
+            type(recipe.get("rounds")) is not int or recipe["rounds"] != rounds or rounds != 1):
+        raise SystemExit("invalid Qwen federated SGD recipe or round count")
+    sources = recipe.get("shards")
+    if (not isinstance(sources, list) or len(sources) != 2 or
+            any(not isinstance(rows, list) or len(rows) != 4 * steps for rows in sources)):
+        raise SystemExit("invalid Qwen source shards")
+    return 0, rounds
+
+
 def audit_qwen_batches(recipe: dict, paths: list[Path], compact_shards: bool = False) -> list[str]:
     """Check each prepared global batch against the input recipe before starting actors."""
     two_blocks = recipe["schema"] == "qwen-two-block-lora-v1"
@@ -382,7 +404,8 @@ def distribute_shards(probe_root: Path, manifest: dict, providers: list[str],
             raise SystemExit(f"unexpected training configuration for role {index}")
         config = json.loads(config_path.read_text())
         if (manifest.get("dataset") == "qwen" and
-                manifest["layout_steps"] * verify_repeat > config["decision_max_records"]):
+                (manifest["layout_steps"] or manifest["layout_rounds"]) * verify_repeat >
+                config["decision_max_records"]):
             raise SystemExit(f"Qwen updates exceed decision_max_records for role {index}")
         shard = role["shard"]
         source = Path(shard["path"])
@@ -417,7 +440,8 @@ def distribute_shards(probe_root: Path, manifest: dict, providers: list[str],
     return local_files
 
 
-def check_qwen_round(probe_root: Path, training: dict, evaluation: dict) -> None:
+def check_qwen_round(probe_root: Path, training: dict, evaluation: dict,
+                     optimizer: str = "adamw") -> None:
     """Bind both probe reports to this round before the next result replaces it."""
     for receipt in (training, evaluation):
         checks = [line for line in receipt["checks"] if line.startswith("CHECK ")]
@@ -428,14 +452,20 @@ def check_qwen_round(probe_root: Path, training: dict, evaluation: dict) -> None
             raise RuntimeError(f"incomplete Qwen {receipt['command'][1]} report")
     wire = (probe_root / "result/training-result.bin").read_bytes()
     result = json.loads(wire)
+    if optimizer == "sgd":
+        if any("optimizer_digest" in r for r in (result, training, evaluation)):
+            raise RuntimeError("Qwen SGD must not carry an optimizer digest")
+    elif optimizer != "adamw" or not result.get("optimizer_digest"):
+        raise RuntimeError("Qwen AdamW requires an optimizer digest")
     if (not training.get("training_request_id") or not training.get("parameter_digest") or
-            training.get("training_us", 0) <= 0 or not result.get("optimizer_digest") or
+            training.get("training_us", 0) <= 0 or
             result["request_id"] != training["training_request_id"] or
             digest_bytes(wire) != training.get("result_digest") or
             result["parameter_digest"] != training["parameter_digest"] or
             result["parameter_digest"] != evaluation.get("parameter_digest")):
         raise RuntimeError(f"Qwen result or evaluation mismatch in round {training['round']}")
-    training["optimizer_digest"] = result["optimizer_digest"]
+    if optimizer == "adamw":
+        training["optimizer_digest"] = result["optimizer_digest"]
 
 
 def finish_gradient_trace(trace: dict, path: Path) -> None:
@@ -617,21 +647,20 @@ def main(argv: list[str] | None = None) -> int:
     elif args.dataset == "qwen":
         if args.no_hide_source_tree:
             raise SystemExit("Qwen actors must not see the routing corpus in the source tree")
-        if args.mode != "sync-dp" or args.providers not in (1, 2, 4) or args.scenario != "normal":
-            raise SystemExit("--dataset qwen requires a normal sync-dp run with 1, 2 or 4 Providers")
+        if args.providers not in (1, 2, 4) or args.scenario != "normal":
+            raise SystemExit("--dataset qwen requires a normal run with 1, 2 or 4 Providers")
         recipe_wire = (raw_inputs / "recipe.json").read_bytes()
         recipe_digest = digest_bytes(recipe_wire)
         recipe = json.loads(recipe_wire)
-        steps = recipe.get("steps") if isinstance(recipe, dict) else None
         del recipe_wire
-        if type(steps) is not int or steps < 2:
-            raise SystemExit("Qwen recipe.json must specify at least two integer steps")
+        if not isinstance(recipe, dict):
+            raise SystemExit("invalid Qwen recipe.json")
+        steps, args.rounds = check_qwen_recipe(recipe, args.mode, args.providers, args.rounds)
         if args.compact_shards and recipe.get("schema") != "qwen-two-block-lora-v1":
             raise SystemExit("--compact-shards requires the two-block Qwen recipe")
-        if args.steps is not None and args.steps != steps:
+        if args.steps is not None and (args.mode == "fedavg" or args.steps != steps):
             raise SystemExit("--steps differs from the prepared Qwen recipe")
         args.steps = steps
-        args.rounds = 0
     if args.verify_repeat < 1:
         raise SystemExit("--verify-repeat must be at least 1")
     if args.cancel_after_ms <= 0:
@@ -810,10 +839,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.dataset == "qwen":
         if (manifest.get("dataset") != "qwen" or manifest.get("replicas") != args.providers or
                 manifest.get("layout_steps") != args.steps or
+                manifest.get("layout_rounds") != args.rounds or manifest.get("mode") != args.mode or
+                manifest.get("optimizer") != recipe.get("optimizer") or
+                manifest.get("local_steps") != recipe.get("local_steps") or
                 manifest.get("recipe_schema", "qwen-down-lora-v1") != recipe["schema"] or
                 manifest.get("recipe_digest") != recipe_digest):
             raise SystemExit("prepared Qwen manifest differs from recipe.json")
         record["global_batch"] = qwen_global_batch(recipe, manifest)
+        record["optimizer"] = recipe.get("optimizer", "adamw")
+        if "local_steps" in recipe:
+            record["local_steps"] = recipe["local_steps"]
     local_shards = distribute_shards(probe_root, manifest, providers, provider_dirs,
                                      per_role_arguments, args.verify_repeat)
     if args.dataset == "qwen":
@@ -1716,7 +1751,7 @@ def main(argv: list[str] | None = None) -> int:
                 if round_index == 1:
                     record["phases"]["evaluate"] = evaluate_record
                 if args.dataset == "qwen" and evaluate_record["exit"] == 0:
-                    check_qwen_round(probe_root, round_record, evaluate_record)
+                    check_qwen_round(probe_root, round_record, evaluate_record, record["optimizer"])
             write_json(evidence / "record.json", record)
 
         provider_sampler_stop.set()
@@ -1744,10 +1779,11 @@ def main(argv: list[str] | None = None) -> int:
             if args.dataset == "qwen":
                 request_ids = {item.get("training_request_id") for item in round_results}
                 optimizers = {item.get("optimizer_digest") for item in round_results}
-                same_optimizer = len(optimizers) == 1 and all(optimizers)
+                same_optimizer = (optimizers == {None} if record["optimizer"] == "sgd" else
+                                  len(optimizers) == 1 and all(optimizers))
                 record["phases"]["coldWarm"].update({
                     "distinctRequestIds": len(request_ids),
-                    "optimizerDigestStable": same_optimizer,
+                    "optimizerDigestStable": same_optimizer if record["optimizer"] == "adamw" else None,
                 })
                 if (not same_optimizer or len(request_ids) != args.verify_repeat or
                         not all(request_ids)):
