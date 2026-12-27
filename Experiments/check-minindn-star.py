@@ -32,8 +32,14 @@ def training_config(record):
         sites = record['sites']
         require(sites in ('fast', 'constrained') and record['providers'] == 4 and
                 record['scenario'] == 'normal' and record.get('dataset') == 'qwen' and
-                record.get('mode') == 'sync-dp' and record.get('placement') == 'fixed',
+                record.get('mode') in ('sync-dp', 'fedavg') and record.get('placement') == 'fixed',
                 'two sites require four fixed Qwen training roles')
+        if record['mode'] == 'fedavg':
+            local, rounds = record.get('local_steps'), record.get('rounds')
+            require(record.get('optimizer') == 'sgd' and type(record.get('steps')) is int and
+                    record['steps'] == 0 and type(local) is int and local > 0 and
+                    type(rounds) is int and rounds > 0 and local * rounds == 32,
+                    'invalid two-site FedAvg schedule')
         topology = Path(__file__).parent / 'Topology' / f'qwen-cpu-sites-{sites}.conf'
         require(record.get('topology_sha256') == 'sha256:' + hashlib.sha256(
             topology.read_bytes()).hexdigest(), 'site topology digest')

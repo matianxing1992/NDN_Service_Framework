@@ -2794,7 +2794,7 @@ def test_native_qualification_barriers_reject_unsafe_inputs(ops, minindn_deploym
         parser.load_deployment(write_config(root, config))
 
 
-def training_forwarding_case(sites):
+def training_forwarding_case(sites, fedavg=False):
     """Build independent RIB/FIB, face and interface receipts for the five leaves."""
     checker = runpy.run_path(str(ROOT / 'Experiments/check-minindn-star.py'))
     providers = [f'provider{i}' for i in range(4)]
@@ -2819,6 +2819,8 @@ def training_forwarding_case(sites):
     record = dict(schema='ndnsf-di-installed-training-minindn-v1', dataset='qwen', providers=4,
                   mode='sync-dp', placement='fixed', scenario='normal', verify_repeat=1,
                   topology_nodes=list(links), identities=identities, phases=dict(providers=actors))
+    if fedavg:
+        record.update(mode='fedavg', optimizer='sgd', steps=0, rounds=4, local_steps=8)
     origins = {'/c': ['router'], '/a': ['router'], **{'/' + n: [n] for n in leaves}}
     origins.update({prefix + '/KEY': owners for prefix, owners in origins.items()})
     origins['/g'] = leaves
@@ -2871,15 +2873,31 @@ def training_forwarding_case(sites):
     return checker, record, before, after
 
 
-@pytest.mark.parametrize('sites', [None, 'fast', 'constrained'])
-def test_training_forwarding_verifies_each_tree_edge(sites):
-    checker, record, before, after = training_forwarding_case(sites)
+@pytest.mark.parametrize('sites,fedavg', [
+    (None, False), ('fast', False), ('constrained', False), ('fast', True), ('constrained', True)])
+def test_training_forwarding_verifies_each_tree_edge(sites, fedavg):
+    checker, record, before, after = training_forwarding_case(sites, fedavg)
     delta = checker['check'](checker['training_config'](record), before, after)
     assert len(delta) == (12 if sites else 10)
     edge = 'router2/provider3' if sites else 'router/provider3'
     assert delta[edge]['txBytes'] == 1000 and delta[edge]['outData'] == 2
 
 
+def test_two_site_fedavg_requires_fixed_qwen_sgd_and_one_pass():
+    checker, record, _, _ = training_forwarding_case('fast', fedavg=True)
+    ids = record['identities']
+    for change in (dict(mode='other'), dict(dataset='synthetic'), dict(placement='dynamic'),
+                   dict(providers=2, identities=dict(ids, providers=ids['providers'][:2]))):
+        with pytest.raises(ValueError, match='four fixed Qwen'):
+            checker['training_config'](dict(record, **change))
+    for change in (dict(optimizer='adamw'), dict(steps=32), dict(steps=False), dict(rounds=3),
+                   dict(rounds=4.0), dict(local_steps=8.0), dict(rounds=True, local_steps=32),
+                   dict(rounds=32, local_steps=True), dict(rounds=-4, local_steps=-8)):
+        with pytest.raises(ValueError, match='invalid two-site FedAvg schedule'):
+            checker['training_config'](dict(record, **change))
+
+
+@pytest.mark.parametrize('fedavg', [False, True])
 @pytest.mark.parametrize('change,message', [
     (lambda s, r: s['provider2']['links'][0].update(peer='router'), 'bypass|asymmetric'),
     (lambda s, r: s['router2'].update(face=s['router2']['face'].replace(
@@ -2894,13 +2912,15 @@ def test_training_forwarding_verifies_each_tree_edge(sites):
     (lambda s, r: r['providers'][2].update(role=1), 'Provider assignment'),
     (lambda s, r: r['rounds'][0].pop('siteBytes'), 'site byte direction'),
     (lambda s, r: r['rounds'][0]['routerBytes'].pop('router2-router/tx'), 'interface cover'),
+    (lambda s, r: r['rounds'][0]['routerBytes'].update({'router-router2/rx': 0}),
+     'missing site traffic'),
     (lambda s, r: r['rounds'][0]['siteBytes']['router/router2'].update(rxBytes=400),
      'site byte direction'),
     (lambda s, r: r['rounds'][0]['evaluate']['routerBytes'].update({'router-router2/tx': 500}),
      'interface byte window'),
 ])
-def test_two_site_training_rejects_wrong_or_missing_evidence(change, message):
-    checker, record, before, after = training_forwarding_case('constrained')
+def test_two_site_training_rejects_wrong_or_missing_evidence(change, message, fedavg):
+    checker, record, before, after = training_forwarding_case('constrained', fedavg)
     config = checker['training_config'](record)
     change(after, record['phases'])
     with pytest.raises(ValueError, match=message):
