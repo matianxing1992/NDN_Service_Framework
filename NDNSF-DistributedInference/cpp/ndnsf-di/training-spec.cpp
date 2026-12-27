@@ -457,6 +457,20 @@ TrainingSpec::validate() const
       throw std::invalid_argument("synchronous DP training does not take rounds");
     if (steps.empty() || steps.size() > 100000)
       throw std::invalid_argument("synchronous DP training requires bounded steps");
+  }
+  else {
+    if (mode != TrainingReplicaMode::FedAvg)
+      throw std::invalid_argument("training replica mode is unsupported");
+    if (rounds == 0 || rounds > 100000)
+      throw std::invalid_argument("federated training requires bounded rounds");
+    if (!steps.empty() && steps.size() != rounds)
+      throw std::invalid_argument("federated range table must cover every round");
+    if (accumulation != 1)
+      throw std::invalid_argument("federated training does not accumulate gradients");
+    if (optimizer.kind != TrainingOptimizerKind::Sgd || optimizer.weightDecay != 0.0)
+      throw std::invalid_argument("federated training requires no-momentum local SGD without decay");
+  }
+  if (!steps.empty()) {
     std::vector<std::vector<TrainingShardRange>> perRole(roles.size());
     for (std::size_t index = 0; index < steps.size(); ++index) {
       const auto& step = steps[index];
@@ -472,8 +486,10 @@ TrainingSpec::validate() const
         if (range.begin < roles[role].shard.begin ||
             range.begin + range.count > roles[role].shard.begin + roles[role].shard.count)
           throw std::invalid_argument("training step range exceeds its role's owned range");
-        const auto batches = (range.count + range.batchRows - 1) / range.batchRows;
-        if (batches > accumulation)
+        if (mode == TrainingReplicaMode::FedAvg && range.batchRows != roles[role].shard.batchRows)
+          throw std::invalid_argument("federated round batch size differs from the owned shard");
+        if (mode == TrainingReplicaMode::SyncDp &&
+            1 + (range.count - 1) / range.batchRows > accumulation)
           throw std::invalid_argument("training step batch count exceeds accumulation");
         perRole[role].push_back(range);
       }
@@ -481,9 +497,12 @@ TrainingSpec::validate() const
     for (std::size_t role = 0; role < roles.size(); ++role) {
       const auto& owned = roles[role].shard;
       auto& ranges = perRole[role];
-      std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
-        return std::tie(a.begin, a.count) < std::tie(b.begin, b.count);
-      });
+      // Only synchronous DP may visit disjoint ranges out of shard order.
+      if (mode == TrainingReplicaMode::SyncDp) {
+        std::sort(ranges.begin(), ranges.end(), [](const auto& a, const auto& b) {
+          return std::tie(a.begin, a.count) < std::tie(b.begin, b.count);
+        });
+      }
       auto next = owned.begin;
       for (const auto& range : ranges) {
         if (range.begin < next)
@@ -495,18 +514,6 @@ TrainingSpec::validate() const
       if (next != owned.begin + owned.count)
         throw std::invalid_argument("training step ranges do not cover the role's owned range");
     }
-  }
-  else {
-    if (mode != TrainingReplicaMode::FedAvg)
-      throw std::invalid_argument("training replica mode is unsupported");
-    if (!steps.empty())
-      throw std::invalid_argument("federated training does not carry per-step ranges");
-    if (rounds == 0 || rounds > 100000)
-      throw std::invalid_argument("federated training requires bounded rounds");
-    if (accumulation != 1)
-      throw std::invalid_argument("federated training does not accumulate gradients");
-    if (optimizer.kind != TrainingOptimizerKind::Sgd || optimizer.weightDecay != 0.0)
-      throw std::invalid_argument("federated training requires no-momentum local SGD without decay");
   }
   // Compare ownership across the whole plan. Two roles can revisit the same
   // sample in different steps even when each individual step is disjoint.

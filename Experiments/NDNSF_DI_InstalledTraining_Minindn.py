@@ -316,17 +316,36 @@ def check_qwen_recipe(recipe: dict, mode: str, providers: int, rounds: int) -> t
         if mode != "sync-dp" or any(k in recipe for k in ("mode", "local_steps", "rounds")):
             raise SystemExit("Qwen AdamW requires sync-dp")
         return steps, 0
+    local = recipe.get("local_steps")
     if (recipe["optimizer"] != "sgd" or recipe.get("schema") != "qwen-two-block-lora-v1" or
-            mode != "fedavg" or recipe.get("mode") != mode or providers != 4 or
-            steps != 32 or "global_batch" in recipe or "adam_epsilon" in recipe or
-            type(recipe.get("local_steps")) is not int or recipe["local_steps"] != 32 or
-            type(recipe.get("rounds")) is not int or recipe["rounds"] != rounds or rounds != 1):
-        raise SystemExit("invalid Qwen federated SGD recipe or round count")
+            recipe.get("mode") != mode or providers != 4 or steps != 32 or
+            any(key in recipe for key in ("global_batch", "adam_epsilon", "optimizer_digest")) or
+            type(local) is not int or local <= 0 or steps % local or
+            type(recipe.get("rounds")) is not int):
+        raise SystemExit("invalid Qwen SGD recipe")
     sources = recipe.get("shards")
     if (not isinstance(sources, list) or len(sources) != 2 or
             any(not isinstance(rows, list) or len(rows) != 4 * steps for rows in sources)):
         raise SystemExit("invalid Qwen source shards")
-    return 0, rounds
+    if mode == "sync-dp" and local == 1 and recipe["rounds"] == 0:
+        return steps, 0
+    if mode == "fedavg" and type(rounds) is int and recipe["rounds"] == rounds == steps // local:
+        return 0, rounds
+    raise SystemExit("Qwen SGD round count disagrees with the input groups")
+
+
+def check_qwen_sgd_ranges(recipe: dict, manifest: dict) -> None:
+    """Check the sealed roles against the 32 original groups before moving any shard."""
+    local = recipe["local_steps"]
+    if len(manifest["roles"]) != 4 or manifest["geometry"]["batch_rows"] != 2:
+        raise SystemExit("wrong Qwen SGD role count or batch width")
+    for role in manifest["roles"]:
+        ranges = role["step_ranges"]
+        if (role["shard"]["rows"] != 64 or len(ranges) != 32 // local or
+                any(type(r.get("begin")) is not int or type(r.get("count")) is not int or
+                    r["begin"] != i * local * 2 or r["count"] != local * 2
+                    for i, r in enumerate(ranges))):
+            raise SystemExit("Qwen SGD ranges must cover each local batch exactly once")
 
 
 def audit_qwen_batches(recipe: dict, paths: list[Path], compact_shards: bool = False) -> list[str]:
@@ -656,6 +675,8 @@ def main(argv: list[str] | None = None) -> int:
         if not isinstance(recipe, dict):
             raise SystemExit("invalid Qwen recipe.json")
         steps, args.rounds = check_qwen_recipe(recipe, args.mode, args.providers, args.rounds)
+        if args.binary_optimizer_digest and recipe.get("optimizer") == "sgd":
+            raise SystemExit("stateless Qwen SGD cannot use --binary-optimizer-digest")
         if args.compact_shards and recipe.get("schema") != "qwen-two-block-lora-v1":
             raise SystemExit("--compact-shards requires the two-block Qwen recipe")
         if args.steps is not None and (args.mode == "fedavg" or args.steps != steps):
@@ -848,6 +869,7 @@ def main(argv: list[str] | None = None) -> int:
         record["global_batch"] = qwen_global_batch(recipe, manifest)
         record["optimizer"] = recipe.get("optimizer", "adamw")
         if "local_steps" in recipe:
+            check_qwen_sgd_ranges(recipe, manifest)
             record["local_steps"] = recipe["local_steps"]
     local_shards = distribute_shards(probe_root, manifest, providers, provider_dirs,
                                      per_role_arguments, args.verify_repeat)

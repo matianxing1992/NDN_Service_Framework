@@ -37,6 +37,14 @@ isSealedTrainingKind(const std::string& kind)
          kind == "COMPLETE";
 }
 
+// TrainingSpec::validate seals role and range tables in role-index order.
+const TrainingShardRange&
+roundRange(const TrainingSpec& spec, std::uint64_t version, std::uint64_t role)
+{
+  return spec.steps.empty() ? spec.roles.at(role).shard
+                            : spec.steps.at(version).ranges.at(role).range;
+}
+
 std::string
 optimizerDigest(const AdamWState& adam)
 {
@@ -244,28 +252,7 @@ NativeTrainingSession::loadStepShard(std::uint64_t stepIndex) const
   NativeWorkScope work(m_statistics, "training-shard", NativeWorkKind::LOCAL);
   const auto& spec = m_admission.plan->spec;
   const auto roleIndex = m_admission.binding.roleIndex;
-  TrainingShardRange range;
-  if (spec.mode == TrainingReplicaMode::SyncDp) {
-    if (stepIndex >= spec.steps.size())
-      throw std::out_of_range("training step index exceeds the sealed step table");
-    const auto& ranges = spec.steps[static_cast<std::size_t>(stepIndex)].ranges;
-    const auto found = std::find_if(ranges.begin(), ranges.end(),
-      [roleIndex] (const TrainingStepRoleRange& entry) {
-        return entry.roleIndex == roleIndex;
-      });
-    if (found == ranges.end())
-      throw std::invalid_argument("training step table has no range for this role");
-    range = found->range;
-  }
-  else {
-    const auto found = std::find_if(spec.roles.begin(), spec.roles.end(),
-      [roleIndex] (const TrainingRoleAssignment& entry) {
-        return entry.roleIndex == roleIndex;
-      });
-    if (found == spec.roles.end())
-      throw std::invalid_argument("training role table has no shard for this role");
-    range = found->shard;
-  }
+  const auto& range = roundRange(spec, stepIndex, roleIndex);
 
   // Read only what the sealed role binding authorizes.
   const NativeTrainingShardIdentityV1 identity{range.id, range.version, range.digest};
@@ -283,9 +270,10 @@ NativeTrainingSession::loadStepShard(std::uint64_t stepIndex) const
     }
     if (range.begin + range.count > step.load.reader->sampleCount())
       throw std::out_of_range("training step range exceeds the admitted shard");
-    // A local FedAvg epoch always traverses every row, even with one replica.
+    // The owned FedAvg shard must still be complete when this round reads a slice.
+    const auto& owned = spec.roles.at(roleIndex).shard;
     if (spec.mode == TrainingReplicaMode::FedAvg &&
-        (range.begin != 0 || range.count != step.load.reader->sampleCount())) {
+        (owned.begin != 0 || owned.count != step.load.reader->sampleCount())) {
       throw std::invalid_argument(
         "training federated shard range does not cover its admitted shard");
     }
@@ -942,8 +930,7 @@ NativeTrainingSession::requireSealedSampleCount(const std::string& writer,
     throw std::invalid_argument("training contribution names an unknown sealed role");
   const auto index = static_cast<std::size_t>(std::distance(m_roles.begin(), position));
   const auto& spec = m_admission.plan->spec;
-  const auto expected = m_fedAvg ? spec.roles.at(index).shard.count
-                                : spec.steps.at(m_roundVersion).ranges.at(index).range.count;
+  const auto expected = roundRange(spec, m_roundVersion, index).count;
   if (samples != expected)
     throw std::invalid_argument("training contribution count differs from the sealed shard");
 }
@@ -1254,6 +1241,8 @@ NativeTrainingSession::aggregateDeltas()
   m_candidateContributionSamples.clear();
   for (const auto& role : m_roles) {
     const auto& facts = m_contributions.at(role);
+    if (facts.validSamples > std::numeric_limits<std::uint64_t>::max() - samples)
+      throw std::overflow_error("training delta contribution count overflow");
     samples += facts.validSamples;
     lossSum += facts.lossSum;
     m_candidateContributionDigests.push_back(facts.contributionDigest);
@@ -1525,13 +1514,12 @@ NativeTrainingSession::advanceMulti()
         report("computing");
         const auto& range = step.range;
         if (m_fedAvg) {
-          // One full local traversal from the committed theta_t on this role's
-          // own working copy: a per-batch mean gradient over the actual valid
-          // samples, applied immediately by plain SGD without momentum. No
-          // gradient leaves this role between batches or between members.
+          // Start from committed theta_t and apply each local batch immediately.
+          // Only the final delta leaves the role.
           TrainingStepStats stats;
-          const auto local = m_executor->runFedAvgEpoch(
-            m_state, *step.load.reader, static_cast<std::size_t>(range.batchRows), &stats);
+          const auto local = m_executor->runFedAvgRange(
+            m_state, *step.load.reader, range.begin, range.count, range.batchRows,
+            &stats, m_admission.executionGuard);
           if (local.parameters.size() != m_state.parameters.size())
             throw std::logic_error("training local epoch changed the parameter count");
           // Delta_i = theta_i,local - theta_t, computed once and never exchanged.
@@ -1894,7 +1882,8 @@ NativeTrainingSession::advance()
                                    batchRows, &stats);
     }
     else {
-      next = m_executor->runFedAvgEpoch(m_state, *step.load.reader, batchRows, &stats);
+      next = m_executor->runFedAvgRange(m_state, *step.load.reader, range.begin, range.count,
+                                        batchRows, &stats, m_admission.executionGuard);
     }
     m_localBatches += stats.batches;
     m_localValidSamples += stats.validSamples;

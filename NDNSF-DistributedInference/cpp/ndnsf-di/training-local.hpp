@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
@@ -110,6 +111,14 @@ public:
                                     const TrainingShardReader& shard,
                                     std::size_t batchRows,
                                     TrainingStepStats* stats = nullptr) const;
+
+  /** Run local SGD on the sealed rows of one round. Check the session guard
+   *  after every batch, before returning or computing another gradient. */
+  TrainingLocalState runFedAvgRange(const TrainingLocalState& state,
+                                    const TrainingShardReader& shard,
+                                    std::size_t begin, std::size_t count,
+                                    std::size_t batchRows, TrainingStepStats* stats = nullptr,
+                                    const std::function<void()>& guard = {}) const;
 
   /** Run the paired prediction graph over the fixed-shape feature input and
    * return the first prediction output in row-major order.  `features` must

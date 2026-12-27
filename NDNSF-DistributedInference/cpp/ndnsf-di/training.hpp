@@ -50,7 +50,7 @@ struct TrainingStepRoleRange
   TrainingShardRange range;
 };
 
-/** One synchronous step's per-role sample ranges. */
+/** One synchronous step or federated round's per-role sample ranges. */
 struct TrainingStepAssignment
 {
   std::uint64_t stepIndex = 0;
@@ -119,7 +119,8 @@ struct TrainingSpec
   TrainingReplicaMode mode = TrainingReplicaMode::SyncDp;
   std::uint64_t replicas = 1;
   std::vector<TrainingRoleAssignment> roles;
-  /** SyncDp: ordered global steps. FedAvg: empty. */
+  /** SyncDp: ordered global steps. FedAvg: consecutive slices covering each shard
+   *  in one pass, or empty to traverse the complete shard in every round. */
   std::vector<TrainingStepAssignment> steps;
   /** FedAvg: number of rounds. SyncDp: zero. */
   std::uint64_t rounds = 0;

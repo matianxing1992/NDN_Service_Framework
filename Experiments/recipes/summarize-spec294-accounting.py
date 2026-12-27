@@ -690,9 +690,20 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
     phase_by_round = {item["round"]: item for item in phases.get("rounds", [])}
     round_count = record.get("verify_repeat") or len(phase_by_round) or len(round_discovery) or 1
     shard_rows = sum(item["rows"] for item in prepare["shards"])
-    # DP traverses all ranges once. FedAvg repeats each local epoch every round.
-    samples = shard_rows * (rounds if mode == "fedavg" else 1)
-    if scenario_name != "normal" or len(prepare["shards"]) != replicas:
+    # Qwen SGD partitions one pass across commits. The synthetic FedAvg
+    # fixture still reads the entire shard in each round.
+    local = record.get("local_steps")
+    samples = shard_rows
+    if mode == "fedavg":
+        if record.get("dataset") == "qwen":
+            if (record.get("optimizer") != "sgd" or type(local) is not int or
+                    rounds * local != 32 or rounds != prepare["layout_rounds"] or
+                    replicas != 4 or shard_rows != 256):
+                samples = None
+        else:
+            samples *= rounds
+    if (scenario_name != "normal" or
+            [item["role"] for item in prepare["shards"]] != list(range(replicas))):
         samples = None
     evaluate_text = read_text(evidence / "probe-evaluate.log")
     evaluate = parse_evaluate(evaluate_text) if evaluate_text else None
@@ -960,6 +971,8 @@ def summarize_work_root(path: Path, candidate: str | None = None) -> dict:
             "replicas": replicas,
             "steps": steps,
             "rounds": rounds,
+            "localSteps": local,
+            "optimizer": record.get("optimizer"),
             "adamwResume": recovery,
             "checkCli": record.get("check_cli"),
             "verifyRepeat": record.get("verify_repeat"),

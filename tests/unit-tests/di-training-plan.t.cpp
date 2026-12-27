@@ -908,6 +908,52 @@ BOOST_AUTO_TEST_CASE(ShardOwnershipCoversEachAssignedSampleExactlyOnce)
   });
 }
 
+BOOST_AUTO_TEST_CASE(FedAvgExplicitRoundsSealOneOrderedPass)
+{
+  for (const auto k : {1U, 2U, 4U, 8U, 16U, 32U}) {
+    auto spec = makeFedAvgSpec(4, 32 / k);
+    for (auto& role : spec.roles) {
+      role.shard.begin = 0;
+      role.shard.batchRows = 2;
+    }
+    const auto fullEpochs = spec.digest();
+    for (std::uint64_t round = 0; round < spec.rounds; ++round) {
+      TrainingStepAssignment step{round, {}};
+      for (const auto& role : spec.roles) {
+        auto range = role.shard;
+        range.begin = round * 2 * k;
+        range.count = 2 * k;
+        step.ranges.push_back({role.roleIndex, range});
+      }
+      spec.steps.push_back(std::move(step));
+    }
+    const auto plan = buildPlan(spec, makeTrainingGeometry(PARAMETER_COUNT, 4),
+                                makeParameterByteSizes(PARAMETER_COUNT));
+    BOOST_CHECK_NE(plan.specDigest, fullEpochs);
+    BOOST_CHECK_EQUAL(nativeTrainingPlanFromJson(plan.canonicalJson()).spec.digest(),
+                      plan.specDigest);
+    BOOST_CHECK_EQUAL(plan.totalSteps(), 32 / k);
+    BOOST_CHECK(trainingNextRanges(plan, spec.rounds).empty());
+    if (k != 4) continue;
+
+    const auto rejects = [&] (const auto& change) {
+      auto invalid = spec;
+      change(invalid);
+      BOOST_CHECK_THROW(invalid.validate(), std::invalid_argument);
+    };
+    rejects([] (auto& s) { --s.rounds; });
+    rejects([] (auto& s) { ++s.steps[1].stepIndex; });
+    rejects([] (auto& s) { s.steps[1].ranges.pop_back(); });
+    rejects([] (auto& s) { s.steps[1].ranges[0].range.id = "another"; });
+    rejects([] (auto& s) { ++s.steps[1].ranges[0].range.batchRows; });
+    rejects([] (auto& s) { --s.steps[1].ranges[0].range.begin; });
+    rejects([] (auto& s) { ++s.steps[1].ranges[0].range.begin; });
+    rejects([] (auto& s) { --s.steps.back().ranges[0].range.count; });
+    rejects([] (auto& s) { ++s.steps.back().ranges[0].range.count; });
+    rejects([] (auto& s) { std::swap(s.steps[0].ranges, s.steps[1].ranges); });
+  }
+}
+
 BOOST_AUTO_TEST_CASE(PlanRejectsAlteredEdgeKindReaderAndWriter)
 {
   // Sealed edge order: START, GRADIENT x4, READY x3, DECISION, APPLIED x3,

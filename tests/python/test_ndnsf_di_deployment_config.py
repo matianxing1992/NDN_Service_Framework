@@ -3182,7 +3182,14 @@ def test_qwen_fedavg_recipe_separates_local_steps_from_global_rounds(monkeypatch
     legacy = dict(recipe, adam_epsilon=1e-4)
     fed = dict(recipe, optimizer='sgd', mode='fedavg', local_steps=32, rounds=1)
     assert check(legacy, 'sync-dp', 4, 3) == (32, 0)
-    assert check(fed, 'fedavg', 4, 1) == (0, 1)
+    for k in (1, 2, 4, 8, 16, 32):
+        r = 32 // k
+        assert check(dict(fed, local_steps=k, rounds=r), 'fedavg', 4, r) == (0, r)
+    sync = dict(fed, mode='sync-dp', rounds=0, local_steps=1)
+    assert check(sync, 'sync-dp', 4, 3) == (32, 0)
+    for change in (dict(local_steps=2), dict(rounds=1), dict(optimizer_digest='state')):
+        with pytest.raises(SystemExit):
+            check(dict(sync, **change), 'sync-dp', 4, 3)
     for mode, providers, rounds in [('sync-dp', 4, 1), ('fedavg', 2, 1),
                                     ('fedavg', 4, None), ('fedavg', 4, 2)]:
         with pytest.raises(SystemExit):
@@ -3199,10 +3206,30 @@ def test_qwen_fedavg_recipe_separates_local_steps_from_global_rounds(monkeypatch
     for change in (dict(schema='qwen-up-down-lora-v1'), dict(optimizer='adamw'),
                    dict(mode='sync-dp'), dict(adam_epsilon=1e-4), dict(global_batch=8),
                    dict(steps=31), dict(local_steps=16), dict(local_steps=32.0),
+                   dict(local_steps=0), dict(local_steps=3), dict(local_steps=True),
                    dict(rounds=True), dict(rounds=2), dict(shards=sources[:1]),
                    dict(shards=[sources[0], sources[1][:-1]])):
         with pytest.raises(SystemExit):
             check(dict(fed, **change), 'fedavg', 4, 1)
+
+
+def test_qwen_sgd_single_pass_ranges(monkeypatch):
+    monkeypatch.setattr(sys, 'path', sys.path.copy())
+    check = runpy.run_path(
+        str(ROOT / 'Experiments/NDNSF_DI_InstalledTraining_Minindn.py'))['check_qwen_sgd_ranges']
+    roles = [dict(shard=dict(rows=64),
+                  step_ranges=[dict(begin=i * 8, count=8) for i in range(8)]) for _ in range(4)]
+    manifest = dict(roles=roles, geometry=dict(batch_rows=2))
+    recipe = dict(local_steps=4)
+    check(recipe, manifest)
+    for begin, count in [(0, 8), (9, 8), (8, 7), (8, 8.0)]:
+        roles[2]['step_ranges'][1] = dict(begin=begin, count=count)
+        with pytest.raises(SystemExit, match='ranges'):
+            check(recipe, manifest)
+    roles[2]['step_ranges'][1] = dict(begin=8, count=8)
+    roles[3]['step_ranges'].pop()
+    with pytest.raises(SystemExit, match='ranges'):
+        check(recipe, manifest)
 
 
 def test_qwen_round_binds_stateless_sgd_and_preserves_adamw(tmp_path, monkeypatch):
@@ -3327,6 +3354,24 @@ def test_qwen_two_block_batch_oracle_checks_sequence_and_role_order(tmp_path, mo
     rows[0]['x'].pop()
     with pytest.raises(SystemExit, match='invalid Qwen batch layout'):
         audit(recipe, paths, compact)
+
+
+def test_fedavg_accounting_distinguishes_single_pass_and_repeated_epochs(tmp_path):
+    summarize = runpy.run_path(
+        str(ROOT / 'Experiments/recipes/summarize-spec294-accounting.py'))['summarize_work_root']
+    evidence = tmp_path / 'evidence'
+    evidence.mkdir()
+    (evidence / 'probe-prepare.log').write_text('LAYOUT_ROUNDS 8\n' + ''.join(
+        f'SHARD_ROLE role={i} id=s{i} version=v2 rows=64 digest=d{i}\n' for i in range(4)))
+    (evidence / 'probe-verify.log').write_text('REPORT total=1 passed=1 failed=0\n')
+    for dataset, local, samples in [('synthetic', None, 2048), ('qwen', 4, 256),
+                                    ('qwen', None, None), ('qwen', 8, None)]:
+        record = dict(mode='fedavg', rounds=8, providers=4, dataset=dataset,
+                      phases=dict(verify=dict(exit=0)))
+        if local is not None:
+            record.update(optimizer='sgd', local_steps=local)
+        (evidence / 'record.json').write_text(json.dumps(record))
+        assert summarize(tmp_path)['samples']['effectiveSamples'] == samples
 
 
 @pytest.mark.parametrize('binary,compact', [(None, False), (False, True), (True, False)])

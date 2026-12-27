@@ -403,11 +403,32 @@ TrainingLocalExecutor::runFedAvgEpoch(const TrainingLocalState& state,
                                       std::size_t batchRows,
                                       TrainingStepStats* stats) const
 {
+  if (m_optimizer.kind == TrainingOptimizerKind::Sgd && m_optimizer.weightDecay == 0.0)
+    return runFedAvgRange(state, shard, 0, shard.sampleCount(), batchRows, stats);
+  // The full-epoch API also accepts executors configured for another optimizer.
+  TrainingOptimizerConfig optimizer;
+  optimizer.learningRate = m_optimizer.learningRate;
+  TrainingLocalExecutor sgd(m_program, m_trainingRunner, optimizer, m_predictionRunner,
+                            m_statistics);
+  return sgd.runFedAvgRange(state, shard, 0, shard.sampleCount(), batchRows, stats);
+}
+
+TrainingLocalState
+TrainingLocalExecutor::runFedAvgRange(const TrainingLocalState& state,
+                                      const TrainingShardReader& shard,
+                                      std::size_t begin, std::size_t count,
+                                      std::size_t batchRows, TrainingStepStats* stats,
+                                      const std::function<void()>& guard) const
+{
+  if (m_optimizer.kind != TrainingOptimizerKind::Sgd || m_optimizer.weightDecay != 0.0)
+    throw std::invalid_argument("federated training requires no-momentum local SGD without decay");
   const auto& layout = m_program.layout();
   if (batchRows == 0 || batchRows > layout.sampleCapacity)
     throw std::invalid_argument("training microbatch rows exceed the fixed graph capacity");
-  if (shard.sampleCount() == 0)
-    throw std::invalid_argument("training FedAvg epoch requires a non-empty shard");
+  if (count == 0)
+    throw std::invalid_argument("training FedAvg range requires at least one sample");
+  if (begin >= shard.sampleCount() || count > shard.sampleCount() - begin)
+    throw std::out_of_range("training FedAvg range exceeds the shard");
   const auto featureWidth = layout.input(TRAINING_FEATURES_INPUT).shape.size() == 2
     ? static_cast<std::size_t>(layout.input(TRAINING_FEATURES_INPUT).shape[1])
     : std::size_t{1};
@@ -416,32 +437,29 @@ TrainingLocalExecutor::runFedAvgEpoch(const TrainingLocalState& state,
     : std::size_t{1};
   if (shard.featureWidth() != featureWidth || shard.labelWidth() != labelWidth)
     throw std::invalid_argument("training shard dimensions differ from the graph layout");
-  TrainingOptimizerConfig localOptimizer = m_optimizer;
-  localOptimizer.kind = TrainingOptimizerKind::Sgd;
-  localOptimizer.weightDecay = 0.0;
-  TrainingLocalExecutor sgd(m_program, m_trainingRunner, localOptimizer, m_predictionRunner,
-                            m_statistics);
   TrainingLocalState current = state;
   current.adam = {};
   TrainingStepStats total;
   total.gradients.assign(static_cast<std::size_t>(layout.parameterCount()), 0.0f);
-  std::size_t offset = 0;
-  while (offset < shard.sampleCount()) {
-    const auto rows = std::min(batchRows, shard.sampleCount() - offset);
+  std::size_t offset = begin;
+  const auto end = begin + count;
+  while (offset < end) {
+    const auto rows = std::min(batchRows, end - offset);
     const auto batch = shard.read(offset, rows, shard.version(), shard.digest());
-    const auto part = sgd.computeBatch(current, batch);
+    const auto part = computeBatch(current, batch);
     std::vector<float> gradient = part.gradients;
     for (auto& value : gradient)
       value = checkedFloat(static_cast<double>(value) /
                            static_cast<double>(part.validSamples), "batch mean gradient");
-    current = sgd.applyUpdate(current, gradient);
+    current = applyUpdate(current, gradient);
+    if (guard) guard();
     total.lossSum += part.lossSum;
     total.validSamples += part.validSamples;
     ++total.batches;
     offset += rows;
   }
-  current.adam = {};
-  current.updates = state.updates + total.batches;
+  if (total.validSamples != count)
+    throw std::runtime_error("training FedAvg valid sample count differs from the range");
   if (stats) {
     *stats = total;
     stats->candidate = current.parameters;

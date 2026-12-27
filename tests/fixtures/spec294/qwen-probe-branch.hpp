@@ -13,8 +13,8 @@ constexpr std::size_t CLASSES = 4;
 constexpr std::size_t BATCH = 4;
 constexpr std::size_t DEFAULT_GLOBAL_BATCH = 2 * BATCH;
 constexpr std::size_t FULL_GLOBAL_BATCH = 4 * BATCH;
-constexpr std::uint64_t FEDERATED_STEPS = 32;
-constexpr std::uint64_t FEDERATED_BATCH_ROWS = 2;
+constexpr std::uint64_t SGD_STEPS = 32;
+constexpr std::uint64_t SGD_BATCH_ROWS = 2;
 constexpr std::size_t A_ELEMENTS = 2 * 3072;
 constexpr std::size_t B_ELEMENTS = 1024 * 2;
 constexpr char LAYER[] = "model.layers.27.mlp.down_proj";
@@ -277,7 +277,7 @@ struct Recipe
   std::string train;
   std::string predict;
   double learningRate = 0;
-  bool fedAvg = false;
+  bool sgd = false;
   std::vector<std::vector<float>> initial;
   std::vector<float> features;
   std::vector<float> labels;
@@ -285,23 +285,35 @@ struct Recipe
   NativeJson reference;
 };
 
-void
-checkFederatedOptimizer(const NativeJson& document)
+bool
+dividesSgdSteps(std::uint64_t value)
 {
-  if (document.at("optimizer") != "sgd" || document.at("mode") != "fedavg" ||
-      !document.at("local_steps").is_number_unsigned() ||
-      document.at("local_steps") != FEDERATED_STEPS || document.count("adam_epsilon") ||
-      document.count("global_batch") || document.count("optimizer_digest"))
-    throw std::runtime_error("Qwen FedAvg requires 32 local SGD steps without AdamW state");
+  return value > 0 && SGD_STEPS % value == 0;
 }
 
-void
-checkFederatedSchedule(const NativeJson& document)
+std::uint64_t
+sgdInterval(const NativeJson& document)
 {
-  checkFederatedOptimizer(document);
-  if (!document.at("steps").is_number_unsigned() || document.at("steps") != FEDERATED_STEPS ||
-      !document.at("rounds").is_number_unsigned() || document.at("rounds") != 1)
-    throw std::runtime_error("Qwen FedAvg requires 32 input groups and one round");
+  if (document.at("optimizer") != "sgd" || !document.at("local_steps").is_number_unsigned() ||
+      document.count("adam_epsilon") || document.count("global_batch") ||
+      document.count("optimizer_digest"))
+    throw std::runtime_error("Qwen SGD requires integer local_steps without AdamW state");
+  const auto interval = document.at("local_steps").get<std::uint64_t>();
+  if (!dividesSgdSteps(interval) ||
+      (document.at("mode") != "fedavg" && !(document.at("mode") == "sync-dp" && interval == 1)))
+    throw std::runtime_error("invalid Qwen SGD mode or local update interval");
+  return interval;
+}
+
+std::uint64_t
+checkSgdSchedule(const NativeJson& document)
+{
+  const auto interval = sgdInterval(document);
+  const auto rounds = document.at("mode") == "fedavg" ? SGD_STEPS / interval : 0;
+  if (!document.at("steps").is_number_unsigned() || document.at("steps") != SGD_STEPS ||
+      !document.at("rounds").is_number_unsigned() || document.at("rounds") != rounds)
+    throw std::runtime_error("Qwen SGD requires exactly one pass over 32 input groups");
+  return interval;
 }
 
 Recipe
@@ -317,19 +329,20 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
   recipe.schema = document.at("schema").get<std::string>();
   recipe.programLayout = trainingLayout(recipe.schema);
   const bool twoBlocks = recipe.schema == TWO_BLOCK_SCHEMA;
-  recipe.fedAvg = document.count("optimizer") || document.count("mode") ||
-                  document.count("local_steps") || document.count("rounds");
-  if (recipe.fedAvg) {
+  recipe.sgd = document.count("optimizer") || document.count("mode") ||
+               document.count("local_steps") || document.count("rounds");
+  std::uint64_t interval = 1;
+  if (recipe.sgd) {
     if (!twoBlocks || replicas != 4 || document.at("holdout").size() != 32)
-      throw std::runtime_error("Qwen FedAvg requires four two-block roles and 32 holdout rows");
-    checkFederatedSchedule(document);
+      throw std::runtime_error("Qwen SGD requires four two-block roles and 32 holdout rows");
+    interval = checkSgdSchedule(document);
     const auto selection = nativeParseJson(readFile(directory / "selection.json"));
-    checkFederatedSchedule(selection);
     const auto& selected = selection.at("selected");
-    if (selection.at("pair_schedule") != "grouped" ||
-        !selected.at("steps").is_number_unsigned() || selected.at("steps") != FEDERATED_STEPS ||
+    if (checkSgdSchedule(selection) != interval || selection.at("mode") != document.at("mode") ||
+        selection.at("pair_schedule") != "grouped" ||
+        !selected.at("steps").is_number_unsigned() || selected.at("steps") != SGD_STEPS ||
         !selected.at("rate").is_number() || selected.at("rate") != document.at("learning_rate"))
-      throw std::runtime_error("Qwen FedAvg recipe differs from validation selection");
+      throw std::runtime_error("Qwen SGD recipe differs from validation selection");
   }
   else if (twoBlocks && document.at("adam_epsilon") != BLOCK_ADAM_EPSILON)
     throw std::runtime_error("Qwen two-block AdamW epsilon mismatch");
@@ -388,8 +401,8 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
   // A single Provider accumulates all of them before the same update.
   for (std::size_t role = 0; role < replicas; ++role) {
     for (std::size_t step = 0; step < steps; ++step) {
-      if (!recipe.fedAvg)
-        layout.roleStepRanges[role].emplace_back(step * localRows, localRows);
+      if (step % interval == 0)
+        layout.roleStepRanges[role].emplace_back(step * localRows, interval * localRows);
       auto& rows = layout.roleStepRows[role].emplace_back();
       for (std::size_t index = role * localRows; index < (role + 1) * localRows; ++index) {
         auto& sample = shards.at(index / BATCH).at(step * BATCH + index % BATCH);
@@ -405,14 +418,18 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
     }
   }
   recipe.reference = NativeJson{{"schema", kReferenceSchema}};
-  if (recipe.fedAvg) {
+  if (recipe.sgd) {
     for (const auto* field : {"optimizer", "mode", "steps", "rounds", "local_steps",
                               "learning_rate"})
       recipe.reference[field] = document.at(field);
     recipe.reference["recipe_digest"] = recipe.digest;
+  }
+  if (recipe.sgd && document.at("mode") == "fedavg") {
+    const auto rounds = document.at("rounds").get<std::uint64_t>();
     recipe.reference["fedavg"] = NativeJson{
-      {"rounds", 1},
-      {"scenarios", NativeJson::array({NativeJson{{"rounds", 1}, {"parameters", parameters}}})}};
+      {"rounds", rounds},
+      {"scenarios", NativeJson::array({NativeJson{{"rounds", rounds},
+                                                 {"parameters", parameters}}})}};
   }
   else {
     recipe.reference["scenarios"] =
@@ -449,21 +466,26 @@ checkedJson(const NativeJson& manifest, const std::string& key)
   if (key == "reference") {
     if (globalBatch(document) != globalBatch(manifest))
       throw std::runtime_error("Qwen global_batch differs from the numerical reference");
-    if (manifest.at("mode") == "fedavg") {
-      checkFederatedSchedule(document);
-      const auto& fedAvg = document.at("fedavg");
-      const auto& scenarios = fedAvg.at("scenarios");
-      if (document.at("recipe_digest") != manifest.at("recipe_digest") ||
+    if (manifest.count("optimizer")) {
+      const bool fedAvg = manifest.at("mode") == "fedavg";
+      if (document.count("fedavg") != static_cast<std::size_t>(fedAvg) ||
+          document.at("mode") != manifest.at("mode") ||
+          checkSgdSchedule(document) != sgdInterval(manifest) ||
+          document.at("recipe_digest") != manifest.at("recipe_digest") ||
           document.at("learning_rate") != manifest.at("learning_rate") ||
-          document.at("rounds") != manifest.at("layout_rounds") ||
-          !fedAvg.at("rounds").is_number_unsigned() || fedAvg.at("rounds") != 1 ||
+          document.at("rounds") != manifest.at("layout_rounds"))
+        throw std::runtime_error("Qwen SGD reference differs from the prepared recipe");
+      const auto& reference = fedAvg ? document.at("fedavg") : document;
+      const auto& scenarios = reference.at("scenarios");
+      const auto* count = fedAvg ? "rounds" : "steps";
+      if (!reference.at(count).is_number_unsigned() || reference.at(count) != document.at(count) ||
           !scenarios.is_array() || scenarios.size() != 1 ||
-          !scenarios.front().at("rounds").is_number_unsigned() ||
-          scenarios.front().at("rounds") != 1)
-        throw std::runtime_error("Qwen FedAvg reference differs from the prepared recipe");
+          !scenarios.front().at(count).is_number_unsigned() ||
+          scenarios.front().at(count) != document.at(count))
+        throw std::runtime_error("Qwen SGD reference has the wrong commit count");
     }
     else if (document.count("fedavg") || document.count("optimizer"))
-      throw std::runtime_error("unexpected federated reference for Qwen DP");
+      throw std::runtime_error("unexpected SGD reference for Qwen AdamW");
   }
   return document;
 }
@@ -477,21 +499,23 @@ checkLayout(const NativeJson& manifest, std::uint64_t replicas, std::uint64_t ve
       manifest.at("replicas") != replicas || !roles.is_array() || roles.size() != replicas)
     throw std::runtime_error("Qwen member count differs from the prepared layout");
   const auto schema = manifest.value("recipe_schema", std::string{DOWN_SCHEMA});
-  if (fedAvg) {
-    checkFederatedOptimizer(manifest);
-    const auto& rounds = manifest.at("supported_rounds");
-    if (replicas != 4 || schema != TWO_BLOCK_SCHEMA || version != 1 ||
-        manifest.at("supported_steps") != NativeJson::array() ||
-        !rounds.is_array() || rounds.size() != 1 || !rounds.front().is_number_unsigned() ||
-        rounds.front() != version ||
-        manifest.value("hierarchical", false) || manifest.value("adamw_resume", false))
-      throw std::runtime_error("Qwen FedAvg requires four two-block roles and one round");
+  if (manifest.at("mode") != (fedAvg ? "fedavg" : "sync-dp"))
+    throw std::runtime_error("Qwen request mode differs from the prepared layout");
+  const bool sgd = manifest.count("optimizer") != 0;
+  const auto interval = sgd ? sgdInterval(manifest) : 1;
+  if (sgd) {
+    const auto& supported = manifest.at(fedAvg ? "supported_rounds" : "supported_steps");
+    if (replicas != 4 || schema != TWO_BLOCK_SCHEMA || version != SGD_STEPS / interval ||
+        manifest.at(fedAvg ? "supported_steps" : "supported_rounds") != NativeJson::array() ||
+        !supported.is_array() || supported.size() != 1 || !supported.front().is_number_unsigned() ||
+        supported.front() != version || (fedAvg && manifest.value("hierarchical", false)) ||
+        manifest.value("adamw_resume", false))
+      throw std::runtime_error("Qwen SGD role or commit count differs from the prepared schedule");
   }
-  else if (manifest.at("mode") != "sync-dp" || manifest.count("optimizer") ||
-           manifest.count("local_steps"))
+  else if (fedAvg || manifest.count("local_steps"))
     throw std::runtime_error("Qwen synchronous DP requires the AdamW recipe");
-  // Source groups cover the shard exactly once. Only DP publishes per-step ranges.
-  const auto steps = fedAvg ? FEDERATED_STEPS : version;
+  // Each commit consumes one contiguous interval of local batches, including K=32.
+  const auto steps = sgd ? SGD_STEPS : version;
   const auto dpSteps = fedAvg ? 0 : version;
   const auto batch = checkedGlobalBatch(manifest, schema, steps);
   const auto& geometry = manifest.at("geometry");
@@ -499,7 +523,7 @@ checkLayout(const NativeJson& manifest, std::uint64_t replicas, std::uint64_t ve
       !manifest.at("layout_rounds").is_number_unsigned() ||
       manifest.at("layout_rounds") != (fedAvg ? version : 0) ||
       !geometry.at("batch_rows").is_number_unsigned() ||
-      geometry.at("batch_rows") != (fedAvg ? FEDERATED_BATCH_ROWS : BATCH) ||
+      geometry.at("batch_rows") != (sgd ? SGD_BATCH_ROWS : BATCH) ||
       !geometry.at("sample_capacity").is_number_unsigned() ||
       geometry.at("sample_capacity") != BATCH)
     throw std::runtime_error("Qwen steps or batch geometry differ from the prepared layout");
@@ -508,6 +532,7 @@ checkLayout(const NativeJson& manifest, std::uint64_t replicas, std::uint64_t ve
     throw std::runtime_error("Qwen first Provider and shard differ from the role table");
 
   const auto localRows = batch / replicas;
+  const auto rowsPerCommit = interval * localRows;
   std::set<std::string> providers;
   std::set<std::string> shardIds;
   for (std::size_t i = 0; i < replicas; ++i) {
@@ -521,12 +546,12 @@ checkLayout(const NativeJson& manifest, std::uint64_t replicas, std::uint64_t ve
         id.empty() || !shardIds.insert(id).second)
       throw std::runtime_error("Qwen role has an invalid index, Provider or shard identity");
     if (!shard.at("rows").is_number_unsigned() || shard.at("rows") != steps * localRows ||
-        !ranges.is_array() || ranges.size() != dpSteps)
+        !ranges.is_array() || ranges.size() != version)
       throw std::runtime_error("Qwen shard row count differs from the step table");
-    for (std::size_t step = 0; step < dpSteps; ++step) {
+    for (std::size_t step = 0; step < version; ++step) {
       const auto& range = ranges.at(step);
-      if (!range.at("begin").is_number_unsigned() || range.at("begin") != step * localRows ||
-          !range.at("count").is_number_unsigned() || range.at("count") != localRows)
+      if (!range.at("begin").is_number_unsigned() || range.at("begin") != step * rowsPerCommit ||
+          !range.at("count").is_number_unsigned() || range.at("count") != rowsPerCommit)
         throw std::runtime_error("Qwen step must consume its consecutive local microbatches");
     }
   }
@@ -537,7 +562,7 @@ checkModel(const NativeJson& manifest, const TrainingProgram& program)
 {
   // Manifests prepared before the two-projection recipe used the down projection only.
   const auto schema = manifest.value("recipe_schema", std::string{DOWN_SCHEMA});
-  if (schema == TWO_BLOCK_SCHEMA && manifest.at("mode") != "fedavg" &&
+  if (schema == TWO_BLOCK_SCHEMA && !manifest.count("optimizer") &&
       manifest.at("adam_epsilon") != BLOCK_ADAM_EPSILON)
     throw std::runtime_error("Qwen two-block AdamW epsilon mismatch");
   const TrainingProgram expected(kTrainingModelKey, kPredictionModelKey, trainingLayout(schema),
@@ -592,7 +617,8 @@ runEvaluate(const std::filesystem::path& workRoot, const std::filesystem::path& 
                                            expectedDigest);
   const bool fedAvg = manifest.at("mode") == "fedavg";
   checkLayout(manifest, result.memberCount, result.finalVersion, fedAvg);
-  if (result.optimizerDigest.empty() != fedAvg || (fedAvg && held.size() != 32))
+  const bool sgd = manifest.count("optimizer") != 0;
+  if (result.optimizerDigest.empty() != sgd || (sgd && held.size() != 32))
     throw std::runtime_error("Qwen saved optimizer state or holdout differs from the recipe");
   report.check("new-process-result-load",
                result.frozenBaseDigest == program.frozenBaseDigest() &&
@@ -684,7 +710,7 @@ runEvaluate(const std::filesystem::path& workRoot, const std::filesystem::path& 
   const auto base = evaluate("base");
   const auto adapted = evaluate("adapted");
   writeFile(directory / "logits.json", nativeCanonicalJson(predictions));
-  if (!fedAvg) {
+  if (!sgd) {
     report.check("holdout-loss-decreased", adapted.crossEntropy < base.crossEntropy,
                  "candidate cross entropy did not decrease");
     report.check("holdout-accuracy-increased", adapted.correct > base.correct,

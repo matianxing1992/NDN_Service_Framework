@@ -25,6 +25,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-training-session.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-local.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-object-delivery.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
@@ -259,6 +260,8 @@ struct FedAvgShape
   double separation = 1.0;
   /** Negates the labels of odd members so the ends pull in opposite directions. */
   bool alternateLabelSign = false;
+  /** Optional successive row counts by round and role for a single pass. */
+  std::vector<std::vector<std::uint64_t>> roundCounts;
 };
 
 std::size_t
@@ -357,7 +360,7 @@ writeModel(const std::filesystem::path& path, const onnx::ModelProto& model)
 
 /**
  * Write the fixture graphs and shards, then seal the FedAvg plan that matches
- * them: `rounds` rounds, no per-step ranges, accumulation one, one distinct
+ * them: `rounds` rounds, optional round ranges, accumulation one, one distinct
  * shard per role.
  */
 FedAvgFixture
@@ -420,6 +423,18 @@ makeFedAvgFixture(const FixtureDirectory& fixture, const std::string& stem, bool
     const auto path = result.directory / (spec.roles[index].shard.id + ".shard");
     writeShardFile(path, shard);
     spec.roles[index].shard.digest = shardFileDigest(path);
+  }
+  std::vector<std::uint64_t> offsets(shape.members, 0);
+  for (const auto& counts : shape.roundCounts) {
+    TrainingStepAssignment step{spec.steps.size(), {}};
+    for (const auto& role : spec.roles) {
+      auto range = role.shard;
+      range.begin = offsets[role.roleIndex];
+      range.count = counts.at(role.roleIndex);
+      offsets[role.roleIndex] += range.count;
+      step.ranges.push_back({role.roleIndex, range});
+    }
+    spec.steps.push_back(std::move(step));
   }
   spec.validate();
 
@@ -1528,6 +1543,115 @@ oracleProbeFeatures(const FedAvgFixture& fixture, std::size_t rows)
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(DiTrainingFedAvg)
+
+BOOST_AUTO_TEST_CASE(SinglePassWeightsOnlyTheCurrentSliceAndRejectsForgedPeerCounts)
+{
+  FedAvgShape shape;
+  shape.members = 3;
+  shape.rounds = 2;
+  shape.shardSizes = {5, 5, 7};
+  shape.roundCounts = {{2, 3, 4}, {3, 2, 3}};
+  FixtureDirectory directory;
+  const auto fixture = makeLoraMlpFixture(directory, "single-pass", shape);
+  const auto coordinator = fixture.plan->coordinatorRole();
+  const auto member = fixture.plan->roles().back();
+  FedAvgSessions owner;
+  makeSessions(fixture, owner);
+  const auto drive = driveSessions(owner);
+  BOOST_REQUIRE_MESSAGE(drive.completed, drive.failure);
+
+  auto expected = flattenInitial(mlpInitialValues(true));
+  const auto candidates = owner.io->publishedOf("CANDIDATE", coordinator, 0);
+  const auto decisions = owner.io->publishedOf("DECISION", coordinator);
+  BOOST_REQUIRE_EQUAL(candidates.size(), 2U);
+  BOOST_REQUIRE_EQUAL(decisions.size(), 2U);
+  for (std::size_t round = 0; round < 2; ++round) {
+    std::vector<std::vector<TrainingSample>> slices;
+    for (std::size_t role = 0; role < shape.members; ++role) {
+      const auto& rows = fixture.roleSamples[role];
+      const auto cut = rows.begin() + shape.roundCounts[0][role];
+      slices.emplace_back(round ? cut : rows.begin(), round ? rows.end() : cut);
+    }
+    const auto oracle = fedAvgOracle(true, expected, slices, shape.batchRows, 1,
+                                     shape.learningRate);
+    expected = oracle.versions.back();
+    const auto candidate = objectControl(candidates[round].bundle);
+    BOOST_CHECK(candidate.at("contribution_samples").get<std::vector<std::uint64_t>>() ==
+                shape.roundCounts[round]);
+    const auto decision = objectControl(decisions[round].bundle);
+    BOOST_CHECK_EQUAL(decision.at("total_valid_samples").get<std::uint64_t>(), round ? 8U : 9U);
+  }
+  for (std::size_t role = 0; role < shape.members; ++role) {
+    BOOST_CHECK_SMALL(maxViolation(resultParameters(*owner.sessions[role]), expected,
+                                   5e-5, 5e-4), 1e-9);
+    const auto details = nativeParseJson(owner.reports->at(role).back().details);
+    BOOST_CHECK_EQUAL(details.at("local_valid_samples").get<std::uint64_t>(),
+                      shape.shardSizes[role]);
+    BOOST_CHECK_EQUAL(fixture.shards[role]->loadedIds().size(), 2U);
+  }
+
+  // The last member's own count and the total stay correct on every bucket.
+  // Swapping the two peers' weights must still prevent this member's READY.
+  FedAvgSessions forged;
+  makeSessions(fixture, forged);
+  const auto edge = sealedInputEdge(fixture, member, "CANDIDATE", coordinator);
+  for (std::size_t bucket = 0; bucket < fixture.bucketBytes.size(); ++bucket) {
+    forged.io->rewrite(derivedObjectName(edge, 0, bucket), member, [] (const TensorBundle& bundle) {
+      return rewriteControl(bundle, [] (NativeJson& control) {
+        auto& counts = control.at("contribution_samples");
+        std::swap(counts.at(0), counts.at(1));
+      });
+    });
+  }
+  const auto denied = driveSessions(forged);
+  BOOST_REQUIRE(denied.failed);
+  BOOST_CHECK_EQUAL(denied.failedRole, member);
+  BOOST_CHECK_MESSAGE(contains(denied.failure, "sealed shard"), denied.failure);
+  BOOST_CHECK(forged.io->publishedOf("READY", member).empty());
+  BOOST_CHECK(!forged.io->publishedAny("DECISION"));
+}
+
+BOOST_AUTO_TEST_CASE(SingleRoleSlicesMatchOnePassAndCancellationStopsBetweenBatches)
+{
+  FedAvgShape shape;
+  shape.members = 1;
+  shape.rounds = 2;
+  shape.shardSizes = {8};
+  shape.roundCounts = {{4}, {4}};
+  FixtureDirectory directory;
+  const auto fixture = makeFullMlpFixture(directory, "one-role", shape);
+  FedAvgSessions owner;
+  makeSessions(fixture, owner);
+  const auto drive = driveSessions(owner);
+  BOOST_REQUIRE_MESSAGE(drive.completed, drive.failure);
+  const auto oracle = fedAvgOracle(false, flattenInitial(mlpInitialValues(false)),
+                                   fixture.roleSamples, shape.batchRows, 1, shape.learningRate);
+  const auto& session = *owner.sessions.front();
+  BOOST_CHECK_EQUAL(session.committedVersion(), 2U);
+  BOOST_CHECK_SMALL(maxViolation(resultParameters(session), oracle.versions.back(), 5e-5, 5e-4),
+                    1e-9);
+  const auto details = nativeParseJson(owner.reports->front().back().details);
+  BOOST_CHECK_EQUAL(details.at("local_batch").get<std::uint64_t>(), 4U);
+  BOOST_CHECK_EQUAL(details.at("local_valid_samples").get<std::uint64_t>(), 8U);
+
+  FedAvgSessions cancelled;
+  makeSessions(fixture, cancelled);
+  const auto statistics = std::make_shared<NativeWorkStatistics>();
+  auto& interrupted = *cancelled.sessions.front();
+  interrupted.setWorkStatistics(statistics);
+  interrupted.setExecutionGuard([statistics] {
+    if (statistics->snapshot().phases.count("training-update"))
+      throw std::runtime_error("cancelled between local batches");
+  });
+  const auto failed = driveSessions(cancelled);
+  BOOST_REQUIRE(failed.failed);
+  BOOST_CHECK_EQUAL(failed.failure, "cancelled between local batches");
+  const auto work = statistics->snapshot();
+  BOOST_CHECK_EQUAL(work.phases.at("training-compute").calls, 1U);
+  BOOST_CHECK_EQUAL(work.phases.at("training-update").calls, 1U);
+  BOOST_CHECK_EQUAL(interrupted.committedVersion(), 0U);
+  BOOST_CHECK_THROW(interrupted.terminalResult(), std::logic_error);
+}
 
 // ---------------------------------------------------------------------------
 // Two members over three rounds

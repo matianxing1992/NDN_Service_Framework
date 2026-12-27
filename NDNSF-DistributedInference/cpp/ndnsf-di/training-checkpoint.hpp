@@ -51,7 +51,7 @@ struct TrainingCheckpointContract
   std::vector<std::string> roleOrder;
   /** Each logical role's owned shard, in logical role order. */
   std::vector<TrainingRoleAssignment> roles;
-  /** Ordered global steps; empty for a federated plan. */
+  /** Ordered steps or rounds. Empty for FedAvg with a full local epoch per round. */
   std::vector<TrainingStepAssignment> steps;
   TrainingOptimizerConfig optimizer;
   /** Preserve the gradient reduction order across restores. */
@@ -67,7 +67,8 @@ struct TrainingCheckpointContract
 };
 
 /** One role's next data range after `completedVersion` committed versions, in
- *  logical role order. Empty once the plan has no further step. */
+ *  logical role order. Explicit schedules end with an empty cursor. Full-epoch
+ *  FedAvg retains its whole-shard cursor for compatibility with existing snapshots. */
 std::vector<TrainingShardRange>
 trainingNextRanges(const NativeTrainingPlanV1& plan, std::uint64_t completedVersion);
 

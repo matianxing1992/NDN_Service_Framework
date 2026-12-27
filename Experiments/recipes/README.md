@@ -948,6 +948,17 @@ comes from a synchronous SGD sweep on the validation split. Launch with
 Use the same directory for export. The stateless SGD result has no optimizer
 digest. Report both routing scores even if the adapter loses accuracy.
 
+To vary the synchronization interval, derive each new directory from the same
+`--source-dir "$HOST/trimmed"`. Add `--reference-dir "$HOST/fed"` to reuse
+the validation split and learning rate. Set `--local-steps K` for K in
+1, 2, 4, 8, 16, 32. Pass `--mode fedavg --rounds "$((32 / K))"` when launching.
+The plan binds a consecutive range per role and round. For K=4 the second
+round uses rows [8, 16) of each shard. All 32 batches together still cover
+256 examples. The synthetic FedAvg fixture continues to repeat the full shard
+in each round. For the synchronous SGD control, prepare with `--sync-sgd`
+and launch with `--mode sync-dp --steps 32` on the same four Providers.
+Compare the 32-commit control with K=1 within floating-point tolerance.
+
 To compare local shard formats, run the same layout twice with fresh work roots
 and `--verify-repeat 3`. Add `--compact-shards` to the second run. The launcher
 defaults to JSON. The compact option applies only to this two-block recipe.

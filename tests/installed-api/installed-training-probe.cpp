@@ -1400,8 +1400,9 @@ runPrepare(const PrepareArguments& options)
   const bool isQwen = options.dataset == "qwen";
   const bool fedAvg = options.mode == "fedavg";
   if (isQwen && (options.dataDirectory.empty() || !qwen_probe::supportsReplicas(replicas) ||
-                 options.adamwResume || (fedAvg && (replicas != 4 || options.rounds != 1))))
-    throw std::invalid_argument("Qwen requires --data-dir and DP-1/2/4 or one FedAvg-4 round");
+                 options.adamwResume ||
+                 (fedAvg && (replicas != 4 || !qwen_probe::dividesSgdSteps(options.rounds)))))
+    throw std::invalid_argument("Qwen requires --data-dir and DP-1/2/4 or balanced FedAvg-4");
   if (options.hierarchical && replicas != 4)
     throw std::invalid_argument("--hierarchical requires four Providers");
   if (!isQwen && replicas > 1 &&
@@ -1430,8 +1431,9 @@ runPrepare(const PrepareArguments& options)
   std::optional<qwen_probe::Recipe> recipe;
   if (isQwen) {
     recipe = qwen_probe::readRecipe(options.dataDirectory, replicas);
-    if (recipe->fedAvg != fedAvg)
-      throw std::invalid_argument("Qwen recipe and --mode disagree");
+    if ((recipe->sgd && recipe->reference.at("mode") != options.mode) ||
+        (fedAvg && (!recipe->sgd || recipe->reference.at("rounds") != options.rounds)))
+      throw std::invalid_argument("Qwen recipe and --mode or --rounds disagree");
   }
   const bool twoBlocks = recipe && recipe->schema == qwen_probe::TWO_BLOCK_SCHEMA;
   if (options.compactShards && !twoBlocks)
@@ -1750,7 +1752,7 @@ runPrepare(const PrepareArguments& options)
   NativeJson roleRows = NativeJson::array();
   for (std::uint64_t role = 0; role < replicas; ++role) {
     NativeJson stepRanges = NativeJson::array();
-    if ((replicas > 1 || isQwen) && !fedAvg)
+    if (isQwen || (replicas > 1 && !fedAvg))
       for (const auto& range : layout.roleStepRanges[role])
         stepRanges.push_back(NativeJson{{"begin", range.first}, {"count", range.second}});
     NativeJson receivers = NativeJson::array();
@@ -1780,7 +1782,7 @@ runPrepare(const PrepareArguments& options)
       supportedSteps.push_back(layout.steps);
   }
   const auto batchRows = !isQwen ? BATCH_ROWS :
-                         fedAvg ? qwen_probe::FEDERATED_BATCH_ROWS : qwen_probe::BATCH;
+                         recipe->sgd ? qwen_probe::SGD_BATCH_ROWS : qwen_probe::BATCH;
   NativeJson manifest{
     {"schema", kManifestSchema},
     {"training_model_key", kTrainingModelKey},
@@ -1832,7 +1834,7 @@ runPrepare(const PrepareArguments& options)
       manifest["global_batch"] = layout.rowsPerStep;
     manifest["base_sha256"] = qwen_probe::BASE_SHA256;
     manifest["learning_rate"] = recipe->learningRate;
-    if (fedAvg) {
+    if (recipe->sgd) {
       manifest["optimizer"] = reference.at("optimizer");
       manifest["local_steps"] = reference.at("local_steps");
     }
@@ -2063,8 +2065,7 @@ manifestRoles(const NativeJson& manifest, std::uint64_t replicas, std::uint64_t 
   return roles;
 }
 
-/** Resolve the roles of a FedAvg work root. Every role owns exactly one shard
- *  and no per-step range; the sealed plan carries no step table. */
+/** FedAvg owns one shard per role. Only Qwen partitions it into round ranges. */
 std::vector<VerifyRole>
 manifestFedAvgRoles(const NativeJson& manifest, std::uint64_t replicas, std::uint64_t rounds)
 {
@@ -2089,6 +2090,11 @@ manifestFedAvgRoles(const NativeJson& manifest, std::uint64_t replicas, std::uin
     role.shardVersion = shard.at("version").get<std::string>();
     role.shardDigest = shard.at("digest").get<std::string>();
     role.rows = shard.at("rows").get<std::uint64_t>();
+    if (manifest.value("dataset", std::string{}) == "qwen") {
+      for (const auto& range : row.at("step_ranges"))
+        role.stepRanges.push_back({range.at("begin").get<std::uint64_t>(),
+                                   range.at("count").get<std::uint64_t>()});
+    }
     roles.push_back(std::move(role));
   }
   return roles;
@@ -2394,6 +2400,9 @@ runVerify(const VerifyArguments& options)
   if (isQwen)
     qwen_probe::checkLayout(manifest, options.replicas, fedAvg ? options.rounds : options.steps,
                             fedAvg);
+  const bool qwenSgd = isQwen && manifest.count("optimizer");
+  if (qwenSgd && options.binaryOptimizerDigest)
+    throw std::invalid_argument("--binary-optimizer-digest requires Qwen AdamW");
   const auto roles = fedAvg ? manifestFedAvgRoles(manifest, options.replicas, options.rounds)
                             : manifestRoles(manifest, options.replicas, options.steps);
   const auto baselinePath = root / "adamw-continuous.json";
@@ -2505,7 +2514,7 @@ runVerify(const VerifyArguments& options)
   spec.optimizer.learningRate = kLearningRate;
   if (isQwen) {
     spec.optimizer.learningRate = manifest.at("learning_rate").get<double>();
-    if (!fedAvg) {
+    if (!qwenSgd) {
       spec.optimizer.kind = TrainingOptimizerKind::AdamW;
       spec.optimizer.epsilon = twoBlocks ? qwen_probe::BLOCK_ADAM_EPSILON : 1e-8;
     }
@@ -2532,26 +2541,25 @@ runVerify(const VerifyArguments& options)
                   0, roles[index].rows, batchRows};
     spec.roles.push_back(role);
   }
+  // An empty FedAvg table retains the synthetic fixture's whole-shard epochs.
+  for (std::size_t step = 0; step < roles.front().stepRanges.size(); ++step) {
+    TrainingStepAssignment assignment;
+    assignment.stepIndex = step;
+    for (std::size_t index = 0; index < roles.size(); ++index) {
+      const auto& range = roles[index].stepRanges.at(step);
+      TrainingStepRoleRange entry;
+      entry.roleIndex = index;
+      entry.range = {roles[index].shardId, roles[index].shardVersion,
+                     roles[index].shardDigest, range.first, range.second, batchRows};
+      assignment.ranges.push_back(entry);
+    }
+    spec.steps.push_back(assignment);
+  }
   if (fedAvg) {
-    // A federated plan carries rounds instead of steps and never accumulates
-    // gradients: every member applies its own per-batch mean gradient locally.
     spec.rounds = options.rounds;
     spec.accumulation = 1;
   }
   else {
-    for (std::uint64_t step = 0; step < options.steps; ++step) {
-      TrainingStepAssignment assignment;
-      assignment.stepIndex = step;
-      for (std::size_t index = 0; index < roles.size(); ++index) {
-        const auto& range = roles[index].stepRanges[step];
-        TrainingStepRoleRange entry;
-        entry.roleIndex = index;
-        entry.range = {roles[index].shardId, roles[index].shardVersion,
-                       roles[index].shardDigest, range.first, range.second, batchRows};
-        assignment.ranges.push_back(entry);
-      }
-      spec.steps.push_back(assignment);
-    }
     // A partial microbatch still takes one masked graph execution.
     spec.accumulation = isQwen
       ? (roles.front().stepRanges.front().second + batchRows - 1) / batchRows
@@ -2740,7 +2748,7 @@ runVerify(const VerifyArguments& options)
                  trained.frozenBaseDigest == program.frozenBaseDigest() &&
                  reloaded.frozenBaseDigest == trained.frozenBaseDigest,
                  "Qwen training result does not match the frozen base");
-    if (fedAvg) {
+    if (qwenSgd) {
       report.check("qwen-sgd-stateless",
                    trained.optimizerDigest.empty() && reloaded.optimizerDigest.empty(),
                    "SGD result contains AdamW state");
@@ -2763,7 +2771,7 @@ runVerify(const VerifyArguments& options)
         layers += (layers.empty() ? "" : ",") + port.loraLayer;
     }
     report.note("qwen-update layer=" + layers + " plan=" + trained.planDigest +
-                (fedAvg ? " optimizer_kind=sgd" : " optimizer=" + trained.optimizerDigest) +
+                (qwenSgd ? " optimizer_kind=sgd" : " optimizer=" + trained.optimizerDigest) +
                 " frozen-base=" + trained.frozenBaseDigest);
   }
   else if (!options.adamwResume && expectedVersion >= 2) {
@@ -2827,7 +2835,7 @@ runVerify(const VerifyArguments& options)
                  " differs from the plan this request sealed " + expectedPlanDigest);
     if (isQwen) {
       const auto batch = qwen_probe::globalBatch(manifest);
-      const auto capacity = roles.size() * qwen_probe::BATCH;
+      const auto capacity = roles.size() * batchRows;
       report.check("qwen-sealed-accumulation",
                    plan.spec.accumulation == (batch + capacity - 1) / capacity &&
                    reloaded.planDigest == expectedPlanDigest,
@@ -2971,7 +2979,8 @@ runVerify(const VerifyArguments& options)
                  " differs from the plan this request sealed " + expectedPlanDigest);
     report.check("fedavg-sealed-spec",
                  plan.spec.mode == TrainingReplicaMode::FedAvg && plan.spec.rounds == options.rounds &&
-                 plan.spec.accumulation == 1 && plan.spec.steps.empty(),
+                 plan.spec.accumulation == 1 &&
+                 plan.spec.steps.size() == (isQwen ? options.rounds : 0),
                  "the sealed plan is not a federated plan of " + std::to_string(options.rounds) +
                  " rounds without gradient accumulation");
 
@@ -3064,9 +3073,16 @@ runVerify(const VerifyArguments& options)
         const auto& shard = plan.spec.roles.at(index).shard;
         if (plan.spec.optimizer.kind != TrainingOptimizerKind::Sgd ||
             plan.spec.optimizer.weightDecay != 0.0 || shard.begin != 0 || shard.count != rows ||
-            shard.batchRows != qwen_probe::FEDERATED_BATCH_ROWS ||
-            rows != qwen_probe::FEDERATED_STEPS * shard.batchRows)
+            shard.batchRows != qwen_probe::SGD_BATCH_ROWS ||
+            rows != qwen_probe::SGD_STEPS * shard.batchRows)
           localBoundary = "Qwen role does not cover 32 local two-row SGD updates";
+        const auto perRound = rows / options.rounds;
+        for (const auto& round : plan.spec.steps) {
+          const auto& range = round.ranges.at(index).range;
+          if (range.begin != round.stepIndex * perRound || range.count != perRound ||
+              range.batchRows != shard.batchRows)
+            localBoundary = "Qwen role does not consume its sealed local SGD interval";
+        }
       }
       else if (rows <= 2 * BATCH_ROWS)
         localBoundary = "role " + std::to_string(index) + " owns " + std::to_string(rows) +
@@ -3382,7 +3398,8 @@ printUsage()
     << "  --data-dir (DP-2 30 steps or FedAvg-2 3 rounds) instead of the synthetic\n"
     << "  fixture. --adamw-resume requires synthetic DP-2 with four steps.\n"
     << "  --dataset qwen prepares recipe.json, train.onnx and predict.onnx from\n"
-    << "  --data-dir for DP-1/2/4 or four Providers with --mode fedavg --rounds 1.\n"
+    << "  --data-dir for DP-1/2/4 or four Providers with --mode fedavg and the prepared\n"
+    << "  --rounds count (1, 2, 4, 8, 16 or 32). Both SGD modes require four Providers.\n"
     << "  --compact-shards requires qwen-two-block-lora-v1 and defaults to --shard-version v2.\n"
     << "  --binary-optimizer-digest requires --dataset qwen --hierarchical during verify.\n"
     << "  Pass the continuous run's restore-digest to --restore in a new process.\n";
@@ -3562,10 +3579,10 @@ main(int argc, char** argv)
         return digits_probe::runVerify(digits);
       }
       if (options.dataset == "qwen") {
-        if (options.mode == "fedavg" ? options.replicas != 4 || options.rounds != 1
-                                     : !qwen_probe::supportsReplicas(options.replicas) ||
-                                       options.steps < 2)
-          throw std::invalid_argument("Qwen requires DP-1/2/4 or one FedAvg-4 round");
+        if (options.mode == "fedavg"
+              ? options.replicas != 4 || !qwen_probe::dividesSgdSteps(options.rounds)
+              : !qwen_probe::supportsReplicas(options.replicas) || options.steps < 2)
+          throw std::invalid_argument("Qwen requires DP-1/2/4 or FedAvg-4 matching the recipe");
         options.printResultDigest = true;
         return runVerify(options);
       }

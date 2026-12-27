@@ -373,6 +373,7 @@ struct RecoveryOptions
   std::string restoreReference;
   std::optional<TrainingRestoreReferenceV1> protectedRestore;
   bool fedAvg = false;
+  bool singlePass = false;
   bool checkpointOnce = false;
   bool hierarchical = false;
 };
@@ -504,7 +505,8 @@ makeRecoveryFixture(const FixtureDirectory& fixture, const std::string& stem,
     assignment.shard.batchRows = shape.batchRows;
     spec.roles.push_back(std::move(assignment));
   }
-  for (std::uint64_t step = 0; !options.fedAvg && step < shape.steps; ++step) {
+  const auto explicitSteps = !options.fedAvg || options.singlePass;
+  for (std::uint64_t step = 0; explicitSteps && step < shape.steps; ++step) {
     TrainingStepAssignment assignment;
     assignment.stepIndex = step;
     for (std::uint64_t role = 0; role < shape.replicas; ++role) {
@@ -2656,7 +2658,8 @@ BOOST_AUTO_TEST_CASE(RestoreContinuesFromTheSnapshotAndMatchesContinuousExecutio
   BOOST_CHECK_EQUAL(moments.step, 4U);
 }
 
-BOOST_AUTO_TEST_CASE(FedAvgLoraRestoresRoundTwoOverStartAndMatchesContinuousExecution)
+static void
+checkFedAvgLoraRestore(bool singlePass)
 {
   FixtureDirectory directory;
   auto shape = twoRoleFourStepShape();
@@ -2666,6 +2669,7 @@ BOOST_AUTO_TEST_CASE(FedAvgLoraRestoresRoundTwoOverStartAndMatchesContinuousExec
   const auto samples = mlpGlobalSamples(globalBatch(shape) * shape.steps);
   RecoveryOptions options;
   options.fedAvg = true;
+  options.singlePass = singlePass;
   options.adamw = false;
   options.checkpointEvery = 2;
   options.checkpointOnce = true;
@@ -2787,8 +2791,8 @@ BOOST_AUTO_TEST_CASE(FedAvgLoraRestoresRoundTwoOverStartAndMatchesContinuousExec
       BOOST_CHECK_EQUAL(cursor.id, shard.id);
       BOOST_CHECK_EQUAL(cursor.digest, shard.digest);
       BOOST_CHECK_EQUAL(cursor.version, shard.version);
-      BOOST_CHECK_EQUAL(cursor.begin, 0U);
-      BOOST_CHECK_EQUAL(cursor.count, shard.count);
+      BOOST_CHECK_EQUAL(cursor.begin, singlePass ? 2 * shape.roleStepCounts[role] : 0U);
+      BOOST_CHECK_EQUAL(cursor.count, singlePass ? shape.roleStepCounts[role] : shard.count);
       BOOST_CHECK_EQUAL(cursor.batchRows, shape.batchRows);
     }
   }
@@ -2806,6 +2810,11 @@ BOOST_AUTO_TEST_CASE(FedAvgLoraRestoresRoundTwoOverStartAndMatchesContinuousExec
   BOOST_CHECK_EQUAL(resumed.io->publishesOfKind("START"), 3U);
   BOOST_CHECK_EQUAL(branch.shards->loads(), 4U);
   BOOST_CHECK_EQUAL(resumed.io->publishesOfKind("DECISION"), 2U);
+  for (std::size_t role = 0; role < shape.replicas; ++role) {
+    const auto details = nativeParseJson(resumed.reports->at(role).back().details);
+    const auto rows = singlePass ? shape.roleStepCounts[role] : branch.plan->spec.roles[role].shard.count;
+    BOOST_CHECK_EQUAL(details.at("local_valid_samples").get<std::uint64_t>(), 2 * rows);
+  }
   for (const auto& session : resumed.sessions) {
     const auto final = resultJson(*session);
     BOOST_CHECK_EQUAL(final.at("restored_version").get<std::uint64_t>(), 2U);
@@ -2867,6 +2876,16 @@ BOOST_AUTO_TEST_CASE(FedAvgLoraRestoresRoundTwoOverStartAndMatchesContinuousExec
     BOOST_CHECK(final.at("parameters") == result.at("parameters"));
     BOOST_CHECK(!final.contains("checkpoint"));
   }
+}
+
+BOOST_AUTO_TEST_CASE(FedAvgLoraRestoresRoundTwoOverStartAndMatchesContinuousExecution)
+{
+  checkFedAvgLoraRestore(false);
+}
+
+BOOST_AUTO_TEST_CASE(FedAvgLoraRestoresTheNextSliceInASinglePass)
+{
+  checkFedAvgLoraRestore(true);
 }
 
 BOOST_AUTO_TEST_CASE(RestoreRequiresANewRequestANewAttemptAndATerminatedOriginal)

@@ -434,7 +434,7 @@ std::vector<TrainingShardRange>
 trainingNextRanges(const NativeTrainingPlanV1& plan, std::uint64_t completedVersion)
 {
   std::vector<TrainingShardRange> ranges;
-  if (plan.spec.mode == TrainingReplicaMode::SyncDp) {
+  if (!plan.spec.steps.empty()) {
     if (completedVersion >= plan.spec.steps.size())
       return ranges;
     const auto& step = plan.spec.steps[static_cast<std::size_t>(completedVersion)];
