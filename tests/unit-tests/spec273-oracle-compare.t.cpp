@@ -27,6 +27,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 using namespace ndnsf::di::deepseek;
@@ -213,6 +214,81 @@ public:
     }
   }
 
+  // Encode the same reference tensors as the existing JSON fixture, including
+  // their absolute positions. The new command receives no stage or final files.
+  void
+  writeReference(const Path& directory, std::size_t epoch,
+                 const std::string& field = {}, const Json& value = {}) const
+  {
+    const bool fresh = directory != "incremental";
+    const auto source = fresh ? Path("ref") / directory.filename() : Path("ref");
+    const auto name = "epoch-" + std::to_string(epoch);
+    std::ifstream input(root / source / (name + ".json"));
+    std::ifstream layers(root / source / "layers" / (name + ".json"));
+    auto capture = Json::parse(input);
+    capture["epoch"] = epoch;
+    capture["tensors"] = Json::parse(layers).at("tensors");
+    if (!field.empty())
+      capture.at(Json::json_pointer(field)) = value;
+
+    ndnsf::di::GgufBlockWriter writer;
+    const auto append = [&](const std::string& key, const Json& shape, const auto& data) {
+      using Element = typename std::decay_t<decltype(data)>::value_type;
+      writer.appendBytes(key, std::is_same_v<Element, float> ? "float32" : "int32",
+                         shape.get<std::vector<std::int64_t>>(), data.data(),
+                         data.size() * sizeof(Element));
+    };
+    for (const auto& item : capture.at("tensors").items()) {
+      const auto& tensor = item.value();
+      if (tensor.at("dtype") == "int32")
+        append(item.key(), tensor.at("shape"),
+               tensor.at("values").get<std::vector<std::int32_t>>());
+      else
+        append(item.key(), tensor.at("shape"), tensor.at("values").get<std::vector<float>>());
+    }
+    const auto& round = capture.at("rounds")[0];
+    const auto& identities = capture.at("stateIdentities");
+    for (const auto& item : identities.items()) {
+      append(item.key(), item.value().at("shape"),
+             round.at("states").at(item.key()).get<std::vector<float>>());
+    }
+    append("logits", Json{1, 1, 3}, round.at("logits").get<std::vector<float>>());
+    const Json document{{"schema", "ndnsf-di-gguf-reference-blocks-v1"},
+                        {"modelDigest", capture.at("modelDigest")},
+                        {"sourceRevision", capture.at("sourceRevision")},
+                        {"epoch", capture.at("epoch")}, {"token", round.at("tokens")[0]},
+                        {"stateIdentities", identities}};
+    const auto path = root / directory / (name + ".ggcap");
+    std::filesystem::remove(path);
+    writer.publish(path, document, 256ULL << 20);
+  }
+
+  void
+  prepareBlockReferences(std::size_t length)
+  {
+    references = true;
+    prepare(length, true);
+    prepare(length, false);
+    std::ifstream input(root / "policy");
+    auto frozen = Json::parse(input);
+    frozen["positionPolicyDigest"] = frozen.at("modelDigest");
+    frozen["captureFormat"] = "blocks-v1";
+    save("policy", frozen);
+    const auto completion = [&](const Path& source, const Path& destination) {
+      std::ifstream in(root / source / "complete.json");
+      auto record = Json::parse(in);
+      record["llamaContext"] = 256;
+      save(destination / "complete.json", record);
+    };
+    completion("ref", "incremental");
+    for (std::size_t i = 0; i < 3; ++i) {
+      const auto dir = "prefix-" + std::to_string(i);
+      completion(Path("ref") / dir, Path("reference") / dir);
+      writeReference("incremental", i);
+      writeReference(Path("reference") / dir, 0);
+    }
+  }
+
   void
   check(const std::string& label, bool valid, int matched = -1,
         const std::string& reason = {}) const
@@ -222,9 +298,13 @@ public:
                             : ndnsf::test::testBinaryPath("ndnsf-di-gguf-compare");
     BOOST_REQUIRE(exe.is_absolute());
     const auto output = root / label;
-    const auto status = ndn_service_framework::test::runOwnedTestProcess(exe,
-      {exe, root / "policy", root / "ref", root / "left", root / "right", root / "final", "/R"},
-      {}, std::chrono::seconds(10), output);
+    const std::vector<std::string> arguments = references
+      ? std::vector<std::string>{exe, "--references", root / "policy", root / "incremental",
+                                 root / "reference"}
+      : std::vector<std::string>{exe, root / "policy", root / "ref", root / "left",
+                                 root / "right", root / "final", "/R"};
+    const auto status = ndn_service_framework::test::runOwnedTestProcess(
+      exe, arguments, {}, std::chrono::seconds(10), output);
     std::ifstream in(output);
     const std::string text{std::istreambuf_iterator<char>(in), {}};
     BOOST_TEST_MESSAGE(label << " exit=" << status << " " << text);
@@ -233,6 +313,11 @@ public:
       BOOST_CHECK_MESSAGE(text.find(reason) != text.npos, text);
     if (matched >= 0) {
       const auto result = Json::parse(text);
+      if (references) {
+        BOOST_CHECK(result.at("comparison") == "references");
+        BOOST_CHECK(!result.contains("requestId"));
+        BOOST_CHECK(result.at("policyDigest").get<std::string>().rfind("sha256:", 0) == 0);
+      }
       BOOST_CHECK(result.at("matched") == valid);
       BOOST_CHECK(result.at("matchedEpochs") == matched);
     }
@@ -282,6 +367,7 @@ public:
   }
 
   Path root;
+  bool references = false;
 };
 
 } // namespace
@@ -728,6 +814,76 @@ BOOST_AUTO_TEST_CASE(LaterRequesterDisagreementDoesNotHideAnEarlierDifference)
                  0.01, 0, "logit 2 is outside tolerance");
   capture.reject("earlier-stage", "right/1.json", "/record/gguf/layerBegin",
                  0, 1, "stage boundary differs");
+}
+
+BOOST_AUTO_TEST_CASE(ReferencePairComparesUnsplitIncrementalAgainstFullPrefix)
+{
+  PrefixCaptures capture;
+  capture.prepareBlockReferences(127);
+  capture.check("references-match", true, 3);
+  capture.reject("references-tokenizer", "policy", "/tokenizerDigest", "sha256:short",
+                 -1, "invalid tokenizer digest");
+  capture.reject("references-boolean", "policy", "/logitsAbsoluteTolerance", true,
+                 -1, "invalid tolerance");
+  capture.reject("references-negative", "policy", "/stateAbsoluteTolerance", -1e-100,
+                 -1, "invalid tolerance");
+  capture.reject("references-layer-boolean", "policy",
+                 "/layerOracle/routeWeightAbsoluteTolerance", false, 0, "invalid tolerance");
+}
+
+BOOST_AUTO_TEST_CASE(ReferencePairRechecksHistoryAndTheLastScore)
+{
+  PrefixCaptures capture;
+  capture.prepareBlockReferences(127);
+  const auto fresh = "reference/prefix-2";
+  capture.writeReference(fresh, 0, "/tensors/engram_ids-0/values/0", 1);
+  capture.check("references-history", false, 2, "layer integer differs: engram_ids-0 at 0");
+  capture.writeReference(fresh, 0);
+  // The error is below 0.001, but the tie changes the greedy choice to token 0.
+  capture.writeReference("incremental", 2, "/rounds/0/logits/0", 1.0);
+  capture.check("references-tie", false, 2, "incremental greedy token differs");
+  capture.writeReference("incremental", 2, "/rounds/0/logits/2", 1.002);
+  capture.check("references-score", false, 2, "logit 2 is outside tolerance");
+  capture.writeReference("incremental", 2);
+  capture.check("references-restored", true, 3);
+}
+
+BOOST_AUTO_TEST_CASE(ReferencePairRejectsIdentityAndIncompleteEvidence)
+{
+  PrefixCaptures capture;
+  capture.prepareBlockReferences(127);
+  const auto fresh = "reference/prefix-2";
+  capture.writeReference(fresh, 0, "/epoch", 1);
+  capture.check("references-block-epoch", false, 2, "reference block identity differs");
+  capture.writeReference(fresh, 0, "/stateIdentities/h.1/rank", 1);
+  capture.check("references-rank", false, 2, "invalid frozen value: rank");
+  capture.writeReference(fresh, 0, "/stateIdentities/h.1/epoch", 1);
+  capture.check("references-epoch", false, 2, "reference state identity differs");
+  capture.writeReference(fresh, 0);
+  capture.reject("references-prompt", "incremental/complete.json", "/promptTokens/0", 1,
+                 -1, "reference completion does not match");
+  capture.reject("references-token", "reference/prefix-2/complete.json", "/generatedTokens/0",
+                 0, 2, "reference block token differs from its completion");
+  capture.reject("references-context", "reference/prefix-1/complete.json", "/llamaContext",
+                 512, 1, "reference allocated contexts differ");
+  capture.reject("references-prefix", "reference/prefix-2/complete.json", "/promptTokens/127",
+                 0, 2, "full-prefix reference completion does not match");
+  capture.save("incremental/extra.json", PrefixCaptures::Json::object());
+  capture.check("references-extra", false, -1, "unexpected reference entry");
+  std::filesystem::remove(capture.root / "incremental/extra.json");
+  const auto last = capture.root / fresh / "complete.json";
+  std::filesystem::rename(last, capture.root / "missing-complete");
+  capture.check("references-missing", false, 2, "incomplete reference directory");
+  capture.writeReference("incremental", 1, "/rounds/0/logits/0", 1.01);
+  capture.check("references-earlier", false, 1, "logit 0 is outside tolerance");
+  std::filesystem::rename(capture.root / "missing-complete", last);
+  const auto lastChunk = capture.root / "incremental/epoch-2.ggcap";
+  std::filesystem::rename(lastChunk, capture.root / "missing-chunk");
+  capture.check("references-earlier-b", false, 1, "logit 0 is outside tolerance");
+  capture.writeReference("incremental", 1);
+  capture.check("references-missing-b", false, 2, "GGUF capture open failed");
+  std::filesystem::rename(capture.root / "missing-chunk", lastChunk);
+  capture.check("references-recovered", true, 3);
 }
 
 BOOST_AUTO_TEST_CASE(BlockCaptureChecksTheFrozenVocabularyBeforeOpeningEpochs)

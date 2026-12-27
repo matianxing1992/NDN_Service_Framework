@@ -120,10 +120,25 @@ ndnsf-di-gguf-runner -m "$FIRST_SHARD" --tokens "$TOKEN_IDS" -n "$COUNT" -ngl 0 
    `epoch-0.ggcap`. A block capture accepts up to 129 input positions.
    Compare the same stage files and requester result with a copy of the
    policy that adds `"referenceMode": "full-prefix"`.
-3. Compare the two reference computations separately on identical prefixes.
-   Passing both stage comparisons does not establish agreement between
-   the references. Retain the first differing choice and stop comparing
-   downstream positions once their inputs differ.
+3. Compare the two references directly. Use the original `blocks-v1` policy
+   without `referenceMode`. Set `INCREMENTAL_DIR` to the directory containing
+   the incremental run's `complete.json` and `epoch-i.ggcap` files. Set
+   `FULL_PREFIX_DIR` to the parent of the `prefix-i` directories.
+
+   ```bash
+   ndnsf-di-gguf-compare --references oracle-policy.json "$INCREMENTAL_DIR" "$FULL_PREFIX_DIR"
+   ```
+
+   The result labeled `"comparison": "references"` checks the two unsplit
+   runs. It uses no Provider or Requester records. Check that the runner
+   reports the same `llamaContext` in every completion. This allocation may
+   exceed the requested `context`. The comparator accepts older fixtures
+   that omit the allocation everywhere. Those fixtures establish only the
+   requested length. Use numeric tolerances in the policy.
+   Keep all three results. A score can fall within the limit of both reference
+   scores even when they differ from one another by more than that limit.
+   Retain the first differing choice and stop comparing downstream positions
+   once their inputs differ.
 
 The comparator permits up to 32 predictions. The prompt length plus the
 prediction limit minus one must fit the context, which is at most 512.
