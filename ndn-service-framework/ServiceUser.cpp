@@ -12998,8 +12998,12 @@ namespace ndn_service_framework
         }
       };
       if (reference->manifestSourceSegments) {
+        // A burst of 64 replies at 4 KiB each can overflow a UDP receive queue
+        // before the forwarder drains it. Preserve the bulk window for paged results.
+        const bool paged = SegmentManifestVerifier::pageCountFor(
+          *reference->manifestSourceSegments) != 0;
         const auto window = std::clamp(
-          intEnvOrDefault("NDNSF_RESPONSE_LARGE_FETCH_INIT_CWND", 64), 1, 256);
+          intEnvOrDefault("NDNSF_RESPONSE_LARGE_FETCH_INIT_CWND", paged ? 64 : 16), 1, 256);
         const auto groupAt = [reference = *reference, binding = *binding, authority, current](uint32_t groupId)
             -> std::optional<detail::SegmentManifestFetch::Group> {
           if (!current() || !authority().first)
