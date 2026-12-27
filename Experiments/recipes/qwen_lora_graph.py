@@ -208,14 +208,15 @@ def _tail(frozen: dict[str, np.ndarray], training: bool) -> onnx.ModelProto:
 
 
 def write_graphs(asset_root: Path, output: Path, up_down: bool = False,
-                 two_blocks: bool = False) -> None:
+                 two_blocks: bool = False, trim_padding: bool = False) -> None:
     """Write paired, self-contained FULL ONNX_SOURCE graphs for the installed probe."""
     frozen = load_frozen(asset_root, up_down, two_blocks)
     if two_blocks:
         from qwen_lora_blocks import block_tail
     output.mkdir(parents=True, exist_ok=True)
     for filename, training in (("train.onnx", True), ("predict.onnx", False)):
-        model = block_tail(frozen, training, BLOCK_TOKENS) if two_blocks else _tail(frozen, training)
+        model = (block_tail(frozen, training, BLOCK_TOKENS, trim_padding=training and trim_padding)
+                 if two_blocks else _tail(frozen, training))
         if model.ByteSize() >= (16 if two_blocks else 8) << 20:
             raise ValueError(f"{filename} exceeds the training catalog size bound")
         onnx.save_model(model, output / filename)

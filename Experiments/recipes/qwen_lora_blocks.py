@@ -7,12 +7,14 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 
 
-def block_tail(frozen: dict[str, np.ndarray], training: bool, tokens: int) -> onnx.ModelProto:
+def block_tail(frozen: dict[str, np.ndarray], training: bool, tokens: int,
+               trim_padding: bool = False) -> onnx.ModelProto:
     """Differentiate the final query through all valid keys, values and residuals."""
     def port(name, *dims):
         return helper.make_tensor_value_info(name, TensorProto.FLOAT, dims)
 
-    rows = 4 * tokens
+    batch = "active_batch" if trim_padding else 4
+    rows = "active_tokens" if trim_padding else 4 * tokens
     inputs = [port("X", 4, tokens * 1024 + 1)]
     if training:
         inputs.extend([port("Y", 4, 4), port("mask", 4, 1)])
@@ -30,8 +32,7 @@ def block_tail(frozen: dict[str, np.ndarray], training: bool, tokens: int) -> on
         "alpha_over_rank": np.array([2], dtype=np.float32),
         "axis1": np.array([1], dtype=np.int64),
     }
-    nodes = [helper.make_node("Split", ["X", "widths"], ["flat", "length"], name="split_X",
-                              axis=1)]
+    nodes = []
     intermediates = []
 
     def op(kind, name, *args, **attrs):
@@ -39,6 +40,9 @@ def block_tail(frozen: dict[str, np.ndarray], training: bool, tokens: int) -> on
         return name
 
     def reshape(name, value, *dims):
+        # One leading dimension can be inferred from the selected row count.
+        if isinstance(dims[0], str):
+            dims = (-1, *dims[1:])
         key = "shape_" + "_".join(map(str, dims))
         constants[key] = np.array(dims, dtype=np.int64)
         return op("Reshape", name, value, key)
@@ -96,9 +100,23 @@ def block_tail(frozen: dict[str, np.ndarray], training: bool, tokens: int) -> on
         op("Concat", name, name + "L", name + "R", axis=-1)
 
     def last(name, source):
-        reshape(name + "Rows", source, 4, tokens, 1024)
+        reshape(name + "Rows", source, batch, tokens, 1024)
         op("Mul", name + "Selected", name + "Rows", "selector")
         op("ReduceSum", name, name + "Selected", "axis1", keepdims=0)
+
+    x, y, mask = "X", "Y", "mask"
+    if trim_padding:
+        # Keep through the last live row, including any holes. For an empty mask
+        # keep one zero-weight row so the attention and reductions stay defined.
+        constants["rowEnds"] = np.arange(1, 5, dtype=np.int64)[:, None]
+        constants["minRows"] = np.array([1], dtype=np.int64)
+        op("Cast", "liveSamples", mask, to=TensorProto.BOOL)
+        op("Where", "ends", "liveSamples", "rowEnds", "minRows")
+        op("ReduceMax", "end", "ends", axes=[0], keepdims=0)
+        x, y, mask = (op("Slice", "active" + name, name, "axis0", "end", "axis0")
+                      for name in (x, y, mask))
+    nodes.append(helper.make_node("Split", [x, "widths"], ["flat", "length"], name="split_X",
+                                  axis=1))
 
     # An empty batch slot has mask=0. Give it a single zero key so its
     # softmax and the corresponding backward pass are always well defined.
@@ -106,9 +124,9 @@ def block_tail(frozen: dict[str, np.ndarray], training: bool, tokens: int) -> on
     op("Sub", "lastIndex", "safeLength", "one")
     op("Equal", "isLast", "positions", "lastIndex")
     op("Cast", "lastMask", "isLast", to=TensorProto.FLOAT)
-    reshape("selector", "lastMask", 4, tokens, 1)
+    reshape("selector", "lastMask", batch, tokens, 1)
     op("Less", "valid", "positions", "safeLength")
-    reshape("validKeys", "valid", 4, 1, 1, tokens)
+    reshape("validKeys", "valid", batch, 1, 1, tokens)
     op("Less", "live", "positions", "length")
     reshape("validRows", "live", rows, 1)
     reshape("padded", "flat", rows, 1024)
@@ -122,18 +140,18 @@ def block_tail(frozen: dict[str, np.ndarray], training: bool, tokens: int) -> on
 
     # One [2,128] query matrix per KV head. This groups the 16 contiguous
     # query heads in pairs without duplicating any of the 8 KV heads.
-    project("q", "attnLast", "q", 4)
+    project("q", "attnLast", "q", batch)
     project("k", "attnX", "k", rows)
     project("v", "attnX", "v", rows)
-    reshape("qHeads", "q", 4, 8, 2, 128)
-    reshape("kHeads", "k", 4, tokens, 8, 128)
-    reshape("vHeads", "v", 4, tokens, 8, 128)
+    reshape("qHeads", "q", batch, 8, 2, 128)
+    reshape("kHeads", "k", batch, tokens, 8, 128)
+    reshape("vHeads", "v", batch, tokens, 8, 128)
     rms("qUnitScaled", "qHeads", "qNorm")
     rms("kUnitScaled", "kHeads", "kNorm")
     for trig in ("cos", "sin"):
         table = trig.capitalize()
         op("MatMul", "last" + table, "lastMask", trig)
-        reshape("q" + table, "last" + table, 4, 1, 1, 64)
+        reshape("q" + table, "last" + table, batch, 1, 1, 64)
         reshape("k" + table, trig, 1, tokens, 1, 64)
     rotate("query", "qUnitScaled", "q")
     rotate("rotatedK", "kUnitScaled", "k")
@@ -144,11 +162,11 @@ def block_tail(frozen: dict[str, np.ndarray], training: bool, tokens: int) -> on
     op("Where", "scores", "validKeys", "scaledScores", "negative")
     op("Softmax", "attention", "scores", axis=-1)
     op("MatMul", "heads", "attention", "value")
-    reshape("context", "heads", 4, 2048)
-    project("o", "context", "o", 4)
+    reshape("context", "heads", batch, 2048)
+    project("o", "context", "o", batch)
     op("Add", "h", "residual", "o")
     rms("x", "h", "postNorm")
-    mlp("", "x", 4)
+    mlp("", "x", batch)
     op("Add", "z", "h", "adapted")
     rms("hidden", "z", "norm")
     op("Transpose", "headT", "head", perm=[1, 0])
@@ -192,19 +210,19 @@ def block_tail(frozen: dict[str, np.ndarray], training: bool, tokens: int) -> on
             op("MatMul", d + "A", d + "LowT", source)
 
         def scatter_last(name, dy):
-            reshape(name + "Last", dy, 4, 1, 1024)
+            reshape(name + "Last", dy, batch, 1, 1024)
             op("Mul", name + "Rows", name + "Last", "selector")
             reshape(name, name + "Rows", rows, 1024)
 
         op("LogSoftmax", "logp", "logits", axis=1)
-        op("Mul", "chosen", "Y", "logp")
+        op("Mul", "chosen", y, "logp")
         op("Neg", "nll", "chosen")
         op("ReduceSum", "rowLoss", "nll", "axis1", keepdims=1)
-        op("Mul", "masked", "rowLoss", "mask")
+        op("Mul", "masked", "rowLoss", mask)
         op("ReduceSum", "lossSum", "masked", "axis0", keepdims=0)
         op("Softmax", "prob", "logits", axis=1)
-        op("Sub", "error", "prob", "Y")
-        op("Mul", "dLogits", "error", "mask")
+        op("Sub", "error", "prob", y)
+        op("Mul", "dLogits", "error", mask)
         op("MatMul", "dHidden", "dLogits", "head")
         rms_grad("dZ", "dHidden", "hidden", "norm")
         adapter_grad("", "dZ", "u")
@@ -225,7 +243,7 @@ def block_tail(frozen: dict[str, np.ndarray], training: bool, tokens: int) -> on
         input_grad("dContext", "dH", "o")
 
         # Batched products sum the two query-head contributions for each KV head.
-        reshape("dHeads", "dContext", 4, 8, 2, 128)
+        reshape("dHeads", "dContext", batch, 8, 2, 128)
         op("Transpose", "attentionT", "attention", perm=[0, 1, 3, 2])
         op("MatMul", "dValue", "attentionT", "dHeads")
         op("Transpose", "dVHeads", "dValue", perm=[0, 2, 1, 3])
@@ -246,7 +264,7 @@ def block_tail(frozen: dict[str, np.ndarray], training: bool, tokens: int) -> on
         rotate("dKNorm", "dRotatedK", "k", inverse=True)
         rms_grad("dQHeads", "dQNorm", "qUnitScaled", "qNorm")
         rms_grad("dKHeads", "dKNorm", "kUnitScaled", "kNorm")
-        reshape("dQ", "dQHeads", 4, 2048)
+        reshape("dQ", "dQHeads", batch, 2048)
         reshape("dK", "dKHeads", rows, 1024)
         input_grad("dAttnLast", "dQ", "q")
         input_grad("dAttnK", "dK", "k")
@@ -261,8 +279,11 @@ def block_tail(frozen: dict[str, np.ndarray], training: bool, tokens: int) -> on
         outputs = [port("lossSum", 1), port("dA", 2, 3072), port("dB", 1024, 2),
                    port("dprevA", 2, 3072), port("dprevB", 1024, 2)]
 
+    graph_name = "qwen3_lora_train" if training else "qwen3_lora_predict"
+    if trim_padding:
+        graph_name += "_trimmed"
     graph = helper.make_graph(
-        nodes, "qwen3_lora_train" if training else "qwen3_lora_predict", inputs, outputs,
+        nodes, graph_name, inputs, outputs,
         initializer=[numpy_helper.from_array(value, key) for key, value in constants.items()],
         value_info=intermediates)
     model = helper.make_model(graph, ir_version=7, opset_imports=[

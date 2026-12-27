@@ -464,7 +464,7 @@ def prepare(args):
     holdout = forward(args, test, features=True)
     independent = reference(test, holdout)
     adapted, _ = independent.compute(slice(None), *selected)
-    write_graphs(args.asset_root, root, args.up_down, args.two_blocks)
+    write_graphs(args.asset_root, root, args.up_down, args.two_blocks, args.trim_padding)
     trial = summary["selected"]
     recipe = dict(schema=oracle.schema,
                   base_sha256=MODEL["files"]["sourceModel"]["sha256"],
@@ -716,6 +716,8 @@ def main():
                            help="keep each scene in one microbatch")
     prepare_cli.add_argument("--global-batch", type=int, choices=(8, 16), default=8,
                              help="rows per update (default 8, 16 requires --two-blocks)")
+    prepare_cli.add_argument("--trim-padding", action="store_true",
+                             help="skip trailing masked batch rows in two-block training")
     export_cli = modes.add_parser("export")
     export_cli.add_argument("--data-dir", type=Path, required=True)
     export_cli.add_argument("--probe-root", type=Path, required=True)
@@ -742,6 +744,8 @@ def main():
         parser.error("--two-blocks requires --group-pairs")
     if args.mode == "prepare" and args.global_batch == 16 and not args.two_blocks:
         parser.error("--global-batch 16 requires --two-blocks")
+    if args.mode == "prepare" and args.trim_padding and not args.two_blocks:
+        parser.error("--trim-padding requires --two-blocks")
     validate_manifest(args.asset_root / "asset-manifest.json", MODEL)
     if args.mode == "prepare":
         prepare(args)

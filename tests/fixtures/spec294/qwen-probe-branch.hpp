@@ -183,7 +183,8 @@ readLabel(const NativeJson& sample)
 }
 
 std::string
-readGraph(const std::filesystem::path& file, const std::string& digest, const std::string& schema)
+readGraph(const std::filesystem::path& file, const std::string& digest, const std::string& schema,
+          bool training)
 {
   const auto limits = catalogLimits(schema);
   if (std::filesystem::file_size(file) > limits.sourceBytes)
@@ -221,14 +222,19 @@ readGraph(const std::filesystem::path& file, const std::string& digest, const st
         Shape(tensor.dims().begin(), tensor.dims().end()) != expected->second)
       throw std::runtime_error("Qwen frozen tensor type or shape mismatch: " + tensor.name());
   }
+  const bool trimmed = training && schema == TWO_BLOCK_SCHEMA &&
+                       model.graph().name() == "qwen3_lora_train_trimmed";
   for (const auto& value : model.graph().value_info()) {
     const auto found = outputs.find(value.name());
     if (found == outputs.end())
       continue;
     const auto& tensor = value.type().tensor_type();
     const auto& shape = tensor.shape();
+    const auto rows = found->second[0];
+    const auto* symbol = rows == static_cast<std::int64_t>(BATCH)
+                         ? "active_batch" : "active_tokens";
     if (tensor.elem_type() != onnx::TensorProto::FLOAT || shape.dim_size() != 2 ||
-        shape.dim(0).dim_value() != found->second[0] ||
+        (trimmed ? shape.dim(0).dim_param() != symbol : shape.dim(0).dim_value() != rows) ||
         shape.dim(1).dim_value() != found->second[1])
       throw std::runtime_error("Qwen projection output shape mismatch: " + value.name());
     outputs.erase(found);
@@ -295,10 +301,11 @@ readRecipe(const std::filesystem::path& directory, std::uint64_t replicas)
   if (document.at("base_sha256") != BASE_SHA256)
     throw std::runtime_error("Qwen source model digest differs from the pinned model");
   recipe.train = readGraph(directory / "train.onnx",
-                           "sha256:" + document.at("train_sha256").get<std::string>(), recipe.schema);
+                           "sha256:" + document.at("train_sha256").get<std::string>(),
+                           recipe.schema, true);
   recipe.predict = readGraph(directory / "predict.onnx",
                              "sha256:" + document.at("predict_sha256").get<std::string>(),
-                             recipe.schema);
+                             recipe.schema, false);
   recipe.learningRate = document.at("learning_rate").get<double>();
   if (!std::isfinite(recipe.learningRate) || recipe.learningRate <= 0 ||
       !document.at("steps").is_number_unsigned())
@@ -460,7 +467,7 @@ checkModel(const NativeJson& manifest, const TrainingProgram& program)
   const auto graph = [&manifest, &schema] (const std::string& kind) {
     const auto digest = manifest.at(kind + "_source_digest").get<std::string>();
     const auto bytes = readGraph(manifest.at(kind + "_model_file").get<std::string>(),
-                                 digest, schema);
+                                 digest, schema, kind == "training");
     const auto catalog = nativeParseJson(readFile(manifest.at(kind + "_catalog").get<std::string>()));
     if (digest != catalog.at("source").at("digest") ||
         catalog.at("source").at("file") != manifest.at(kind + "_model_file"))

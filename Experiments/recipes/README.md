@@ -924,6 +924,14 @@ Use that same directory for both layouts. For a matched star run, pass
 for the parallel run. Compare the first SDK training interval separately from
 the median of the next three requests. Each request starts from the original factors.
 
+To keep the original 32 updates, use
+`qwen_routing prepare --group-pairs --two-blocks --trim-padding --data-dir "$HOST/trimmed"`.
+Use the same prepared directory for the single- and four-Provider runs.
+The training graph keeps the four-row interface and skips rows after the last
+nonzero mask entry. A completely masked batch retains one zero-weight row.
+At the default global batch of eight, each of four Providers computes two rows.
+The prediction graph and the order of the training examples stay fixed.
+
 For a single-Provider control use `--providers 1`. For both four-Provider runs
 use `--providers 4 --sites constrained --placement fixed`. Add
 `--hierarchical --binary-optimizer-digest` to the second four-Provider run.
