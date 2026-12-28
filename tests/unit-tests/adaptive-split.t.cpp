@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeJointSplitPlacementCoordinator.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
@@ -197,7 +198,17 @@ BOOST_AUTO_TEST_CASE(WholeModelFallbackKeepsAdaptiveIdentityAndPreparedRole)
   BOOST_CHECK_EQUAL(loaded.jointLayerProfile.totalLayers, 4U);
   BOOST_REQUIRE(loaded.planningCache);
   BOOST_REQUIRE_EQUAL(loaded.planningCache->candidates.size(), 1U);
+  const std::vector<std::string> peers{"/p/a", "/p/b"};
+  const auto fixed = buildNativePlacementProbeAllowlistV4(*loaded.planningCache, 8, peers);
+  BOOST_REQUIRE(fixed);
+  BOOST_CHECK(fixed->goodputEdges.empty());
+  const auto adaptive = buildNativePlacementProbeAllowlistV4(*loaded.planningCache, 8,
+                                                              peers, loaded.adaptiveSplitter);
+  BOOST_REQUIRE(adaptive);
+  BOOST_CHECK_EQUAL(adaptive->goodputEdges.size(), 2U);
+  BOOST_CHECK_EQUAL(adaptive->rttPairs.size(), 2U);
   const auto& prepared = loaded.planningCache->candidates.front();
+  BOOST_CHECK_EQUAL(loaded.jointLayerProfile.sourceLimitBytes, prepared.roles.front().maxSourceBytes);
   BOOST_CHECK_EQUAL(prepared.candidate.splitter.name, "native-qwen-adaptive-split");
   BOOST_REQUIRE_EQUAL(prepared.roles.size(), 1U);
   BOOST_CHECK_EQUAL(prepared.roles.front().role, "/LLM/Pipeline/Stage/0");
@@ -394,6 +405,54 @@ BOOST_AUTO_TEST_CASE(CoordinatorCoversSkeletonsMergesAdjacentAndSplitsPrepareWai
   BOOST_CHECK(sawTpAsym);
   BOOST_CHECK(sawHybrid);
 
+  auto pair = req;
+  pair.providers.resize(2);
+  NativeOfferBindingContext context;
+  context.placementObservationSnapshot = NativeJson::object();
+  const NativeJson ab{{"src_provider", "/p/a"}, {"dst_provider", "/p/b"}};
+  const NativeJson ba{{"src_provider", "/p/b"}, {"dst_provider", "/p/a"}};
+  context.allowedGoodputEdges = {ab, ba};
+  context.allowedRttPairs = {ab};
+  BOOST_CHECK(bindJointPlacementLinks(pair, context, 1).observers.empty());
+  context.allowedRttPairs.push_back(ba);
+  const auto probe = bindJointPlacementLinks(pair, context, 1);
+  BOOST_REQUIRE_EQUAL(probe.observers.size(), 2U);
+  BOOST_CHECK_EQUAL(probe.observers[0].rttPairs.size(), 1U);
+  BOOST_CHECK_EQUAL(probe.observers[0].goodputEdges.size(), 1U);
+  context.placementProbeRoundCompleted = true;
+  BOOST_CHECK(bindJointPlacementLinks(pair, context, 1).observers.empty());
+  const NativeJointSkeleton pp{NativeJointSkeletonMode::PIPELINE, 2, {1, 1}, {}};
+  BOOST_CHECK(!coordinator.solve(pair, pp, {}));
+  pair.edges = req.edges;
+  const auto split = coordinator.solve(pair, pp, {});
+  BOOST_REQUIRE(split);
+  BOOST_CHECK_EQUAL(split->stageLayers.size(), 2U);
+  BOOST_CHECK_NE(split->stageProviders.front(), split->stageProviders.back());
+  pair.providers[0].estimatedWaitMs = 10;
+  pair.providers[1].estimatedWaitMs = 20;
+  const auto concurrent = coordinator.solve(pair, pp, {});
+  BOOST_REQUIRE(concurrent);
+  BOOST_CHECK_EQUAL(concurrent->estimatedQueueWaitMs, 20.0);
+  pair.layerProfile.sourceLimitBytes = 5 * GiB;
+  pair.layerProfile.assemblyLimitBytes = 3 * GiB;
+  pair.skeletons = {{NativeJointSkeletonMode::SINGLE, 1, {1}, {}}, pp};
+  const auto forced = coordinator.run(pair);
+  BOOST_REQUIRE(!forced.candidates.empty());
+  for (const auto& candidate : forced.candidates)
+    BOOST_CHECK_EQUAL(candidate.stageLayers.size(), 2U);
+  pair.providers[1].prefillMsPerLayer = pair.providers[0].prefillMsPerLayer;
+  pair.providers[1].decodeMsPerLayer = pair.providers[0].decodeMsPerLayer;
+  pair.providers[1].cpuMillicores = pair.providers[0].cpuMillicores;
+  const auto tied = coordinator.run(pair);
+  BOOST_REQUIRE_EQUAL(tied.candidates.size(), 1U);
+  BOOST_CHECK_EQUAL(tied.candidates.front().stageLayers.front().second, 14U);
+  pair.providers[1].hostMemoryBytes = 5 * GiB;
+  BOOST_CHECK(coordinator.run(pair).candidates.empty());
+
+  auto tinyBudget = req;
+  tinyBudget.maxPolicyMs = 1e-9;
+  BOOST_CHECK(coordinator.run(tinyBudget).budgetExhausted);
+  BOOST_CHECK_THROW(NativeJointSplitPlacementCoordinator(4, 2).run(req), std::invalid_argument);
   const auto runRes = coordinator.run(req);
   BOOST_CHECK(!runRes.budgetExhausted);
   BOOST_REQUIRE(!runRes.candidates.empty());
@@ -418,6 +477,20 @@ BOOST_AUTO_TEST_CASE(CoordinatorCoversSkeletonsMergesAdjacentAndSplitsPrepareWai
     BOOST_CHECK_CLOSE(waitCand->estimatedQueueWaitMs, 2000.0, 1e-6);
   else
     BOOST_CHECK_EQUAL(waitCand->estimatedQueueWaitMs, 0.0);
+
+  waitReq.providers.resize(1);
+  auto& busy = waitReq.providers.front();
+  busy.queueDepth = 2;
+  busy.workerCount = 2;
+  busy.estimatedWaitMs = 0;
+  const auto ready = coordinator.solve(waitReq, single, {});
+  BOOST_REQUIRE(ready);
+  BOOST_CHECK_EQUAL(ready->estimatedQueueWaitMs, 0.0);
+  busy.estimatedWaitMs.reset();
+  const auto queued = coordinator.solve(waitReq, single, {});
+  BOOST_REQUIRE(queued);
+  BOOST_CHECK_CLOSE(queued->estimatedQueueWaitMs,
+                    ready->estimatedPrefillMs + ready->estimatedDecodeMs, 1e-6);
 
   // Per-role cold ceiling (C11) stays bounded and <= profile ceiling.
   const auto small = detail::roleMaxAssembledBytes(300ULL << 20, 400ULL << 20, 3400ULL << 20);

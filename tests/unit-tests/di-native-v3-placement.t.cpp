@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-probe-budget.hpp"
 #include "tests/fixtures/test-resource-paths.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeJointSplitPlacementCoordinator.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV3.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
@@ -8499,6 +8500,26 @@ BOOST_AUTO_TEST_CASE(Spec196PlacementRequestsOnlyItsMissingDirectedGoodputEdges)
   unstableRow["probe_train_goodput_mbps"] = nullptr;
   unstableRow["probe_rate_status"] = "UNKNOWN";
   unstableRow["probe_rate_reason"] = "ARRIVAL_DISPERSION_UNSTABLE";
+  // A fully validated, unstable train still carries a usable payload span.
+  auto spanContext = verifiedContext;
+  spanContext.placementObservationSnapshot = mergeNativePlacementProbeRoundV1(
+    typedSnapshot, unstable, input.context, 200).value;
+  NativeJointSplitPlacementRequest joint;
+  for (const auto& name : {edge.sourceProvider, edge.destinationProvider}) {
+    NativeJointProviderProfile peer;
+    peer.provider = name;
+    peer.hostMemoryBytes = peer.stagingBytes = 1ULL << 30;
+    peer.cpuMillicores = peer.roleCpuMillicores = 1000;
+    peer.prefillMsPerLayer = peer.decodeMsPerLayer = 1;
+    joint.providers.push_back(peer);
+  }
+  bindJointPlacementLinks(joint, spanContext, 200);
+  BOOST_REQUIRE_EQUAL(joint.edges.size(), 1U);
+  BOOST_CHECK_CLOSE(joint.edges.at({edge.sourceProvider, edge.destinationProvider}).bandwidthMbps,
+                    8.0, 1e-6);
+  bindJointPlacementLinks(joint, spanContext, 901);
+  BOOST_CHECK(joint.edges.empty());
+
   const auto remeasurement = selectNativePlacementProbeRemeasurementV1(input.context, unstable, 200);
   BOOST_REQUIRE_EQUAL(remeasurement.observers.size(), 1U);
   BOOST_CHECK_EQUAL(remeasurement.observers.front().observerProvider, requested.observerProvider);
@@ -8556,6 +8577,8 @@ BOOST_AUTO_TEST_CASE(Spec196PlacementRequestsOnlyItsMissingDirectedGoodputEdges)
   sampledContext.placementProbeRoundCompleted = true;
   sampledContext.placementObservationSnapshot = partial.value;
   sampledContext.placementObservationSnapshotDigest = partial.digest;
+  bindJointPlacementLinks(joint, sampledContext, 200);
+  BOOST_CHECK(joint.edges.empty());
   const auto sampledPlan = strategy.proposeRoles(sampledContext,
     input.ackDigest, input.roles, input.offers, 200);
   BOOST_REQUIRE(sampledPlan.placementDecisionV4);

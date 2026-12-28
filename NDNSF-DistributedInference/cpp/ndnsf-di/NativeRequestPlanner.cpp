@@ -1,3 +1,4 @@
+#include "detail/placement-host-memory.hpp"
 #include <iostream>
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-probe-budget.hpp"
@@ -307,8 +308,15 @@ prefillTokenCount(const NativeEncodedRequest& request, const std::string& tokenI
 
 using GraphInputDimensions = std::map<std::string, std::int64_t>;
 
-GraphInputDimensions
-bindGraphInputDimensions(const NativeGraphSnapshot& graph, const NativeEncodedRequest& request)
+struct BoundInputShapes
+{
+  GraphInputDimensions prefill;
+  GraphInputDimensions decode;
+};
+
+BoundInputShapes
+bindGraphInputDimensions(const NativeGraphSnapshot& graph, const NativeEncodedRequest& request,
+                         const std::string& tokenInputName)
 {
   try {
     if (request.recovery || request.wire.size() > (32ULL << 20))
@@ -319,7 +327,7 @@ bindGraphInputDimensions(const NativeGraphSnapshot& graph, const NativeEncodedRe
     const auto payload = inlineRequestPayload(*envelope, request.logicalInputDigest);
     if (!payload || !isEncodedTensorBundle(*payload)) return {};
     const auto tensors = decodeTensorBundleViews(*payload);
-    GraphInputDimensions dimensions;
+    BoundInputShapes dimensions;
     for (const auto& input : graph.modelInputs) {
       const auto found = std::find_if(tensors.begin(), tensors.end(),
         [&](const auto& tensor) { return tensor.name == input.name; });
@@ -336,8 +344,15 @@ bindGraphInputDimensions(const NativeGraphSnapshot& graph, const NativeEncodedRe
         else {
           const auto& symbol = std::get<std::string>(input.shape[axis]);
           if (symbol.empty()) continue;
-          const auto [value, inserted] = dimensions.emplace(symbol, size);
+          const auto [value, inserted] = dimensions.prefill.emplace(symbol, size);
           if (!inserted && value->second != size) return {};
+          // Feedback is one int64 token. Bind only the batch and sequence
+          // symbols proven by the named token input. Masks and KV lengths
+          // may grow and cannot be copied from the initial input.
+          if (!tokenInputName.empty() && input.name == tokenInputName &&
+              found->elementType == TensorElementType::Int64 &&
+              input.shape.size() == 2 && found->shape.front() == 1)
+            dimensions.decode.emplace(symbol, 1);
         }
       }
     }
@@ -834,8 +849,8 @@ void mergeTargetedPlacementProbeRound(
 
         const auto kind = observation.at("kind").get<std::string>();
         if (kind == "active_probe_goodput") {
-          // Total payload/elapsed remains diagnostic. Only the dedicated
-          // burst timing metadata can supply a placement rate.
+          // V2 can price a verified payload span if the dedicated train
+          // estimate is unstable. Preserve the measured Data direction.
           const bool profileValidated = observation.value("probe_profile_validated", false);
           const auto edge = std::make_pair(target, requested.observerProvider);
           if (!requestedGoodput.count(edge) || !seenGoodput.insert(edge).second)
@@ -886,6 +901,7 @@ void mergeTargetedPlacementProbeRound(
 
           NativeJson row{
             {"kind", "ACTIVE_PROBE_GOODPUT"},
+            {"direction_semantics", "PAYLOAD_SOURCE_TO_RECEIVER"},
             {"src_peer", target}, {"dst_peer", requested.observerProvider},
             {"src_boot_epoch", targetOffer->second->at("boot_epoch")},
             {"dst_boot_epoch", observerBoot},
@@ -1907,6 +1923,7 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
   if (!snapshot.is_object() || !snapshot.contains("provider_offers") ||
       !snapshot.at("provider_offers").is_array())
     return request;
+  std::size_t tensorPeers = 0;
   for (const auto& row : snapshot.at("provider_offers")) {
     if (!row.is_object() || !row.contains("provider") || !row.at("provider").is_string() ||
         !row.contains("values") || !row.at("values").is_object())
@@ -1914,41 +1931,20 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
     NativeJointProviderProfile profile;
     profile.provider = row.at("provider").get<std::string>();
     const auto& values = row.at("values");
-    const auto threads = [&] {
-      const auto found = threadsByProvider.find(profile.provider);
-      return found == threadsByProvider.end() ? std::uint32_t{1} : found->second;
-    }();
-    profile.roleCpuMillicores = 1000ULL * std::max<std::uint32_t>(1, threads);
+    const auto admitted = threadsByProvider.find(profile.provider);
+    if (admitted == threadsByProvider.end() || !admitted->second)
+      continue;
+    const auto threads = admitted->second;
+    profile.roleCpuMillicores = detail::roleCpuMillicores("onnxruntime-cpu", threads);
+    profile.cpuMillicores = detail::advertisedCpuMillicores(row).value_or(0);
+    profile.hostMemoryBytes = detail::advertisedHostMemoryBytes(row).value_or(0);
+    profile.stagingBytes = detail::advertisedDiskBytes(row).value_or(0);
     if (values.contains("resources") && values.at("resources").is_object()) {
       const auto& resources = values.at("resources");
+      profile.cpuThrottledRatio = resources.value("cpu_throttled_ratio", 0.0);
       if (resources.contains("limits") && resources.at("limits").is_object()) {
         const auto& limits = resources.at("limits");
-        if (limits.contains("cpu_millicores"))
-          profile.cpuMillicores = jointUnsigned(limits.at("cpu_millicores")).value_or(0);
-        if (limits.contains("nic_bytes_per_second")) {
-          const auto bytesPerSecond =
-            jointUnsigned(limits.at("nic_bytes_per_second")).value_or(0);
-          profile.bandwidthMbps = static_cast<double>(bytesPerSecond) * 8.0 / 1.0e6;
-        }
-      }
-      if (resources.contains("host_available_memory_bytes"))
-        profile.hostMemoryBytes =
-          jointUnsigned(resources.at("host_available_memory_bytes")).value_or(0);
-      if (resources.contains("limits") && resources.at("limits").is_object() &&
-          resources.at("limits").contains("host_memory_bytes")) {
-        const auto cap =
-          jointUnsigned(resources.at("limits").at("host_memory_bytes")).value_or(0);
-        if (cap != 0 && (profile.hostMemoryBytes == 0 || cap < profile.hostMemoryBytes))
-          profile.hostMemoryBytes = cap;
-      }
-      if (resources.contains("staging_available_bytes"))
-        profile.stagingBytes =
-          jointUnsigned(resources.at("staging_available_bytes")).value_or(0);
-      if (resources.contains("limits") && resources.at("limits").is_object() &&
-          resources.at("limits").contains("disk_bytes")) {
-        const auto cap = jointUnsigned(resources.at("limits").at("disk_bytes")).value_or(0);
-        if (cap != 0 && (profile.stagingBytes == 0 || cap < profile.stagingBytes))
-          profile.stagingBytes = cap;
+        profile.bandwidthMbps = limits.value("nic_bytes_per_second", 0.0) * 8.0 / 1.0e6;
       }
     }
     if (values.contains("capacity") && values.at("capacity").is_object() &&
@@ -1956,23 +1952,26 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
       const auto workers = jointUnsigned(values.at("capacity").at("worker_count")).value_or(1);
       profile.workerCount = std::max<std::uint64_t>(1, workers);
     }
-    if (values.contains("queue_depth"))
-      profile.queueDepth = jointUnsigned(values.at("queue_depth")).value_or(0);
-    if (values.contains("estimated_wait_ms")) {
-      if (const auto wait = jointNumber(values.at("estimated_wait_ms")))
-        profile.estimatedWaitMs = *wait;
-      else if (values.contains("estimated_wait_bound_ms"))
-        profile.estimatedWaitMs =
-          jointNumber(values.at("estimated_wait_bound_ms")).value_or(0.0);
-    }
-    else if (values.contains("estimated_wait_bound_ms"))
-      profile.estimatedWaitMs =
-        jointNumber(values.at("estimated_wait_bound_ms")).value_or(0.0);
+    const auto depth = values.contains("queue_depth") ?
+      jointUnsigned(values.at("queue_depth")) : std::nullopt;
+    profile.queueDepth = depth.value_or(0);
+    if (values.contains("estimated_wait_ms"))
+      profile.estimatedWaitMs = jointNumber(values.at("estimated_wait_ms"));
+    if (!profile.estimatedWaitMs && values.contains("estimated_wait_bound_ms"))
+      profile.estimatedWaitMs = jointNumber(values.at("estimated_wait_bound_ms"));
+    if (!depth && !profile.estimatedWaitMs)
+      continue;
     // Calibration v2 supplies three-state preparation and per-layer compute.
     if (const auto* calibration = runtime.placementCalibration.get()) {
       if (const auto* timing = calibration->timingFor(1, threads)) {
-        profile.prefillMsPerLayer = timing->prefillMsPerLayer;
-        profile.decodeMsPerLayer = timing->decodeMsPerLayer;
+        if (!profile.cpuMillicores) continue;
+        const auto scale = detail::effectiveCpuQuotaScale(
+          threads, profile.cpuMillicores, profile.cpuThrottledRatio);
+        const auto multiplier = static_cast<double>(timing->threads) / scale;
+        profile.prefillMsPerLayer = timing->prefillMsPerLayer * multiplier;
+        profile.decodeMsPerLayer = timing->decodeMsPerLayer * multiplier;
+        if (calibration->timingFor(2, threads))
+          ++tensorPeers;
         profile.coldMs = timing->coldMs;
         profile.assembledMs = timing->assembledMs;
         profile.warmMs = timing->warmMs;
@@ -1980,69 +1979,16 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
     }
     request.providers.push_back(std::move(profile));
   }
-  if (snapshot.contains("eligible_link_observations") &&
-      snapshot.at("eligible_link_observations").is_array()) {
-    for (const auto& entry : snapshot.at("eligible_link_observations")) {
-      if (!entry.is_object() || !entry.contains("row") || !entry.at("row").is_object())
-        continue;
-      const auto& row = entry.at("row");
-      if (!row.contains("src_peer") || !row.contains("dst_peer"))
-        continue;
-      const auto kind = row.value("kind", std::string{});
-      if (kind != "ACTIVE_PROBE_GOODPUT" && kind != "DATA_FETCH") continue;
-      const auto src = row.at("src_peer").get<std::string>();
-      const auto dst = row.at("dst_peer").get<std::string>();
-      NativeJointEdgeObservation edge;
-      const auto goodput = row.contains("goodput_mbps") ?
-        jointNumber(row.at("goodput_mbps")) : std::nullopt;
-      if (!goodput || *goodput <= 0.0) continue;
-      edge.bandwidthMbps = *goodput;
-      edge.measured = true;
-      if (row.contains("probe_rtt_ms") && row.at("probe_rtt_ms").is_array() &&
-          !row.at("probe_rtt_ms").empty()) {
-        std::vector<double> rtts;
-        for (const auto& value : row.at("probe_rtt_ms"))
-          if (const auto rtt = jointNumber(value)) rtts.push_back(*rtt);
-        if (!rtts.empty()) {
-          std::sort(rtts.begin(), rtts.end());
-          edge.rttMs = rtts[(rtts.size() - 1) * 9 / 10];
-        }
-      }
-      if (edge.rttMs <= 0.0 && row.contains("rtt_ms"))
-        edge.rttMs = jointNumber(row.at("rtt_ms")).value_or(0.0);
-      if (edge.rttMs <= 0.0) continue;
-      const auto payload = row.contains("payload_bytes") ?
-        jointUnsigned(row.at("payload_bytes")).value_or(0) : 0;
-      const auto wire = row.contains("wire_bytes") ?
-        jointUnsigned(row.at("wire_bytes")).value_or(0) : 0;
-      if (payload != 0 && wire != 0)
-        edge.wireOverheadRatio = std::max(1.0,
-          static_cast<double>(wire) / static_cast<double>(payload));
-      edge.payloadBytes = payload;
-      const auto segments = row.contains("probe_segments_sent") ?
-        jointUnsigned(row.at("probe_segments_sent")).value_or(0) : 0;
-      const auto timeouts = row.contains("timeout_count") ?
-        jointUnsigned(row.at("timeout_count")).value_or(0) : 0;
-      const auto nacks = row.contains("nack_count") ?
-        jointUnsigned(row.at("nack_count")).value_or(0) : 0;
-      if (segments != 0 && timeouts + nacks > 0)
-        edge.lossRatio = std::min(0.9,
-          static_cast<double>(timeouts + nacks) / static_cast<double>(segments));
-      const auto key = std::make_pair(src, dst);
-      const auto existing = request.edges.find(key);
-      if (existing == request.edges.end() ||
-          edge.bandwidthMbps > existing->second.bandwidthMbps)
-        request.edges[key] = edge;
+  if (tensorPeers < 2) {
+    using Coordinator = NativeJointSplitPlacementCoordinator;
+    for (const auto& skeleton : Coordinator::defaultSkeletons(request.layerProfile.totalLayers)) {
+      if (skeleton.mode == NativeJointSkeletonMode::PIPELINE ||
+          skeleton.mode == NativeJointSkeletonMode::SINGLE)
+        request.skeletons.push_back(skeleton);
     }
   }
-  // Anchors are the prepared whole-model role layer intervals: only those may
-  // be priced as warm preparation; every other cut stays COLD.
-  if (runtime.planningCache) {
-    for (const auto& prepared : runtime.planningCache->candidates) {
-      for (const auto& role : prepared.roles)
-        request.anchors.push_back({role.role, role.layerBegin, role.layerEnd, role.rank});
-    }
-  }
+  // The prepared catalog alone proves no residency on an individual
+  // Provider. V4 scores actual materialized identities against signed rows.
   return request;
 }
 
@@ -2318,6 +2264,8 @@ NativePlannedRequest planNativeRequestImpl(
       runtime.planningCache->validatedTemplate(model, &ports.splitter);
   std::optional<NativePlacementObservationSnapshotV4> placementSnapshot;
   NativeJson requestTransferProfile;
+  const auto tokenInputName = options.generation && options.generation->enabled ?
+    options.generation->tokenInputName : std::string{};
   if (runtime.planningCache && options.generation && options.generation->enabled &&
       !encoded.recovery) {
     for (const auto& profile : runtime.planningCache->requestTransferProfiles) {
@@ -2350,7 +2298,8 @@ NativePlannedRequest planNativeRequestImpl(
       runtime.budget.maxCandidates, epochMs(), &model.graph,
       &snapshotUnavailableReason,
       requestTransferProfile.is_null() ? nullptr : &requestTransferProfile, decodeCache,
-      !conversationTurn || conversationTurn->parent.parentContextEpoch == 0 ? &encoded : nullptr);
+      !conversationTurn || conversationTurn->parent.parentContextEpoch == 0 ? &encoded : nullptr,
+      tokenInputName);
     if (decodeCache)
       logRuntimeEvidence("NDNSF_DI_NATIVE_V4_DECODE_REUSE requestId=" + control.requestId +
         " reused=" + std::to_string(decodeCache->decodeReuseCount() - decodeReusesBefore));
@@ -2455,9 +2404,22 @@ NativePlannedRequest planNativeRequestImpl(
       throw std::runtime_error("DI_NATIVE_POLICY_BUDGET_EXCEEDED");
     auto jointRequest = buildJointSplitPlacementRequest(
       runtime, context, encoded, options, offers, remainingPolicyMs);
+    auto missing = bindJointPlacementLinks(jointRequest, context, snapshotCheckedAtMs);
+    if (!missing.observers.empty()) {
+      requireFreshObservation();
+      validatePlacementProbeIntent(missing, context);
+      NativePlannedRequest deferred;
+      deferred.placementDeadline = strategyDeadline;
+      deferred.placementProbeIntent = std::move(missing);
+      deferred.placementProbeCacheContext =
+        std::make_shared<const NativeOfferBindingContext>(std::move(context));
+      return deferred;
+    }
     NativeJointSplitPlacementCoordinator coordinator;
     const auto jointResult = coordinator.run(jointRequest);
     control.requireActive();
+    if (jointResult.budgetExhausted)
+      throw std::runtime_error("DI_NATIVE_POLICY_BUDGET_EXCEEDED");
     if (jointResult.candidates.empty())
       throw std::runtime_error("DI_ADAPTIVE_SPLIT_NO_FEASIBLE_LAYOUT");
     NativePlacementObservationSnapshotV4 extended;
@@ -2477,11 +2439,13 @@ NativePlannedRequest planNativeRequestImpl(
       if (!sameStrategyIdentity(candidate.splitter, ports.splitterIdentity) ||
           candidate.graphDigest != model.graph.graphDigest || roles.empty())
         throw std::invalid_argument("DI_ADAPTIVE_SPLIT_MATERIALIZER_IDENTITY_MISMATCH");
+      if (dynamicRolesByCandidate.count(candidate.candidateDigest))
+        continue;
       extendObservationSnapshotPreparedRoleGraph(
         extended, context, candidate, roles, &model.graph,
         requestTransferProfile.is_null() ? nullptr : &requestTransferProfile,
         (!conversationTurn || conversationTurn->parent.parentContextEpoch == 0) ?
-          &encoded : nullptr);
+          &encoded : nullptr, tokenInputName);
       const auto candidateDigest = candidate.candidateDigest;
       dynamicRolesByCandidate.emplace(candidateDigest, roles);
       candidates.push_back(std::move(candidate));
@@ -3694,6 +3658,11 @@ NativePlannedRequest planNativeRequestImpl(
         result.onnxCpuThreadsByProvider.emplace(row.provider, row.onnxCpuThreads);
       }
     }
+    if (dynamicCandidates && !conversationTurn) {
+      result.adaptiveLayout = std::make_shared<const NativePreparedPlanningCandidate>(
+        NativePreparedPlanningCandidate{candidate,
+          std::move(dynamicRolesByCandidate.at(candidate.candidateDigest))});
+    }
     plan.participantSelector = nativeFrozenParticipantSelection(std::move(selected));
     control.requireActive();
     logPlanPhase(control.requestId, "core_plan_finalize", phaseStarted);
@@ -4114,7 +4083,8 @@ buildPreparedRoleGraphEntry(const NativeOfferBindingContext& context,
                             const NativeGraphSnapshot* modelGraph,
                             const NativeJson* requestTransferProfile,
                             const NativeEncodedRequest* initialRequest,
-                            std::optional<GraphInputDimensions>& inputDimensions)
+                            const std::string& tokenInputName,
+                            std::optional<BoundInputShapes>& inputDimensions)
 {
   NativeJson dependencyEdges = NativeJson::array();
   for (const auto& dependency : candidate.executionPlan.dependencies) {
@@ -4137,8 +4107,10 @@ buildPreparedRoleGraphEntry(const NativeOfferBindingContext& context,
     }
     if (byteEstimate.first.is_null() && modelGraph && initialRequest) {
       if (!inputDimensions)
-        inputDimensions = bindGraphInputDimensions(*modelGraph, *initialRequest);
-      byteEstimate = dependencyByteEstimate(dependency, modelGraph, &*inputDimensions);
+        inputDimensions = bindGraphInputDimensions(*modelGraph, *initialRequest, tokenInputName);
+      byteEstimate = dependencyByteEstimate(dependency, modelGraph, &inputDimensions->prefill);
+      if (!byteEstimate.first.is_null() && !inputDimensions->decode.empty())
+        decodeBytes = dependencyByteEstimate(dependency, modelGraph, &inputDimensions->decode).first;
     }
     if (byteEstimate.first.is_null()) {
       // Every derivation path failed, so the edge cannot be priced and the
@@ -4239,7 +4211,7 @@ buildNativePlacementObservationSnapshotV4(
   std::uint64_t nowMs,
   const NativeGraphSnapshot* modelGraph,
   const NativeJson* requestTransferProfile,
-  const NativeEncodedRequest* initialRequest)
+  const NativeEncodedRequest* initialRequest, const std::string& tokenInputName)
 {
   constexpr std::uint64_t MAX_PROVIDER_OBSERVATION_AGE_MS = 30000;
   if (context.requestId.empty() || context.attempt == 0 ||
@@ -4426,7 +4398,7 @@ buildNativePlacementObservationSnapshotV4(
 
   const auto preparedCandidateCount = std::min(
     planningCache.candidates.size(), maxCandidates);
-  std::optional<GraphInputDimensions> inputDimensions;
+  std::optional<BoundInputShapes> inputDimensions;
   NativeJson preparedRoleGraph = NativeJson::array();
   for (std::size_t i = 0; i < preparedCandidateCount; ++i) {
     const auto& prepared = planningCache.candidates[i];
@@ -4440,7 +4412,7 @@ buildNativePlacementObservationSnapshotV4(
       roles.push_back(nativeAssemblyJson(role));
     preparedRoleGraph.push_back(buildPreparedRoleGraphEntry(
       context, candidate, prepared.roles, roles, modelGraph, requestTransferProfile,
-      initialRequest, inputDimensions));
+      initialRequest, tokenInputName, inputDimensions));
   }
   if (expiresAtMs <= nowMs)
     throw std::invalid_argument("V4 observation snapshot is already expired");
@@ -4490,7 +4462,7 @@ extendObservationSnapshotPreparedRoleGraph(
   const std::vector<NativeSelectionRoleV3>& roles,
   const NativeGraphSnapshot* modelGraph,
   const NativeJson* requestTransferProfile,
-  const NativeEncodedRequest* initialRequest)
+  const NativeEncodedRequest* initialRequest, const std::string& tokenInputName)
 {
   if (!snapshot.value.is_object() || !snapshot.value.contains("prepared_role_graph") ||
       !snapshot.value.at("prepared_role_graph").is_array() ||
@@ -4520,10 +4492,10 @@ extendObservationSnapshotPreparedRoleGraph(
     NativeJson rolesJson = NativeJson::array();
     for (const auto& role : roles)
       rolesJson.push_back(nativeAssemblyJson(role));
-    std::optional<GraphInputDimensions> inputDimensions;
+    std::optional<BoundInputShapes> inputDimensions;
     graph.push_back(buildPreparedRoleGraphEntry(context, candidate, roles,
       std::move(rolesJson), modelGraph, requestTransferProfile, initialRequest,
-      inputDimensions));
+      tokenInputName, inputDimensions));
   }
   // The cached canonical subtrees belong to the previous prepared template; the
   // appended entry has no precomputed canonical form, so the digest is rebuilt
@@ -4566,7 +4538,7 @@ trySelectNativePlacementObservationSnapshotV4(
   const std::size_t maxCandidates, const std::uint64_t nowMs,
   const NativeGraphSnapshot* modelGraph, std::string* unavailableReason,
   const NativeJson* requestTransferProfile, NativeOfferDecodeCache* decodeCache,
-  const NativeEncodedRequest* initialRequest)
+  const NativeEncodedRequest* initialRequest, const std::string& tokenInputName)
 {
   if (unavailableReason)
     unavailableReason->clear();
@@ -4679,7 +4651,8 @@ trySelectNativePlacementObservationSnapshotV4(
   try {
     return buildNativePlacementObservationSnapshotV4(
       context, closure.digest, verifiedOffers, requesterSamples,
-      planningCache, maxCandidates, nowMs, modelGraph, requestTransferProfile, initialRequest);
+      planningCache, maxCandidates, nowMs, modelGraph, requestTransferProfile, initialRequest,
+      tokenInputName);
   }
   catch (const std::exception&) {
     return reject("V4_SNAPSHOT_BUILD_REJECTED");

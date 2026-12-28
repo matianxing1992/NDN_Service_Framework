@@ -13,6 +13,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-cancellation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderResidencyV4.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-training-session.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-replica-strategy.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/DecodeStateIdentity.hpp"
@@ -751,7 +752,7 @@ candidateProbeAllowlistFor(const NativeRequestRuntime* runtime,
     return std::nullopt;
   return buildNativePlacementProbeAllowlistV4(
     *runtime->planningCache, runtime->budget.maxCandidates,
-    candidateProviderUris(providers));
+    candidateProviderUris(providers), runtime->adaptiveSplitter);
 }
 
 std::string
@@ -1141,6 +1142,7 @@ logClientLifecyclePhase(const std::shared_ptr<NativeInferenceHandle::Operation>&
 struct NativeOperationRegistry
 {
   std::mutex mutex;
+  std::shared_ptr<const NativePreparedPlanningCandidate> lastLayout;
   std::unordered_map<NativeInferenceHandle::Operation*,
                      std::shared_ptr<NativeInferenceHandle::Operation>> pending;
 };
@@ -1630,6 +1632,10 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
       }
     }
     if (operation->planned) {
+      if (terminal == NativeRequestStatus::Succeeded && operation->planned->adaptiveLayout) {
+        if (auto registry = operation->registry.lock())
+          std::atomic_store(&registry->lastLayout, operation->planned->adaptiveLayout);
+      }
       for (const auto& scope : operation->planned->corePlan.keyScopes) releaseScopes.push_back(scope.name);
       if (terminal == NativeRequestStatus::Cancelled && !operation->conversationTurn &&
           std::find(releaseScopes.begin(), releaseScopes.end(), detail::NATIVE_CANCELLATION_SCOPE) !=
@@ -5097,6 +5103,24 @@ NativeInferenceClient::requestCooperative(
     requestRuntime = std::make_shared<const NativeRequestRuntime>(std::move(configured));
     requestOptions.training = bound;
     requestOptions.enableRemoteCancellation = true;
+  }
+  // Ask all eligible Providers about the last successful cut as well as
+  // the catalog's whole model. Freeze this inventory through probe re-entry.
+  // Only this request's authenticated offers can establish actual residency.
+  if (!options.training && !options.conversation && m_runtime && m_runtime->adaptiveSplitter &&
+      m_runtime->planningCache && m_runtime->planningCache->candidates.size() == 1 &&
+      m_runtime->budget.maxCandidates > 1) {
+    const auto previous = std::atomic_load(&m_operationRegistry->lastLayout);
+    const auto& base = m_runtime->planningCache->candidates.front();
+    if (previous && previous->candidate.graphDigest == base.candidate.graphDigest &&
+        previous->candidate.candidateDigest != base.candidate.candidateDigest &&
+        previous->roles.size() + base.roles.size() <= MAX_NATIVE_PLACEMENT_CANDIDATE_ARTIFACTS) {
+      auto cache = std::make_shared<NativePreparedPlanningCache>(*m_runtime->planningCache);
+      cache->candidates.push_back(*previous);
+      auto configured = *m_runtime;
+      configured.planningCache = std::move(cache);
+      requestRuntime = std::make_shared<const NativeRequestRuntime>(std::move(configured));
+    }
   }
   auto splitterIdentity = requestSplitter->identity();
   validateNativePlacementRoster(options, cooperativePlacement->identity());

@@ -72,7 +72,7 @@ struct NativeJointProviderProfile
   double rttMs = 0.0;
   double lossRatio = 0.0;
   std::uint64_t queueDepth = 0;
-  double estimatedWaitMs = 0.0;
+  std::optional<double> estimatedWaitMs;
   double cpuThrottledRatio = 0.0;
   std::uint64_t artifactBytes = 0;
   bool acceptsRoles = true;
@@ -111,6 +111,10 @@ struct NativeJointLayerResourceProfile
   /** Hidden-state bytes per token, used to price a cut tensor transfer. */
   std::uint64_t hiddenBytes = 0;
   double assemblyHeadroomFactor = 1.10;
+  /** When a catalog binds a source, each role stages the full source. */
+  std::uint64_t sourceLimitBytes = 0;
+  std::uint64_t assemblyLimitBytes = 0;
+  std::uint64_t runtimePeakBytes = 0;
 
   /** Deterministic cold-staged bytes for `layers` decoder layers at the
    * expected generated/context length, covering embedding and head. */

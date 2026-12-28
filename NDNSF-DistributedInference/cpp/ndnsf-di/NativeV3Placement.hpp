@@ -14,6 +14,12 @@
 
 namespace ndnsf::di {
 struct NativeRolePlacementProposalV3;
+struct NativeJointSplitPlacementRequest;
+
+/** Consume exactly the observations accepted by final V4 scoring. */
+NativePlacementProbeIntentV1
+bindJointPlacementLinks(NativeJointSplitPlacementRequest& request,
+                        const NativeOfferBindingContext& context, std::uint64_t nowMs);
 
 /** One source, CPU profile and input/context bucket, indexed by stage degree.
  *

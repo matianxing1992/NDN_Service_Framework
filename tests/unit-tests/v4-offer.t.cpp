@@ -2622,14 +2622,17 @@ BOOST_AUTO_TEST_CASE(FreezesWholeRosterSnapshotWithBootTopologyAndLifetimeBindin
   const auto inputWire = NativeJson{{"schema", "ndnsf-di-request-envelope-v2"},
     {"input_transport", "INLINE"}, {"input_payload_b64", base64}}.dump();
   inlineInput.wire.assign(inputWire.begin(), inputWire.end());
-  const auto estimateHandoff = [&] {
+  const auto estimateHandoff = [&](const std::string& tokenName = "tokens") {
     const auto bound = buildNativePlacementObservationSnapshotV4(
       binding, nativePlanningDigest("closed-ack-roster"), admitted,
-      {sampleB, sampleA}, graphCache, 1, 3200, &requestGraph, nullptr, &inlineInput);
+      {sampleB, sampleA}, graphCache, 1, 3200, &requestGraph, nullptr, &inlineInput, tokenName);
     return bound.value.at("prepared_role_graph")[0].at("dependencies")[0];
   };
   const auto graphEdge = estimateHandoff();
   BOOST_CHECK_EQUAL(graphEdge.at("estimated_bytes"), 216U);
+  BOOST_CHECK_EQUAL(graphEdge.at("decode_estimated_bytes"), 88U);
+  BOOST_CHECK(estimateHandoff("other").at("decode_estimated_bytes").is_null());
+  BOOST_CHECK(estimateHandoff("").at("decode_estimated_bytes").is_null());
   BOOST_CHECK_EQUAL(graphEdge.at("estimated_bytes_source"), "request-bound-graph-tensor-contract");
   requestGraph.edges.front().tensor.shape[1] = "unbound-seq";
   BOOST_CHECK(estimateHandoff().at("estimated_bytes").is_null());

@@ -128,6 +128,8 @@ struct NativeConversationRecoveryExpectationV1
 struct NativePlannedRequest
 {
   NativeSealedPlan sealed;
+  /** Layout identity for a subsequent residency query, never an assignment. */
+  std::shared_ptr<const NativePreparedPlanningCandidate> adaptiveLayout;
   ndn_service_framework::CollaborationPlan corePlan;
   std::string terminalProvider;
   std::map<std::string, std::string> executionLeaseBootByProvider;
@@ -188,7 +190,8 @@ void extendObservationSnapshotPreparedRoleGraph(
   const std::vector<NativeSelectionRoleV3>& roles,
   const NativeGraphSnapshot* modelGraph = nullptr,
   const NativeJson* requestTransferProfile = nullptr,
-  const NativeEncodedRequest* initialRequest = nullptr);
+  const NativeEncodedRequest* initialRequest = nullptr,
+  const std::string& tokenInputName = {});
 
 /** Complete source-bound bundle payload estimate for one exact initial input.
  * Missing/foreign members, static dimension conflicts and overflow stay unknown.
@@ -274,7 +277,8 @@ NativePlacementObservationSnapshotV4 buildNativePlacementObservationSnapshotV4(
   std::uint64_t nowMs,
   const NativeGraphSnapshot* modelGraph = nullptr,
   const NativeJson* requestTransferProfile = nullptr,
-  const NativeEncodedRequest* initialRequest = nullptr);
+  const NativeEncodedRequest* initialRequest = nullptr,
+  const std::string& tokenInputName = {});
 
 /** Select the optional V4 observation profile atomically from one complete
  * authenticated ACK roster. Any missing, duplicate, stale, or invalid offer
@@ -315,7 +319,8 @@ trySelectNativePlacementObservationSnapshotV4(
   std::size_t maxCandidates, std::uint64_t nowMs,
   const NativeGraphSnapshot* modelGraph, std::string* unavailableReason,
   const NativeJson* requestTransferProfile, NativeOfferDecodeCache* decodeCache,
-  const NativeEncodedRequest* initialRequest = nullptr);
+  const NativeEncodedRequest* initialRequest = nullptr,
+  const std::string& tokenInputName = {});
 
 NativePlannedRequest planNativeRequestCooperative(
   const NativeRequestRuntime& runtime, const NativeRequestOptions& options,

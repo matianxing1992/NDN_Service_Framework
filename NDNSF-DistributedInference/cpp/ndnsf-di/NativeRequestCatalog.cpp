@@ -1841,8 +1841,9 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
             rankWeights.emplace(role, std::move(weights));
           }
           const auto binding = nativeCanonicalJson(NativeJson::array(
-            {contentDigest, baseArtifact, artifactProfileDigest, *begin, *finish, d}));
-          artifacts.emplace(role, nativePlanningDigest(binding));
+            {contentDigest, baseArtifact, artifactProfileDigest, *begin, *finish, d, weightRow}));
+          const bool whole = d == 1 && *begin == 0 && *finish == totalLayers;
+          artifacts.emplace(role, whole ? baseArtifact : nativePlanningDigest(binding));
           if (d > 1) {
             std::vector<std::string> digests;
             for (std::uint64_t rank = 0; rank < d; ++rank)
@@ -1933,6 +1934,10 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     result.cooperativeSplitter = adaptiveStrategy;
     result.adaptiveSplitter = true;
     result.jointLayerProfile = profile.toJointProfile();
+    result.jointLayerProfile.sourceLimitBytes = recipe.at("max_source_bytes");
+    result.jointLayerProfile.assemblyLimitBytes = recipe.at("max_assembled_bytes");
+    result.jointLayerProfile.runtimePeakBytes =
+      baseResources.estimatedPeakGpuMemoryBytes().value();
     result.dynamicLayoutMaterializer =
       [adaptiveStrategy](const NativeDynamicLayoutRequest& request,
                          const NativeRequestControl& requestControl)

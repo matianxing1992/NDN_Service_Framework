@@ -31,6 +31,16 @@ inline constexpr std::uint64_t MIN_STAGE_ASSEMBLED_BYTES = 64ULL << 20;
 /** Weight of the measured cgroup CPU throttling ratio in the quota scale. */
 inline constexpr double CPU_THROTTLE_SCALE = 0.5;
 
+/** One prefill produces the first token. Only later tokens require decoding.
+ * The caller supplies CPU-adjusted times for the proposed role. */
+inline double
+calibratedQueueWait(double prefillMs, double decodeMs, std::uint64_t generatedTokens,
+                    std::uint64_t depth, std::uint64_t workers)
+{
+  return (prefillMs + decodeMs * static_cast<double>(generatedTokens - 1)) *
+         static_cast<double>(depth) / static_cast<double>(std::max<std::uint64_t>(1, workers));
+}
+
 /** Deterministic host-residency state of one role on its Provider. Warm states
  * only lower the preparation-time cost; hard capacity and leases always use the
  * COLD charge. */

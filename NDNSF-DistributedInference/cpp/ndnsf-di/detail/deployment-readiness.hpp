@@ -50,7 +50,9 @@ emitDeploymentLifecycle(const std::string& identity, const std::string& nativeBo
       throw std::invalid_argument("invalid managed deployment stop grace");
     record["stop_grace_ms"] = stopGraceMs;
   }
-  const auto line = record.dump() + "\n";
+  // A concurrent diagnostic on the merged log may not have written its
+  // newline yet. Write both delimiters with the record in the same syscall.
+  const auto line = "\n" + record.dump() + "\n";
   if (identity.empty() || nativeBootId.empty() || line.size() > 4096)
     throw std::invalid_argument("invalid native deployment readiness identity or size");
   ssize_t count;

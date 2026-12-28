@@ -704,7 +704,8 @@ std::optional<NativePlacementProbeAllowlistV4>
 buildNativePlacementProbeAllowlistV4(
   const NativePreparedPlanningCache& planningCache,
   std::size_t maxCandidates,
-  const std::vector<std::string>& candidateProviders)
+  const std::vector<std::string>& candidateProviders,
+  bool adaptive)
 {
   constexpr std::size_t MAX_PROBE_PAIRS = 16;
   if (maxCandidates == 0 || planningCache.candidates.empty() ||
@@ -722,7 +723,9 @@ buildNativePlacementProbeAllowlistV4(
     return std::nullopt;
 
   const auto count = std::min(planningCache.candidates.size(), maxCandidates);
-  bool hasInterRoleDependency = false;
+  // An adaptive catalog prepares only the whole model before ACK. Its
+  // eventual cross-provider edges still need a request-bound allowlist.
+  bool hasInterRoleDependency = adaptive;
   for (std::size_t i = 0; i < count; ++i) {
     const auto& candidate = planningCache.candidates[i].candidate;
     const std::set<std::string> roles(candidate.executionPlan.roles.begin(),

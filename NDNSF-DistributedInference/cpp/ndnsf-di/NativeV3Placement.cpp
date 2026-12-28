@@ -1,3 +1,4 @@
+#include "NativeJointSplitPlacementCoordinator.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-probe-budget.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
@@ -1715,7 +1716,9 @@ std::optional<V4MeasuredRate> findV4MeasuredRateV2(
     if (kind == "ACTIVE_PROBE_GOODPUT") {
       // Tier 2: complete and signature-valid, but the train estimator returned
       // UNKNOWN; the verified span goodput is still a usable observation.
-      if (row.value("probe_rate_status", std::string{}) != "UNKNOWN" ||
+      if ((entry.value("source_kind", std::string{}) == "TARGETED_RESPONSE" &&
+           row.value("probe_profile_validated", NativeJson(false)) != true) ||
+          row.value("probe_rate_status", std::string{}) != "UNKNOWN" ||
           row.value("probe_complete", NativeJson(false)) != true ||
           jsonUnsigned(row.value("probe_segments_sent", NativeJson(nullptr))) !=
             std::optional<std::uint64_t>(ndn_service_framework::NETWORK_PROBE_WARMED_SEGMENTS) ||
@@ -2549,6 +2552,65 @@ NativeJson v4ProbeTrainEstimates(const NativeJson& snapshot)
 
 } // namespace
 
+NativePlacementProbeIntentV1
+bindJointPlacementLinks(NativeJointSplitPlacementRequest& request,
+                        const NativeOfferBindingContext& context, std::uint64_t nowMs)
+{
+  using Bundle = detail::PlacementProbeBundle;
+  std::set<Bundle::Edge> rates, rtts;
+  for (const auto& row : context.allowedGoodputEdges)
+    rates.emplace(row.at("src_provider"), row.at("dst_provider"));
+  for (const auto& row : context.allowedRttPairs)
+    rtts.emplace(row.at("dst_provider"), row.at("src_provider"));
+
+  const auto& snapshot = context.placementObservationSnapshot;
+  Bundle selected;
+  request.edges.clear();
+  std::vector<std::string> peers;
+  for (const auto& p : request.providers) {
+    if (p.acceptsRoles && p.hostMemoryBytes && p.stagingBytes &&
+        p.cpuMillicores >= p.roleCpuMillicores && p.prefillMsPerLayer > 0 &&
+        p.decodeMsPerLayer > 0)
+      peers.push_back(p.provider);
+  }
+  std::sort(peers.begin(), peers.end());
+  // Cover a bidirectional ring first. A 4-node ring fits the 16-item
+  // rate + RTT budget. Both directions are needed for token feedback.
+  for (std::size_t offset = 1; offset <= peers.size() / 2; ++offset) {
+    for (std::size_t i = 0; i < peers.size(); ++i) {
+      const auto j = (i + offset) % peers.size();
+      if (offset * 2 == peers.size() && j < i) continue;
+      Bundle pair;
+      bool permitted = true;
+      for (const auto& edge : {Bundle::Edge{peers[i], peers[j]},
+                               Bundle::Edge{peers[j], peers[i]}}) {
+        const auto& [from, to] = edge;
+        const auto rate = findV4MeasuredRate(snapshot, from, to, nowMs, true);
+        const auto rtt = findV4MeasuredRtt(snapshot, from, to, nowMs);
+        if (rate && rtt) {
+          auto& link = request.edges[edge];
+          link.measured = true;
+          link.bandwidthMbps = rate->mbps;
+          link.rttMs = std::max(rtt->milliseconds, rate->rttP90Ms.value_or(0.0));
+          link.lossRatio = rate->lossRatio;
+          link.wireOverheadRatio = rate->wireOverheadRatio;
+        }
+        if (!rate) {
+          permitted &= rates.count(edge) != 0;
+          pair.rates.insert(edge);
+        }
+        if (!rtt) {
+          permitted &= rtts.count(edge) != 0;
+          pair.rtts.insert(edge);
+        }
+      }
+      if (permitted && !context.placementProbeRoundCompleted)
+        selected.include(pair);
+    }
+  }
+  return selected.intent();
+}
+
 NativeChirpBandwidthEstimateV4 estimateNativeChirpBandwidthV4(
   const std::array<double, 3>& interestSendGapsMs,
   const std::array<double, 3>& dataArrivalGapsMs,
@@ -3200,52 +3262,6 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
           waitValue = 0.0;
           waitSource = "empty_queue";
         }
-        else if (observedQueueDepth && *observedQueueDepth != 0 &&
-                 control && control->costInput && control->costInput->calibration &&
-                 control->costInput->plan) {
-          // C9: a signed queue_depth with no Provider wait estimate uses the
-          // calibrated single-request time times queue_depth / workers. The
-          // single-request time is the role's calibrated compute over one
-          // prefill and one full decode: layers * (prefill_per_layer *
-          // input_tokens + decode_per_layer * generated_tokens), the same
-          // definition the joint coordinator's DP prices. Only a known
-          // (degree, threads) calibration bucket may supply the bound;
-          // otherwise the wait stays unknown and fail-closed.
-          const auto& profile = *control->costInput->calibration;
-          const auto threadsIt = threadsByProvider.find(choice.provider);
-          const std::uint64_t providerThreads =
-            threadsIt == threadsByProvider.end() ? 1 : threadsIt->second;
-          const auto* timing = profile.timingFor(
-            control->costInput->plan->degreeForRole(key), providerThreads);
-          if (timing && role.layerEnd > role.layerBegin &&
-              control->costInput->inputTokens != 0 &&
-              control->costInput->generatedTokens != 0) {
-            const double layers = static_cast<double>(role.layerEnd - role.layerBegin);
-            const double singleRequestMs = layers *
-              (timing->prefillMsPerLayer * static_cast<double>(control->costInput->inputTokens) +
-               timing->decodeMsPerLayer *
-                 static_cast<double>(control->costInput->generatedTokens));
-            const double bound = singleRequestMs * static_cast<double>(*observedQueueDepth) /
-              static_cast<double>(std::max<std::uint64_t>(1, workerCount));
-            if (std::isfinite(bound)) {
-              waitMs = bound;
-              waitValue = bound;
-              waitSource = "calibrated_queue_bound";
-              result.waitSource = "calibrated_queue_bound";
-            }
-          }
-        }
-      }
-      if (waitValue.is_null()) {
-        ++result.unknownWaitCount;
-      }
-      else if (waitSource == "calibrated_queue_bound") {
-        // A calibrated bound dominates the zero-wait observation of an idle
-        // role for the assignment-level wait source.
-        result.waitSource = waitSource;
-      }
-      else if (result.waitSource.empty() && waitSource != "empty_queue") {
-        result.waitSource = waitSource;
       }
       // Only the wait value is reported per role; a zero empty-queue wait keeps
       // its own source there without overriding a real bound at assignment level.
@@ -3315,7 +3331,6 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
                 v2Timing->assembledMs : v2Timing->coldMs;
               v2Role.timing = v2Timing;
               v2Role.prepareMs = tierPrepare;
-              v2Role.waitMs = waitMs;
               v2Role.cpuMultiplier = static_cast<double>(v2Timing->threads) / quotaScale;
               v2Role.embeddingMs = v2Timing->embeddingMs;
               v2Role.headMs = v2Timing->headMs;
@@ -3328,6 +3343,19 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
                 makeUnscoreable(result, "CPU_QUOTA_UNKNOWN");
                 v2Role.cpuMultiplier = 1.0;
               }
+              if (waitValue.is_null() && observedQueueDepth &&
+                  role.layerEnd > role.layerBegin && control->costInput->generatedTokens > 0) {
+                const double scaled = (role.layerEnd - role.layerBegin) * v2Role.cpuMultiplier;
+                const double bound = detail::calibratedQueueWait(
+                  scaled * v2Timing->prefillMsPerLayer, scaled * v2Timing->decodeMsPerLayer,
+                  control->costInput->generatedTokens, *observedQueueDepth, workerCount);
+                if (std::isfinite(bound)) {
+                  waitMs = bound;
+                  waitValue = bound;
+                  waitSource = "calibrated_queue_bound";
+                }
+              }
+              v2Role.waitMs = waitMs;
               localCost = tierPrepare + waitMs;
             }
           }
@@ -3341,6 +3369,17 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         if (waitValue.is_null() && (!values.contains("queue_depth") ||
             values.at("queue_depth") != 0))
           makeUnscoreable(result, "QUEUE_WAIT_UNKNOWN");
+      }
+      if (waitValue.is_null()) {
+        ++result.unknownWaitCount;
+      }
+      else if (waitSource == "calibrated_queue_bound") {
+        // A calibrated bound dominates the zero-wait observation of an idle
+        // role for the assignment-level wait source.
+        result.waitSource = waitSource;
+      }
+      else if (result.waitSource.empty() && waitSource != "empty_queue") {
+        result.waitSource = waitSource;
       }
       if (!std::isfinite(localCost))
         makeUnscoreable(result, "NODE_COST_OVERFLOW");

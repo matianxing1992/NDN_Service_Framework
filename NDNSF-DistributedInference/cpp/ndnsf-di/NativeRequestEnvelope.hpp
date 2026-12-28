@@ -51,7 +51,8 @@ std::optional<NativePlacementProbeAllowlistV4>
 buildNativePlacementProbeAllowlistV4(
   const NativePreparedPlanningCache& planningCache,
   std::size_t maxCandidates,
-  const std::vector<std::string>& candidateProviders);
+  const std::vector<std::string>& candidateProviders,
+  bool adaptive = false);
 
 struct NativeGenerationRecovery
 {
