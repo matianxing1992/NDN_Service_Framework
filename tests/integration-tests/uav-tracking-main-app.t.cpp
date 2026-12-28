@@ -1104,6 +1104,117 @@ BOOST_FIXTURE_TEST_CASE(QueuedUploadRechecksLeaseAndDeadlineAtDispatch,
   shutdown();
 }
 
+BOOST_FIXTURE_TEST_CASE(BusyCandidateIsNotSelectedForSingleMissionUpload,
+                        MainAppTrackingFixture)
+{
+  using Access = GroundStationTrackingTestAccess;
+  using namespace std::chrono;
+  auto publication = std::make_shared<SyncRequestPublication>();
+  const auto provider = Access::droneProvider(*runtime, "UAV1");
+  const auto service = UavRuntimeConfig{}.serviceMissionAssign;
+  Access::installLocalUser(*runtime, environment->userFace(),
+    {{provider, service}}, publication);
+
+  bool uploadResult = true;
+  std::thread caller([&] {
+    uploadResult = runtime->runSingleDroneMissionUploadTest(seconds(2), false);
+  });
+  BOOST_REQUIRE(Access::pumpOwnFace(*runtime, [&] {
+    return publication->publicationCount() == 1U;
+  }, seconds(2)));
+  const auto requestId = publication->publishedRequestId();
+  BOOST_REQUIRE(!requestId.empty());
+  const auto token = [&] {
+    std::lock_guard<std::mutex> guard(publication->mutex);
+    return publication->userToken;
+  }();
+  BOOST_REQUIRE(Access::deliverAck(*runtime, requestId, provider, service,
+    {{"drone_id", "UAV1"}, {"mission_busy", "true"},
+     {"mission_phase", "uploaded"}, {"mission_detail", "mission-slot-busy"}},
+    token));
+  // The selector runs when the ACK window closes; a busy candidate is skipped,
+  // so no Selection may be published.
+  environment->pumpUntilWithAttributeAuthority([&] {
+    return publication->publishedSelectionCount() >= 1U;
+  });
+  caller.join();
+  BOOST_CHECK(!uploadResult);
+  BOOST_CHECK_EQUAL(publication->publishedSelectionCount(), 0U);
+  BOOST_CHECK_EQUAL(publication->publicationCount(), 1U);
+  BOOST_CHECK(!runtime->missionForDrone("UAV1"));
+  Access::clearLocalUser(*runtime);
+  shutdown();
+}
+
+BOOST_FIXTURE_TEST_CASE(LateUploadResponseCannotApplyDuringNextUpload,
+                        MainAppTrackingFixture)
+{
+  using Access = GroundStationTrackingTestAccess;
+  using namespace std::chrono;
+  auto publication = std::make_shared<SyncRequestPublication>();
+  const auto provider = Access::droneProvider(*runtime, "UAV1");
+  const auto service = UavRuntimeConfig{}.serviceMissionAssign;
+  Access::installLocalUser(*runtime, environment->userFace(),
+    {{provider, service}}, publication);
+
+  // First upload publishes, never receives a reply, and times out locally.
+  bool firstResult = true;
+  std::thread first([&] {
+    firstResult = runtime->runSingleDroneMissionUploadTest(seconds(1), false);
+  });
+  BOOST_REQUIRE(Access::pumpOwnFace(*runtime, [&] {
+    return publication->publicationCount() == 1U;
+  }, seconds(2)));
+  const auto firstRequest = publication->publishedRequestId();
+  BOOST_REQUIRE(!firstRequest.empty());
+  first.join();
+  BOOST_CHECK(!firstResult);
+
+  // Second upload publishes while the first upload's late response arrives.
+  bool secondResult = false;
+  auto done = std::make_shared<std::atomic<bool>>(false);
+  std::thread second([&] {
+    secondResult = runtime->runSingleDroneMissionUploadTest(seconds(4), false);
+    done->store(true);
+  });
+  BOOST_REQUIRE(Access::pumpOwnFace(*runtime, [&] {
+    return publication->publicationCount() == 2U;
+  }, seconds(2)));
+  const auto secondRequest = publication->publishedRequestId();
+  BOOST_REQUIRE(!secondRequest.empty());
+  BOOST_CHECK(secondRequest != firstRequest);
+  // The old request's late refusal must not update the mission state even if
+  // it still reaches the first upload's response callback (the callback sees
+  // its local outcome already decided and the deadline passed).
+  Access::deliverResponse(*runtime, firstRequest, provider,
+    {{"drone_id", "UAV1"}, {"mission_phase", "stale"},
+     {"mission_detail", "stale-upload"}, {"accepted", "false"}});
+  BOOST_CHECK(!runtime->missionForDrone("UAV1"));
+
+  const auto token = [&] {
+    std::lock_guard<std::mutex> guard(publication->mutex);
+    return publication->userToken;
+  }();
+  BOOST_REQUIRE(Access::deliverAck(*runtime, secondRequest, provider, service,
+    {{"drone_id", "UAV1"}, {"mission_busy", "false"},
+     {"mission_phase", "idle"}, {"mission_detail", "mission-slot-available"}},
+    token));
+  environment->pumpUntilWithAttributeAuthority([&] {
+    return publication->publishedSelectionCount() >= 1U;
+  });
+  BOOST_CHECK(Access::deliverResponse(*runtime, secondRequest, provider,
+    {{"drone_id", "UAV1"}, {"mission_phase", "uploaded"},
+     {"mission_detail", "second-upload"}, {"accepted", "true"}}));
+  second.join();
+  BOOST_CHECK(secondResult);
+  auto mission = runtime->missionForDrone("UAV1");
+  BOOST_REQUIRE(mission);
+  BOOST_CHECK_EQUAL(mission->phase, "uploaded");
+  BOOST_CHECK_EQUAL(mission->detail, "second-upload");
+  Access::clearLocalUser(*runtime);
+  shutdown();
+}
+
 BOOST_FIXTURE_TEST_CASE(DeparturePointRequiresFreshMatchingFiniteTelemetry, MainAppTrackingFixture)
 {
   const std::string drone = "UAV1";
