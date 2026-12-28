@@ -1771,12 +1771,14 @@ run(int argc, char** argv, bool& drainFailed)
   const auto advisor = request.get<std::string>("placement_advisor", "off");
   if (advisor != "off" && ((advisor != "online" && advisor != "shadow") ||
       (placementScoreMode != "request-cost" &&
+       placementScoreMode != "request-cost-v2" &&
        placementScoreMode != "preparation-and-network") ||
       request.get<unsigned>("max_candidates", 1) < 2 ||
       !request.get<bool>("independent_requests", false)))
     throw std::invalid_argument("incompatible request.placement_advisor");
   if (placementScoreMode != "preparation-and-network" &&
       placementScoreMode != "network-only" && placementScoreMode != "request-cost" &&
+      placementScoreMode != "request-cost-v2" &&
       placementScoreMode != "learned-cost" && placementScoreMode != "linear-rank")
     throw std::invalid_argument("request.placement_score_mode is unsupported");
   if (placementScoreMode != "preparation-and-network" &&

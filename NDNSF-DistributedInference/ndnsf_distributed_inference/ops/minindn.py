@@ -46,6 +46,28 @@ def _bounded(deadline):
         signal.signal(signal.SIGALRM, previous)
 
 
+def egress_netem_arguments(row, rate, dev):
+    """Return the tc argv for one directional egress row.
+
+    Defaults keep the historical argument sequence unchanged. Optional jitter
+    and loss are appended only when configured. tc's netem grammar takes the
+    jitter as the positional second value after ``delay`` (``delay TIME
+    JITTER``), not as a ``jitter`` keyword; ``loss PERCENT%`` is a separate
+    option.
+    """
+    argv = ['tc', 'qdisc', 'replace', 'dev', dev, 'root', 'handle', '7:',
+            'netem', 'limit', str(row['queue_packets']),
+            'delay', str(row['delay_us']) + 'us']
+    if 'jitter_us' in row:
+        argv.append(str(row['jitter_us']) + 'us')
+    argv += ['rate', str(rate) + 'mbit']
+    if 'loss_percent' in row:
+        loss = row['loss_percent']
+        text = str(int(loss)) if float(loss).is_integer() else repr(float(loss))
+        argv += ['loss', text + '%']
+    return argv
+
+
 class MiniNdnFacility:
     """Own one topology and its bound shells while cluster owns native roles."""
 
@@ -448,7 +470,7 @@ class MiniNdnFacility:
                 guard()
                 child = self.launcher(source)(
                     list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE, env={'PATH': '/usr/sbin:/usr/bin:/sbin:/bin',
+                    stderr=subprocess.PIPE, env={'PATH': '/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
                                                  'LC_ALL': 'C'})
                 try:
                     out, err = child.communicate(timeout=min(
@@ -467,9 +489,7 @@ class MiniNdnFacility:
                 raise cluster.ClusterError('MININDN_EGRESS_ROUTE_MISMATCH:' + source)
             rate = row['next_mbps'] if phase == 'switch' and 'next_mbps' in row else row['mbps']
             if phase == 'initial' or (phase == 'switch' and 'next_mbps' in row):
-                run('tc', 'qdisc', 'replace', 'dev', dev, 'root', 'handle', '7:', 'netem',
-                    'limit', str(row['queue_packets']), 'delay', str(row['delay_us']) + 'us',
-                    'rate', str(rate) + 'mbit')
+                run(*egress_netem_arguments(row, rate, dev))
             qdiscs = json.loads(run('tc', '-j', '-s', 'qdisc', 'show', 'dev', dev))
             if not any(q.get('kind') == 'netem' and q.get('handle') == '7:' and
                        q.get('root') is True for q in qdiscs):

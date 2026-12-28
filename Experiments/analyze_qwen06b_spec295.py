@@ -1,0 +1,1236 @@
+#!/usr/bin/env python3
+"""Spec 295 Qwen3-0.6B analysis: per-strategy metrics, Regret, held-out and S9.
+
+Inputs
+------
+Tier A results JSONL (schema ``ndnsf-spec295-tier-a-result-v1``): one row per
+scenario x strategy::
+
+    {"schema": "ndnsf-spec295-tier-a-result-v1", "scenario_id": "tierA-0000",
+     "strategy": "spec295-joint", "status": "COMPLETE" | "FAILED",
+     "cost_ms": 123.4, "planning_ms": 4.2,
+     "fallback_reason": null | "QUEUE_WAIT_UNKNOWN",
+     "rate_source": null | "PROBE_SPAN_GOODPUT" | "DATA_FETCH",
+     "wait_source": null | "offer_estimated_wait_ms" | "calibrated_queue_bound"}
+
+Tier B results: ``<tier-b-results>/<suite>/<run_id>/attempt-N/result.json``
+with the ``ndnsf-spec295-run-result-v1`` schema emitted by
+``Experiments/run_qwen06b_spec295_suite.py`` (aggregate
+``<tier-b-results>/<suite>/<run_id>/result.json`` is also accepted).
+
+Metrics
+-------
+* Per-strategy metrics: n, complete count, cost mean/median/P95, planning_ms
+  mean/median/P95/P99, fallback count, zero-assertion pass rate.
+* Oracle-Best: per scenario, the minimum cost over executed strategies
+  (status COMPLETE, finite cost).  ``oracle-best`` is reported as its own
+  pseudo-strategy row.
+* Regret: ``(strategy_cost - oracle_best_cost) / oracle_best_cost`` per
+  scenario, using the strategy's aggregate cost for that scenario (Tier B:
+  median over COMPLETE repeats).  Only scenarios where both the strategy and
+  oracle-best are available contribute.
+* P50/P95/P99 computed with the nearest-rank method on regret and planning_ms.
+* S8 held-out generalization: only scenarios whose manifest split is
+  ``heldout_test`` (and ``heldout: true``); reports regret for every strategy
+  and the joint-vs-baseline comparison.
+* S9 ablation table: one row per ablation id with the unablated baseline
+  (same scenarios, ``spec295-joint`` runs) and the observed delta.
+* Phase-boundary CSV: per strategy and network variable (bandwidth_mbps,
+  delay_ms, loss_percent) the binned mean cost/regret on Tier A scenarios.
+* JSON summary + Markdown report written to ``--output-dir``.
+
+``--self-test`` synthesises a small valid Tier A results JSONL, Tier B result
+dirs and a manifest copy in a temporary directory, runs the analysis, asserts
+the metric/regret/percentile definitions and prints PASS.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import shutil
+import statistics
+import sys
+import tempfile
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+DATASET_DIR = REPO / "Experiments" / "fixtures" / "spec295-dataset"
+DEFAULT_TIER_A = DATASET_DIR / "tier-a-2000.jsonl"
+DEFAULT_MANIFEST = DATASET_DIR / "tier-b-minindn-manifest.json"
+DEFAULT_TIER_A_RESULTS = Path("/var/lib/ndnsf-di/spec295-results/tier-a-results.jsonl")
+DEFAULT_TIER_B_RESULTS = Path("/var/lib/ndnsf-di/spec295-results")
+DEFAULT_OUTPUT_DIR = Path("/var/lib/ndnsf-di/spec295-results/analysis")
+
+SCHEMA_TIER_A_RESULT = "ndnsf-spec295-tier-a-result-v1"
+SCHEMA_RUN_RESULT = "ndnsf-spec295-run-result-v1"
+STRATEGIES = (
+    "single",
+    "pp-equal",
+    "pp-3-equal",
+    "tp-2-sym",
+    "tp-2-asym",
+    "v4-legacy",
+    "spec295-joint",
+)
+ORACLE = "oracle-best"
+S8_HELDOUT_STRATEGIES = (
+    "single",
+    "pp-equal",
+    "pp-3-equal",
+    "tp-2-sym",
+    "v4-legacy",
+    "spec295-joint",
+)
+ABLATIONS = (
+    "ablate-cold-capacity",
+    "ablate-cpu-v2",
+    "ablate-network-loss-wire",
+    "ablate-joint-dp",
+    "ablate-warm-residency",
+)
+
+
+# ---------------------------------------------------------------------------
+# Statistics helpers
+# ---------------------------------------------------------------------------
+
+
+def percentile(values, p: float):
+    """Nearest-rank percentile (p in [0, 100]); None for empty input.
+
+    Nearest rank: sort ascending, index = ceil(p/100 * n) - 1, clamped.
+    Deterministic and dependency-free; for n=2 p=50 returns the lower value.
+    """
+    data = sorted(float(value) for value in values if value is not None and math.isfinite(float(value)))
+    if not data:
+        return None
+    if p <= 0:
+        return data[0]
+    if p >= 100:
+        return data[-1]
+    rank = int(math.ceil(p / 100.0 * len(data)))
+    index = max(0, min(len(data) - 1, rank - 1))
+    return data[index]
+
+
+def percentile_summary(values) -> dict:
+    data = [float(value) for value in values if value is not None and math.isfinite(float(value))]
+    return {
+        "count": len(data),
+        "min": min(data) if data else None,
+        "p50": percentile(data, 50),
+        "p95": percentile(data, 95),
+        "p99": percentile(data, 99),
+        "max": max(data) if data else None,
+        "mean": round(statistics.fmean(data), 4) if data else None,
+        "median": statistics.median(data) if data else None,
+    }
+
+
+def regret_value(strategy_cost, oracle_cost):
+    if strategy_cost is None or oracle_cost is None:
+        return None
+    if not math.isfinite(strategy_cost) or not math.isfinite(oracle_cost):
+        return None
+    if oracle_cost <= 0:
+        return None
+    return (strategy_cost - oracle_cost) / oracle_cost
+
+
+# ---------------------------------------------------------------------------
+# Loading
+# ---------------------------------------------------------------------------
+
+
+def load_tier_a_dataset(path: Path) -> dict:
+    rows = {}
+    for index, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines()):
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if row.get("schema") != "ndnsf-spec295-scenario-sample-v1":
+            raise ValueError(f"{path}:{index + 1}: unexpected Tier A schema")
+        rows[row["scenario_id"]] = row
+    return rows
+
+
+def load_manifest(path: Path) -> dict:
+    manifest = json.loads(Path(path).read_text(encoding="utf-8"))
+    if manifest.get("schema") != "ndnsf-spec295-tier-b-manifest-v1":
+        raise ValueError(f"unexpected manifest schema in {path}")
+    return manifest
+
+
+def load_tier_a_results(path: Path) -> list:
+    """Load Tier A result rows from a JSONL file or a directory of JSONL files."""
+    files = []
+    path = Path(path)
+    if path.is_dir():
+        files = sorted(path.glob("*.jsonl"))
+    elif path.is_file():
+        files = [path]
+    else:
+        raise FileNotFoundError(f"Tier A results not found: {path}")
+    rows = []
+    for file in files:
+        for index, line in enumerate(file.read_text(encoding="utf-8").splitlines()):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if row.get("schema") != SCHEMA_TIER_A_RESULT:
+                raise ValueError(f"{file}:{index + 1}: unexpected Tier A result schema")
+            rows.append(row)
+    return rows
+
+
+def load_tier_b_results(root: Path) -> list:
+    """Load Tier B run results under ``<root>/<suite>/<run_id>/attempt-N/result.json``.
+
+    Prefers each attempt's result.json; an aggregate run result.json is used
+    only when no attempt files exist.  Returns one dict per attempt with
+    ``suite``, ``run_id``, ``scenario_id``, ``strategy``, ``attempt``,
+    ``status``, ``cost_ms``, ``planning_ms``, ``fallback_reason``,
+    ``rate_source``, ``wait_source``.
+    """
+    root = Path(root)
+    rows = []
+    if not root.is_dir():
+        return rows
+    for suite_dir in sorted(p for p in root.iterdir() if p.is_dir()):
+        suite = suite_dir.name
+        if not (suite.startswith("S") and suite[1:].isdigit()):
+            continue
+        for run_dir in sorted(p for p in suite_dir.iterdir() if p.is_dir()):
+            attempt_files = sorted(run_dir.glob("attempt-*/result.json"))
+            files = attempt_files or (
+                [run_dir / "result.json"] if (run_dir / "result.json").is_file() else []
+            )
+            for file in files:
+                try:
+                    document = json.loads(file.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if document.get("schema") not in (SCHEMA_RUN_RESULT, None):
+                    continue
+                # The aggregate run-level result.json only contributes when no
+                # per-attempt result.json exists (checked when choosing files).
+                if file.parent == run_dir and attempt_files:
+                    continue
+                rows.append(
+                    {
+                        "suite": suite,
+                        "run_id": document.get("run_id") or run_dir.name,
+                        "scenario_id": document.get("scenario_id")
+                        or _scenario_from_run_id(run_dir.name),
+                        "strategy": document.get("strategy")
+                        or _strategy_from_run_id(run_dir.name),
+                        "attempt": int(document.get("attempt", 1) or 1),
+                        "status": document.get("status"),
+                        "cost_ms": document.get("cost_ms"),
+                        "planning_ms": document.get("planning_ms"),
+                        "fallback_reason": document.get("fallback_reason"),
+                        "rate_source": document.get("rate_source"),
+                        "wait_source": document.get("wait_source"),
+                        "oracle_pass": document.get("oracle_pass"),
+                        "assertions_ok": document.get("assertions_ok"),
+                        "source_file": str(file),
+                    }
+                )
+    return rows
+
+
+def _scenario_from_run_id(run_id: str) -> str:
+    """Extract ``S<n>-<nn>`` from a run id (``S1-03-single-r1`` or
+    ``S9-00-ablate-...``)."""
+    parts = run_id.split("-")
+    if len(parts) >= 2 and parts[0].startswith("S") and parts[0][1:].isdigit():
+        return f"{parts[0]}-{parts[1]}"
+    return run_id
+
+
+def _strategy_from_run_id(run_id: str) -> str | None:
+    for strategy in sorted(STRATEGIES, key=len, reverse=True):
+        if f"-{strategy}-r" in run_id or run_id.endswith("-" + strategy):
+            return strategy
+    return None
+
+
+# ---------------------------------------------------------------------------
+# Aggregation
+# ---------------------------------------------------------------------------
+
+
+def aggregate_tier_a(rows: list) -> dict:
+    """Aggregate Tier A rows into per-strategy and per-scenario structures.
+
+    Each row is one (scenario, strategy) execution.  When duplicate executions
+    exist for a pair (e.g. repeated runs), the median cost is used and the
+    planning times are pooled.
+    """
+    per_pair: dict[tuple[str, str], list] = {}
+    for row in rows:
+        key = (row.get("scenario_id"), row.get("strategy"))
+        per_pair.setdefault(key, []).append(row)
+    scenario_costs: dict[str, dict[str, float]] = {}
+    strategy_planning: dict[str, list] = {strategy: [] for strategy in STRATEGIES}
+    strategy_fallbacks: dict[str, int] = {strategy: 0 for strategy in STRATEGIES}
+    strategy_complete: dict[str, int] = {strategy: 0 for strategy in STRATEGIES}
+    strategy_total: dict[str, int] = {strategy: 0 for strategy in STRATEGIES}
+    strategy_rate: dict[str, dict] = {strategy: {} for strategy in STRATEGIES}
+    strategy_wait: dict[str, dict] = {strategy: {} for strategy in STRATEGIES}
+    for (scenario_id, strategy), group in per_pair.items():
+        if strategy not in STRATEGIES or scenario_id is None:
+            continue
+        strategy_total[strategy] += len(group)
+        costs = []
+        for row in group:
+            if row.get("status") != "COMPLETE":
+                continue
+            strategy_complete[strategy] += 1
+            if row.get("fallback_reason"):
+                strategy_fallbacks[strategy] += 1
+            if row.get("planning_ms") is not None:
+                strategy_planning[strategy].append(float(row["planning_ms"]))
+            if row.get("rate_source"):
+                strategy_rate[strategy][row["rate_source"]] = (
+                    strategy_rate[strategy].get(row["rate_source"], 0) + 1
+                )
+            if row.get("wait_source"):
+                strategy_wait[strategy][row["wait_source"]] = (
+                    strategy_wait[strategy].get(row["wait_source"], 0) + 1
+                )
+            if row.get("cost_ms") is not None and math.isfinite(float(row["cost_ms"])):
+                costs.append(float(row["cost_ms"]))
+        if costs:
+            scenario_costs.setdefault(scenario_id, {})[strategy] = statistics.median(costs)
+    return {
+        "scenario_costs": scenario_costs,
+        "planning": strategy_planning,
+        "fallbacks": strategy_fallbacks,
+        "complete": strategy_complete,
+        "total": strategy_total,
+        "rate_sources": strategy_rate,
+        "wait_sources": strategy_wait,
+    }
+
+
+def aggregate_tier_b(rows: list, manifest: dict) -> dict:
+    """Aggregate Tier B attempt results into per-(scenario, strategy) costs.
+
+    Only runs whose scenario exists in the manifest contribute to scenario
+    metrics.  A (scenario, strategy) cost is the median over COMPLETE attempts
+    and repeats; planning_ms pools every COMPLETE attempt.  S9 rows are kept in
+    a separate ablation table keyed by (base scenario, ablation).
+    """
+    by_id = {scenario["scenario_id"]: scenario for scenario in manifest["scenarios"]}
+    s9_bases = {
+        run["run_id"]: run["base_scenario_id"] for run in manifest.get("s9_runs", [])
+    }
+    s9_ablation = {run["run_id"]: run["ablation"] for run in manifest.get("s9_runs", [])}
+    scenario_costs: dict[str, dict[str, list]] = {}
+    planning: dict[str, list] = {strategy: [] for strategy in STRATEGIES}
+    planning_by_suite: dict[str, list] = {}
+    fallbacks: dict[str, int] = {strategy: 0 for strategy in STRATEGIES}
+    complete: dict[str, int] = {strategy: 0 for strategy in STRATEGIES}
+    total: dict[str, int] = {strategy: 0 for strategy in STRATEGIES}
+    oracle_failures = []
+    assertion_failures = []
+    ablation_runs: dict[str, list] = {ablation: [] for ablation in ABLATIONS}
+    for row in rows:
+        suite = row["suite"]
+        run_id = row["run_id"]
+        scenario_id = row["scenario_id"]
+        strategy = row["strategy"]
+        if suite == "S9":
+            ablation = s9_ablation.get(run_id)
+            base = s9_bases.get(run_id, scenario_id)
+            if ablation and row.get("status") == "COMPLETE" and row.get("cost_ms") is not None:
+                ablation_runs[ablation].append(
+                    {
+                        "base_scenario_id": base,
+                        "cost_ms": float(row["cost_ms"]),
+                        "planning_ms": row.get("planning_ms"),
+                        "run_id": run_id,
+                    }
+                )
+            continue
+        scenario = by_id.get(scenario_id)
+        if scenario is None:
+            continue
+        if strategy not in STRATEGIES:
+            continue
+        total[strategy] += 1
+        if row.get("status") != "COMPLETE":
+            if row.get("oracle_pass") is False:
+                oracle_failures.append(run_id)
+            continue
+        complete[strategy] += 1
+        if row.get("fallback_reason"):
+            fallbacks[strategy] += 1
+        if row.get("assertions_ok") is False:
+            assertion_failures.append(run_id)
+        if row.get("planning_ms") is not None:
+            planning[strategy].append(float(row["planning_ms"]))
+            planning_by_suite.setdefault(suite, []).append(float(row["planning_ms"]))
+        if row.get("cost_ms") is not None and math.isfinite(float(row["cost_ms"])):
+            scenario_costs.setdefault(scenario_id, {}).setdefault(strategy, []).append(
+                float(row["cost_ms"])
+            )
+    collapsed = {
+        scenario_id: {strategy: statistics.median(costs) for strategy, costs in strategies.items()}
+        for scenario_id, strategies in scenario_costs.items()
+    }
+    return {
+        "scenario_costs": collapsed,
+        "planning": planning,
+        "planning_by_suite": planning_by_suite,
+        "fallbacks": fallbacks,
+        "complete": complete,
+        "total": total,
+        "oracle_failures": sorted(set(oracle_failures)),
+        "assertion_failures": sorted(set(assertion_failures)),
+        "ablation_runs": ablation_runs,
+        "manifest_scenarios": by_id,
+    }
+
+
+def compute_strategy_metrics(scenario_costs: dict) -> dict:
+    """Compute oracle-best, per-strategy metrics and per-scenario regret."""
+    oracle_costs = {}
+    oracle_strategy = {}
+    for scenario_id, strategies in scenario_costs.items():
+        if not strategies:
+            continue
+        best_strategy = min(strategies, key=lambda name: (strategies[name], name))
+        oracle_costs[scenario_id] = strategies[best_strategy]
+        oracle_strategy[scenario_id] = best_strategy
+    metrics = {}
+    for strategy in STRATEGIES + (ORACLE,):
+        costs = []
+        regrets = []
+        for scenario_id in sorted(scenario_costs):
+            strategies = scenario_costs[scenario_id]
+            oracle = oracle_costs[scenario_id]
+            if strategy == ORACLE:
+                cost = oracle
+            else:
+                cost = strategies.get(strategy)
+            if cost is None:
+                continue
+            costs.append(cost)
+            regret = regret_value(cost, oracle)
+            if regret is not None:
+                regrets.append(regret)
+        metrics[strategy] = {
+            "scenarios": len(costs),
+            "cost": percentile_summary(costs),
+            "regret": percentile_summary(regrets),
+        }
+    return {
+        "oracle_costs": oracle_costs,
+        "oracle_strategy": oracle_strategy,
+        "metrics": metrics,
+    }
+
+
+def compute_regret_by_scenario(scenario_costs: dict, oracle_costs: dict) -> dict:
+    out = {}
+    for scenario_id in sorted(scenario_costs):
+        oracle = oracle_costs.get(scenario_id)
+        per_strategy = {}
+        for strategy, cost in scenario_costs[scenario_id].items():
+            regret = regret_value(cost, oracle)
+            if regret is not None:
+                per_strategy[strategy] = round(regret, 6)
+        out[scenario_id] = per_strategy
+    return out
+
+
+def heldout_report(scenario_costs: dict, manifest: dict, oracle_costs: dict) -> dict:
+    """Held-out generalization: only manifest rows with split heldout_test."""
+    heldout_ids = [
+        scenario["scenario_id"]
+        for scenario in manifest["scenarios"]
+        if scenario.get("split") == "heldout_test" or scenario.get("heldout") is True
+    ]
+    subset = {sid: scenario_costs[sid] for sid in heldout_ids if sid in scenario_costs}
+    computed = compute_strategy_metrics(subset)
+    report = {
+        "heldout_scenarios": heldout_ids,
+        "executed_heldout_scenarios": sorted(subset),
+        "missing_heldout_scenarios": [sid for sid in heldout_ids if sid not in subset],
+        "oracle_costs": computed["oracle_costs"],
+        "oracle_strategy": computed["oracle_strategy"],
+        "strategies": computed["metrics"],
+    }
+    joint = computed["metrics"].get("spec295-joint", {})
+    comparisons = {}
+    for baseline in S8_HELDOUT_STRATEGIES:
+        if baseline == "spec295-joint":
+            continue
+        row = computed["metrics"].get(baseline, {})
+        comparisons[baseline] = {
+            "baseline_median_regret": row.get("regret", {}).get("median"),
+            "joint_median_regret": joint.get("regret", {}).get("median"),
+            "joint_p95_regret": joint.get("regret", {}).get("p95"),
+            "baseline_p95_regret": row.get("regret", {}).get("p95"),
+        }
+    report["joint_vs_baseline"] = comparisons
+    return report
+
+
+def ablation_table(ablation_runs: dict, baseline_joint_costs: dict) -> list:
+    """S9 ablation table: cost on each ablation's bases vs unablated S8 joint.
+
+    ``baseline_joint_costs`` maps base scenario id -> cost of the unablated
+    S8 ``spec295-joint`` run (from the S8 result set when available).  The
+    delta is the mean over bases where both sides exist.
+    """
+    rows = []
+    for ablation in ABLATIONS:
+        runs = ablation_runs.get(ablation, [])
+        if not runs:
+            rows.append(
+                {
+                    "ablation": ablation,
+                    "runs": 0,
+                    "bases": 0,
+                    "mean_cost_ms": None,
+                    "mean_planning_ms": None,
+                    "baseline_mean_cost_ms": None,
+                    "delta_cost_ms": None,
+                    "delta_percent": None,
+                    "base_scenario_ids": [],
+                }
+            )
+            continue
+        costs = [run["cost_ms"] for run in runs]
+        planning = [run["planning_ms"] for run in runs if run.get("planning_ms") is not None]
+        pairs = [
+            (run["cost_ms"], baseline_joint_costs[run["base_scenario_id"]])
+            for run in runs
+            if run["base_scenario_id"] in baseline_joint_costs
+        ]
+        baseline_cost = statistics.fmean(v for _, v in pairs) if pairs else None
+        ablation_cost = statistics.fmean(v for v, _ in pairs) if pairs else None
+        rows.append(
+            {
+                "ablation": ablation,
+                "runs": len(runs),
+                "bases": len({run["base_scenario_id"] for run in runs}),
+                "mean_cost_ms": round(statistics.fmean(costs), 4),
+                "mean_planning_ms": round(statistics.fmean(planning), 4) if planning else None,
+                "baseline_mean_cost_ms": round(baseline_cost, 4) if baseline_cost is not None else None,
+                "delta_cost_ms": (
+                    round(ablation_cost - baseline_cost, 4) if pairs else None
+                ),
+                "delta_percent": (
+                    round((ablation_cost - baseline_cost) / baseline_cost * 100.0, 3)
+                    if pairs and baseline_cost
+                    else None
+                ),
+                "base_scenario_ids": sorted({run["base_scenario_id"] for run in runs}),
+            }
+        )
+    return rows
+
+
+def phase_boundary_rows(tier_a_rows: list, scenario_costs: dict) -> list:
+    """CSV rows: per strategy x network variable x bin -> mean cost/regret.
+
+    Tier A dataset rows supply the factor values (bandwidth_mbps, delay_ms,
+    loss_percent) per scenario; the results supply costs.  Bins: exact values
+    for bandwidth (1000/200/50/10/5/2 Mbps), delay (0.5/2/10/25/50/100 ms) and
+    loss (0/0.01/0.1/0.5/1/2/3 %).  ``regret`` is relative to the scenario's
+    oracle-best over the executed strategies in the results set.
+    """
+    oracle_costs = {}
+    for scenario_id, strategies in scenario_costs.items():
+        if strategies:
+            oracle_costs[scenario_id] = min(strategies.values())
+    rows = []
+    for variable in ("bandwidth_mbps", "delay_ms", "loss_percent"):
+        for strategy in STRATEGIES:
+            bins: dict = {}
+            for scenario_id, scenario in tier_a_rows.items():
+                strategies = scenario_costs.get(scenario_id, {})
+                cost = strategies.get(strategy)
+                if cost is None:
+                    continue
+                value = scenario["network"][variable]
+                bins.setdefault(value, []).append((cost, oracle_costs.get(scenario_id)))
+            for value in sorted(bins):
+                pairs = bins[value]
+                costs = [cost for cost, _ in pairs]
+                regrets = [
+                    regret_value(cost, oracle)
+                    for cost, oracle in pairs
+                    if oracle is not None
+                ]
+                rows.append(
+                    {
+                        "variable": variable,
+                        "value": value,
+                        "strategy": strategy,
+                        "scenarios": len(pairs),
+                        "mean_cost_ms": round(statistics.fmean(costs), 4),
+                        "median_cost_ms": round(statistics.median(costs), 4),
+                        "mean_regret": (
+                            round(statistics.fmean(regrets), 6) if regrets else None
+                        ),
+                    }
+                )
+    return rows
+
+
+# ---------------------------------------------------------------------------
+# Output
+# ---------------------------------------------------------------------------
+
+
+def _fmt(value, digits=4):
+    if value is None:
+        return "-"
+    if isinstance(value, float):
+        return f"{value:.{digits}f}"
+    return str(value)
+
+
+def render_markdown(summary: dict) -> str:
+    lines = []
+    lines.append("# Spec 295 Qwen3-0.6B tier analysis")
+    lines.append("")
+    lines.append(f"- Tier A result rows: {summary['tier_a']['rows']}")
+    lines.append(
+        f"- Tier A scenarios with costs: {summary['tier_a']['scenarios_with_costs']} "
+        f"/ {summary['tier_a']['dataset_scenarios']}"
+    )
+    lines.append(f"- Tier B attempt rows: {summary['tier_b']['rows']}")
+    lines.append(
+        f"- Tier B scenarios with costs: {summary['tier_b']['scenarios_with_costs']} "
+        f"/ {summary['tier_b']['manifest_scenarios']}"
+    )
+    for scope_name, scope in (("Tier A", summary["tier_a"]), ("Tier B", summary["tier_b"])):
+        lines.append("")
+        lines.append(f"## {scope_name} per-strategy metrics")
+        lines.append("")
+        lines.append(
+            "| strategy | scenarios | cost mean | cost P50 | cost P95 | planning P50 | "
+            "planning P95 | planning P99 | fallbacks |"
+        )
+        lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for strategy in STRATEGIES + (ORACLE,):
+            row = scope["metrics"].get(strategy, {})
+            cost = row.get("cost", {})
+            plan = row.get("planning", {})
+            lines.append(
+                f"| {strategy} | {row.get('scenarios', 0)} | {_fmt(cost.get('mean'))} | "
+                f"{_fmt(cost.get('p50'))} | {_fmt(cost.get('p95'))} | "
+                f"{_fmt(plan.get('p50'))} | {_fmt(plan.get('p95'))} | "
+                f"{_fmt(plan.get('p99'))} | {scope.get('fallbacks', {}).get(strategy, 0)} |"
+            )
+        lines.append("")
+        lines.append("### Regret P50 / P95 / P99")
+        lines.append("")
+        lines.append("| strategy | regrets n | P50 | P95 | P99 | mean | max |")
+        lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for strategy in STRATEGIES + (ORACLE,):
+            row = scope["metrics"].get(strategy, {}).get("regret", {})
+            lines.append(
+                f"| {strategy} | {row.get('count', 0)} | {_fmt(row.get('p50'), 6)} | "
+                f"{_fmt(row.get('p95'), 6)} | {_fmt(row.get('p99'), 6)} | "
+                f"{_fmt(row.get('mean'), 6)} | {_fmt(row.get('max'), 6)} |"
+            )
+    held = summary["tier_b"]["heldout"]
+    lines.append("")
+    lines.append("## S8 held-out generalization (heldout_test only)")
+    lines.append("")
+    lines.append(
+        f"- Held-out scenarios: {len(held['heldout_scenarios'])}; executed: "
+        f"{len(held['executed_heldout_scenarios'])}; missing: "
+        f"{len(held['missing_heldout_scenarios'])}"
+    )
+    lines.append("")
+    lines.append("| strategy | executed | regret P50 | regret P95 | regret max | cost mean |")
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: |")
+    for strategy in S8_HELDOUT_STRATEGIES:
+        row = held["strategies"].get(strategy, {})
+        regret = row.get("regret", {})
+        lines.append(
+            f"| {strategy} | {row.get('scenarios', 0)} | {_fmt(regret.get('p50'), 6)} | "
+            f"{_fmt(regret.get('p95'), 6)} | {_fmt(regret.get('max'), 6)} | "
+            f"{_fmt(row.get('cost', {}).get('mean'))} |"
+        )
+    lines.append("")
+    lines.append("## S9 ablation table")
+    lines.append("")
+    lines.append(
+        "| ablation | runs | bases | mean cost ms | baseline mean cost ms | "
+        "delta ms | delta % | planning mean ms |"
+    )
+    lines.append("| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
+    for row in summary["tier_b"]["s9_ablations"]:
+        lines.append(
+            f"| {row['ablation']} | {row['runs']} | {row['bases']} | "
+            f"{_fmt(row['mean_cost_ms'])} | {_fmt(row['baseline_mean_cost_ms'])} | "
+            f"{_fmt(row['delta_cost_ms'])} | {_fmt(row['delta_percent'], 3)} | "
+            f"{_fmt(row['mean_planning_ms'])} |"
+        )
+    lines.append("")
+    lines.append("## Phase-boundary CSV")
+    lines.append("")
+    lines.append(
+        f"- rows: {len(summary['phase_boundary'])}; written to phase-boundary.csv "
+        "(columns: variable, value, strategy, scenarios, mean_cost_ms, "
+        "median_cost_ms, mean_regret)"
+    )
+    lines.append("")
+    return "\n".join(lines) + "\n"
+
+
+def write_outputs(output_dir: Path, summary: dict, boundary_rows: list) -> None:
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    (output_dir / "summary.json").write_text(
+        json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    (output_dir / "report.md").write_text(render_markdown(summary), encoding="utf-8")
+    with (output_dir / "phase-boundary.csv").open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(
+            handle,
+            fieldnames=[
+                "variable",
+                "value",
+                "strategy",
+                "scenarios",
+                "mean_cost_ms",
+                "median_cost_ms",
+                "mean_regret",
+            ],
+        )
+        writer.writeheader()
+        for row in boundary_rows:
+            writer.writerow(row)
+
+
+# ---------------------------------------------------------------------------
+# Main analysis
+# ---------------------------------------------------------------------------
+
+
+def analyze(
+    *,
+    tier_a_dataset: Path,
+    manifest_path: Path,
+    tier_a_results: Path | None,
+    tier_b_results: Path | None,
+    output_dir: Path,
+) -> dict:
+    tier_a_dataset_rows = load_tier_a_dataset(tier_a_dataset)
+    manifest = load_manifest(manifest_path)
+    tier_a_rows = load_tier_a_results(tier_a_results) if tier_a_results else []
+    tier_b_rows = load_tier_b_results(tier_b_results) if tier_b_results else []
+
+    tier_a_agg = aggregate_tier_a(tier_a_rows)
+    tier_a_computed = compute_strategy_metrics(tier_a_agg["scenario_costs"])
+    tier_a_metrics = {}
+    for strategy in STRATEGIES + (ORACLE,):
+        base = tier_a_computed["metrics"][strategy]
+        tier_a_metrics[strategy] = {
+            "scenarios": base["scenarios"],
+            "cost": base["cost"],
+            "regret": base["regret"],
+            "planning": percentile_summary(tier_a_agg["planning"].get(strategy, [])),
+        }
+
+    tier_b_agg = aggregate_tier_b(tier_b_rows, manifest)
+    tier_b_computed = compute_strategy_metrics(tier_b_agg["scenario_costs"])
+    tier_b_metrics = {}
+    for strategy in STRATEGIES + (ORACLE,):
+        base = tier_b_computed["metrics"][strategy]
+        tier_b_metrics[strategy] = {
+            "scenarios": base["scenarios"],
+            "cost": base["cost"],
+            "regret": base["regret"],
+            "planning": percentile_summary(tier_b_agg["planning"].get(strategy, [])),
+        }
+    held = heldout_report(tier_b_agg["scenario_costs"], manifest,
+                          tier_b_computed["oracle_costs"])
+    held_ids = set(held["heldout_scenarios"])
+    if held_ids:
+        held["strategies"] = {
+            strategy: row
+            for strategy, row in compute_strategy_metrics(
+                {sid: costs for sid, costs in tier_b_agg["scenario_costs"].items() if sid in held_ids}
+            )["metrics"].items()
+            if strategy in S8_HELDOUT_STRATEGIES or strategy == ORACLE
+        }
+    s9_base_ids = {run["base_scenario_id"] for run in manifest.get("s9_runs", [])}
+    baseline_joint = {
+        scenario_id: strategies["spec295-joint"]
+        for scenario_id, strategies in tier_b_agg["scenario_costs"].items()
+        if "spec295-joint" in strategies and scenario_id in s9_base_ids
+    }
+    ablations = ablation_table(tier_b_agg["ablation_runs"], baseline_joint)
+
+    boundary_rows = phase_boundary_rows(tier_a_dataset_rows, tier_a_agg["scenario_costs"])
+    summary = {
+        "schema": "ndnsf-spec295-analysis-v1",
+        "inputs": {
+            "tier_a_dataset": str(tier_a_dataset),
+            "manifest": str(manifest_path),
+            "tier_a_results": str(tier_a_results) if tier_a_results else None,
+            "tier_b_results": str(tier_b_results) if tier_b_results else None,
+        },
+        "tier_a": {
+            "rows": len(tier_a_rows),
+            "dataset_scenarios": len(tier_a_dataset_rows),
+            "scenarios_with_costs": len(tier_a_agg["scenario_costs"]),
+            "metrics": tier_a_metrics,
+            "fallbacks": tier_a_agg["fallbacks"],
+            "complete": tier_a_agg["complete"],
+            "total": tier_a_agg["total"],
+            "rate_sources": tier_a_agg["rate_sources"],
+            "wait_sources": tier_a_agg["wait_sources"],
+            "regret_by_scenario": compute_regret_by_scenario(
+                tier_a_agg["scenario_costs"], tier_a_computed["oracle_costs"]
+            ),
+            "oracle_strategy_counts": _count_values(tier_a_computed["oracle_strategy"]),
+        },
+        "tier_b": {
+            "rows": len(tier_b_rows),
+            "manifest_scenarios": len(manifest["scenarios"]),
+            "scenarios_with_costs": len(tier_b_agg["scenario_costs"]),
+            "metrics": tier_b_metrics,
+            "fallbacks": tier_b_agg["fallbacks"],
+            "complete": tier_b_agg["complete"],
+            "total": tier_b_agg["total"],
+            "planning_by_suite": {
+                suite: percentile_summary(values)
+                for suite, values in sorted(tier_b_agg["planning_by_suite"].items())
+            },
+            "oracle_failures": tier_b_agg["oracle_failures"],
+            "assertion_failures": tier_b_agg["assertion_failures"],
+            "heldout": held,
+            "s9_ablations": ablations,
+            "regret_by_scenario": compute_regret_by_scenario(
+                tier_b_agg["scenario_costs"], tier_b_computed["oracle_costs"]
+            ),
+        },
+        "phase_boundary": boundary_rows,
+    }
+    write_outputs(output_dir, summary, boundary_rows)
+    return summary
+
+
+def _count_values(values) -> dict:
+    counts: dict = {}
+    for value in values:
+        counts[value] = counts.get(value, 0) + 1
+    return counts
+
+
+# ---------------------------------------------------------------------------
+# Self-test
+# ---------------------------------------------------------------------------
+
+
+def _self_test() -> int:
+    """Synthesize a tiny Tier A results JSONL + Tier B result dirs and check."""
+    with tempfile.TemporaryDirectory(prefix="spec295-analyze-selftest-") as tmp:
+        root = Path(tmp)
+        dataset_dir = root / "dataset"
+        dataset_dir.mkdir()
+        manifest = {
+            "schema": "ndnsf-spec295-tier-b-manifest-v1",
+            "seed": 20261227,
+            "planned_boots": 600,
+            "scenarios": [
+                {
+                    "scenario_id": "S8-00",
+                    "suite": "S8",
+                    "split": "calibration",
+                    "heldout": False,
+                    "strategies": ["single", "pp-equal", "spec295-joint"],
+                    "repeats": 2,
+                    "topology": {"providers": 3},
+                },
+                {
+                    "scenario_id": "S8-01",
+                    "suite": "S8",
+                    "split": "heldout_test",
+                    "heldout": True,
+                    "strategies": list(S8_HELDOUT_STRATEGIES),
+                    "repeats": 2,
+                    "topology": {"providers": 3},
+                },
+            ],
+            "s9_runs": [
+                {
+                    "run_id": "S9-00-ablate-cold-capacity",
+                    "base_scenario_id": "S8-00",
+                    "suite": "S9",
+                    "ablation": "ablate-cold-capacity",
+                    "layout": "adaptive-joint",
+                    "strategy": "spec295-joint",
+                    "strategies": ["spec295-joint"],
+                    "repeats": 1,
+                },
+                {
+                    "run_id": "S9-00-ablate-joint-dp",
+                    "base_scenario_id": "S8-00",
+                    "suite": "S9",
+                    "ablation": "ablate-joint-dp",
+                    "layout": "pp-equal",
+                    "strategy": "pp-equal",
+                    "strategies": ["pp-equal"],
+                    "repeats": 1,
+                },
+            ],
+        }
+        (dataset_dir / "tier-b-minindn-manifest.json").write_text(json.dumps(manifest))
+        tier_a_dataset = [
+            {
+                "schema": "ndnsf-spec295-scenario-sample-v1",
+                "scenario_id": "tierA-0000",
+                "suite": "S1",
+                "split": "calibration",
+                "network": {"bandwidth_mbps": 1000, "delay_ms": 0.5, "loss_percent": 0},
+            },
+            {
+                "schema": "ndnsf-spec295-scenario-sample-v1",
+                "scenario_id": "tierA-0001",
+                "suite": "S1",
+                "split": "validation",
+                "network": {"bandwidth_mbps": 10, "delay_ms": 25, "loss_percent": 2},
+            },
+        ]
+        tier_a_path = dataset_dir / "tier-a-2000.jsonl"
+        tier_a_path.write_text(
+            "\n".join(json.dumps(row) for row in tier_a_dataset) + "\n"
+        )
+
+        # Tier A results: 2 scenarios x 3 strategies, oracle is single at 100/200.
+        tier_a_result_rows = [
+            # scenario 0: single=100, pp-equal=120, joint=110 -> oracle=100
+            {"schema": SCHEMA_TIER_A_RESULT, "scenario_id": "tierA-0000",
+             "strategy": "single", "status": "COMPLETE", "cost_ms": 100.0,
+             "planning_ms": 2.0, "fallback_reason": None, "rate_source": "ACTIVE_PROBE_GOODPUT",
+             "wait_source": "offer_estimated_wait_ms"},
+            {"schema": SCHEMA_TIER_A_RESULT, "scenario_id": "tierA-0000",
+             "strategy": "pp-equal", "status": "COMPLETE", "cost_ms": 120.0,
+             "planning_ms": 4.0, "fallback_reason": None, "rate_source": None,
+             "wait_source": None},
+            {"schema": SCHEMA_TIER_A_RESULT, "scenario_id": "tierA-0000",
+             "strategy": "spec295-joint", "status": "COMPLETE", "cost_ms": 110.0,
+             "planning_ms": 6.0, "fallback_reason": None, "rate_source": "PROBE_SPAN_GOODPUT",
+             "wait_source": "calibrated_queue_bound"},
+            # scenario 1: single=200, pp-equal=250, joint=210 -> oracle=200
+            {"schema": SCHEMA_TIER_A_RESULT, "scenario_id": "tierA-0001",
+             "strategy": "single", "status": "COMPLETE", "cost_ms": 200.0,
+             "planning_ms": 3.0, "fallback_reason": None, "rate_source": None,
+             "wait_source": None},
+            {"schema": SCHEMA_TIER_A_RESULT, "scenario_id": "tierA-0001",
+             "strategy": "pp-equal", "status": "COMPLETE", "cost_ms": 250.0,
+             "planning_ms": 5.0, "fallback_reason": "QUEUE_WAIT_UNKNOWN",
+             "rate_source": None, "wait_source": None},
+            {"schema": SCHEMA_TIER_A_RESULT, "scenario_id": "tierA-0001",
+             "strategy": "spec295-joint", "status": "COMPLETE", "cost_ms": 210.0,
+             "planning_ms": 7.0, "fallback_reason": None, "rate_source": "DATA_FETCH",
+             "wait_source": "calibrated_queue_bound"},
+            # a FAILED row must not contribute cost
+            {"schema": SCHEMA_TIER_A_RESULT, "scenario_id": "tierA-0000",
+             "strategy": "v4-legacy", "status": "FAILED", "cost_ms": None,
+             "planning_ms": None, "fallback_reason": "BASELINE_FALLBACK",
+             "rate_source": None, "wait_source": None},
+        ]
+        tier_a_results = root / "tier-a-results.jsonl"
+        tier_a_results.write_text(
+            "\n".join(json.dumps(row) for row in tier_a_result_rows) + "\n"
+        )
+
+        # Tier B results: S8-00 (no heldout) and S8-01 (heldout_test) + S9.
+        tier_b_root = root / "tier-b"
+        def write_result(suite, run_id, scenario_id, strategy, attempt, status,
+                         cost_ms, planning_ms, **extra):
+            directory = tier_b_root / suite / run_id / f"attempt-{attempt}"
+            directory.mkdir(parents=True, exist_ok=True)
+            document = {
+                "schema": SCHEMA_RUN_RESULT,
+                "suite": suite,
+                "run_id": run_id,
+                "scenario_id": scenario_id,
+                "strategy": strategy,
+                "attempt": attempt,
+                "status": status,
+                "cost_ms": cost_ms,
+                "planning_ms": planning_ms,
+                "fallback_reason": None,
+                "rate_source": None,
+                "wait_source": None,
+                "oracle_pass": status == "COMPLETE",
+                "assertions_ok": True,
+            }
+            document.update(extra)
+            (directory / "result.json").write_text(json.dumps(document))
+
+        # S8-00: single 100, 110; pp-equal 130, 130; joint 90, 90.
+        write_result("S8", "S8-00-single-r1", "S8-00", "single", 1, "COMPLETE", 100.0, 2.0)
+        write_result("S8", "S8-00-single-r2", "S8-00", "single", 1, "COMPLETE", 110.0, 4.0)
+        write_result("S8", "S8-00-pp-equal-r1", "S8-00", "pp-equal", 1, "COMPLETE", 130.0, 3.0)
+        write_result("S8", "S8-00-pp-equal-r2", "S8-00", "pp-equal", 1, "COMPLETE", 130.0, 5.0)
+        write_result("S8", "S8-00-spec295-joint-r1", "S8-00", "spec295-joint", 1, "COMPLETE", 90.0, 8.0)
+        write_result("S8", "S8-00-spec295-joint-r2", "S8-00", "spec295-joint", 1, "COMPLETE", 90.0, 10.0)
+        # S8-01 heldout: single 100, pp-equal 120, pp-3-equal 140,
+        # tp-2-sym 130, v4-legacy 150, joint 105 -> oracle 100.
+        heldout_costs = {
+            "single": 100.0,
+            "pp-equal": 120.0,
+            "pp-3-equal": 140.0,
+            "tp-2-sym": 130.0,
+            "v4-legacy": 150.0,
+            "spec295-joint": 105.0,
+        }
+        for strategy, cost in heldout_costs.items():
+            write_result("S8", f"S8-01-{strategy}-r1", "S8-01", strategy, 1,
+                         "COMPLETE", cost, 5.0)
+            write_result("S8", f"S8-01-{strategy}-r2", "S8-01", strategy, 1,
+                         "COMPLETE", cost, 7.0)
+        # S9 ablations on S8-00.
+        write_result("S9", "S9-00-ablate-cold-capacity", "S8-00", "spec295-joint", 1,
+                     "COMPLETE", 180.0, 9.0)
+        write_result("S9", "S9-00-ablate-joint-dp", "S8-00", "pp-equal", 1,
+                     "COMPLETE", 130.0, 6.0)
+
+        output_dir = root / "analysis"
+        summary = analyze(
+            tier_a_dataset=tier_a_path,
+            manifest_path=dataset_dir / "tier-b-minindn-manifest.json",
+            tier_a_results=tier_a_results,
+            tier_b_results=tier_b_root,
+            output_dir=output_dir,
+        )
+        failures = []
+
+        def check(condition, message):
+            if not condition:
+                failures.append(message)
+
+        # --- percentile helper: nearest rank ---
+        check(percentile([], 50) is None, "empty percentile must be None")
+        check(percentile([10.0], 50) == 10.0, "single value percentile")
+        check(percentile([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0], 50) == 5.0,
+              "P50 nearest rank")
+        check(percentile([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0], 95) == 10.0,
+              "P95 nearest rank")
+        check(percentile([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0], 99) == 10.0,
+              "P99 nearest rank")
+        check(percentile([100.0, 200.0], 50) == 100.0, "P50 of two values")
+        check(percentile([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0], 90) == 10.0,
+              "P90 nearest rank on 11 values")
+
+        # --- Tier A ---
+        ta = summary["tier_a"]
+        check(ta["rows"] == 7, "tier a row count")
+        check(ta["scenarios_with_costs"] == 2, "tier a scenarios with costs")
+        check(ta["complete"]["v4-legacy"] == 0 and ta["total"]["v4-legacy"] == 1,
+              "failed row must not count as complete")
+        check(ta["fallbacks"]["pp-equal"] == 1, "fallback count")
+        # oracle = single on both scenarios: 100 and 200.
+        single = ta["metrics"]["single"]
+        pp = ta["metrics"]["pp-equal"]
+        joint = ta["metrics"]["spec295-joint"]
+        oracle = ta["metrics"][ORACLE]
+        check(single["scenarios"] == 2, "single scenario count")
+        check(oracle["scenarios"] == 2, "oracle scenario count")
+        check(oracle["cost"]["mean"] == 150.0, "oracle mean cost")
+        # single regret: (100-100)/100=0, (200-200)/200=0
+        check(single["regret"]["p50"] == 0.0 and single["regret"]["p95"] == 0.0,
+              "single regret must be zero")
+        # pp-equal regret: (120-100)/100=0.2, (250-200)/200=0.25
+        check(abs(pp["regret"]["p50"] - 0.2) < 1e-9, "pp-equal regret P50")
+        check(abs(pp["regret"]["p95"] - 0.25) < 1e-9, "pp-equal regret P95")
+        # joint regret: (110-100)/100=0.1, (210-200)/200=0.05; nearest-rank
+        # P50 of two values is the lower (0.05), P95 is the upper (0.1).
+        check(abs(joint["regret"]["p50"] - 0.05) < 1e-9, "joint regret P50")
+        check(abs(joint["regret"]["p95"] - 0.1) < 1e-9, "joint regret P95")
+        # planning: single [2,3], pp [4,5], joint [6,7]
+        check(single["planning"]["p50"] == 2.0 and single["planning"]["p95"] == 3.0,
+              "single planning percentiles")
+        check(joint["planning"]["p50"] == 6.0 and joint["planning"]["p95"] == 7.0,
+              "joint planning percentiles")
+        check(ta["rate_sources"]["spec295-joint"] == {"PROBE_SPAN_GOODPUT": 1, "DATA_FETCH": 1},
+              "joint rate sources")
+        check(ta["wait_sources"]["spec295-joint"] == {"calibrated_queue_bound": 2},
+              "joint wait sources")
+        check(sum(ta["oracle_strategy_counts"].values()) == 2, "oracle strategy counts")
+
+        # --- Tier B ---
+        tb = summary["tier_b"]
+        check(tb["rows"] == 20, "tier b attempt rows")
+        check(tb["scenarios_with_costs"] == 2, "tier b scenarios with costs")
+        # S8-00: median single (100,110)->100, pp 130, joint 90 -> oracle 90.
+        single = tb["metrics"]["single"]
+        pp = tb["metrics"]["pp-equal"]
+        joint = tb["metrics"]["spec295-joint"]
+        check(abs(tb["metrics"][ORACLE]["cost"]["mean"] - 95.0) < 1e-9,
+              "tier b oracle mean")
+        # S8-00 single pools attempts 100 and 110 -> median 105; oracle is
+        # joint 90.  Regrets: (105-90)/90=1/6 and (100-100)/100=0.
+        # nearest-rank P50 = 0.0; P95 = 1/6.
+        # Per-strategy cost pools both scenarios' medians: S8-00 single 105
+        # (median of 100/110) and S8-01 single 100 -> median 102.5.
+        check(abs(single["cost"]["median"] - 102.5) < 1e-9, "tier b single median cost")
+        check(abs(single["regret"]["p50"] - 0.0) < 1e-9, "tier b single regret P50")
+        check(abs(single["regret"]["p95"] - (15.0 / 90.0)) < 1e-6, "tier b single regret P95")
+        # joint regret: S8-00 (90-90)/90=0, S8-01 (105-100)/100=0.05
+        check(abs(joint["regret"]["p50"] - 0.0) < 1e-9, "tier b joint regret P50")
+        check(abs(joint["regret"]["p95"] - 0.05) < 1e-9, "tier b joint regret P95")
+        # pp-equal regret: S8-00 (130-90)/90=0.444444, S8-01 (120-100)/100=0.2
+        check(abs(pp["regret"]["p50"] - 0.2) < 1e-9, "tier b pp-equal regret P50")
+        check(abs(pp["regret"]["p95"] - (40.0 / 90.0)) < 1e-6, "tier b pp-equal regret P95")
+        # planning pooled over 2 attempts x 2 repeats x 1 scenario: single [2,4,5,7]
+        check(single["planning"]["count"] == 4, "tier b single planning count")
+        check(abs(single["planning"]["p50"] - 4.0) < 1e-9, "tier b single planning P50")
+        check(abs(single["planning"]["p95"] - 7.0) < 1e-9, "tier b single planning P95")
+        # S8: 2 runs x 1 attempt x (single, pp-equal, joint) planning rows = 6,
+        # plus S8-01 6 strategies x 2 repeats = 12 -> 18.
+        check(tb["planning_by_suite"]["S8"]["count"] == 18, "tier b planning by suite")
+        # --- held-out: only S8-01 ---
+        held = tb["heldout"]
+        check(held["heldout_scenarios"] == ["S8-01"], "heldout id set")
+        check(held["executed_heldout_scenarios"] == ["S8-01"], "heldout executed set")
+        check(held["missing_heldout_scenarios"] == [], "heldout missing set")
+        for strategy, cost in heldout_costs.items():
+            expected = (cost - 100.0) / 100.0
+            got = held["strategies"][strategy]["regret"]["p50"]
+            check(abs(got - expected) < 1e-9, f"heldout regret {strategy}: {got} != {expected}")
+        check(
+            held["strategies"]["spec295-joint"]["regret"]["p50"]
+            < held["strategies"]["pp-equal"]["regret"]["p50"],
+            "joint must beat pp-equal on heldout regret",
+        )
+        check(held["joint_vs_baseline"]["single"]["joint_median_regret"] == 0.05,
+              "joint_vs_baseline single joint median")
+        # --- S9 ablations ---
+        ablations = {row["ablation"]: row for row in tb["s9_ablations"]}
+        check(len(tb["s9_ablations"]) == len(ABLATIONS), "ablation table covers all five")
+        cold = ablations["ablate-cold-capacity"]
+        check(cold["runs"] == 1 and cold["bases"] == 1, "cold ablation counts")
+        check(cold["mean_cost_ms"] == 180.0, "cold ablation cost")
+        check(cold["baseline_mean_cost_ms"] == 90.0, "cold ablation baseline cost")
+        check(cold["delta_cost_ms"] == 90.0, "cold ablation delta")
+        check(cold["delta_percent"] == 100.0, "cold ablation delta percent")
+        jdp = ablations["ablate-joint-dp"]
+        check(jdp["mean_cost_ms"] == 130.0 and jdp["baseline_mean_cost_ms"] == 90.0,
+              "joint-dp ablation baseline/delta")
+        empty = ablations["ablate-cpu-v2"]
+        check(empty["runs"] == 0 and empty["mean_cost_ms"] is None, "empty ablation row")
+        # --- phase-boundary CSV ---
+        boundary = {(row["variable"], row["value"], row["strategy"]): row
+                    for row in summary["phase_boundary"]}
+        check(boundary[("bandwidth_mbps", 1000, "single")]["mean_cost_ms"] == 100.0,
+              "phase boundary single 1000Mbps")
+        check(boundary[("bandwidth_mbps", 10, "pp-equal")]["mean_cost_ms"] == 250.0,
+              "phase boundary pp-equal 10Mbps")
+        check(boundary[("bandwidth_mbps", 10, "single")]["mean_regret"] == 0.0,
+              "phase boundary single 10Mbps regret")
+        check(boundary[("loss_percent", 2, "spec295-joint")]["mean_regret"] == 0.05,
+              "phase boundary joint 2% loss regret")
+        # --- written outputs ---
+        check((output_dir / "summary.json").is_file(), "summary.json written")
+        check((output_dir / "report.md").is_file(), "report.md written")
+        check((output_dir / "phase-boundary.csv").is_file(), "phase-boundary.csv written")
+        report_text = (output_dir / "report.md").read_text()
+        check("S8 held-out generalization" in report_text, "report has heldout section")
+        check("S9 ablation table" in report_text, "report has ablation section")
+        # JSON round-trips
+        reloaded = json.loads((output_dir / "summary.json").read_text())
+        check(reloaded["tier_a"]["metrics"]["single"]["regret"]["p50"] == 0.0,
+              "summary json round-trip")
+
+        if failures:
+            for failure in failures:
+                print(f"SELF-TEST FAIL: {failure}", file=sys.stderr)
+            return 1
+        print(
+            "SELF-TEST PASS: Tier A/B metrics, oracle-best regret, "
+            "P50/P95/P99 (nearest rank), S8 held-out isolation, S9 ablations, "
+            "phase-boundary CSV and report outputs verified."
+        )
+        print(
+            f"  Tier A: oracle mean={ta['metrics'][ORACLE]['cost']['mean']} "
+            f"joint regret p50={joint['regret']['p50']} "
+            f"single regret p50={single['regret']['p50']}"
+        )
+        print(
+            f"  Tier B: heldout={held['heldout_scenarios']} "
+            f"joint heldout regret p50="
+            f"{held['strategies']['spec295-joint']['regret']['p50']} "
+            f"single={held['strategies']['single']['regret']['p50']} "
+            f"ablations={len(tb['s9_ablations'])}"
+        )
+        return 0
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Analyze Spec 295 Tier A/Tier B results: per-strategy metrics, "
+            "oracle-best regret, P50/P95/P99, S8 held-out generalization, S9 "
+            "ablation table and phase-boundary CSV."
+        )
+    )
+    parser.add_argument("--dataset-dir", type=Path, default=DATASET_DIR,
+                        help=f"fixture dataset dir (default {DATASET_DIR})")
+    parser.add_argument("--tier-a-results", type=Path, default=None,
+                        help="Tier A results JSONL (or directory); default <dataset-dir>/tier-a-results.jsonl")
+    parser.add_argument("--tier-b-results", type=Path, default=None,
+                        help="Tier B results root (<suite>/<run_id>/attempt-N/result.json)")
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR,
+                        help=f"analysis output directory (default {DEFAULT_OUTPUT_DIR})")
+    parser.add_argument("--self-test", action="store_true",
+                        help="synthesize fixtures in a temp dir and verify metrics")
+    return parser
+
+
+def main(argv=None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.self_test:
+        return _self_test()
+    tier_a_results = args.tier_a_results
+    if tier_a_results is None:
+        tier_a_results = Path(args.dataset_dir) / "tier-a-results.jsonl"
+    try:
+        summary = analyze(
+            tier_a_dataset=Path(args.dataset_dir) / "tier-a-2000.jsonl",
+            manifest_path=Path(args.dataset_dir) / "tier-b-minindn-manifest.json",
+            tier_a_results=tier_a_results,
+            tier_b_results=args.tier_b_results,
+            output_dir=args.output_dir,
+        )
+    except (OSError, ValueError, json.JSONDecodeError) as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 1
+    print(
+        f"analysis written to {args.output_dir}: "
+        f"tierA rows={summary['tier_a']['rows']} scenarios={summary['tier_a']['scenarios_with_costs']} | "
+        f"tierB rows={summary['tier_b']['rows']} scenarios={summary['tier_b']['scenarios_with_costs']} | "
+        f"heldout={len(summary['tier_b']['heldout']['executed_heldout_scenarios'])} | "
+        f"ablations={sum(1 for row in summary['tier_b']['s9_ablations'] if row['runs'])} | "
+        f"boundary_rows={len(summary['phase_boundary'])}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

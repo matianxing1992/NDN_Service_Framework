@@ -4363,7 +4363,8 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
     std::vector<StatisticsRows> providers;
     std::vector<spec220::oracle::CompleteKvCapture> captures;
     std::optional<std::string> runtimeVersion;
-    if (sampled) {
+    const bool sampledFixed = sampled && requesterConfig.contains("fixed_placement");
+    if (sampledFixed) {
       providers.reserve(config.at("actors").size()); // Captures borrow the request vectors.
       const auto& assignment = requesterConfig.at("fixed_placement").at("role_providers");
       const auto& split = requesterConfig.at("catalog").at("splitter");
@@ -4436,6 +4437,11 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
             [](const auto& capture) { return capture.captureLogits; }) != 1)
         chainFailure("sampled-generation-owner-cover");
     }
+    else if (sampled) {
+      if (!request.value("require_resource_evidence", false) ||
+          receipts.empty() || receipts.size() != turns.size())
+        chainFailure("dynamic-final-qualification-requires-strict-receipts");
+    }
     auto reference = spec220::oracle::validateOnnxReference(requesterConfig, runtimeVersion, captures);
     NativeJson results = NativeJson::array();
     for (const auto& round : reference.at("rounds")) {
@@ -4447,12 +4453,13 @@ validateDeployment(const std::filesystem::path& statePath, bool requireMultiToke
       results.push_back({{"newInputTokens", input}, {"generatedTokens", generated},
                          {"prefixTokens", round.at("prefixTokens")}});
     }
-    return {{"scope", sampled ? "deployment-sampled-generation" :
-                               "deployment-production-timing-reference"}, {"bootId", boot},
+    return {{"scope", sampledFixed ? "deployment-sampled-generation" :
+                      (sampled ? "deployment-dynamic-final-reference" :
+                                 "deployment-production-timing-reference")}, {"bootId", boot},
       {"configurationSha256", digest}, {"rounds", std::move(results)},
       {"modelReference", std::move(reference)},
       {"checkpointAuthentication", finalOnly ? "NOT_APPLICABLE" : "VERIFIED"},
-      {"providerRuntimeVersionMatch", sampled ? "VERIFIED" : "NOT_EVALUATED"},
+      {"providerRuntimeVersionMatch", sampledFixed ? "VERIFIED" : "NOT_EVALUATED"},
       {"cleanup", "ZERO_NONFORCED"}};
   }
   if (request.value("independent_requests", false)) {

@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeAuthenticatedGrantClient.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeJointSplitPlacementCoordinator.hpp"
 #include "ndn-service-framework/ServiceUser.hpp"
 #include <cstdint>
 #include <map>
@@ -62,6 +63,16 @@ struct NativeRequestRuntime
     const NativeRequestControl&)> queryChatCacheHint;
   std::shared_ptr<const NativeCanonicalPreparationCatalog> catalog;
   std::shared_ptr<const NativePreparedPlanningCache> planningCache;
+  /** Multi-turn workload hint; amortizes preparation cost only, never queue wait. */
+  std::uint64_t expectedTurns = 1;
+  /** True when the catalog opted into adaptive split/placement. Legacy paths
+   * leave this false and never invoke the dynamic materializer. */
+  bool adaptiveSplitter = false;
+  /** Catalog-injected model-agnostic materializer for coordinator layouts. */
+  DynamicLayoutMaterializer dynamicLayoutMaterializer;
+  /** Catalog-owned whole-model layer resource profile used by the joint
+   * coordinator. totalLayers == 0 means no adaptive profile was declared. */
+  NativeJointLayerResourceProfile jointLayerProfile;
   std::shared_ptr<const NativeKvOwnerKeyOperations> kvOwnerKeys;
   std::weak_ptr<NativeConversationCoordinator> conversationOwner;
   NativeStateTensorMapping stateMapping;
@@ -162,6 +173,22 @@ struct NativePlacementObservationSnapshotV4
   std::uint64_t capturedAtMs = 0;
   std::uint64_t expiresAtMs = 0;
 };
+
+/** C4: append one dynamically materialized candidate to the frozen V4
+ * snapshot's `prepared_role_graph` without touching `candidate_artifacts`,
+ * `candidate_artifact_set_digest`, `provider_offers` or
+ * `eligible_link_observations`. The caller's `context.preparedPlanningTemplate`
+ * is cleared so the snapshot digest is recomputed from the extended graph, and
+ * `snapshot.digest` is refreshed. The caller updates
+ * `context.placementObservationSnapshotDigest` from the returned digest. */
+void extendObservationSnapshotPreparedRoleGraph(
+  NativePlacementObservationSnapshotV4& snapshot,
+  NativeOfferBindingContext& context,
+  const NativeSplitCandidate& candidate,
+  const std::vector<NativeSelectionRoleV3>& roles,
+  const NativeGraphSnapshot* modelGraph = nullptr,
+  const NativeJson* requestTransferProfile = nullptr,
+  const NativeEncodedRequest* initialRequest = nullptr);
 
 /** Complete source-bound bundle payload estimate for one exact initial input.
  * Missing/foreign members, static dimension conflicts and overflow stay unknown.

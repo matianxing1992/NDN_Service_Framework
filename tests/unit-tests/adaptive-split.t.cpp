@@ -1,0 +1,483 @@
+#include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeQwenPlanner.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-split.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeJointSplitPlacementCoordinator.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
+#include "tests/fixtures/test-resource-paths.hpp"
+
+#include <boost/test/unit_test.hpp>
+#include <onnx/onnx_pb.h>
+
+#include <chrono>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace {
+
+using namespace ndnsf::di;
+
+std::string
+fixturePath(const std::string& name)
+{
+  return ndnsf::test::testFixturePath(std::filesystem::path("spec242") / name).string();
+}
+
+/** A four-layer INT4/GQA Qwen source plus a whole-model adaptive catalog that
+ * declares the layer resource profile the joint coordinator prices against. */
+struct AdaptiveFixture
+{
+  NativeCanonicalSource source;
+  NativeJson configuration;
+  NativeAssemblyControl control{std::chrono::steady_clock::now() + std::chrono::seconds(30),
+    [] {}, 64U << 20, 64U << 20};
+};
+
+NativeModelDescriptor
+qwenDescriptor()
+{
+  const auto digest = nativePlanningDigest("spec295-adaptive-fixture");
+  NativeModelDescriptor model;
+  model.modelName = "qwen-fixture";
+  model.sourceRevision = "fixture-v1";
+  model.modelFormat = "onnx";
+  model.precision = "int4";
+  model.quantizationSubtype = "weight_only_int4";
+  model.adapterId = "qwen";
+  model.adapterVersion = "1";
+  model.contentDigest = digest;
+  model.semanticsDigest = digest;
+  model.graphDigest = digest;
+  model.adapter.name = "qwen";
+  model.adapter.version = "1";
+  model.adapter.abi = "onnxruntime";
+  model.adapter.modelFormats = {"onnx"};
+  model.adapter.tasks = {"text-generation"};
+  model.adapter.backends = {"onnxruntime"};
+  model.adapter.precisions = {"int4"};
+  model.adapter.stateDigest = model.adapter.inputSchemaDigest = digest;
+  model.adapter.optionsSchemaDigest = model.adapter.resultSchemaDigest = digest;
+  model.adapter.graphSchemaDigest = model.adapter.splitSchemaDigest = digest;
+  model.adapter.stateSchemaDigest = digest;
+  return model;
+}
+
+AdaptiveFixture
+makeFixture(const std::string& protectionEpoch = "fixture")
+{
+  AdaptiveFixture fixture;
+  {
+    std::ifstream input(fixturePath("four-layer-decode.onnx"), std::ios::binary);
+    BOOST_REQUIRE(static_cast<bool>(input));
+    fixture.source.modelBytes.assign(std::istreambuf_iterator<char>(input),
+                                     std::istreambuf_iterator<char>());
+  }
+  onnx::ModelProto model;
+  BOOST_REQUIRE(model.ParseFromArray(fixture.source.modelBytes.data(),
+                                     static_cast<int>(fixture.source.modelBytes.size())));
+  std::vector<std::string> nodeNames;
+  for (const auto& node : model.graph().node()) nodeNames.push_back(node.name());
+  auto descriptor = qwenDescriptor();
+  const auto identity = canonicalOnnxSourceIdentity(fixture.source, fixture.control);
+  const auto role = std::string("/LLM/Pipeline/Stage/0");
+  const auto digest = nativePlanningDigest("spec295-adaptive-fixture-model");
+  NativeJson configuration = {
+    {"schema", "ndnsf-di-native-request-catalog-v1"},
+    {"model", nativeParseJson(descriptor.canonicalJson())},
+    {"source", {{"data_name", "/fixture/source"},
+      {"digest", nativePlanningDigest(fixture.source.modelBytes.data(),
+                                      fixture.source.modelBytes.size())},
+      {"model_manifest_digest", digest}, {"canonical_graph_digest", identity.graphDigest}}},
+    {"recipe", {{"artifact_profile_digest", digest}, {"assembler_descriptor_digest", digest},
+      {"backend_abi", "onnxruntime"}, {"precision", "int4"},
+      {"quantization", "weight_only_int4"}, {"layout", "BNSH"}, {"padding", "none"},
+      {"protection_epoch", protectionEpoch}, {"max_source_bytes", 64U << 20},
+      {"max_assembled_bytes", 64U << 20}, {"max_nodes", 512}}},
+    {"publication", {{"artifact_root", "/fixture/artifact"}}},
+    {"input_format", "OPAQUE"}, {"max_payload_bytes", 1U << 20}};
+  const auto resources = nativeParseJson(NativeRoleResourceRequirement{
+    {"onnxruntime"}, 64U << 20, 0, 0, 0, 0, 1.0}.canonicalJson());
+  configuration["splitter"] = {
+    {"kind", "QWEN"}, {"roles", {role}}, {"layer_ranges", {{0, 4}}},
+    {"tensor_degrees", {1}},
+    {"artifact_digests_by_role", {{role, digest}}},
+    {"weight_bytes_by_role", {{role, 64U << 20}}},
+    {"resources_by_role", {{role, resources}}},
+    {"input_ingress_role", role}, {"result_egress_role", role},
+    {"adaptive", true},
+    {"layer_resource_profile", {
+      {"layers", 4}, {"hidden", 64}, {"vocab", 64}, {"weight_bytes", 64U << 20},
+      {"embedding_bytes", 0}, {"kv_bytes_per_token", 4096},
+      {"activation_bytes", 0}, {"workspace_bytes", 0}, {"transient_bytes", 0}}}};
+  // Planning graph identity for the whole-model adaptive catalog.
+  std::vector<std::string> order{"embedding"};
+  for (std::uint64_t layer = 0; layer < 4; ++layer)
+    order.push_back("layer-" + std::string(layer < 10 ? "0" : "") + std::to_string(layer));
+  order.push_back("final-norm-head");
+  std::vector<std::string> edges;
+  for (std::size_t index = 1; index < order.size(); ++index)
+    edges.push_back(index == 1
+      ? "hidden-embedding-to-layer-00"
+      : index == order.size() - 1
+        ? "hidden-layer-3-to-final"
+        : "hidden-layer-" + std::to_string(index - 2) + "-to-" +
+          std::to_string(index - 1));
+  configuration["model"]["graph_digest"] = nativePlanningDigest(nativeCanonicalJson(NativeJson{
+    {"model", descriptor.modelName}, {"revision", descriptor.sourceRevision},
+    {"precision", descriptor.precision}, {"decode_mode", "single-token-autoregressive"},
+    {"modality", "text-only"}, {"mtp_enabled", false}, {"thinking_mode", "disabled"},
+    {"layer_ranges", NativeJson::array({NativeJson::array({0, 4})})},
+    {"nodes", order}, {"edges", edges}, {"legal_cuts", edges}}));
+  for (const auto& entry : qwen::classifyQwenTpEntryNodes(nodeNames, 4)) {
+    const auto semantic = entry.kind == "INIT" ? "embedding" : entry.kind == "HEAD"
+      ? "final-norm-head" : "layer-0" + std::to_string(entry.layer);
+    for (const auto index : entry.nodeIndices)
+      configuration["node_mapping"][semantic].push_back(index);
+  }
+  for (std::uint64_t layer = 0; layer < 4; ++layer) {
+    for (const std::string component : {"key", "value"}) {
+      const auto layerText = std::to_string(layer);
+      configuration["state_inputs"][role]["past_" + component + "." + layerText] =
+        {"past_key_values." + layerText + "." + component};
+      configuration["state_outputs"][role]["present_" + component + "." + layerText] =
+        {"present." + layerText + "." + component};
+    }
+  }
+  fixture.configuration = std::move(configuration);
+  return fixture;
+}
+
+NativeJson
+jointLayout(const std::vector<std::vector<std::uint64_t>>& stages,
+            const std::vector<std::uint64_t>& degrees,
+            const std::vector<NativeJson>& rankWeights)
+{
+  NativeJson layout = {
+    {"schema", "ndnsf-di-joint-layout-v1"},
+    {"stage_layers", NativeJson::array()},
+    {"tensor_degrees", degrees},
+    {"rank_weights", NativeJson::array()},
+    {"stage_providers", NativeJson::array()},
+    {"expected_turns", 2}};
+  for (const auto& stage : stages)
+    layout["stage_layers"].push_back(NativeJson::array({stage[0], stage[1]}));
+  for (const auto& weights : rankWeights) layout["rank_weights"].push_back(weights);
+  return layout;
+}
+
+NativeRequestControl
+requestControl()
+{
+  return NativeRequestControl{"/test/request", 1,
+    std::chrono::steady_clock::now() + std::chrono::seconds(10), [] { return false; }};
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_SUITE(AdaptiveSplit)
+
+BOOST_AUTO_TEST_CASE(WholeModelFallbackKeepsAdaptiveIdentityAndPreparedRole)
+{
+  auto fixture = makeFixture();
+  const auto loaded = NativeRequestCatalog::load(nativeCanonicalJson(fixture.configuration),
+                                                 fixture.source, fixture.control);
+  BOOST_REQUIRE(loaded.cooperativeSplitter);
+  BOOST_CHECK_EQUAL(loaded.cooperativeSplitter->identity().name, "native-qwen-adaptive-split");
+  BOOST_CHECK(loaded.adaptiveSplitter);
+  BOOST_CHECK(loaded.dynamicLayoutMaterializer);
+  BOOST_CHECK_EQUAL(loaded.jointLayerProfile.totalLayers, 4U);
+  BOOST_REQUIRE(loaded.planningCache);
+  BOOST_REQUIRE_EQUAL(loaded.planningCache->candidates.size(), 1U);
+  const auto& prepared = loaded.planningCache->candidates.front();
+  BOOST_CHECK_EQUAL(prepared.candidate.splitter.name, "native-qwen-adaptive-split");
+  BOOST_REQUIRE_EQUAL(prepared.roles.size(), 1U);
+  BOOST_CHECK_EQUAL(prepared.roles.front().role, "/LLM/Pipeline/Stage/0");
+  BOOST_CHECK_EQUAL(prepared.roles.front().layerBegin, 0U);
+  BOOST_CHECK_EQUAL(prepared.roles.front().layerEnd, 4U);
+  const auto candidates = loaded.cooperativeSplitter->enumerate(loaded.model.descriptor,
+    loaded.model.graph, NativeCandidateBudget{1}, ExtensionControl{
+      std::chrono::steady_clock::now() + std::chrono::seconds(10), [] { return false; }});
+  BOOST_REQUIRE_EQUAL(candidates.size(), 1U);
+  BOOST_CHECK_EQUAL(candidates.front().splitter.name, "native-qwen-adaptive-split");
+  BOOST_CHECK_EQUAL(candidates.front().graphDigest, loaded.model.graph.graphDigest);
+}
+
+BOOST_AUTO_TEST_CASE(MaterializesPipelineStagesWithPerStageStateMapping)
+{
+  auto fixture = makeFixture();
+  const auto loaded = NativeRequestCatalog::load(nativeCanonicalJson(fixture.configuration),
+                                                 fixture.source, fixture.control);
+  const auto control = requestControl();
+  const auto layout = jointLayout({{0, 2}, {2, 4}}, {1, 1},
+    {NativeJson::array(), NativeJson::array()});
+  const auto materialized = loaded.dynamicLayoutMaterializer(
+    NativeDynamicLayoutRequest{layout, 2}, control);
+  BOOST_REQUIRE(materialized);
+  const auto& candidate = materialized->candidate;
+  BOOST_CHECK_EQUAL(candidate.splitter.name, "native-qwen-adaptive-split");
+  BOOST_CHECK_EQUAL(candidate.graphDigest, loaded.model.graph.graphDigest);
+  BOOST_REQUIRE_EQUAL(candidate.executionPlan.roles.size(), 2U);
+  BOOST_CHECK_EQUAL(candidate.executionPlan.roles[0], "/LLM/Pipeline/Stage/0");
+  BOOST_CHECK_EQUAL(candidate.executionPlan.roles[1], "/LLM/Pipeline/Stage/1");
+  BOOST_REQUIRE_EQUAL(materialized->roles.size(), 2U);
+  std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> ranges;
+  for (const auto& role : materialized->roles) {
+    ranges[role.role] = {role.layerBegin, role.layerEnd};
+    BOOST_CHECK_EQUAL(role.roleKind, "PIPELINE_RANGE");
+    BOOST_CHECK_EQUAL(role.graphDigest, loaded.model.canonicalGraphDigest);
+  }
+  BOOST_CHECK_EQUAL(ranges.at("/LLM/Pipeline/Stage/0").first, 0U);
+  BOOST_CHECK_EQUAL(ranges.at("/LLM/Pipeline/Stage/0").second, 2U);
+  BOOST_CHECK_EQUAL(ranges.at("/LLM/Pipeline/Stage/1").first, 2U);
+  BOOST_CHECK_EQUAL(ranges.at("/LLM/Pipeline/Stage/1").second, 4U);
+  BOOST_CHECK_EQUAL(materialized->roles.front().expectedInputs.size(), 5U);
+  BOOST_CHECK_EQUAL(materialized->roles.back().expectedOutputs.size(), 5U);
+  // Stage 0 exports the model input plus its four KV inputs; its boundary to
+  // stage 1 carries the hidden state and the residual, so the middle frontier
+  // is two tensors larger than the model boundaries.
+  BOOST_CHECK_EQUAL(materialized->roles.front().expectedOutputs.size(), 6U);
+  BOOST_CHECK_EQUAL(materialized->roles.back().expectedInputs.size(), 6U);
+  BOOST_CHECK_EQUAL(candidate.roleStateInputsByRole.at("/LLM/Pipeline/Stage/0").size(), 4U);
+  BOOST_CHECK_EQUAL(candidate.roleStateOutputsByRole.at("/LLM/Pipeline/Stage/1").size(), 4U);
+}
+
+BOOST_AUTO_TEST_CASE(MaterializesTensorParallelRanksWithDistinctArtifacts)
+{
+  auto fixture = makeFixture();
+  const auto loaded = NativeRequestCatalog::load(nativeCanonicalJson(fixture.configuration),
+                                                 fixture.source, fixture.control);
+  const auto control = requestControl();
+  const auto layout = jointLayout({{0, 4}}, {2}, {NativeJson::array({1, 1})});
+  const auto materialized = loaded.dynamicLayoutMaterializer(
+    NativeDynamicLayoutRequest{layout, 2}, control);
+  BOOST_REQUIRE(materialized);
+  const auto& candidate = materialized->candidate;
+  BOOST_CHECK_EQUAL(candidate.graphDigest, loaded.model.graph.graphDigest);
+  BOOST_REQUIRE_EQUAL(candidate.executionPlan.roles.size(), 2U);
+  BOOST_REQUIRE_EQUAL(materialized->roles.size(), 2U);
+  std::set<std::string> artifacts;
+  for (const auto& role : materialized->roles) {
+    BOOST_CHECK(role.selectedRole.find("/Tensor/Rank/") != std::string::npos);
+    BOOST_CHECK_EQUAL(role.roleKind, "TENSOR_RANK");
+    BOOST_CHECK_EQUAL(role.layerBegin, 0U);
+    BOOST_CHECK_EQUAL(role.layerEnd, 4U);
+    BOOST_CHECK_EQUAL(role.tensorParallelDegree, 2U);
+    artifacts.insert(role.artifactDigest);
+  }
+  BOOST_CHECK_EQUAL(artifacts.size(), 2U);
+}
+
+BOOST_AUTO_TEST_CASE(MaterializesHybridLayoutAndRejectsIncompleteLayouts)
+{
+  auto fixture = makeFixture();
+  const auto loaded = NativeRequestCatalog::load(nativeCanonicalJson(fixture.configuration),
+                                                 fixture.source, fixture.control);
+  const auto control = requestControl();
+  const auto hybrid = jointLayout({{0, 2}, {2, 4}}, {2, 1},
+    {NativeJson::array({1, 2}), NativeJson::array()});
+  const auto materialized = loaded.dynamicLayoutMaterializer(
+    NativeDynamicLayoutRequest{hybrid, 2}, control);
+  BOOST_REQUIRE(materialized);
+  const auto& candidate = materialized->candidate;
+  BOOST_CHECK_EQUAL(candidate.graphDigest, loaded.model.graph.graphDigest);
+  BOOST_REQUIRE_EQUAL(candidate.executionPlan.roles.size(), 3U);
+  BOOST_REQUIRE_EQUAL(materialized->roles.size(), 3U);
+  for (const auto& role : materialized->roles)
+    BOOST_CHECK_EQUAL(role.graphDigest, loaded.model.canonicalGraphDigest);
+
+  // A layout that leaves a layer gap is refused, not thrown out of the
+  // materializer: the planner falls through to the next candidate.
+  const auto gap = jointLayout({{0, 2}, {3, 4}}, {1, 1},
+    {NativeJson::array(), NativeJson::array()});
+  BOOST_CHECK(!loaded.dynamicLayoutMaterializer(NativeDynamicLayoutRequest{gap, 2}, control));
+  const auto unknown = NativeJson{{"schema", "ndnsf-di-joint-layout-v1"}};
+  BOOST_CHECK(!loaded.dynamicLayoutMaterializer(
+    NativeDynamicLayoutRequest{unknown, 2}, control));
+}
+
+BOOST_AUTO_TEST_CASE(AdaptiveCatalogRejectsGroupedAndMissingProfiles)
+{
+  auto fixture = makeFixture();
+  auto grouped = fixture.configuration;
+  grouped["splitter"]["tensor_degrees"] = NativeJson::array({2});
+  grouped["splitter"]["rank_artifact_digests_by_role"] = NativeJson::object();
+  BOOST_CHECK_THROW(NativeRequestCatalog::load(nativeCanonicalJson(grouped), fixture.source,
+                                               fixture.control), std::invalid_argument);
+  auto missing = fixture.configuration;
+  missing["splitter"].erase("layer_resource_profile");
+  BOOST_CHECK_THROW(NativeRequestCatalog::load(nativeCanonicalJson(missing), fixture.source,
+                                               fixture.control), std::invalid_argument);
+  auto wrongLayers = fixture.configuration;
+  wrongLayers["splitter"]["layer_resource_profile"]["layers"] = 5;
+  BOOST_CHECK_THROW(NativeRequestCatalog::load(nativeCanonicalJson(wrongLayers), fixture.source,
+                                               fixture.control), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(CoordinatorCoversSkeletonsMergesAdjacentAndSplitsPrepareWait)
+{
+  constexpr std::uint64_t GiB = 1ULL << 30;
+  NativeJointSplitPlacementRequest req;
+  req.layerProfile.totalLayers = 28;
+  req.layerProfile.weightBytesPerLayer = 30ULL << 20;
+  req.layerProfile.kvBytesPerTokenFullModel = 128ULL << 10;
+  req.layerProfile.activationBytesPerLayer = 2ULL << 20;
+  req.layerProfile.workspaceBytesPerLayer = 2ULL << 20;
+  req.layerProfile.transientBytesPerLayer = 2ULL << 20;
+  req.layerProfile.fixedBytes = 100ULL << 20;
+  req.layerProfile.embeddingBytes = 50ULL << 20;
+  req.layerProfile.headBytes = 50ULL << 20;
+  req.layerProfile.perStageOverheadBytes = 16ULL << 20;
+  req.layerProfile.hiddenBytes = 4096;
+  req.layerProfile.assemblyHeadroomFactor = 1.25;
+  req.inputTokens = 24;
+  req.generatedTokens = 32;
+  req.expectedTurns = 4;
+  req.maxCandidates = 8;
+  req.maxPolicyMs = 1000.0;
+
+  auto makeProvider = [](const std::string& id, std::uint64_t cpu, std::uint64_t ram,
+                         std::uint64_t disk, double prefill, double decode,
+                         double cold, double assembled, double warm, double waitMs) {
+    NativeJointProviderProfile p;
+    p.provider = id;
+    p.cpuMillicores = cpu;
+    p.roleCpuMillicores = 1000;
+    p.hostMemoryBytes = ram;
+    p.stagingBytes = disk;
+    p.runtimeMemoryBytes = 256ULL << 20;
+    p.workerCount = 1;
+    p.prefillMsPerLayer = prefill;
+    p.decodeMsPerLayer = decode;
+    p.coldMs = cold;
+    p.assembledMs = assembled;
+    p.warmMs = warm;
+    p.bandwidthMbps = 1000.0;
+    p.rttMs = 1.0;
+    p.estimatedWaitMs = waitMs;
+    p.artifactBytes = 512ULL << 20;
+    return p;
+  };
+
+  req.providers = {
+    makeProvider("/p/a", 4000, 6ULL * GiB, 6ULL * GiB, 1.0, 0.5, 400.0, 100.0, 5.0, 0.0),
+    makeProvider("/p/b", 2000, 6ULL * GiB, 6ULL * GiB, 2.0, 1.0, 400.0, 100.0, 5.0, 0.0),
+    makeProvider("/p/c", 2000, 6ULL * GiB, 6ULL * GiB, 2.0, 1.0, 400.0, 100.0, 5.0, 0.0),
+  };
+  for (const auto& src : req.providers) {
+    for (const auto& dst : req.providers) {
+      if (src.provider == dst.provider) continue;
+      req.edges[{src.provider, dst.provider}] =
+        NativeJointEdgeObservation{1000.0, 1.0, 0.0, 1.31, 4096, true};
+    }
+  }
+
+  NativeJointSplitPlacementCoordinator coordinator(4, 16);
+  const auto skeletons = NativeJointSplitPlacementCoordinator::defaultSkeletons(28);
+  BOOST_CHECK(!skeletons.empty());
+  bool sawPp3 = false, sawTpAsym = false, sawHybrid = false;
+  for (const auto& sk : skeletons) {
+    if (sk.mode == NativeJointSkeletonMode::PIPELINE && sk.stageCount == 3) sawPp3 = true;
+    if (sk.mode == NativeJointSkeletonMode::TENSOR_PARALLEL && !sk.stageRankWeights.empty())
+      sawTpAsym = true;
+    if (sk.mode == NativeJointSkeletonMode::HYBRID) sawHybrid = true;
+  }
+  BOOST_CHECK(sawPp3);
+  BOOST_CHECK(sawTpAsym);
+  BOOST_CHECK(sawHybrid);
+
+  const auto runRes = coordinator.run(req);
+  BOOST_CHECK(!runRes.budgetExhausted);
+  BOOST_REQUIRE(!runRes.candidates.empty());
+  for (const auto& cand : runRes.candidates) {
+    BOOST_CHECK(std::isfinite(cand.estimatedCostMs));
+    // Adjacent PP stages on the same provider must be merged, not kept separate.
+    for (std::size_t i = 1; i < cand.stageProviders.size(); ++i) {
+      if (cand.mode == NativeJointSkeletonMode::PIPELINE)
+        BOOST_CHECK_NE(cand.stageProviders[i - 1], cand.stageProviders[i]);
+    }
+  }
+
+  // Queue wait is never amortized by expectedTurns; prepareMs is amortized.
+  auto waitReq = req;
+  waitReq.providers[0].estimatedWaitMs = 2000.0;
+  waitReq.expectedTurns = 10;
+  NativeJointSkeleton single{NativeJointSkeletonMode::SINGLE, 1, {1}, {}};
+  const auto waitCand = coordinator.solve(waitReq, single, {});
+  BOOST_REQUIRE(waitCand);
+  BOOST_CHECK_GE(waitCand->estimatedQueueWaitMs, 0.0);
+  if (waitCand->stageProviders.front() == "/p/a")
+    BOOST_CHECK_CLOSE(waitCand->estimatedQueueWaitMs, 2000.0, 1e-6);
+  else
+    BOOST_CHECK_EQUAL(waitCand->estimatedQueueWaitMs, 0.0);
+
+  // Per-role cold ceiling (C11) stays bounded and <= profile ceiling.
+  const auto small = detail::roleMaxAssembledBytes(300ULL << 20, 400ULL << 20, 3400ULL << 20);
+  const auto large = detail::roleMaxAssembledBytes(900ULL << 20, 1200ULL << 20, 3400ULL << 20);
+  BOOST_CHECK_LT(small, large);
+  BOOST_CHECK_LE(large, 3400ULL << 20);
+  const auto coldCharge = detail::roleHostMemoryCharge(900ULL << 20, small, "onnxruntime-cpu", 256);
+  BOOST_REQUIRE(coldCharge);
+  BOOST_CHECK_EQUAL(coldCharge->stagingBytes, small);
+  BOOST_CHECK_GE(coldCharge->hostBytes, (900ULL << 20) + small);
+
+  // CPU quota scaling and throttling bounds.
+  BOOST_CHECK_CLOSE(detail::effectiveCpuQuotaScale(4, 2000, 0.0), 2.0, 1e-6);
+  BOOST_CHECK_LT(detail::effectiveCpuQuotaScale(4, 4000, 0.5),
+                 detail::effectiveCpuQuotaScale(4, 4000, 0.0));
+  BOOST_CHECK_THROW(detail::effectiveCpuQuotaScale(4, 4000, 1.5), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(CalibrationV2ThreeStateAndV1BackwardCompatibility)
+{
+  const std::string digest =
+    "sha256:8eb17a80e52cbf79110c881ecf0fcaa5df36304792666e0a50381333f28a6ad5";
+  const NativeJson v1 = nativeParseJson(NativeJson{
+    {"schema", "ndnsf-di-cpu-calibration-v1"}, {"unit", "ms"}, {"threads", 1},
+    {"source_digest", digest}, {"precision", "float32"},
+    {"quantization", "weight_only_int4"}, {"backend", "onnxruntime-cpu"},
+    {"cpu", "test-cpu"}, {"max_input_tokens", 256}, {"max_context_tokens", 1024},
+    {"result_ms", 1.0},
+    {"rows", NativeJson::array({{
+      {"degree", 1}, {"samples", 3}, {"cold_ms", 50.0}, {"warm_ms", 5.0},
+      {"prefill_ms_per_layer", 3.0}, {"decode_ms_per_layer", 1.0}}})}}.dump());
+  const auto p1 = NativePlacementCalibration::parse(v1);
+  const auto* t1 = p1.timingFor(1, 1);
+  BOOST_REQUIRE(t1);
+  BOOST_CHECK_CLOSE(t1->assembledMs, 50.0, 1e-6);
+
+  const NativeJson v2 = nativeParseJson(NativeJson{
+    {"schema", "ndnsf-di-cpu-calibration-v2"}, {"unit", "ms"},
+    {"source_digest", digest}, {"precision", "float32"},
+    {"quantization", "weight_only_int4"}, {"backend", "onnxruntime-cpu"},
+    {"cpu", "test-cpu"}, {"max_input_tokens", 256}, {"max_context_tokens", 1024},
+    {"result_ms", 1.0}, {"total_layers", 28},
+    {"rows", NativeJson::array({
+      {{"degree", 1}, {"threads", 1}, {"samples", 3}, {"cold_ms", 50.0},
+       {"assembled_ms", 18.0}, {"warm_ms", 5.0},
+       {"prefill_ms_per_layer", 3.0}, {"decode_ms_per_layer", 1.0},
+       {"embedding_ms", 2.0}, {"head_ms", 4.0}, {"tp_sync_ms", 0.0}},
+      {{"degree", 1}, {"threads", 4}, {"samples", 3}, {"cold_ms", 45.0},
+       {"assembled_ms", 16.0}, {"warm_ms", 4.0},
+       {"prefill_ms_per_layer", 1.2}, {"decode_ms_per_layer", 0.6},
+       {"embedding_ms", 1.0}, {"head_ms", 2.0}, {"tp_sync_ms", 0.0}},
+    })}}.dump());
+  const auto p2 = NativePlacementCalibration::parse(v2);
+  const auto* t2 = p2.timingFor(1, 4);
+  BOOST_REQUIRE(t2);
+  BOOST_CHECK_CLOSE(t2->assembledMs, 16.0, 1e-6);
+  BOOST_CHECK_CLOSE(t2->warmMs, 4.0, 1e-6);
+  BOOST_CHECK_CLOSE(t2->prefillMsPerLayer, 1.2, 1e-6);
+  BOOST_CHECK_CLOSE(t2->embeddingMs, 1.0, 1e-6);
+  BOOST_CHECK_CLOSE(t2->headMs, 2.0, 1e-6);
+}
+
+BOOST_AUTO_TEST_SUITE_END()

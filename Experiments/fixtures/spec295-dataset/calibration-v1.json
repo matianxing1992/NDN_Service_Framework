@@ -1,0 +1,39 @@
+{
+  "schema": "ndnsf-di-cpu-calibration-v1",
+  "unit": "ms",
+  "threads": 1,
+  "source_digest": "sha256:8eb17a80e52cbf79110c881ecf0fcaa5df36304792666e0a50381333f28a6ad5",
+  "precision": "float32",
+  "quantization": "weight_only_int4",
+  "backend": "onnxruntime-cpu",
+  "cpu": "fixture-cpu",
+  "max_input_tokens": 256,
+  "max_context_tokens": 1024,
+  "result_ms": 1.0,
+  "rows": [
+    {
+      "degree": 1,
+      "samples": 3,
+      "cold_ms": 2.0,
+      "warm_ms": 2.0,
+      "prefill_ms_per_layer": 3.0,
+      "decode_ms_per_layer": 1.0
+    },
+    {
+      "degree": 2,
+      "samples": 3,
+      "cold_ms": 2.0,
+      "warm_ms": 2.0,
+      "prefill_ms_per_layer": 3.0,
+      "decode_ms_per_layer": 1.0
+    },
+    {
+      "degree": 4,
+      "samples": 3,
+      "cold_ms": 2.0,
+      "warm_ms": 2.0,
+      "prefill_ms_per_layer": 3.0,
+      "decode_ms_per_layer": 1.0
+    }
+  ]
+}

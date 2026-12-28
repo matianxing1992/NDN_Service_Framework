@@ -26,6 +26,8 @@ class NativeObservationAwarePlacementV4;
 struct NativeOfferBindingContext;
 struct NativeSelectionRoleV3;
 struct NativeRolePlacementProposalV3;
+struct NativeRequestControl;
+struct NativeSplitCandidate;
 
 /** One provider-to-provider direction a placement policy wants measured. */
 struct NativePlacementProbeEdgeV1
@@ -448,6 +450,31 @@ struct NativePlacementProposal
                 const NativeSplitCandidate& candidate) const;
 };
 
+/** One model-agnostic dynamic layout materialization request.
+ *
+ * The planner derives a layout (stage layer ranges, tensor degrees, relative
+ * rank weights) through the joint coordinator and asks the catalog-owned
+ * materializer to lower it into an executable candidate and prepared roles.
+ * `layout` is opaque to the planner; the catalog adapter owns its schema. */
+struct NativeDynamicLayoutRequest
+{
+  NativeJson layout;
+  std::uint64_t expectedTurns = 1;
+};
+
+/** Materialized dynamic candidate and its prepared roles. */
+struct NativeDynamicLayoutResult
+{
+  NativeSplitCandidate candidate;
+  std::vector<NativeSelectionRoleV3> roles;
+};
+
+/** Catalog-owned callback that materializes one dynamic layout. It captures the
+ * catalog's immutable source facts and returns nullopt when the layout cannot
+ * be lowered or its roles cannot be prepared. */
+using DynamicLayoutMaterializer = std::function<std::optional<NativeDynamicLayoutResult>(
+  const NativeDynamicLayoutRequest&, const NativeRequestControl&)>;
+
 /** Bounded split strategy used by the native Runtime. */
 class CooperativeModelSplitStrategy
 {
@@ -457,6 +484,18 @@ public:
   virtual std::vector<NativeSplitCandidate> enumerate(
     const NativeModelDescriptor&, const NativeGraphSnapshot&,
     const NativeCandidateBudget&, const ExtensionControl&) const = 0;
+  /** Offer-aware enumeration for joint split/placement. The default forwards
+   * to the legacy enumerate() so Wan, YOLO and historical splitters keep their
+   * exact behaviour; an adaptive splitter may use `offerContext` (for example
+   * admitted CPU/memory/network facts) to narrow the layout set. */
+  virtual std::vector<NativeSplitCandidate> enumerateForOffers(
+    const NativeModelDescriptor& model, const NativeGraphSnapshot& graph,
+    const NativeCandidateBudget& budget, const NativeJson& offerContext) const
+  {
+    (void)offerContext;
+    ExtensionControl control;
+    return enumerate(model, graph, budget, control);
+  }
 };
 
 class CooperativePlacementStrategy

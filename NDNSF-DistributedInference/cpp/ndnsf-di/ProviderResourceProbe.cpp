@@ -370,6 +370,31 @@ sampleCgroup(ProviderResourceSnapshot& snapshot,
             if (millicores > 0 && millicores <= 4096ULL * 1000)
               narrowLimit(snapshot.limits.cpuMillicores, millicores);
           }
+          if (unified) {
+            std::istringstream stat(readControl(path / "cpu.stat", reader, remaining));
+            std::string line;
+            std::optional<std::uint64_t> usageUsec;
+            std::optional<std::uint64_t> throttledUsec;
+            while (std::getline(stat, line)) {
+              std::istringstream fields(line);
+              std::string key, value, trailing;
+              if (!(fields >> key >> value) || (fields >> trailing))
+                continue;
+              const auto parsed = parseUnsigned(value);
+              if (!parsed)
+                continue;
+              if (key == "usage_usec")
+                usageUsec = parsed;
+              else if (key == "throttled_usec")
+                throttledUsec = parsed;
+            }
+            if (usageUsec && throttledUsec && *usageUsec > 0) {
+              const auto ratio = std::min(1.0,
+                static_cast<double>(*throttledUsec) / static_cast<double>(*usageUsec));
+              if (!snapshot.cpuThrottledRatio || ratio > *snapshot.cpuThrottledRatio)
+                snapshot.cpuThrottledRatio = ratio;
+            }
+          }
         }
         if (path == base || remaining() == std::chrono::milliseconds::zero())
           break;

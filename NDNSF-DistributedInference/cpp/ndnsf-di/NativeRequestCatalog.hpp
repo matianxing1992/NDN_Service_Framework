@@ -1,6 +1,7 @@
 #pragma once
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-kernels.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalPreparationCatalog.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeJointSplitPlacementCoordinator.hpp"
 #include <cstddef>
 #include <optional>
 #include <string_view>
@@ -145,6 +146,15 @@ struct NativeRequestCatalog
   std::shared_ptr<const AutomaticOnnxContract> automaticContract;
   /** Portable quantized-kernel ABI table (C15); required for quantized DeepSeek catalogs. */
   std::optional<std::vector<deepseek::DeepSeekV41KernelAbi>> kernelAbi;
+  /** True when the catalog opted into the Spec 295 adaptive splitter. */
+  bool adaptiveSplitter = false;
+  /** Catalog-owned callback that materializes one dynamic joint layout using
+   * the worker's exclusive tensor shape, planning inspection, source region,
+   * state mapping and preparation objects (C12). Empty for legacy catalogs. */
+  DynamicLayoutMaterializer dynamicLayoutMaterializer;
+  /** Whole-model layer resource profile the joint coordinator prices against.
+   * totalLayers == 0 means no layer profile was declared. */
+  NativeJointLayerResourceProfile jointLayerProfile;
 
   static NativeRequestCatalog load(const std::string& configurationJson,
     NativeCanonicalSource source, const NativeAssemblyControl& control);

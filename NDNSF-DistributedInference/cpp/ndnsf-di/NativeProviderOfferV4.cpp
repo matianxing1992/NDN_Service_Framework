@@ -206,6 +206,8 @@ resourceValue(const ProviderResourceSnapshot& resources)
     {"topology_digest", std::move(topologyDigest)}};
   if (resources.stagingAvailableBytes)
     row["staging_available_bytes"] = *resources.stagingAvailableBytes;
+  if (resources.cpuThrottledRatio)
+    row["cpu_throttled_ratio"] = *resources.cpuThrottledRatio;
   if (const auto& nic = resources.networkInterface) {
     row["network_interface"] = {{"name", nic->name}, {"index", nic->index},
       {"link_bytes_per_second", nic->linkBytesPerSecond
@@ -266,9 +268,15 @@ validateResourceValue(const NativeJson& value)
   requireKeys(value, {"source", "sequence", "measured_at_ms",
     "host_total_memory_bytes", "host_available_memory_bytes", "process_rss_bytes",
     "visible_devices", "topology_digest", "limits", "staging_available_bytes",
-    "network_interface"});
+    "cpu_throttled_ratio", "network_interface"});
   if (value.contains("staging_available_bytes"))
     (void)required<std::uint64_t>(value, "staging_available_bytes");
+  if (value.contains("cpu_throttled_ratio")) {
+    const auto& ratio = value.at("cpu_throttled_ratio");
+    if (!ratio.is_number() || !std::isfinite(ratio.get<double>()) ||
+        ratio.get<double>() < 0.0 || ratio.get<double>() > 1.0)
+      throw std::invalid_argument("V4 Provider resource row is invalid");
+  }
   const auto source = required<std::string>(value, "source");
   const auto sequence = required<std::uint64_t>(value, "sequence");
   const auto measuredAt = required<std::uint64_t>(value, "measured_at_ms");

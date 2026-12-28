@@ -663,4 +663,149 @@ std::vector<NativeSplitCandidate> NativeQwenLayerSplit::enumerate(
   return result;
 }
 
+
+NativeJson
+QwenLayerResourceProfile::canonicalJson() const
+{
+  NativeJson value{
+    {"layers", layers}, {"hidden", hidden}, {"vocab", vocab},
+    {"weight_bytes", weightBytes}, {"embedding_bytes", embeddingBytes},
+    {"kv_bytes_per_token", kvBytesPerToken},
+    {"activation_bytes", activationBytes}, {"workspace_bytes", workspaceBytes},
+    {"transient_bytes", transientBytes}};
+  if (kvBytesAtRefContext || refContextTokens) {
+    value["kv_bytes_at_ref_context"] = kvBytesAtRefContext;
+    value["ref_context_tokens"] = refContextTokens;
+  }
+  return value;
+}
+
+QwenLayerResourceProfile
+QwenLayerResourceProfile::parse(const NativeJson& value)
+{
+  if (!value.is_object())
+    throw std::invalid_argument("layer resource profile must be an object");
+  static const std::set<std::string> allowed{
+    "layers", "hidden", "vocab", "weight_bytes", "embedding_bytes",
+    "kv_bytes_per_token", "kv_bytes_at_ref_context", "ref_context_tokens",
+    "activation_bytes", "workspace_bytes", "transient_bytes"};
+  for (auto field = value.begin(); field != value.end(); ++field)
+    if (!allowed.count(field.key()))
+      throw std::invalid_argument("layer resource profile has an unknown field: " + field.key());
+  const auto unsignedField = [&](const char* name, bool required,
+                                 std::uint64_t fallback = 0) -> std::uint64_t {
+    const auto found = value.find(name);
+    if (found == value.end()) {
+      if (required) throw std::invalid_argument(
+        std::string("layer resource profile is missing field: ") + name);
+      return fallback;
+    }
+    if (!found->is_number_unsigned())
+      throw std::invalid_argument(std::string("layer resource profile field is invalid: ") + name);
+    return found->get<std::uint64_t>();
+  };
+  QwenLayerResourceProfile result;
+  result.layers = unsignedField("layers", true);
+  result.hidden = unsignedField("hidden", true);
+  result.vocab = unsignedField("vocab", true);
+  result.weightBytes = unsignedField("weight_bytes", true);
+  result.embeddingBytes = unsignedField("embedding_bytes", true);
+  result.activationBytes = unsignedField("activation_bytes", true);
+  result.workspaceBytes = unsignedField("workspace_bytes", true);
+  result.transientBytes = unsignedField("transient_bytes", true);
+  result.kvBytesPerToken = unsignedField("kv_bytes_per_token", false);
+  result.kvBytesAtRefContext = unsignedField("kv_bytes_at_ref_context", false);
+  result.refContextTokens = unsignedField("ref_context_tokens", false);
+  if (result.layers == 0 || result.hidden == 0 || result.vocab == 0 ||
+      result.weightBytes < result.layers || result.weightBytes == 0)
+    throw std::invalid_argument("layer resource profile bounds are invalid");
+  const bool perToken = result.kvBytesPerToken != 0;
+  const bool atReference = result.kvBytesAtRefContext != 0 && result.refContextTokens != 0;
+  if (!perToken && !atReference)
+    throw std::invalid_argument(
+      "layer resource profile requires kv_bytes_per_token or kv_bytes_at_ref_context");
+  if ((result.kvBytesAtRefContext != 0) != (result.refContextTokens != 0))
+    throw std::invalid_argument("layer resource profile reference context is incomplete");
+  return result;
+}
+
+NativeJointLayerResourceProfile
+QwenLayerResourceProfile::toJointProfile() const
+{
+  if (layers == 0 || hidden == 0 || weightBytes < layers)
+    throw std::invalid_argument("layer resource profile cannot be priced");
+  NativeJointLayerResourceProfile result;
+  result.totalLayers = layers;
+  result.weightBytesPerLayer = weightBytes / layers;
+  result.kvBytesPerTokenFullModel = kvBytesPerToken != 0
+    ? kvBytesPerToken
+    : kvBytesAtRefContext / refContextTokens;
+  if (result.kvBytesPerTokenFullModel == 0)
+    throw std::invalid_argument("layer resource profile KV bytes per token is zero");
+  result.activationBytesPerLayer = activationBytes / layers;
+  result.workspaceBytesPerLayer = workspaceBytes / layers;
+  result.transientBytesPerLayer = transientBytes / layers;
+  result.embeddingBytes = embeddingBytes;
+  result.headBytes = 0;
+  result.fixedBytes = 0;
+  result.perStageOverheadBytes = 0;
+  result.hiddenBytes = hidden * sizeof(float);
+  result.assemblyHeadroomFactor = 1.10;
+  return result;
+}
+
+NativeStrategyIdentity
+nativeAdaptiveQwenSplitIdentity(const QwenLayerResourceProfile& profile,
+                                const std::string& sourceDigest)
+{
+  const NativeJson configuration{
+    {"profile", profile.canonicalJson()}, {"source_digest", sourceDigest}};
+  return {"native-qwen-adaptive-split", "1",
+          nativePlanningDigest(nativeCanonicalJson(configuration))};
+}
+
+NativeAdaptiveQwenSplitStrategy::NativeAdaptiveQwenSplitStrategy(
+  QwenLayerResourceProfile profile, std::string sourceDigest,
+  std::shared_ptr<const CooperativeModelSplitStrategy> wholeModelFallback,
+  Materializer materializer)
+  : m_profile(std::move(profile)), m_sourceDigest(std::move(sourceDigest)),
+    m_fallback(std::move(wholeModelFallback)), m_materializer(std::move(materializer))
+{
+  if (m_profile.layers == 0 || m_profile.hidden == 0 || m_profile.weightBytes == 0 ||
+      m_sourceDigest.empty() || !m_fallback || !m_materializer)
+    throw std::invalid_argument("adaptive Qwen splitter is incomplete");
+  m_profile.toJointProfile();
+}
+
+NativeStrategyIdentity
+NativeAdaptiveQwenSplitStrategy::identity() const
+{
+  return nativeAdaptiveQwenSplitIdentity(m_profile, m_sourceDigest);
+}
+
+std::vector<NativeSplitCandidate>
+NativeAdaptiveQwenSplitStrategy::enumerate(
+  const NativeModelDescriptor& model, const NativeGraphSnapshot& graph,
+  const NativeCandidateBudget& budget, const ExtensionControl& control) const
+{
+  control.requireActive();
+  auto candidates = m_fallback->enumerate(model, graph, budget, control);
+  const auto owner = identity();
+  for (auto& candidate : candidates) {
+    candidate.splitter = owner;
+    candidate.candidateDigest = candidate.computedDigest();
+    candidate.validate(graph);
+  }
+  control.requireActive();
+  return candidates;
+}
+
+std::optional<NativeDynamicLayoutResult>
+NativeAdaptiveQwenSplitStrategy::materializeLayout(
+  const NativeJson& layout, const NativeRequestControl& control) const
+{
+  control.requireActive();
+  return m_materializer(layout, control);
+}
+
 } // namespace ndnsf::di::qwen

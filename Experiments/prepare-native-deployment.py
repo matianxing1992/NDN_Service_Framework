@@ -502,6 +502,60 @@ def expanded_layout_roles(roles, degrees, message):
     return list(roles)
 
 
+ADAPTIVE_LAYER_RESOURCE_KEYS = frozenset({
+    "layers", "hidden", "vocab", "weight_bytes", "embedding_bytes",
+    "kv_bytes_per_token", "kv_bytes_at_ref_context", "ref_context_tokens",
+    "activation_bytes", "workspace_bytes", "transient_bytes"})
+ADAPTIVE_LAYER_RESOURCE_REQUIRED = (
+    "layers", "hidden", "vocab", "weight_bytes", "embedding_bytes",
+    "activation_bytes", "workspace_bytes", "transient_bytes")
+
+
+def adaptive_splitter_requested(split):
+    """Validate and return whether a catalog requests the Spec 295 adaptive splitter."""
+    if not isinstance(split, dict):
+        return False
+    if "adaptive" in split and type(split["adaptive"]) is not bool:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: adaptive")
+    if split.get("adaptive") is not True:
+        return False
+    # The native adaptive splitter derives candidate layouts from a whole-model
+    # Qwen source catalog; it does not consume pre-enumerated splitter layouts.
+    ranges = split.get("layer_ranges")
+    if ("layouts" in split or split.get("kind") != "QWEN" or
+            not isinstance(split.get("roles"), list) or len(split["roles"]) != 1 or
+            not isinstance(split["roles"][0], str) or not split["roles"][0] or
+            split.get("tensor_degrees") != [1] or
+            not isinstance(ranges, list) or len(ranges) != 1 or
+            not isinstance(ranges[0], list) or len(ranges[0]) != 2 or
+            type(ranges[0][0]) is not int or type(ranges[0][1]) is not int or
+            ranges[0][0] != 0 or ranges[0][1] <= 0):
+        raise ValueError(
+            "DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: adaptive requires a whole-model Qwen catalog")
+    profile = split.get("layer_resource_profile")
+    if profile is None:
+        raise ValueError(
+            "DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: adaptive requires layer_resource_profile")
+    if (not isinstance(profile, dict) or
+            profile.keys() - ADAPTIVE_LAYER_RESOURCE_KEYS or
+            any(field not in profile for field in ADAPTIVE_LAYER_RESOURCE_REQUIRED)):
+        raise ValueError(
+            "DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layer_resource_profile")
+    for field, value in profile.items():
+        if type(value) is not int or value < 0:
+            raise ValueError(
+                "DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layer_resource_profile")
+    if profile["layers"] <= 0 or (
+            "ref_context_tokens" in profile and profile["ref_context_tokens"] <= 0):
+        raise ValueError(
+            "DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layer_resource_profile")
+    if "kv_bytes_per_token" not in profile and not (
+            "kv_bytes_at_ref_context" in profile and "ref_context_tokens" in profile):
+        raise ValueError(
+            "DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layer_resource_profile KV")
+    return True
+
+
 def load_local_profile(path):
     """Load explicit model inputs, independently of the allocation.
 
@@ -514,6 +568,10 @@ def load_local_profile(path):
     for field in LOCAL_BUDGET_FIELDS:
         if type(budgets.get(field)) is not int or budgets[field] <= 0:
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_BUDGET_INVALID: " + field)
+    if "queueWaitBoundMsPerItem" in budgets and (
+            type(budgets["queueWaitBoundMsPerItem"]) is not int or
+            budgets["queueWaitBoundMsPerItem"] < 0):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_BUDGET_INVALID: queueWaitBoundMsPerItem")
     split = catalog.get("splitter")
     if not isinstance(split, dict):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID")
@@ -591,9 +649,47 @@ def load_local_profile(path):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLACEMENT_MODE_INVALID")
     dynamic = placement_mode == "dynamic"
     placement_options = {}
+    adaptive_catalog = adaptive_splitter_requested(split)
+    if "adaptive" in profile:
+        if type(profile["adaptive"]) is not bool:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_ADAPTIVE_INVALID")
+        if profile["adaptive"] and not adaptive_catalog:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_ADAPTIVE_INVALID: catalog is not adaptive")
+    adaptive = (adaptive_catalog or profile.get("adaptive") is True or
+                profile.get("placementScoreMode") == "request-cost-v2")
+    if adaptive and not dynamic:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_ADAPTIVE_INVALID: requires dynamic placement")
+    if "expectedTurns" in profile:
+        turns_hint = profile["expectedTurns"]
+        if type(turns_hint) is not int or turns_hint <= 0:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_EXPECTED_TURNS_INVALID")
+        placement_options["expected_turns"] = turns_hint
+    if "maxPolicyMs" in profile:
+        policy_ms = profile["maxPolicyMs"]
+        if type(policy_ms) is not int or policy_ms <= 0:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_MAX_POLICY_INVALID")
+        if policy_ms > (2000 if adaptive else 60000):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_MAX_POLICY_INVALID")
+        placement_options["max_policy_ms"] = policy_ms
+    elif adaptive:
+        # Adaptive joint search must stay bounded; a legacy 60s default would
+        # defeat the contract's max_policy_ms <= 2000 bound.
+        placement_options["max_policy_ms"] = 2000
     if dynamic:
+        max_candidates = profile.get("maxCandidates")
+        if max_candidates is not None:
+            if type(max_candidates) is not int or not 2 <= max_candidates <= 16:
+                raise ValueError("DEPLOYMENT_LOCAL_PROFILE_MAX_CANDIDATES_INVALID")
+        elif adaptive_catalog:
+            max_candidates = 8
+        elif grouped_layouts:
+            max_candidates = len(split["layouts"])
+        else:
+            max_candidates = 2
         placement_options.update(placement_strategy="native-observation-aware-v4",
-                                 max_candidates=len(split["layouts"]) if grouped_layouts else 2)
+                                 max_candidates=max_candidates)
+    elif "maxCandidates" in profile:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLACEMENT_MODE_INVALID: maxCandidates")
     if "requireResourceEvidence" in profile:
         if type(profile["requireResourceEvidence"]) is not bool:
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_RESOURCE_EVIDENCE_INVALID")
@@ -606,10 +702,12 @@ def load_local_profile(path):
     if "placementScoreMode" in profile:
         score_mode = profile["placementScoreMode"]
         if not dynamic or score_mode not in ("preparation-and-network", "network-only",
-                                              "request-cost", "learned-cost", "linear-rank"):
+                                              "request-cost", "request-cost-v2",
+                                              "learned-cost", "linear-rank"):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLACEMENT_SCORE_MODE_INVALID")
         placement_options["placement_score_mode"] = score_mode
-        if score_mode in ("request-cost", "learned-cost", "linear-rank") or (
+        if score_mode in ("request-cost", "request-cost-v2", "learned-cost",
+                          "linear-rank") or (
                 score_mode == "preparation-and-network" and
                 profile.get("placementAdvisor", "off") != "off"):
             row = profile.get("placementCalibration")
@@ -624,8 +722,9 @@ def load_local_profile(path):
     advisor = profile.get("placementAdvisor", "off")
     if advisor != "off":
         if (advisor not in ("shadow", "online") or not dynamic or kind != "minindn" or
-                profile.get("placementScoreMode") not in ("request-cost", "preparation-and-network") or
-                not grouped_layouts or len(split["layouts"]) < 2 or
+                profile.get("placementScoreMode") not in (
+                    "request-cost", "request-cost-v2", "preparation-and-network") or
+                (not adaptive and (not grouped_layouts or len(split["layouts"]) < 2)) or
                 any(p.get("gpu_devices") for p in profile["providers"])):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_ADVISOR_INVALID")
         placement_options["placement_advisor"] = advisor
@@ -656,7 +755,7 @@ def load_local_profile(path):
                 row["resources"], "providers.resources",
                 ("cpus", "limit-memory-mib", "limit-disk-mib", "limit-nic-mbps", "disk-media"),
                 ("limit-cpu-millicores", "nic-interface", "admission-lease-ttl-ms",
-                 "onnx-cpu-threads", "exact-packet-disk-mib"))
+                 "onnx-cpu-threads", "exact-packet-disk-mib", "workers"))
             # The native Provider clamps execution leases to at least one second.
             # A requester timeout must never silently extend Provider authority.
             if "admission-lease-ttl-ms" in resource_limits:
@@ -2133,8 +2232,10 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         elif not use_conversation:
             request["independent_requests"] = True
         request.update(local_projection["placement_options"])
-        if (request.get("placement_score_mode") in ("request-cost", "learned-cost", "linear-rank") and
-                catalog["splitter"]["kind"] == "QWEN"):
+        if (request.get("placement_score_mode") in ("request-cost", "request-cost-v2",
+                                                    "learned-cost", "linear-rank") and
+                catalog["splitter"]["kind"] == "QWEN" and
+                catalog["splitter"].get("adaptive") is not True):
             catalog["request_transfer_profiles"] = qwen_transfer_profiles(
                 catalog, assets["canonicalGraph"], Path(turns[0]["input_file"]).read_bytes(),
                 len(frozen[0]["token_ids"]))

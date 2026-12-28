@@ -11,6 +11,7 @@ import copy
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import runpy
@@ -125,7 +126,7 @@ def _validate_egress(rows, topology, requester):
     seen = set()
     for row in rows:
         required = {"from", "to", "mbps", "delay_us", "queue_packets"}
-        _object(row, field, required | {"next_mbps"}, required)
+        _object(row, field, required | {"next_mbps", "jitter_us", "loss_percent"}, required)
         pair = tuple(_identifier(row[k], field) for k in ("from", "to"))
         if pair[0] == pair[1] or pair in seen or frozenset(pair) not in links:
             _fail(field, "expected a unique direct link in this topology")
@@ -134,6 +135,13 @@ def _validate_egress(rows, topology, requester):
                              ("queue_packets", 4096), ("next_mbps", 1000)):
             if key in row and _integer(row[key], field + "." + key) > maximum:
                 _fail(field, "link parameter exceeds bound")
+        # Optional netem jitter and loss for directional link shaping. A zero
+        # jitter is harmless and keeps the existing defaults unchanged when the
+        # fields are absent. tc accepts loss percentages in [0, 100].
+        if "jitter_us" in row and _integer(row["jitter_us"], field + ".jitter_us", 0) > 100000:
+            _fail(field, "link parameter exceeds bound")
+        if "loss_percent" in row:
+            _number(row["loss_percent"], field + ".loss_percent", 0, 100)
         if "next_mbps" in row and _object(requester.get("request", {}), "request").get(
                 "independent_requests") is not True:
             _fail(field, "switching links requires two independent requests")
@@ -143,6 +151,59 @@ def _integer(value, field, minimum=1):
     if type(value) is not int or value < minimum:
         _fail(field, f"expected integer >= {minimum}")
     return value
+
+
+def _number(value, field, minimum=None, maximum=None):
+    if (isinstance(value, bool) or not isinstance(value, (int, float)) or
+            not math.isfinite(value)):
+        _fail(field, "expected finite number")
+    if minimum is not None and value < minimum:
+        _fail(field, f"expected number >= {minimum}")
+    if maximum is not None and value > maximum:
+        _fail(field, f"expected number <= {maximum}")
+    return value
+
+
+# Spec 295 adaptive splitter catalog fields. The native planner owns layout
+# derivation; configuration only rejects a malformed profile before launch.
+ADAPTIVE_SCORE_MODE = "request-cost-v2"
+CALIBRATION_SCHEMAS = ("ndnsf-di-cpu-calibration-v1", "ndnsf-di-cpu-calibration-v2")
+LAYER_RESOURCE_PROFILE_KEYS = frozenset({
+    "layers", "hidden", "vocab", "weight_bytes", "embedding_bytes",
+    "kv_bytes_per_token", "kv_bytes_at_ref_context", "ref_context_tokens",
+    "activation_bytes", "workspace_bytes", "transient_bytes"})
+LAYER_RESOURCE_REQUIRED = (
+    "layers", "hidden", "vocab", "weight_bytes", "embedding_bytes",
+    "activation_bytes", "workspace_bytes", "transient_bytes")
+
+
+def _validate_calibration_content(path, field):
+    """Reject an unknown calibration schema before native admission parses it."""
+    try:
+        content = json.loads(path.read_bytes())
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        _fail(field, "malformed calibration JSON")
+    if not isinstance(content, dict):
+        _fail(field, "expected calibration object")
+    if "schema" in content and content["schema"] not in CALIBRATION_SCHEMAS:
+        _fail(field, "unsupported calibration schema")
+
+
+def _validate_layer_resource_profile(profile, field):
+    profile = _object(profile, field, LAYER_RESOURCE_PROFILE_KEYS)
+    for key in LAYER_RESOURCE_REQUIRED:
+        if key not in profile:
+            _fail(field, "missing fields " + key)
+    _integer(profile["layers"], field + ".layers")
+    for key in LAYER_RESOURCE_REQUIRED[1:]:
+        _integer(profile[key], field + "." + key, 0)
+    if "kv_bytes_per_token" in profile:
+        _integer(profile["kv_bytes_per_token"], field + ".kv_bytes_per_token", 0)
+    elif "kv_bytes_at_ref_context" in profile and "ref_context_tokens" in profile:
+        _integer(profile["kv_bytes_at_ref_context"], field + ".kv_bytes_at_ref_context", 0)
+        _integer(profile["ref_context_tokens"], field + ".ref_context_tokens")
+    else:
+        _fail(field, "requires kv_bytes_per_token or kv_bytes_at_ref_context with ref_context_tokens")
 
 
 def _boolean(value, field):
@@ -998,23 +1059,85 @@ def _translate_native(config, by_kind, resolve):
                 config["platform"]["kind"] != "minindn" or
                 request["probe_refresh"] not in ("off", "periodic", "short-period")):
             _fail("requester.request.probe_refresh", "invalid MiniNDN refresh policy")
+        catalog_config = requester.get("catalog")
+        splitter_config = (catalog_config.get("splitter")
+                           if isinstance(catalog_config, dict) else None)
+        adaptive = False
+        profile_present = False
+        if isinstance(splitter_config, dict):
+            if "adaptive" in splitter_config:
+                adaptive = _boolean(splitter_config["adaptive"],
+                                    "requester.catalog.splitter.adaptive")
+            if "layer_resource_profile" in splitter_config:
+                profile_present = True
+                _validate_layer_resource_profile(
+                    splitter_config["layer_resource_profile"],
+                    "requester.catalog.splitter.layer_resource_profile")
+        elif isinstance(catalog_config, dict) and "layer_resource_profile" in catalog_config:
+            # A catalog-root profile is only meaningful when no splitter object
+            # shadows it; the native catalog parses it under splitter.
+            profile_present = True
+            _validate_layer_resource_profile(
+                catalog_config["layer_resource_profile"],
+                "requester.catalog.layer_resource_profile")
+        if adaptive and not profile_present:
+            _fail("requester.catalog.splitter.layer_resource_profile",
+                  "adaptive splitter requires a layer resource profile")
+        if "expected_turns" in request:
+            _integer(request["expected_turns"], "requester.request.expected_turns")
+        if "queue_wait_bound_ms_per_item" in request:
+            bound = _number(request["queue_wait_bound_ms_per_item"],
+                            "requester.request.queue_wait_bound_ms_per_item", 0)
+            if not bound > 0:
+                _fail("requester.request.queue_wait_bound_ms_per_item",
+                      "expected positive number")
+        if adaptive:
+            # The adaptive strategy materializes at most a bounded Top-B; the
+            # V4 snapshot anchors cap at 32, so 16 is the supported ceiling.
+            if "max_candidates" not in request:
+                _fail("requester.request.max_candidates",
+                      "adaptive placement requires a bounded candidate budget")
+            candidates = _integer(request["max_candidates"],
+                                  "requester.request.max_candidates")
+            if not 2 <= candidates <= 16:
+                _fail("requester.request.max_candidates",
+                      "adaptive placement requires 2..16 candidates")
         mode = request.get("placement_score_mode", "preparation-and-network")
         advisor = request.get("placement_advisor", "off")
+        adaptive_score = mode == ADAPTIVE_SCORE_MODE
         if advisor not in ("off", "shadow", "online") or (
                 advisor != "off" and (
                     config["platform"]["kind"] != "minindn" or
-                    mode not in ("request-cost", "preparation-and-network") or
+                    mode not in ("request-cost", ADAPTIVE_SCORE_MODE,
+                                 "preparation-and-network") or
                     request.get("placement_strategy") != "native-observation-aware-v4" or
                     request.get("independent_requests") is not True or
                     type(request.get("max_candidates")) is not int or request["max_candidates"] < 2 or
                     any(row["resources"]["gpu_devices"] for row in by_kind["provider"]))):
             _fail("requester.request.placement_advisor", "requires independent CPU placement")
         learned = mode in ("learned-cost", "linear-rank")
-        if ((not learned and mode not in ("preparation-and-network", "network-only", "request-cost")) or
+        if ((not learned and mode not in ("preparation-and-network", "network-only",
+                                           "request-cost", ADAPTIVE_SCORE_MODE)) or
                 (mode != "preparation-and-network" and
                  request.get("placement_strategy") != "native-observation-aware-v4")):
             _fail("requester.request.placement_score_mode", "invalid V4 placement objective")
-        if mode == "request-cost" or learned or (
+        if adaptive or adaptive_score:
+            # The adaptive splitter and request-cost-v2 bound the joint policy
+            # search; the native runtime requires an explicit budget and a
+            # legacy 60s default would defeat the bounded search.
+            if "max_policy_ms" not in request:
+                _fail("requester.request.max_policy_ms",
+                      "requires an explicit adaptive policy bound")
+            if _integer(request["max_policy_ms"],
+                        "requester.request.max_policy_ms") > 2000:
+                _fail("requester.request.max_policy_ms",
+                      "exceeds native policy limit 2000 ms")
+        elif "max_policy_ms" in request:
+            if _integer(request["max_policy_ms"],
+                        "requester.request.max_policy_ms") > 60000:
+                _fail("requester.request.max_policy_ms",
+                      "exceeds native policy limit 60000 ms")
+        if mode in ("request-cost", ADAPTIVE_SCORE_MODE) or learned or (
                 mode == "preparation-and-network" and advisor != "off"):
             field = "requester.request.placement_calibration"
             if (config["platform"]["kind"] != "minindn" or
@@ -1027,6 +1150,7 @@ def _translate_native(config, by_kind, resolve):
             if (not 0 < path.stat().st_size <= 1024 * 1024 or
                     "sha256:" + _digest_file(path) != source["sha256"]):
                 _fail(field, "invalid calibration size or digest")
+            _validate_calibration_content(path, field)
         elif "placement_calibration" in request:
             _fail("requester.request.placement_calibration", "unused calibration")
         if learned:

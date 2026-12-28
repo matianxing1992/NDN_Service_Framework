@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -13,6 +14,81 @@
 namespace ndnsf::di::detail {
 
 inline constexpr int ONNX_RUNTIME_ROLE_THREADS = 1;
+
+/** Per-role assembly headroom applied to the exact consumed initializer bytes.
+ * Native canonical material assembly retains selected payloads, the initializer
+ * copy and two serialized role-graph buffers at once; measured peaks for
+ * Qwen3-0.6B roles at k=1,10,14,27,28 stay below 1.33x consumed bytes. The
+ * factor leaves room for manifest/receipt/node payload overhead and protobuf
+ * framing. Locked by the k=1,10,14,27,28 assembler gate. */
+inline constexpr double ASSEMBLY_HEADROOM_FACTOR = 1.45;
+/** Fixed margin for the authenticated material manifest/receipt parse
+ * reservation and graph template payloads. */
+inline constexpr std::uint64_t PARSE_AND_GRAPH_MARGIN_BYTES = 32ULL << 20;
+/** Smallest per-role assembled ceiling, so an empty or tiny role never
+ * receives a zero or degenerate working-set budget. */
+inline constexpr std::uint64_t MIN_STAGE_ASSEMBLED_BYTES = 64ULL << 20;
+/** Weight of the measured cgroup CPU throttling ratio in the quota scale. */
+inline constexpr double CPU_THROTTLE_SCALE = 0.5;
+
+/** Deterministic host-residency state of one role on its Provider. Warm states
+ * only lower the preparation-time cost; hard capacity and leases always use the
+ * COLD charge. */
+enum class RoleResidencyTier
+{
+  COLD,
+  ASSEMBLED,
+  EXACT_LOADED
+};
+
+/** Deterministic cold-capacity charge of one role, shared by placement,
+ * validation, the lease proof and the Provider recheck. */
+struct RoleHostMemoryBreakdown
+{
+  std::uint64_t assemblyBytes = 0;
+  std::uint64_t runtimeBytes = 0;
+  std::uint64_t hostBytes = 0;
+  std::uint64_t stagingBytes = 0;
+};
+
+/** Effective CPU scale for a Provider: the admitted thread/quota intersection
+ * reduced by the measured cgroup throttling ratio. */
+inline double
+effectiveCpuQuotaScale(std::uint64_t threads, std::uint64_t cpuMillicores,
+                       double throttledRatio)
+{
+  if (!threads || threads > 4096 || cpuMillicores == 0 ||
+      !std::isfinite(throttledRatio) || throttledRatio < 0.0 || throttledRatio > 1.0)
+    throw std::invalid_argument("invalid effective CPU quota inputs");
+  const double quota = std::min(static_cast<double>(threads),
+                                static_cast<double>(cpuMillicores) / 1000.0);
+  return quota * (1.0 - CPU_THROTTLE_SCALE * throttledRatio);
+}
+
+/** Per-role assembled ceiling with the C11 safety margin:
+ * clamp(max(ceil(consumed * headroom) + margin, runtimePeak), minStage, profileMax).
+ * The profile ceiling always wins, so a legacy catalog keeps its historical
+ * bound and a training or native-merge role that does not compute consumed
+ * bytes never calls this helper. */
+inline std::uint64_t
+roleMaxAssembledBytes(std::uint64_t consumedBytes, std::uint64_t runtimePeakBytes,
+                      std::uint64_t profileMaxBytes)
+{
+  constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+  // ceil(consumed * 145 / 100) = ceil(consumed * 29 / 20), overflow checked.
+  constexpr std::uint64_t numerator = 29;
+  constexpr std::uint64_t denominator = 20;
+  if (consumedBytes > max / numerator)
+    throw std::overflow_error("role assembly headroom overflows uint64");
+  const auto scaled = (consumedBytes * numerator + denominator - 1) / denominator;
+  if (scaled > max - PARSE_AND_GRAPH_MARGIN_BYTES)
+    throw std::overflow_error("role assembly margin overflows uint64");
+  const auto assembly = std::max(scaled + PARSE_AND_GRAPH_MARGIN_BYTES, runtimePeakBytes);
+  const auto bounded = std::min(profileMaxBytes, std::max(MIN_STAGE_ASSEMBLED_BYTES, assembly));
+  if (bounded == 0)
+    throw std::invalid_argument("role assembled profile ceiling is zero");
+  return bounded;
+}
 
 /** CPU sessions run sequentially within a role. Charge concurrent roles separately. */
 inline std::uint64_t
@@ -118,6 +194,35 @@ advertisedDiskBytes(const NativeJson& v4OfferRow)
   return available;
 }
 
+/** One role's deterministic cold-capacity charge. Material assembly finishes
+ * before the runner is created, so the larger of the assembly working set and
+ * the runtime memory budget is charged to host RAM. Staging always carries the
+ * assembled working set, because a Provider stages the materialized role
+ * before it creates its session. Warm residency never lowers this charge; it
+ * only affects preparation time. */
+inline std::optional<RoleHostMemoryBreakdown>
+roleHostMemoryCharge(std::uint64_t maxSourceBytes, std::uint64_t maxAssembledBytes,
+                     std::string_view backend, std::uint64_t runtimeMemoryMiB)
+{
+  constexpr auto max = std::numeric_limits<std::uint64_t>::max();
+  constexpr std::uint64_t mib = 1024 * 1024;
+  if (maxSourceBytes > max - maxAssembledBytes)
+    return std::nullopt;
+  RoleHostMemoryBreakdown result;
+  result.assemblyBytes = maxSourceBytes + maxAssembledBytes;
+  result.stagingBytes = maxAssembledBytes;
+  const bool cpu = backend == "cpu" ||
+    (backend.size() > 4 && backend.substr(backend.size() - 4) == "-cpu");
+  result.runtimeBytes = 0;
+  if (cpu) {
+    if (runtimeMemoryMiB > max / mib)
+      return std::nullopt;
+    result.runtimeBytes = runtimeMemoryMiB * mib;
+  }
+  result.hostBytes = std::max(result.assemblyBytes, result.runtimeBytes);
+  return result;
+}
+
 /** One role's larger host peak across material assembly and backend execution.
  * Material assembly finishes before the runner is created. The same execution
  * budget belongs to host RAM for CPU and device memory for CUDA. */
@@ -125,18 +230,9 @@ inline std::optional<std::uint64_t>
 roleHostMemoryBytes(std::uint64_t maxSourceBytes, std::uint64_t maxAssembledBytes,
                     std::string_view backend, std::uint64_t runtimeMemoryMiB)
 {
-  constexpr auto max = std::numeric_limits<std::uint64_t>::max();
-  constexpr std::uint64_t mib = 1024 * 1024;
-  if (maxSourceBytes > max - maxAssembledBytes)
-    return std::nullopt;
-  const auto assembly = maxSourceBytes + maxAssembledBytes;
-  const bool cpu = backend == "cpu" ||
-    (backend.size() > 4 && backend.substr(backend.size() - 4) == "-cpu");
-  if (!cpu)
-    return assembly;
-  if (runtimeMemoryMiB > max / mib)
-    return std::nullopt;
-  return std::max(assembly, runtimeMemoryMiB * mib);
+  const auto charge = roleHostMemoryCharge(maxSourceBytes, maxAssembledBytes,
+                                           backend, runtimeMemoryMiB);
+  return charge ? std::optional<std::uint64_t>(charge->hostBytes) : std::nullopt;
 }
 
 } // namespace ndnsf::di::detail

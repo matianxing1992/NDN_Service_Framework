@@ -902,6 +902,34 @@ void mergeTargetedPlacementProbeRound(
              observation.at("probe_data_arrival_gaps_ms")},
             {"probe_data_wire_bytes", observation.at("probe_data_wire_bytes")},
             {"probe_profile_digest", observation.at("profile_digest")}};
+          // C13: pass through optional loss and wire counters. A targeted probe
+          // response may already carry timeout/nack counts; when it does not,
+          // the counters stay absent and a missing wire total is reconstructed
+          // from the signed per-segment wire bytes.
+          for (const auto* field : {"timeout_count", "nack_count"}) {
+            if (!observation.contains(field)) continue;
+            const auto& value = observation.at(field);
+            if (!value.is_number_unsigned() || value.get<std::uint64_t>() > 4096)
+              throw std::invalid_argument("targeted_goodput_loss_counter_invalid");
+            row[field] = value;
+          }
+          if (observation.contains("wire_bytes")) {
+            const auto& value = observation.at("wire_bytes");
+            if (!value.is_number_unsigned() || value.get<std::uint64_t>() == 0)
+              throw std::invalid_argument("targeted_goodput_wire_bytes_invalid");
+            row["wire_bytes"] = value;
+          }
+          else {
+            std::uint64_t totalWire = 0;
+            for (const auto& segment : observation.at("probe_data_wire_bytes")) {
+              const auto bytes = segment.get<std::uint64_t>();
+              if (bytes > std::numeric_limits<std::uint64_t>::max() - totalWire)
+                throw std::invalid_argument("targeted_goodput_wire_bytes_overflow");
+              totalWire += bytes;
+            }
+            if (totalWire > 0)
+              row["wire_bytes"] = totalWire;
+          }
           if (observation.at("profile_digest") ==
               ndn_service_framework::NETWORK_PROBE_TRAIN_PROFILE_DIGEST) {
             const auto& source = observation.at("probe_source_send_gaps_ms");
@@ -1601,7 +1629,7 @@ NativeRequestRuntime nativeRequestRuntimeFromJson(
     {"schema", "contract", "requester_identity", "protection_epoch", "input_layout_digest",
      "security", "budget", "state_mapping", "no_progress_ms", "max_segments"}, "runtime",
     {"options_transport", "segment_manifest_dependency_id", "require_resource_evidence",
-     "probe_refresh", "placement_calibration", "placement_advisor"});
+     "probe_refresh", "placement_calibration", "placement_advisor", "expected_turns"});
   if (!root.at("schema").is_string() ||
       root.at("schema").get<std::string>() != "ndnsf-di-native-request-runtime-v1")
     throw std::invalid_argument("unsupported native request runtime schema");
@@ -1728,6 +1756,17 @@ NativeRequestRuntime nativeRequestRuntimeFromJson(
       throw std::invalid_argument("invalid runtime.segment_manifest_dependency_id");
     }
   }
+  if (root.contains("expected_turns")) {
+    const auto turns = readUnsigned(root.at("expected_turns"), "runtime.expected_turns");
+    if (turns == 0 || turns > 1024)
+      throw std::invalid_argument("native request runtime expected_turns is out of range");
+    runtime.expectedTurns = turns;
+  }
+  // Catalog-owned adaptive splitter state: only an adaptive catalog injects a
+  // dynamic layout materializer and the model-agnostic layer resource profile.
+  runtime.adaptiveSplitter = catalog.adaptiveSplitter;
+  runtime.dynamicLayoutMaterializer = catalog.dynamicLayoutMaterializer;
+  runtime.jointLayerProfile = catalog.jointLayerProfile;
   runtime.grants = std::move(grants);
   runtime.catalog = catalog.preparation;
   runtime.planningCache = catalog.planningCache;
@@ -1814,6 +1853,245 @@ struct NativeStrategyPorts
   NativeStrategyIdentity splitterIdentity;
   NativeStrategyIdentity placementIdentity;
 };
+
+namespace {
+
+std::optional<std::uint64_t>
+jointUnsigned(const NativeJson& value)
+{
+  if (value.is_number_unsigned()) return value.get<std::uint64_t>();
+  if (value.is_number_integer() && value.get<std::int64_t>() >= 0)
+    return static_cast<std::uint64_t>(value.get<std::int64_t>());
+  return std::nullopt;
+}
+
+std::optional<double>
+jointNumber(const NativeJson& value)
+{
+  if (!value.is_number()) return std::nullopt;
+  const auto number = value.get<double>();
+  return std::isfinite(number) && number >= 0.0 ? std::optional<double>(number) : std::nullopt;
+}
+
+/** Build the coordinator's model-agnostic request from admitted V4 offers and
+ * the frozen observation snapshot. Missing observations fail closed by leaving
+ * the corresponding capacity or edge unmeasured. */
+NativeJointSplitPlacementRequest
+buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
+                                const NativeOfferBindingContext& context,
+                                const NativeEncodedRequest& encoded,
+                                const NativeRequestOptions& options,
+                                const std::vector<NativeAdmittedOfferV3>& offers,
+                                double remainingPolicyMs)
+{
+  NativeJointSplitPlacementRequest request;
+  request.layerProfile = runtime.jointLayerProfile;
+  request.expectedTurns = runtime.expectedTurns;
+  request.maxCandidates = runtime.budget.maxCandidates;
+  request.maxPolicyMs = std::max<double>(1.0,
+    std::min(static_cast<double>(runtime.budget.maxPolicyMs), remainingPolicyMs));
+  if (options.generation && options.generation->enabled) {
+    request.generatedTokens = options.generation->maxGeneratedTokens;
+    const auto tokens = prefillTokenCount(encoded, options.generation->tokenInputName);
+    request.inputTokens = tokens == 0 ? 1 : tokens;
+  }
+  else {
+    request.generatedTokens = 1;
+    request.inputTokens = 1;
+  }
+  std::map<std::string, std::uint32_t> threadsByProvider;
+  for (const auto& offer : offers)
+    threadsByProvider.emplace(offer.observation().provider,
+                              offer.observation().onnxCpuThreads);
+  const auto& snapshot = context.placementObservationSnapshot;
+  if (!snapshot.is_object() || !snapshot.contains("provider_offers") ||
+      !snapshot.at("provider_offers").is_array())
+    return request;
+  for (const auto& row : snapshot.at("provider_offers")) {
+    if (!row.is_object() || !row.contains("provider") || !row.at("provider").is_string() ||
+        !row.contains("values") || !row.at("values").is_object())
+      continue;
+    NativeJointProviderProfile profile;
+    profile.provider = row.at("provider").get<std::string>();
+    const auto& values = row.at("values");
+    const auto threads = [&] {
+      const auto found = threadsByProvider.find(profile.provider);
+      return found == threadsByProvider.end() ? std::uint32_t{1} : found->second;
+    }();
+    profile.roleCpuMillicores = 1000ULL * std::max<std::uint32_t>(1, threads);
+    if (values.contains("resources") && values.at("resources").is_object()) {
+      const auto& resources = values.at("resources");
+      if (resources.contains("limits") && resources.at("limits").is_object()) {
+        const auto& limits = resources.at("limits");
+        if (limits.contains("cpu_millicores"))
+          profile.cpuMillicores = jointUnsigned(limits.at("cpu_millicores")).value_or(0);
+        if (limits.contains("nic_bytes_per_second")) {
+          const auto bytesPerSecond =
+            jointUnsigned(limits.at("nic_bytes_per_second")).value_or(0);
+          profile.bandwidthMbps = static_cast<double>(bytesPerSecond) * 8.0 / 1.0e6;
+        }
+      }
+      if (resources.contains("host_available_memory_bytes"))
+        profile.hostMemoryBytes =
+          jointUnsigned(resources.at("host_available_memory_bytes")).value_or(0);
+      if (resources.contains("limits") && resources.at("limits").is_object() &&
+          resources.at("limits").contains("host_memory_bytes")) {
+        const auto cap =
+          jointUnsigned(resources.at("limits").at("host_memory_bytes")).value_or(0);
+        if (cap != 0 && (profile.hostMemoryBytes == 0 || cap < profile.hostMemoryBytes))
+          profile.hostMemoryBytes = cap;
+      }
+      if (resources.contains("staging_available_bytes"))
+        profile.stagingBytes =
+          jointUnsigned(resources.at("staging_available_bytes")).value_or(0);
+      if (resources.contains("limits") && resources.at("limits").is_object() &&
+          resources.at("limits").contains("disk_bytes")) {
+        const auto cap = jointUnsigned(resources.at("limits").at("disk_bytes")).value_or(0);
+        if (cap != 0 && (profile.stagingBytes == 0 || cap < profile.stagingBytes))
+          profile.stagingBytes = cap;
+      }
+    }
+    if (values.contains("capacity") && values.at("capacity").is_object() &&
+        values.at("capacity").contains("worker_count")) {
+      const auto workers = jointUnsigned(values.at("capacity").at("worker_count")).value_or(1);
+      profile.workerCount = std::max<std::uint64_t>(1, workers);
+    }
+    if (values.contains("queue_depth"))
+      profile.queueDepth = jointUnsigned(values.at("queue_depth")).value_or(0);
+    if (values.contains("estimated_wait_ms")) {
+      if (const auto wait = jointNumber(values.at("estimated_wait_ms")))
+        profile.estimatedWaitMs = *wait;
+      else if (values.contains("estimated_wait_bound_ms"))
+        profile.estimatedWaitMs =
+          jointNumber(values.at("estimated_wait_bound_ms")).value_or(0.0);
+    }
+    else if (values.contains("estimated_wait_bound_ms"))
+      profile.estimatedWaitMs =
+        jointNumber(values.at("estimated_wait_bound_ms")).value_or(0.0);
+    // Calibration v2 supplies three-state preparation and per-layer compute.
+    if (const auto* calibration = runtime.placementCalibration.get()) {
+      if (const auto* timing = calibration->timingFor(1, threads)) {
+        profile.prefillMsPerLayer = timing->prefillMsPerLayer;
+        profile.decodeMsPerLayer = timing->decodeMsPerLayer;
+        profile.coldMs = timing->coldMs;
+        profile.assembledMs = timing->assembledMs;
+        profile.warmMs = timing->warmMs;
+      }
+    }
+    request.providers.push_back(std::move(profile));
+  }
+  if (snapshot.contains("eligible_link_observations") &&
+      snapshot.at("eligible_link_observations").is_array()) {
+    for (const auto& entry : snapshot.at("eligible_link_observations")) {
+      if (!entry.is_object() || !entry.contains("row") || !entry.at("row").is_object())
+        continue;
+      const auto& row = entry.at("row");
+      if (!row.contains("src_peer") || !row.contains("dst_peer"))
+        continue;
+      const auto kind = row.value("kind", std::string{});
+      if (kind != "ACTIVE_PROBE_GOODPUT" && kind != "DATA_FETCH") continue;
+      const auto src = row.at("src_peer").get<std::string>();
+      const auto dst = row.at("dst_peer").get<std::string>();
+      NativeJointEdgeObservation edge;
+      const auto goodput = row.contains("goodput_mbps") ?
+        jointNumber(row.at("goodput_mbps")) : std::nullopt;
+      if (!goodput || *goodput <= 0.0) continue;
+      edge.bandwidthMbps = *goodput;
+      edge.measured = true;
+      if (row.contains("probe_rtt_ms") && row.at("probe_rtt_ms").is_array() &&
+          !row.at("probe_rtt_ms").empty()) {
+        std::vector<double> rtts;
+        for (const auto& value : row.at("probe_rtt_ms"))
+          if (const auto rtt = jointNumber(value)) rtts.push_back(*rtt);
+        if (!rtts.empty()) {
+          std::sort(rtts.begin(), rtts.end());
+          edge.rttMs = rtts[(rtts.size() - 1) * 9 / 10];
+        }
+      }
+      if (edge.rttMs <= 0.0 && row.contains("rtt_ms"))
+        edge.rttMs = jointNumber(row.at("rtt_ms")).value_or(0.0);
+      if (edge.rttMs <= 0.0) continue;
+      const auto payload = row.contains("payload_bytes") ?
+        jointUnsigned(row.at("payload_bytes")).value_or(0) : 0;
+      const auto wire = row.contains("wire_bytes") ?
+        jointUnsigned(row.at("wire_bytes")).value_or(0) : 0;
+      if (payload != 0 && wire != 0)
+        edge.wireOverheadRatio = std::max(1.0,
+          static_cast<double>(wire) / static_cast<double>(payload));
+      edge.payloadBytes = payload;
+      const auto segments = row.contains("probe_segments_sent") ?
+        jointUnsigned(row.at("probe_segments_sent")).value_or(0) : 0;
+      const auto timeouts = row.contains("timeout_count") ?
+        jointUnsigned(row.at("timeout_count")).value_or(0) : 0;
+      const auto nacks = row.contains("nack_count") ?
+        jointUnsigned(row.at("nack_count")).value_or(0) : 0;
+      if (segments != 0 && timeouts + nacks > 0)
+        edge.lossRatio = std::min(0.9,
+          static_cast<double>(timeouts + nacks) / static_cast<double>(segments));
+      const auto key = std::make_pair(src, dst);
+      const auto existing = request.edges.find(key);
+      if (existing == request.edges.end() ||
+          edge.bandwidthMbps > existing->second.bandwidthMbps)
+        request.edges[key] = edge;
+    }
+  }
+  // Anchors are the prepared whole-model role layer intervals: only those may
+  // be priced as warm preparation; every other cut stays COLD.
+  if (runtime.planningCache) {
+    for (const auto& prepared : runtime.planningCache->candidates) {
+      for (const auto& role : prepared.roles)
+        request.anchors.push_back({role.role, role.layerBegin, role.layerEnd, role.rank});
+    }
+  }
+  return request;
+}
+
+NativeJson
+jointLayoutJson(const NativeJointCandidate& candidate, std::uint64_t expectedTurns)
+{
+  NativeJson stageLayers = NativeJson::array();
+  NativeJson degrees = NativeJson::array();
+  NativeJson weights = NativeJson::array();
+  NativeJson stageProviders = NativeJson::array();
+  for (std::size_t index = 0; index < candidate.stageLayers.size(); ++index) {
+    stageLayers.push_back(NativeJson::array(
+      {candidate.stageLayers[index].first, candidate.stageLayers[index].second}));
+    std::uint64_t degree = 1;
+    std::vector<std::uint64_t> rankWeights;
+    std::vector<std::string> providers;
+    for (const auto& role : candidate.roles) {
+      if (role.stage != candidate.stageOrder.at(index)) continue;
+      degree = std::max(degree, role.tensorDegree);
+      if (rankWeights.size() < role.tensorDegree) rankWeights.resize(role.tensorDegree, 1);
+      if (role.rank < rankWeights.size()) rankWeights[role.rank] = role.rankWeight;
+      if (providers.size() <= role.rank) providers.resize(role.rank + 1);
+      providers[role.rank] = role.provider;
+    }
+    degrees.push_back(degree);
+    NativeJson providerRow = NativeJson::array();
+    for (const auto& provider : providers) providerRow.push_back(provider);
+    stageProviders.push_back(std::move(providerRow));
+    if (degree > 1) {
+      NativeJson row = NativeJson::array();
+      for (const auto weight : rankWeights) row.push_back(weight);
+      weights.push_back(std::move(row));
+    }
+    else {
+      weights.push_back(NativeJson::array());
+    }
+  }
+  return NativeJson{
+    {"schema", "ndnsf-di-joint-layout-v1"},
+    {"stage_layers", std::move(stageLayers)},
+    {"tensor_degrees", std::move(degrees)},
+    {"rank_weights", std::move(weights)},
+    // Advisory coordinator assignment; the authoritative placement policy still
+    // re-checks feasibility and may choose another feasible provider order.
+    {"stage_providers", std::move(stageProviders)},
+    {"expected_turns", expectedTurns}};
+}
+
+} // namespace
 
 NativePlannedRequest planNativeRequestImpl(
   const NativeRequestRuntime& runtime, const NativeRequestOptions& options,
@@ -2152,9 +2430,85 @@ NativePlannedRequest planNativeRequestImpl(
   const ExtensionControl extensionControl{strategyDeadline, control.cancelled};
   extensionControl.requireActive();
   logPlanPhase(control.requestId, "observation_merge_control", observationMergeTiming);
+  std::vector<NativeSplitCandidate> candidates;
+  // Spec 295 adaptive joint split/placement: derive ranked joint layouts from
+  // the admitted offers and frozen observation snapshot, materialize Top-B
+  // through the catalog-owned port, and extend the snapshot's prepared role
+  // graph without touching any frozen observation field. Legacy paths leave
+  // adaptiveSplitter false and execute the historical block unchanged.
+  if (runtime.adaptiveSplitter && !trainingRequest && !encoded.recovery &&
+      !runtime.dynamicLayoutMaterializer)
+    throw std::invalid_argument("DI_ADAPTIVE_SPLIT_MATERIALIZER_MISSING");
+  const bool adaptiveDynamic = runtime.adaptiveSplitter && runtime.dynamicLayoutMaterializer &&
+    !trainingRequest && !reusePinnedConversationPlacement && !encoded.recovery &&
+    context.placementObservationSnapshot.is_object() &&
+    runtime.jointLayerProfile.totalLayers > 0;
+  bool dynamicCandidates = false;
+  std::map<std::string, std::vector<NativeSelectionRoleV3>> dynamicRolesByCandidate;
+  if (adaptiveDynamic) {
+    const auto adaptiveStart = planPhaseStarted();
+    const auto remainingPolicyMs = strategyDeadline == std::chrono::steady_clock::time_point{} ?
+      static_cast<double>(runtime.budget.maxPolicyMs) :
+      std::max<double>(0.0, static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        strategyDeadline - std::chrono::steady_clock::now()).count()));
+    if (remainingPolicyMs <= 0.0)
+      throw std::runtime_error("DI_NATIVE_POLICY_BUDGET_EXCEEDED");
+    auto jointRequest = buildJointSplitPlacementRequest(
+      runtime, context, encoded, options, offers, remainingPolicyMs);
+    NativeJointSplitPlacementCoordinator coordinator;
+    const auto jointResult = coordinator.run(jointRequest);
+    control.requireActive();
+    if (jointResult.candidates.empty())
+      throw std::runtime_error("DI_ADAPTIVE_SPLIT_NO_FEASIBLE_LAYOUT");
+    NativePlacementObservationSnapshotV4 extended;
+    extended.value = context.placementObservationSnapshot;
+    extended.digest = context.placementObservationSnapshotDigest;
+    extended.expiresAtMs = extended.value.value("expires_at_ms", std::uint64_t{0});
+    extended.capturedAtMs = extended.value.value("captured_at_ms", std::uint64_t{0});
+    for (const auto& joint : jointResult.candidates) {
+      control.requireActive();
+      NativeDynamicLayoutRequest materializeRequest;
+      materializeRequest.layout = jointLayoutJson(joint, runtime.expectedTurns);
+      materializeRequest.expectedTurns = runtime.expectedTurns;
+      auto materialized = runtime.dynamicLayoutMaterializer(materializeRequest, control);
+      if (!materialized) continue;
+      auto& candidate = materialized->candidate;
+      auto& roles = materialized->roles;
+      if (!sameStrategyIdentity(candidate.splitter, ports.splitterIdentity) ||
+          candidate.graphDigest != model.graph.graphDigest || roles.empty())
+        throw std::invalid_argument("DI_ADAPTIVE_SPLIT_MATERIALIZER_IDENTITY_MISMATCH");
+      extendObservationSnapshotPreparedRoleGraph(
+        extended, context, candidate, roles, &model.graph,
+        requestTransferProfile.is_null() ? nullptr : &requestTransferProfile,
+        (!conversationTurn || conversationTurn->parent.parentContextEpoch == 0) ?
+          &encoded : nullptr);
+      const auto candidateDigest = candidate.candidateDigest;
+      dynamicRolesByCandidate.emplace(candidateDigest, roles);
+      candidates.push_back(std::move(candidate));
+      logRuntimeEvidence("NDNSF_DI_ADAPTIVE_SPLIT_DECISION requestId=" + control.requestId +
+        " skeleton=" + joint.skeletonLabel + " cost_ms=" + std::to_string(joint.estimatedCostMs) +
+        " prepare_ms=" + std::to_string(joint.estimatedPrepareMs) +
+        " wait_ms=" + std::to_string(joint.estimatedQueueWaitMs) +
+        " transfer_ms=" + std::to_string(joint.estimatedTransferMs) +
+        " providers=" + [&] {
+          std::string text;
+          for (const auto& provider : joint.stageProviders) {
+            if (!text.empty()) text += ",";
+            text += provider;
+          }
+          return text;
+        }() +
+        " candidate=" + candidateDigest);
+    }
+    control.requireActive();
+    if (candidates.empty())
+      throw std::runtime_error("DI_ADAPTIVE_SPLIT_MATERIALIZATION_FAILED");
+    dynamicCandidates = true;
+    logPlanPhase(control.requestId, "adaptive_joint_placement", adaptiveStart);
+  }
   bool usingPreparedPlanningCache = false;
   std::shared_ptr<const NativePreparedPlanningTemplate> preparedTemplate;
-  std::vector<NativeSplitCandidate> candidates;
+  if (!dynamicCandidates) {
   phaseStarted = planPhaseStarted();
   if (runtime.planningCache &&
       sameStrategyIdentity(runtime.planningCache->splitter, ports.splitterIdentity)) {
@@ -2173,6 +2527,7 @@ NativePlannedRequest planNativeRequestImpl(
                                           extensionControl);
   }
   logPlanPhase(control.requestId, "candidate_enumeration", phaseStarted);
+  }
   control.requireActive();
   const auto policyUsed = std::chrono::steady_clock::now() - policyStart;
   const auto policyLimit = std::chrono::milliseconds(runtime.budget.maxPolicyMs);
@@ -2200,6 +2555,7 @@ NativePlannedRequest planNativeRequestImpl(
     costInput.generatedTokens = options.generation->maxGeneratedTokens;
     costInput.tokenName = options.generation->tokenInputName;
     costInput.inputTokens = prefillTokenCount(encoded, costInput.tokenName);
+    costInput.expectedTurns = std::max<std::uint64_t>(1, runtime.expectedTurns);
     placementControl.costInput = &costInput;
   }
   placementControl.allowPlacementBudgetFallback = !compareCandidates;
@@ -2243,7 +2599,19 @@ NativePlannedRequest planNativeRequestImpl(
     if (!sameStrategyIdentity(candidate.splitter, ports.splitterIdentity))
       throw std::invalid_argument("native splitter returned a foreign strategy identity");
     std::vector<NativeSelectionRoleV3> roles;
-    if (preparedTemplate) {
+    const bool dynamicCandidate = dynamicCandidates;
+    if (dynamicCandidate) {
+      // Dynamic candidates were already bound to catalog state contracts and
+      // prepared by the catalog-owned materializer. They bypass preparedTemplate
+      // and the prepared planning cache entirely (C5).
+      const auto foundRoles = dynamicRolesByCandidate.find(candidate.candidateDigest);
+      if (foundRoles == dynamicRolesByCandidate.end())
+        throw std::invalid_argument("DI_ADAPTIVE_SPLIT_DYNAMIC_ROLE_MISSING");
+      candidate.validate(model.graph);
+      roles = foundRoles->second;
+      NativeRequestPreparation::validateRoles(model, candidate, roles);
+    }
+    else if (preparedTemplate) {
       // The factory owns exactly this model/splitter/candidate/role contract.
       // Keep a local role copy before invoking the external placement port.
       roles = preparedTemplate->candidates()[candidateIndex].roles;
@@ -2467,7 +2835,7 @@ NativePlannedRequest planNativeRequestImpl(
         scoreMode = mode->get<std::string>();
     }
     if (scoreMode != "network-only" && scoreMode != "preparation-and-network" &&
-        scoreMode != "request-cost")
+        scoreMode != "request-cost" && scoreMode != "request-cost-v2")
       cost = {};
     if (compareCandidates && cost.complete) {
       scoredCandidates.push_back(NativeJson{{"index", candidateIndex},
@@ -2503,7 +2871,8 @@ NativePlannedRequest planNativeRequestImpl(
       }
     }
     if (collectAdvice && cost.complete &&
-        ((scoreMode != "request-cost" && scoreMode != "preparation-and-network") ||
+        ((scoreMode != "request-cost" && scoreMode != "request-cost-v2" &&
+          scoreMode != "preparation-and-network") ||
          proposal.placementDecisionV4->value("truncated", true)))
       collectAdvice = false;
     const bool lowerPeerRtt = best && cost.scoreMs == best->cost.scoreMs &&
@@ -3737,6 +4106,128 @@ bool isCompleteNativePlacementProbeCacheResponseV1(
   catch (const std::exception&) { return false; }
 }
 
+NativeJson
+buildPreparedRoleGraphEntry(const NativeOfferBindingContext& context,
+                            const NativeSplitCandidate& candidate,
+                            const std::vector<NativeSelectionRoleV3>& candidateRoles,
+                            NativeJson roles,
+                            const NativeGraphSnapshot* modelGraph,
+                            const NativeJson* requestTransferProfile,
+                            const NativeEncodedRequest* initialRequest,
+                            std::optional<GraphInputDimensions>& inputDimensions)
+{
+  NativeJson dependencyEdges = NativeJson::array();
+  for (const auto& dependency : candidate.executionPlan.dependencies) {
+    auto byteEstimate = dependencyByteEstimate(dependency, modelGraph);
+    NativeJson decodeBytes = byteEstimate.first;
+    if (byteEstimate.first.is_null() && requestTransferProfile) {
+      const auto bytes = estimateRequestTransferBytes(
+        *requestTransferProfile,
+        requestTransferProfile->value("source_digest", std::string{}),
+        requestTransferProfile->value("input_digest", std::string{}),
+        dependency, candidateRoles, true, candidate.candidateDigest);
+      if (bytes) {
+        byteEstimate = {NativeJson(*bytes), "request-bound-encoded-tensor-bundle"};
+        if (auto next = estimateRequestTransferBytes(
+              *requestTransferProfile, requestTransferProfile->at("source_digest"),
+              requestTransferProfile->at("input_digest"), dependency, candidateRoles,
+              true, candidate.candidateDigest, true))
+          decodeBytes = *next;
+      }
+    }
+    if (byteEstimate.first.is_null() && modelGraph && initialRequest) {
+      if (!inputDimensions)
+        inputDimensions = bindGraphInputDimensions(*modelGraph, *initialRequest);
+      byteEstimate = dependencyByteEstimate(dependency, modelGraph, &*inputDimensions);
+    }
+    if (byteEstimate.first.is_null()) {
+      // Every derivation path failed, so the edge cannot be priced and the
+        // placement will fall back. Name the dependency on the evidence channel
+        // a qualification run already keeps, so the next run can tell which
+        // dependency lacked a verified byte estimate instead of reading an empty
+        // edge list. This observes only; it changes no decision.
+        std::string producers;
+        for (const auto& role : dependency.producers) {
+          if (!producers.empty()) producers += ",";
+          producers += role;
+        }
+        std::string consumers;
+        for (const auto& role : dependency.consumers) {
+          if (!consumers.empty()) consumers += ",";
+          consumers += role;
+        }
+        // Name each tensor and what the source graph knows about it, so the
+        // next run shows which derivation step fails instead of only that all
+        // of them did. Bounded: two tensors, truncated names and shapes.
+        std::string tensorDetail;
+        for (std::size_t index = 0; index < dependency.tensors.size() && index < 2; ++index) {
+          const auto& name = dependency.tensors[index];
+          std::size_t matches = 0;
+          std::string dtype = "?";
+          std::string shape;
+          bool hasBytes = false;
+          if (modelGraph) {
+            for (const auto& edge : modelGraph->edges) {
+              if (edge.tensor.name != name) continue;
+              ++matches;
+              dtype = edge.tensor.dtype;
+              hasBytes = edge.tensor.estimatedBytes.has_value();
+              for (std::size_t dim = 0; dim < edge.tensor.shape.size() && dim < 4; ++dim) {
+                if (!shape.empty()) shape += "x";
+                if (const auto* constant = std::get_if<std::int64_t>(&edge.tensor.shape[dim]))
+                  shape += std::to_string(*constant);
+                else
+                  shape += std::get<std::string>(edge.tensor.shape[dim]);
+              }
+            }
+          }
+          tensorDetail += " [tensor=" + name.substr(0, 40) +
+            " graph_edges=" + std::to_string(matches) +
+            " dtype=" + dtype + " shape=" + shape +
+            " estimated_bytes=" + (hasBytes ? "yes" : "no") + "]";
+        }
+        logRuntimeEvidence(
+          "NDNSF_DI_PLAN_DEPENDENCY_BYTES_UNKNOWN requestId=" + context.requestId +
+          " candidate=" + candidate.candidateDigest +
+          " producers=" + producers + " consumers=" + consumers +
+          " tensors=" + std::to_string(dependency.tensors.size()) +
+          " operation=" + dependency.operationKind +
+          " graph=" + (modelGraph ? "yes" : "no") +
+          " expected_bytes=" + std::to_string(dependency.expectedBytes) +
+          " redistributions=" + std::to_string(dependency.redistributions.size()) +
+          tensorDetail);
+    }
+    for (const auto& producer : dependency.producers) {
+        for (const auto& consumer : dependency.consumers) {
+          dependencyEdges.push_back(NativeJson{
+            {"producer_role", producer}, {"consumer_role", consumer},
+            {"tensors", dependency.tensors},
+            {"estimated_bytes", byteEstimate.first},
+            {"decode_estimated_bytes", decodeBytes},
+            {"estimated_bytes_source", byteEstimate.second.empty()
+              ? NativeJson(nullptr) : NativeJson(byteEstimate.second)},
+            {"expected_segments", dependency.expectedSegments},
+            {"operation_kind", dependency.operationKind},
+            // Step binding is projected so a strategy can see the real
+            // per-step communication event instead of one coarse role edge.
+            // Legacy pipeline dependencies carry empty values and keep their
+            // original object shape.
+            {"producer_step_id", dependency.producerStepId},
+            {"consumer_step_id", dependency.consumerStepId},
+            {"producer_slot_id", dependency.producerSlotId},
+            {"consumer_slot_id", dependency.consumerSlotId}});
+        }
+      }
+  }
+  return NativeJson{
+    {"candidate_digest", candidate.candidateDigest},
+    {"graph_digest", candidate.graphDigest},
+    {"node_roles", candidate.nodeRoles},
+    {"stage_order", candidate.executionPlan.roles},
+    {"roles", std::move(roles)},
+    {"dependencies", std::move(dependencyEdges)}};
+}
+
 NativePlacementObservationSnapshotV4
 buildNativePlacementObservationSnapshotV4(
   const NativeOfferBindingContext& context,
@@ -3947,116 +4438,9 @@ buildNativePlacementObservationSnapshotV4(
     if (const auto* cached = planningCache.preparedRoleJson(i)) roles = *cached;
     else for (const auto& role : prepared.roles)
       roles.push_back(nativeAssemblyJson(role));
-    NativeJson dependencyEdges = NativeJson::array();
-    for (const auto& dependency : candidate.executionPlan.dependencies) {
-      auto byteEstimate = dependencyByteEstimate(dependency, modelGraph);
-      NativeJson decodeBytes = byteEstimate.first;
-      if (byteEstimate.first.is_null() && requestTransferProfile) {
-        const auto bytes = estimateRequestTransferBytes(
-          *requestTransferProfile,
-          requestTransferProfile->value("source_digest", std::string{}),
-          requestTransferProfile->value("input_digest", std::string{}),
-          dependency, prepared.roles, true, candidate.candidateDigest);
-        if (bytes) {
-          byteEstimate = {NativeJson(*bytes), "request-bound-encoded-tensor-bundle"};
-          if (auto next = estimateRequestTransferBytes(
-                *requestTransferProfile, requestTransferProfile->at("source_digest"),
-                requestTransferProfile->at("input_digest"), dependency, prepared.roles,
-                true, candidate.candidateDigest, true))
-            decodeBytes = *next;
-        }
-      }
-      if (byteEstimate.first.is_null() && modelGraph && initialRequest) {
-        if (!inputDimensions)
-          inputDimensions = bindGraphInputDimensions(*modelGraph, *initialRequest);
-        byteEstimate = dependencyByteEstimate(dependency, modelGraph, &*inputDimensions);
-      }
-      if (byteEstimate.first.is_null()) {
-        // Every derivation path failed, so the edge cannot be priced and the
-        // placement will fall back. Name the dependency on the evidence channel
-        // a qualification run already keeps, so the next run can tell which
-        // dependency lacked a verified byte estimate instead of reading an empty
-        // edge list. This observes only; it changes no decision.
-        std::string producers;
-        for (const auto& role : dependency.producers) {
-          if (!producers.empty()) producers += ",";
-          producers += role;
-        }
-        std::string consumers;
-        for (const auto& role : dependency.consumers) {
-          if (!consumers.empty()) consumers += ",";
-          consumers += role;
-        }
-        // Name each tensor and what the source graph knows about it, so the
-        // next run shows which derivation step fails instead of only that all
-        // of them did. Bounded: two tensors, truncated names and shapes.
-        std::string tensorDetail;
-        for (std::size_t index = 0; index < dependency.tensors.size() && index < 2; ++index) {
-          const auto& name = dependency.tensors[index];
-          std::size_t matches = 0;
-          std::string dtype = "?";
-          std::string shape;
-          bool hasBytes = false;
-          if (modelGraph) {
-            for (const auto& edge : modelGraph->edges) {
-              if (edge.tensor.name != name) continue;
-              ++matches;
-              dtype = edge.tensor.dtype;
-              hasBytes = edge.tensor.estimatedBytes.has_value();
-              for (std::size_t dim = 0; dim < edge.tensor.shape.size() && dim < 4; ++dim) {
-                if (!shape.empty()) shape += "x";
-                if (const auto* constant = std::get_if<std::int64_t>(&edge.tensor.shape[dim]))
-                  shape += std::to_string(*constant);
-                else
-                  shape += std::get<std::string>(edge.tensor.shape[dim]);
-              }
-            }
-          }
-          tensorDetail += " [tensor=" + name.substr(0, 40) +
-            " graph_edges=" + std::to_string(matches) +
-            " dtype=" + dtype + " shape=" + shape +
-            " estimated_bytes=" + (hasBytes ? "yes" : "no") + "]";
-        }
-        logRuntimeEvidence(
-          "NDNSF_DI_PLAN_DEPENDENCY_BYTES_UNKNOWN requestId=" + context.requestId +
-          " candidate=" + candidate.candidateDigest +
-          " producers=" + producers + " consumers=" + consumers +
-          " tensors=" + std::to_string(dependency.tensors.size()) +
-          " operation=" + dependency.operationKind +
-          " graph=" + (modelGraph ? "yes" : "no") +
-          " expected_bytes=" + std::to_string(dependency.expectedBytes) +
-          " redistributions=" + std::to_string(dependency.redistributions.size()) +
-          tensorDetail);
-      }
-      for (const auto& producer : dependency.producers) {
-        for (const auto& consumer : dependency.consumers) {
-          dependencyEdges.push_back(NativeJson{
-            {"producer_role", producer}, {"consumer_role", consumer},
-            {"tensors", dependency.tensors},
-            {"estimated_bytes", byteEstimate.first},
-            {"decode_estimated_bytes", decodeBytes},
-            {"estimated_bytes_source", byteEstimate.second.empty()
-              ? NativeJson(nullptr) : NativeJson(byteEstimate.second)},
-            {"expected_segments", dependency.expectedSegments},
-            {"operation_kind", dependency.operationKind},
-            // Step binding is projected so a strategy can see the real
-            // per-step communication event instead of one coarse role edge.
-            // Legacy pipeline dependencies carry empty values and keep their
-            // original object shape.
-            {"producer_step_id", dependency.producerStepId},
-            {"consumer_step_id", dependency.consumerStepId},
-            {"producer_slot_id", dependency.producerSlotId},
-            {"consumer_slot_id", dependency.consumerSlotId}});
-        }
-      }
-    }
-    preparedRoleGraph.push_back(NativeJson{
-      {"candidate_digest", candidate.candidateDigest},
-      {"graph_digest", candidate.graphDigest},
-      {"node_roles", candidate.nodeRoles},
-      {"stage_order", candidate.executionPlan.roles},
-      {"roles", std::move(roles)},
-      {"dependencies", std::move(dependencyEdges)}});
+    preparedRoleGraph.push_back(buildPreparedRoleGraphEntry(
+      context, candidate, prepared.roles, roles, modelGraph, requestTransferProfile,
+      initialRequest, inputDimensions));
   }
   if (expiresAtMs <= nowMs)
     throw std::invalid_argument("V4 observation snapshot is already expired");
@@ -4096,6 +4480,64 @@ buildNativePlacementObservationSnapshotV4(
   result.digest = nativePlanningDigest(nativePlacementObservationCanonicalJson(
     result.value, context.preparedPlanningTemplate.get()));
   return result;
+}
+
+void
+extendObservationSnapshotPreparedRoleGraph(
+  NativePlacementObservationSnapshotV4& snapshot,
+  NativeOfferBindingContext& context,
+  const NativeSplitCandidate& candidate,
+  const std::vector<NativeSelectionRoleV3>& roles,
+  const NativeGraphSnapshot* modelGraph,
+  const NativeJson* requestTransferProfile,
+  const NativeEncodedRequest* initialRequest)
+{
+  if (!snapshot.value.is_object() || !snapshot.value.contains("prepared_role_graph") ||
+      !snapshot.value.at("prepared_role_graph").is_array() ||
+      !snapshot.value.contains("candidate_artifacts") ||
+      !snapshot.value.contains("candidate_artifact_set_digest") ||
+      !snapshot.value.contains("provider_offers") ||
+      !snapshot.value.contains("eligible_link_observations"))
+    throw std::invalid_argument("C4 snapshot extension requires a complete V4 snapshot");
+  if (!isDigestValue(candidate.candidateDigest) || !isDigestValue(candidate.graphDigest) ||
+      roles.empty() || candidate.graphDigest != context.graphDigest ||
+      candidate.graphDigest != snapshot.value.value("graph_digest", std::string{}))
+    throw std::invalid_argument("C4 dynamic candidate is not bound to the snapshot graph");
+  // C4 invariants: candidate_artifacts, the artifact-set digest, provider offers
+  // and eligible link observations are frozen signed observations. Capture them
+  // so a violation is rejected before the snapshot digest is recomputed.
+  const auto frozenArtifacts = nativeCanonicalJson(snapshot.value.at("candidate_artifacts"));
+  const auto frozenArtifactDigest = snapshot.value.at("candidate_artifact_set_digest");
+  const auto frozenOffers = nativeCanonicalJson(snapshot.value.at("provider_offers"));
+  const auto frozenLinks =
+    nativeCanonicalJson(snapshot.value.at("eligible_link_observations"));
+  auto& graph = snapshot.value["prepared_role_graph"];
+  const auto exists = std::any_of(graph.begin(), graph.end(), [&](const auto& entry) {
+    return entry.is_object() &&
+           entry.value("candidate_digest", std::string{}) == candidate.candidateDigest;
+  });
+  if (!exists) {
+    NativeJson rolesJson = NativeJson::array();
+    for (const auto& role : roles)
+      rolesJson.push_back(nativeAssemblyJson(role));
+    std::optional<GraphInputDimensions> inputDimensions;
+    graph.push_back(buildPreparedRoleGraphEntry(context, candidate, roles,
+      std::move(rolesJson), modelGraph, requestTransferProfile, initialRequest,
+      inputDimensions));
+  }
+  // The cached canonical subtrees belong to the previous prepared template; the
+  // appended entry has no precomputed canonical form, so the digest is rebuilt
+  // from the actual snapshot contents with no template hint.
+  context.preparedPlanningTemplate = nullptr;
+  if (nativeCanonicalJson(snapshot.value.at("candidate_artifacts")) != frozenArtifacts ||
+      snapshot.value.at("candidate_artifact_set_digest") != frozenArtifactDigest ||
+      nativeCanonicalJson(snapshot.value.at("provider_offers")) != frozenOffers ||
+      nativeCanonicalJson(snapshot.value.at("eligible_link_observations")) != frozenLinks)
+    throw std::logic_error("C4 snapshot extension modified frozen observation fields");
+  snapshot.digest = nativePlanningDigest(nativePlacementObservationCanonicalJson(
+    snapshot.value, context.preparedPlanningTemplate.get()));
+  context.placementObservationSnapshot = snapshot.value;
+  context.placementObservationSnapshotDigest = snapshot.digest;
 }
 
 std::optional<NativePlacementObservationSnapshotV4>

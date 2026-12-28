@@ -27,6 +27,34 @@ for _k in range(1, 28):
     LAYOUTS[f'pp{_k:02d}'] = ([_k, 28 - _k], [1, 1])
 
 
+ADAPTIVE_LAYER_PROFILE_KEYS = {
+    'layers', 'hidden', 'vocab', 'weight_bytes', 'embedding_bytes',
+    'kv_bytes_per_token', 'kv_bytes_at_ref_context', 'ref_context_tokens',
+    'activation_bytes', 'workspace_bytes', 'transient_bytes'}
+ADAPTIVE_LAYER_PROFILE_REQUIRED = {
+    'layers', 'hidden', 'vocab', 'weight_bytes', 'embedding_bytes',
+    'activation_bytes', 'workspace_bytes', 'transient_bytes'}
+
+
+def load_layer_resource_profile(path):
+    """Validate one Spec 295 whole-model layer resource profile."""
+    profile = read_json(path)
+    if (not isinstance(profile, dict) or
+            set(profile) - ADAPTIVE_LAYER_PROFILE_KEYS or
+            ADAPTIVE_LAYER_PROFILE_REQUIRED - set(profile)):
+        raise ValueError('Invalid layer resource profile fields')
+    for field, value in profile.items():
+        if type(value) is not int or value < 0:
+            raise ValueError('Invalid layer resource profile value: ' + field)
+    if profile['layers'] <= 0 or (
+            'ref_context_tokens' in profile and profile['ref_context_tokens'] <= 0):
+        raise ValueError('Invalid layer resource profile bounds')
+    if 'kv_bytes_per_token' not in profile and not (
+            'kv_bytes_at_ref_context' in profile and 'ref_context_tokens' in profile):
+        raise ValueError('Layer resource profile requires KV bytes per token')
+    return profile
+
+
 def freeze(args):
     resources = args.prefix / 'share/ndnsf/Experiments'
     base = read_json(resources / 'profiles/qwen06b-tp-cpu.json')
@@ -44,35 +72,66 @@ def freeze(args):
         return subprocess.check_output([args.prefix / 'bin' / binary, *argv],
                                        stdin=subprocess.DEVNULL, timeout=60, cwd=root)
 
-    specs = [dict(layer_counts=LAYOUTS[name][0], tensor_degrees=LAYOUTS[name][1])
-             for name in args.layout]
-    request = dict(catalog=read_json(fixtures / 'qwen06b-full-catalog.json'),
-                   layouts=specs, max_candidates=len(specs))
-    (root / 'domain.json').write_text(json.dumps(request))
-    derived = json.loads(invoke('DI_NativeRequester', '--derive-qwen-layouts', root / 'domain.json'))
-    # Charge all shared weights to each stage, even an intermediate one.
-    # This frozen CPU source contains 918,786,048 B of canonical weights.
-    # Source-bound tensor lowering also retains unsliced material alongside
-    # the derived entry set. Budget both before admitting any rank.
-    # Allow 14 MiB per
-    # layer for <10 MiB of initializers plus graph/packing overhead. A TP
-    # rank retains the whole stage allowance, including replicated tensors.
-    mib = 1 << 20
-    tensor = any(max(layout['tensor_degrees']) > 1 for layout in specs)
-    derived['recipe']['max_assembled_bytes'] = (
-        2 * derived['recipe']['max_source_bytes'] if tensor else 1088 * mib)
-    if args.max_assembled_bytes is not None:
-        if args.max_assembled_bytes <= 0:
-            raise ValueError('max assembled bytes must be positive')
-        derived['recipe']['max_assembled_bytes'] = args.max_assembled_bytes
+    score = args.score or ('request-cost-v2' if args.adaptive else 'preparation-and-network')
+    if score == 'request-cost-v2' and not args.calibration:
+        raise ValueError('request-cost-v2 requires a calibration')
+    if args.adaptive:
+        # The Spec 295 adaptive splitter derives PP-K/TP/Hybrid layouts at
+        # request time from a whole-model source catalog. A layout argument is
+        # accepted only for CLI compatibility and does not change that base.
+        if args.layout and len(args.layout) != 1:
+            raise ValueError('Adaptive profile accepts at most one base layout')
+        if args.fixed:
+            raise ValueError('Adaptive profile requires dynamic placement')
+        if not args.layer_resource_profile:
+            raise ValueError('Adaptive profile requires --layer-resource-profile')
+        specs = [dict(layer_counts=LAYOUTS[name][0], tensor_degrees=LAYOUTS[name][1])
+                 for name in (args.layout or [])]
+        derived = read_json(fixtures / 'qwen06b-full-catalog.json')
+        derived['splitter']['adaptive'] = True
+        derived['splitter']['layer_resource_profile'] = load_layer_resource_profile(
+            args.layer_resource_profile)
+        # Keep the whole-model catalog's own recipe ceiling. The whole-model
+        # catalog already allows 3,392,676,128 B, which covers the largest
+        # k=27 stage (2,957,684,736 B required by Spec 290/295); per-role
+        # maxAssembledBytes is still clamped by the C11 headroom formula.
+        if args.max_assembled_bytes is not None:
+            if args.max_assembled_bytes <= 0:
+                raise ValueError('max assembled bytes must be positive')
+            derived['recipe']['max_assembled_bytes'] = args.max_assembled_bytes
+    else:
+        if not args.layout:
+            raise ValueError('Profile requires --layout')
+        specs = [dict(layer_counts=LAYOUTS[name][0], tensor_degrees=LAYOUTS[name][1])
+                 for name in args.layout]
+        request = dict(catalog=read_json(fixtures / 'qwen06b-full-catalog.json'),
+                       layouts=specs, max_candidates=len(specs))
+        (root / 'domain.json').write_text(json.dumps(request))
+        derived = json.loads(invoke('DI_NativeRequester', '--derive-qwen-layouts', root / 'domain.json'))
+        # Charge all shared weights to each stage, even an intermediate one.
+        # This frozen CPU source contains 918,786,048 B of canonical weights.
+        # Source-bound tensor lowering also retains unsliced material alongside
+        # the derived entry set. Budget both before admitting any rank.
+        # Allow 14 MiB per
+        # layer for <10 MiB of initializers plus graph/packing overhead. A TP
+        # rank retains the whole stage allowance, including replicated tensors.
+        mib = 1 << 20
+        tensor = any(max(layout['tensor_degrees']) > 1 for layout in specs)
+        derived['recipe']['max_assembled_bytes'] = (
+            2 * derived['recipe']['max_source_bytes'] if tensor else 1088 * mib)
+        if args.max_assembled_bytes is not None:
+            if args.max_assembled_bytes <= 0:
+                raise ValueError('max assembled bytes must be positive')
+            derived['recipe']['max_assembled_bytes'] = args.max_assembled_bytes
+        split = derived['splitter']
+        for layout in split.get('layouts', [split]):
+            for role, (begin, end) in zip(layout['roles'], layout['layer_ranges']):
+                weights = min(1024, 640 + (end - begin) * 14) * mib
+                layout['weight_bytes_by_role'][role] = weights
+                layout['resources_by_role'][role].update(
+                    weight_bytes=weights, workspace_bytes=384 * mib,
+                    activation_bytes=256 * mib, transient_bytes=256 * mib)
     split = derived['splitter']
-    for layout in split.get('layouts', [split]):
-        for role, (begin, end) in zip(layout['roles'], layout['layer_ranges']):
-            weights = min(1024, 640 + (end - begin) * 14) * mib
-            layout['weight_bytes_by_role'][role] = weights
-            layout['resources_by_role'][role].update(
-                weight_bytes=weights, workspace_bytes=384 * mib,
-                activation_bytes=256 * mib, transient_bytes=256 * mib)
     catalog = json.dumps(derived, separators=(',', ':')).encode()
     rendering = base['rendering']
     question = base['turns'][0]
@@ -89,13 +148,13 @@ def freeze(args):
         raise ValueError('Unexpected Qwen prompt encoding')
     turn = dict(input_tokens=tokens['tokenIds'], generation=dict(maxNewTokens=args.output_tokens))
     if args.star_topology:
-        if args.providers != 2:
-            raise ValueError('Star topology requires exactly two Providers')
-        node_names = ['requester', 'provider0', 'provider1', 'router']
-        names = ['provider0', 'provider1']
+        if args.providers not in (2, 3, 4):
+            raise ValueError('Star topology requires two to four Providers')
+        names = [f'provider{index}' for index in range(args.providers)]
+        node_names = ['requester', 'router'] + names
         link = (f'delay={args.link_delay} bw={args.link_bandwidth} '
                 f'loss={args.link_loss}')
-        links = [f'{leaf}:router {link}' for leaf in ('requester', 'provider0', 'provider1')]
+        links = [f'{leaf}:router {link}' for leaf in ['requester'] + names]
         topology = ('[nodes]\n' + ''.join(f'{n}: _\n' for n in node_names) +
                     '\n[links]\n' + '\n'.join(links) + '\n')
     else:
@@ -107,9 +166,13 @@ def freeze(args):
     profile['budgets']['maxPreparedBytes'] = 6417469728
     profile['budgets']['storageBytes'] = read_json(
         resources / 'profiles/qwen06b-pp-cpu.json')['storageBytes']
+    if args.queue_wait_bound_ms_per_item is not None:
+        if args.queue_wait_bound_ms_per_item < 0:
+            raise ValueError('queue wait bound must be nonnegative')
+        profile['budgets']['queueWaitBoundMsPerItem'] = args.queue_wait_bound_ms_per_item
     profile.update(schema='ndnsf-experiment-local-profile-v1', id='qwen-placement-cpu',
                    placementMode='dynamic', requireResourceEvidence=True,
-                   probeRefresh=args.refresh, placementScoreMode=args.score,
+                   probeRefresh=args.refresh, placementScoreMode=score,
                    plannerKind='onnx-dag', fixture=dict(turns=[turn, turn]),
                    assetRecipe=artifact('recipe.json', recipe.read_bytes()),
                    catalog=artifact('catalog.json', catalog),
@@ -127,6 +190,29 @@ def freeze(args):
                        'limit-disk-mib': 4096,
                        'limit-nic-mbps': 1000, 'disk-media': 'ssd', 'nic-interface': name + '-eth0',
                    }) for name in names])
+    policy_required = args.adaptive or score == 'request-cost-v2'
+    if args.expected_turns is not None:
+        if args.expected_turns <= 0:
+            raise ValueError('expected turns must be positive')
+        profile['expectedTurns'] = args.expected_turns
+    if args.max_policy_ms is not None:
+        if args.max_policy_ms <= 0 or args.max_policy_ms > (2000 if policy_required else 60000):
+            raise ValueError('max policy budget out of range')
+        profile['maxPolicyMs'] = args.max_policy_ms
+    elif policy_required:
+        profile['maxPolicyMs'] = 2000
+    if args.max_candidates is not None:
+        if not 2 <= args.max_candidates <= 16:
+            raise ValueError('max candidates must be within 2..16')
+        profile['maxCandidates'] = args.max_candidates
+    elif args.adaptive:
+        profile['maxCandidates'] = 8
+    if args.adaptive:
+        profile['adaptive'] = True
+        if score == 'request-cost-v2' and not args.calibration:
+            raise ValueError('request-cost-v2 requires a calibration')
+    if args.layer_resource_profile is not None and not args.adaptive:
+        raise ValueError('layer resource profile requires --adaptive')
     if args.star_topology:
         profile['nodes'] = [dict(id=name, host=name, cpus=2, gpu_devices=[])
                             for name in node_names]
@@ -148,8 +234,8 @@ def freeze(args):
         for index, role in zip(args.fixed, roles):
             profile['providers'][index]['roles'].append(role)
     if args.rates:
-        if args.providers != 3:
-            raise ValueError('Directional comparison requires three nodes')
+        if args.providers != 3 or args.star_topology:
+            raise ValueError('Directional comparison requires three non-star nodes')
         rows = []
         for i, peer in enumerate(names[1:]):
             forward = {'from': names[0], 'to': peer, 'mbps': args.rates[i]}
@@ -161,11 +247,13 @@ def freeze(args):
     elif args.swap:
         raise ValueError('Swap requires directional rates')
     if args.advisor != 'off':
-        if (args.fixed or args.score not in ('request-cost', 'preparation-and-network') or
-                len(specs) < 2 or (args.score == 'request-cost' and not args.calibration)):
+        if (args.fixed or score not in ('request-cost', 'request-cost-v2',
+                                        'preparation-and-network') or
+                (not args.adaptive and len(specs) < 2) or
+                (score in ('request-cost', 'request-cost-v2') and not args.calibration)):
             raise ValueError('Advice requires independent dynamic requests')
         profile['placementAdvisor'] = args.advisor
-    learned = args.score in ('learned-cost', 'linear-rank')
+    learned = score in ('learned-cost', 'linear-rank')
     if (learned != bool(args.weights) or (learned and (args.fixed or not args.calibration))
             or (args.apply_weights and not learned)):
         raise ValueError('Linear modes require a calibration and a matching weight file')
@@ -189,14 +277,28 @@ if __name__ == '__main__':
     parser.add_argument('--first-memory-mib', type=int)
     parser.add_argument('--input-tokens', type=int, choices=[16, 24, 64, 256], default=24)
     parser.add_argument('--output-tokens', type=int, choices=[2, 8, 32], default=2)
-    parser.add_argument('--layout', nargs='+', choices=LAYOUTS, required=True)
+    parser.add_argument('--layout', nargs='+', choices=LAYOUTS,
+                        help='derived layout(s); optional with --adaptive')
     parser.add_argument('--fixed', type=int, nargs='+', help='Provider indices in role order')
     parser.add_argument('--rates', type=int, nargs=2, metavar=('AB', 'AC'))
     parser.add_argument('--swap', action='store_true')
     parser.add_argument('--refresh', choices=['off', 'short-period', 'periodic'], default='off')
     parser.add_argument('--score', choices=['network-only', 'preparation-and-network', 'request-cost',
-                                           'learned-cost', 'linear-rank'],
-                        default='preparation-and-network')
+                                           'request-cost-v2', 'learned-cost', 'linear-rank'],
+                        default=None,
+                        help='placement objective; adaptive defaults to request-cost-v2')
+    parser.add_argument('--adaptive', action='store_true',
+                        help='freeze a Spec 295 adaptive whole-model catalog')
+    parser.add_argument('--layer-resource-profile', type=Path,
+                        help='whole-model layer resource profile JSON for --adaptive')
+    parser.add_argument('--expected-turns', type=int, default=None,
+                        help='expected turns for prepareMs amortization (default 1)')
+    parser.add_argument('--max-policy-ms', type=int, default=None,
+                        help='placement policy budget; adaptive/request-cost-v2 cap 2000 ms')
+    parser.add_argument('--max-candidates', type=int, default=None,
+                        help='bounded Top-B candidates; adaptive default 8')
+    parser.add_argument('--queue-wait-bound-ms-per-item', type=int, default=None,
+                        help='Provider queue-wait bound in milliseconds per item')
     parser.add_argument('--provider-lease-ms', type=int,
                         help='Explicit local Provider execution lease, default from the Provider')
     parser.add_argument('--calibration', type=Path)
@@ -204,7 +306,7 @@ if __name__ == '__main__':
     parser.add_argument('--weights', type=Path)
     parser.add_argument('--apply-weights', action='store_true')
     parser.add_argument('--star-topology', action='store_true',
-                        help='generate requester/provider0/provider1/router star topology')
+                        help='generate requester/router/providerN star topology')
     parser.add_argument('--link-bandwidth', type=int, default=1000,
                         help='leaf-router link bandwidth in Mbps for star topology')
     parser.add_argument('--link-delay', default='1ms',

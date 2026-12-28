@@ -29,6 +29,8 @@
 
 namespace ndnsf::di {
 namespace {
+using detail::RoleResidencyTier;
+
 bool contains(const std::vector<std::string>& values, const std::string& value)
 {
   return std::find(values.begin(), values.end(), value) != values.end();
@@ -189,11 +191,12 @@ struct ProviderResourceUsage
         return std::nullopt;
       return std::make_pair(charge->hostBytes, charge->stagingBytes);
     }
-    const auto host = detail::roleHostMemoryBytes(role.maxSourceBytes, role.maxAssembledBytes,
-                                                  backend, role.requiredDeviceMemoryMb);
-    if (!host)
+    const auto charge = detail::roleHostMemoryCharge(role.maxSourceBytes,
+                                                     role.maxAssembledBytes, backend,
+                                                     role.requiredDeviceMemoryMb);
+    if (!charge)
       return std::nullopt;
-    return std::make_pair(*host, role.maxAssembledBytes);
+    return std::make_pair(charge->hostBytes, charge->stagingBytes);
   }
 
   bool
@@ -263,9 +266,13 @@ struct ProviderResourceUsage
       stagingBytes += charge->second;
     }
     else {
-      hostBytes += detail::roleHostMemoryBytes(role.maxSourceBytes, role.maxAssembledBytes,
-                                                backend, role.requiredDeviceMemoryMb).value();
-      stagingBytes += role.maxAssembledBytes;
+      const auto charge = detail::roleHostMemoryCharge(role.maxSourceBytes,
+                                                       role.maxAssembledBytes, backend,
+                                                       role.requiredDeviceMemoryMb);
+      if (!charge)
+        throw std::overflow_error("V3 Provider role host memory charge overflows uint64");
+      hostBytes += charge->hostBytes;
+      stagingBytes += charge->stagingBytes;
     }
     cpuMillicores += detail::roleCpuMillicores(backend, threads);
     nicBytesPerSecond += role.nicBytesPerSecond;
@@ -1501,18 +1508,246 @@ std::optional<double> jsonPositiveNumber(const NativeJson& value)
   return number && *number > 0.0 ? number : std::nullopt;
 }
 
+/** Default wire/payload expansion when no signed wire byte count is present. */
+constexpr double V4_DEFAULT_WIRE_OVERHEAD_RATIO = 1.31;
+/** Loss ratios above this cap are treated as this cap, so the retransmission
+ * denominator `1 - p` stays positive and bounded in request-cost-v2. */
+constexpr double V4_SEGMENT_LOSS_CAP = 0.9;
+/** Expected retransmission attempts per lost segment (one timeout epoch). */
+constexpr double V4_RETRANSMIT_COST_FACTOR = 1.0;
+/** Floor for the per-loss retransmission backoff term. */
+constexpr double V4_MIN_RETRANSMIT_RTT_MS = 1.0;
+/** Tensor segment payload used when the offer does not advertise its own. */
+constexpr std::uint64_t V4_DEFAULT_TENSOR_SEGMENT_PAYLOAD_BYTES = 7000;
+/** Payload carried by one warmed probe train segment. */
+constexpr std::uint64_t V4_PROBE_SEGMENT_PAYLOAD_BYTES = 4096;
+
 struct V4MeasuredRate
 {
   double mbps = 0.0;
   std::string method;
   std::uint64_t capturedAtMs = 0;
   std::string sampleDigest;
+  // request-cost-v2 network evidence, read from the same signed observation row.
+  double wireOverheadRatio = V4_DEFAULT_WIRE_OVERHEAD_RATIO;
+  double lossRatio = 0.0;
+  std::optional<double> rttP90Ms;
+  std::uint64_t wireBytes = 0;
+  std::uint64_t payloadBytes = 0;
+  std::uint64_t segmentCount = 0;
 };
+
+/** Nearest-rank P90 of the signed probe RTT samples. Returns nullopt when the
+ * row carries no valid sample, so the caller falls back to the observed RTT. */
+std::optional<double> v4ProbeRttP90(const NativeJson& row)
+{
+  if (!row.contains("probe_rtt_ms") || !row.at("probe_rtt_ms").is_array())
+    return std::nullopt;
+  std::vector<double> values;
+  for (const auto& item : row.at("probe_rtt_ms")) {
+    const auto value = jsonPositiveNumber(item);
+    if (value)
+      values.push_back(*value);
+  }
+  if (values.empty())
+    return std::nullopt;
+  std::sort(values.begin(), values.end());
+  const auto rank = static_cast<std::size_t>(
+    std::ceil(0.9 * static_cast<double>(values.size())));
+  return values[std::min(rank == 0 ? 0 : rank - 1, values.size() - 1)];
+}
+
+/** Wire/payload expansion of one signed observation row. `wire_bytes` wins;
+ * `sum(probe_data_wire_bytes)` is the C13 fallback; no wire evidence falls back
+ * to the documented 1.31 prior. */
+double v4WireOverheadRatio(const NativeJson& row)
+{
+  std::uint64_t wire = 0;
+  if (row.contains("wire_bytes")) {
+    const auto value = jsonUnsigned(row.at("wire_bytes"));
+    if (value)
+      wire = *value;
+  }
+  if (wire == 0 && row.contains("probe_data_wire_bytes") &&
+      row.at("probe_data_wire_bytes").is_array()) {
+    for (const auto& item : row.at("probe_data_wire_bytes")) {
+      const auto value = jsonUnsigned(item);
+      if (value && *value <= std::numeric_limits<std::uint64_t>::max() - wire)
+        wire += *value;
+    }
+  }
+  const auto payload = row.contains("payload_bytes") ?
+    jsonUnsigned(row.at("payload_bytes")) : std::nullopt;
+  if (wire == 0 || !payload || *payload == 0)
+    return V4_DEFAULT_WIRE_OVERHEAD_RATIO;
+  return std::max(1.0, static_cast<double>(wire) / static_cast<double>(*payload));
+}
+
+/** Loss ratio of one signed observation row: timeout plus NACK count over the
+ * segments the sender transmitted. Bounded to the retransmission cap. */
+double v4LossRatio(const NativeJson& row)
+{
+  const auto counter = [&](const char* field) -> std::uint64_t {
+    return row.contains(field) ? jsonUnsigned(row.at(field)).value_or(0) : 0;
+  };
+  const auto lost = counter("timeout_count") + counter("nack_count");
+  if (lost == 0)
+    return 0.0;
+  std::uint64_t segments = 0;
+  for (const auto* field : {"probe_segments_sent", "received_segments"}) {
+    if (!row.contains(field))
+      continue;
+    const auto value = jsonUnsigned(row.at(field));
+    if (value && *value != 0) {
+      segments = *value;
+      break;
+    }
+  }
+  if (segments == 0) {
+    const auto payload = row.contains("payload_bytes") ?
+      jsonUnsigned(row.at("payload_bytes")) : std::nullopt;
+    if (payload && *payload != 0)
+      segments = (*payload + V4_PROBE_SEGMENT_PAYLOAD_BYTES - 1) /
+        V4_PROBE_SEGMENT_PAYLOAD_BYTES;
+  }
+  return std::clamp(static_cast<double>(lost) /
+                      static_cast<double>(std::max<std::uint64_t>(1, segments)),
+                    0.0, V4_SEGMENT_LOSS_CAP);
+}
+
+/** The signed payload/elapsed goodput of a non-measured observation row.
+ * Mirrors the OfferV4 check that the published rate equals payload over elapsed. */
+std::optional<double> v4RowSpanGoodput(const NativeJson& row)
+{
+  if (!row.contains("payload_bytes") || !row.contains("elapsed_ms") ||
+      !row.contains("goodput_mbps"))
+    return std::nullopt;
+  const auto payload = jsonUnsigned(row.at("payload_bytes"));
+  const auto elapsed = jsonPositiveNumber(row.at("elapsed_ms"));
+  const auto goodput = jsonPositiveNumber(row.at("goodput_mbps"));
+  if (!payload || *payload == 0 || !elapsed || !goodput)
+    return std::nullopt;
+  const auto expected = static_cast<double>(*payload) * 8.0 / (*elapsed * 1000.0);
+  if (!std::isfinite(expected) ||
+      std::abs(expected - *goodput) > std::max(1e-9, expected * 1e-6))
+    return std::nullopt;
+  return goodput;
+}
+
+/** Key used to pick the newest valid observation within one tier. */
+bool v4NewerObservation(const V4MeasuredRate& candidate, const V4MeasuredRate& current)
+{
+  return candidate.capturedAtMs > current.capturedAtMs ||
+    (candidate.capturedAtMs == current.capturedAtMs &&
+     candidate.sampleDigest < current.sampleDigest);
+}
 
 std::optional<V4MeasuredRate> findV4MeasuredRate(
   const NativeJson& snapshot, const std::string& src, const std::string& dst,
+  std::uint64_t nowMs, bool extended = false);
+
+/** request-cost-v2 reachable three-tier sampling (C10).
+ *
+ * Tier 1 is the fully trusted packet-train rate and keeps the exact legacy
+ * validation. Tier 2 is a complete, signature-valid ACTIVE_PROBE_GOODPUT whose
+ * train rate is UNKNOWN under loss or jitter; it falls back to the verified
+ * payload/elapsed goodput of the same row. Tier 3 is a fresh signed DATA_FETCH.
+ * Every tier also extracts wire overhead, loss ratio and RTT P90 from that same
+ * row for the additive transfer model. */
+std::optional<V4MeasuredRate> findV4MeasuredRateV2(
+  const NativeJson& snapshot, const std::string& src, const std::string& dst,
   std::uint64_t nowMs)
 {
+  if (!snapshot.contains("eligible_link_observations") ||
+      !snapshot.at("eligible_link_observations").is_array())
+    return std::nullopt;
+  // Tier 1: reuse the legacy validator, then attach the row's network evidence.
+  if (auto tier1 = findV4MeasuredRate(snapshot, src, dst, nowMs)) {
+    for (const auto& entry : snapshot.at("eligible_link_observations")) {
+      if (!entry.is_object() || !entry.contains("row") || !entry.at("row").is_object())
+        continue;
+      const auto& row = entry.at("row");
+      if (row.value("kind", std::string{}) != "ACTIVE_PROBE_GOODPUT" ||
+          row.value("src_peer", std::string{}) != src ||
+          row.value("dst_peer", std::string{}) != dst ||
+          row.value("source_digest", std::string{}) != tier1->sampleDigest)
+        continue;
+      tier1->wireOverheadRatio = v4WireOverheadRatio(row);
+      tier1->lossRatio = v4LossRatio(row);
+      tier1->rttP90Ms = v4ProbeRttP90(row);
+      break;
+    }
+    return tier1;
+  }
+  std::optional<V4MeasuredRate> bestSpan;
+  std::optional<V4MeasuredRate> bestFetch;
+  for (const auto& entry : snapshot.at("eligible_link_observations")) {
+    if (!entry.is_object() || !entry.contains("row") || !entry.at("row").is_object())
+      continue;
+    const auto& row = entry.at("row");
+    const auto kind = row.value("kind", std::string{});
+    if (kind != "ACTIVE_PROBE_GOODPUT" && kind != "DATA_FETCH")
+      continue;
+    if (row.value("src_peer", std::string{}) != src ||
+        row.value("dst_peer", std::string{}) != dst ||
+        row.value("direction_semantics", std::string{}) != "PAYLOAD_SOURCE_TO_RECEIVER")
+      continue;
+    if (!row.contains("captured_at_ms") || !row.contains("expires_at_ms")) {
+      continue;
+    }
+    const auto captured = jsonUnsigned(row.at("captured_at_ms"));
+    const auto expires = jsonUnsigned(row.at("expires_at_ms"));
+    if (!captured || !expires || *captured == 0 || *captured > nowMs ||
+        *expires <= nowMs || *captured >= *expires)
+      continue;
+    const auto digestValue = row.value("source_digest", std::string{});
+    if (!digest(digestValue))
+      continue;
+    const auto spanRate = v4RowSpanGoodput(row);
+    if (!spanRate)
+      continue;
+    V4MeasuredRate candidate;
+    candidate.capturedAtMs = *captured;
+    candidate.sampleDigest = digestValue;
+    candidate.wireOverheadRatio = v4WireOverheadRatio(row);
+    candidate.lossRatio = v4LossRatio(row);
+    candidate.rttP90Ms = v4ProbeRttP90(row);
+    if (kind == "ACTIVE_PROBE_GOODPUT") {
+      // Tier 2: complete and signature-valid, but the train estimator returned
+      // UNKNOWN; the verified span goodput is still a usable observation.
+      if (row.value("probe_rate_status", std::string{}) != "UNKNOWN" ||
+          row.value("probe_complete", NativeJson(false)) != true ||
+          jsonUnsigned(row.value("probe_segments_sent", NativeJson(nullptr))) !=
+            std::optional<std::uint64_t>(ndn_service_framework::NETWORK_PROBE_WARMED_SEGMENTS) ||
+          row.value("probe_signature_valid", NativeJson(false)) != true ||
+          row.value("probe_source_timing_validated", NativeJson(false)) != true ||
+          row.value("probe_profile_digest", NativeJson(nullptr)) !=
+            ndn_service_framework::NETWORK_PROBE_TRAIN_PROFILE_DIGEST ||
+          !row.value("probe_train_goodput_mbps", NativeJson(nullptr)).is_null())
+        continue;
+      candidate.mbps = *spanRate;
+      candidate.method = "PROBE_SPAN_GOODPUT";
+      if (!bestSpan || v4NewerObservation(candidate, *bestSpan))
+        bestSpan = std::move(candidate);
+    }
+    else {
+      candidate.mbps = *spanRate;
+      candidate.method = "DATA_FETCH";
+      if (!bestFetch || v4NewerObservation(candidate, *bestFetch))
+        bestFetch = std::move(candidate);
+    }
+  }
+  if (bestSpan)
+    return bestSpan;
+  return bestFetch;
+}
+
+std::optional<V4MeasuredRate> findV4MeasuredRate(
+  const NativeJson& snapshot, const std::string& src, const std::string& dst,
+  std::uint64_t nowMs, bool extended)
+{
+  if (extended)
+    return findV4MeasuredRateV2(snapshot, src, dst, nowMs);
   if (!snapshot.contains("eligible_link_observations") ||
       !snapshot.at("eligible_link_observations").is_array())
     return std::nullopt;
@@ -1616,7 +1851,11 @@ std::optional<V4MeasuredRate> findV4MeasuredRate(
       const auto digestValue = row.value("source_digest", std::string{});
       if (!digest(digestValue))
         continue;
-      V4MeasuredRate candidate{*rate, wantedKind, *captured, digestValue};
+      V4MeasuredRate candidate;
+      candidate.mbps = *rate;
+      candidate.method = wantedKind;
+      candidate.capturedAtMs = *captured;
+      candidate.sampleDigest = digestValue;
       if (!best || candidate.capturedAtMs > best->capturedAtMs ||
           (candidate.capturedAtMs == best->capturedAtMs &&
            candidate.sampleDigest < best->sampleDigest))
@@ -1750,6 +1989,32 @@ struct V4RoleEdge
   std::optional<std::uint64_t> decodeBytes;
 };
 
+/** Per-role request-cost-v2 cost inputs resolved once in the evaluation loop. */
+struct V4V2RoleCost
+{
+  const NativePlacementCalibration::Timing* timing = nullptr;
+  /** Calibrated preparation time of the observed residency tier. */
+  double prepareMs = 0.0;
+  /** Queue wait of this role, never amortized by expected turns. */
+  double waitMs = 0.0;
+  /** Calibrated thread count divided by the Provider's effective CPU quota
+   * scale; one when calibration and Provider match unthrottled. */
+  double cpuMultiplier = 1.0;
+  double embeddingMs = 0.0;
+  double headMs = 0.0;
+  double tpSyncMs = 0.0;
+  bool tensorParallel = false;
+  double quotaScale = 1.0;
+  std::uint64_t providerThreads = 1;
+};
+
+struct V4CostModel
+{
+  bool enabled = false;
+  std::map<std::string, V4V2RoleCost> roles;
+  std::uint64_t expectedTurns = 1;
+};
+
 struct V4AssignmentEvaluation
 {
   bool scoreable = true;
@@ -1761,6 +2026,12 @@ struct V4AssignmentEvaluation
   double prefillMs = 0.0;
   double decodeMs = 0.0;
   double scoreMs = 0.0;
+  // request-cost-v2 only: unamortized preparation and wait are reported
+  // separately. `prepareMs` holds the unamortized Provider preparation.
+  double providerPrepareMs = 0.0;
+  double providerWaitMs = 0.0;
+  std::uint64_t expectedTurns = 1;
+  std::string waitSource;
   std::uint64_t queueDepthSum = 0;
   bool queueDepthComplete = true;
   std::size_t unknownWaitCount = 0;
@@ -1826,8 +2097,11 @@ estimateRequestCost(const NativePlacementCostInput& input, const V4BeamState& st
                     const std::map<std::string, const NativeSelectionRoleV3*>& roles,
                     const std::vector<std::string>& order, const std::vector<V4RoleEdge>& edges,
                     const std::map<std::string, double>& preparation, Transfer transfer,
-                    V4AssignmentEvaluation& result, const ExtensionControl* control)
+                    V4AssignmentEvaluation& result, const ExtensionControl* control,
+                    const V4CostModel* costModel = nullptr)
 {
+  const bool v2Cost = costModel && costModel->enabled &&
+    costModel->roles.size() == order.size();
   if (!input.plan || !input.calibration || input.inputTokens == 0 ||
       input.generatedTokens == 0 || !roles.count(input.outputRole) ||
       input.tokenName.empty() || input.tokenConsumers.empty()) {
@@ -1856,6 +2130,28 @@ estimateRequestCost(const NativePlacementCostInput& input, const V4BeamState& st
     const auto& choice = state.assignments.at(role);
     const auto& contract = *roles.at(role);
     const auto degree = plan.degreeForRole(role);
+    if (v2Cost) {
+      const auto v2Role = costModel->roles.find(role);
+      if (v2Role == costModel->roles.end() || !v2Role->second.timing ||
+          choice.backend != profile.backend ||
+          contract.layerEnd <= contract.layerBegin) {
+        makeUnscoreable(result, "COMPUTE_BUCKET_UNKNOWN");
+        continue;
+      }
+      const auto& timing = *v2Role->second.timing;
+      const auto layers = static_cast<double>(contract.layerEnd - contract.layerBegin);
+      const auto multiplier = v2Role->second.cpuMultiplier;
+      // Each executed step recomputes the layers that role owns, so the
+      // per-step compute is the total divided across the step count. TP
+      // barrier cost is charged once per executed step; degree-1 pipeline
+      // roles have no barrier. Fixed embedding/head terms are added below.
+      const double steps = static_cast<double>(std::max<std::size_t>(1, operations[role]));
+      const double tpSync = degree > 1 ? timing.tpSyncMs * multiplier : 0.0;
+      compute[role] = {timing.prefillMsPerLayer * (layers / steps) * multiplier + tpSync,
+                       timing.decodeMsPerLayer * (layers / steps) * multiplier + tpSync};
+      continue;
+    }
+
     const auto timing = profile.byDegree.find(degree);
     if (timing == profile.byDegree.end() || choice.backend != profile.backend ||
         contract.layerEnd <= contract.layerBegin) {
@@ -1867,6 +2163,40 @@ estimateRequestCost(const NativePlacementCostInput& input, const V4BeamState& st
     compute[role] = {timing->second.prefillMsPerLayer * perStep,
                      timing->second.decodeMsPerLayer * perStep};
     prepared[choice.provider] += preparation.at(role);
+  }
+  if (v2Cost && !order.empty()) {
+    // embedding runs once per prefill on every role of the first stage; head
+    // runs once per prefill and once per decode token on every role of the last
+    // stage (both ranks of a TP stage execute their shard). Both are scaled by
+    // the Provider CPU quota multiplier. Without a stage layout, first and last
+    // role stand in for the two stages.
+    std::map<std::string, std::size_t> stageOfRole;
+    for (std::size_t stage = 0; stage < plan.stageLayout.size(); ++stage)
+      for (const auto& unit : plan.stageLayout[stage].unitRoleIds)
+        stageOfRole.emplace(unit, stage);
+    const std::optional<std::size_t> lastStage = plan.stageLayout.empty() ?
+      std::nullopt : std::optional<std::size_t>(plan.stageLayout.size() - 1);
+    const auto addFixed = [&](const std::string& role, bool firstStage, bool lastStageRole) {
+      const auto v2Role = costModel->roles.find(role);
+      if (v2Role == costModel->roles.end() || !v2Role->second.timing)
+        return;
+      const double multiplier = v2Role->second.cpuMultiplier;
+      const double embedding = firstStage ? v2Role->second.embeddingMs : 0.0;
+      const double head = lastStageRole ? v2Role->second.headMs : 0.0;
+      compute[role].first += (embedding + head) * multiplier;
+      compute[role].second += head * multiplier;
+    };
+    for (const auto& role : order) {
+      if (lastStage) {
+        const auto found = stageOfRole.find(role);
+        if (found == stageOfRole.end())
+          continue;
+        addFixed(role, found->second == 0, found->second == *lastStage);
+      }
+      else {
+        addFixed(role, role == order.front(), role == order.back());
+      }
+    }
   }
 
   const auto epoch = [&](bool decode) {
@@ -1962,6 +2292,41 @@ estimateRequestCost(const NativePlacementCostInput& input, const V4BeamState& st
     return end;
   };
   double prepareMs = 0;
+  double waitMs = 0;
+  if (v2Cost) {
+    // Per Provider, preparation and wait are sequential across the roles it
+    // hosts; the assignment's critical path takes the slowest Provider. Only
+    // preparation is amortized by expected turns; wait is never diluted.
+    std::map<std::string, double> prepareByProvider, waitByProvider;
+    for (const auto& role : order) {
+      const auto row = costModel->roles.find(role);
+      if (row == costModel->roles.end() || !row->second.timing) {
+        makeUnscoreable(result, "COMPUTE_BUCKET_UNKNOWN");
+        continue;
+      }
+      const auto& provider = state.assignments.at(role).provider;
+      prepareByProvider[provider] += row->second.prepareMs;
+      waitByProvider[provider] += row->second.waitMs;
+    }
+    for (const auto& [provider, value] : prepareByProvider)
+      prepareMs = std::max(prepareMs, value);
+    for (const auto& [provider, value] : waitByProvider)
+      waitMs = std::max(waitMs, value);
+    result.providerPrepareMs = prepareMs;
+    result.providerWaitMs = waitMs;
+    result.expectedTurns = std::max<std::uint64_t>(1, input.expectedTurns);
+    result.prepareMs = prepareMs;
+    result.prefillMs = epoch(false);
+    result.decodeMs = input.generatedTokens > 1 ? epoch(true) : 0.0;
+    const double amortized = prepareMs / static_cast<double>(result.expectedTurns);
+    result.dataFlowCriticalPathMs = amortized + waitMs + result.prefillMs +
+      result.decodeMs * (input.generatedTokens - 1) + profile.resultMs;
+    result.scoreMs = result.controlPathMs + result.dataFlowCriticalPathMs;
+    if (!std::isfinite(result.scoreMs) || result.scoreMs < 0 ||
+        !std::isfinite(result.dataFlowCriticalPathMs))
+      makeUnscoreable(result, "PLACEMENT_SCORE_OVERFLOW");
+    return;
+  }
   for (const auto& item : prepared)
     prepareMs = std::max(prepareMs, item.second);
   result.prepareMs = prepareMs;
@@ -1977,9 +2342,11 @@ estimateRequestCost(const NativePlacementCostInput& input, const V4BeamState& st
 std::optional<double>
 residencyPreparationMs(const NativeJson& providerOffer, const NativeSelectionRoleV3& role,
                        const V4RoleChoice& choice, const std::string& manifest,
-                       bool& exactLoaded)
+                       bool& exactLoaded, RoleResidencyTier* tier = nullptr)
 {
   exactLoaded = false;
+  if (tier)
+    *tier = RoleResidencyTier::COLD;
   const auto& values = providerOffer.at("values");
   if (!values.contains("residency") || !values.at("residency").is_array())
     return std::nullopt;
@@ -2007,16 +2374,23 @@ residencyPreparationMs(const NativeJson& providerOffer, const NativeSelectionRol
     const auto state = row.value("state", std::string{});
     if (state == "EXACT_LOADED") {
       exactLoaded = true;
+      if (tier)
+        *tier = RoleResidencyTier::EXACT_LOADED;
       return 0.0;
     }
     const auto assembly = row.contains("estimated_assembly_ms") ?
       jsonNonnegativeNumber(row.at("estimated_assembly_ms")) : std::nullopt;
     const auto load = row.contains("estimated_load_ms") ?
       jsonNonnegativeNumber(row.at("estimated_load_ms")) : std::nullopt;
-    if (state == "ASSEMBLED")
+    if (state == "ASSEMBLED") {
+      if (tier)
+        *tier = RoleResidencyTier::ASSEMBLED;
       return load;
+    }
     if (state == "CANONICAL_ONLY" || state == "KNOWN_MISS" ||
         (state == "ABSENT_ACQUIRABLE" && row.value("acquirable", false))) {
+      if (tier)
+        *tier = RoleResidencyTier::COLD;
       if (!assembly || !load)
         return std::nullopt;
       const auto sum = *assembly + *load;
@@ -2046,6 +2420,16 @@ NativeJson assignmentRows(const V4BeamState& state,
         row["preparation_ms"] = cost->at("preparation_ms");
         row["queue_wait_ms"] = cost->at("queue_wait_ms");
         row["queue_depth"] = cost->at("queue_depth");
+        // request-cost-v2 role details (three-state preparation, wait source,
+        // CPU scale and cold-capacity charges) are copied for decisions that
+        // carry them; legacy decisions do not have these keys to copy.
+        for (const auto* field : {"prepare_ms", "wait_ms", "wait_source", "residency_tier",
+                                  "effective_cpu_scale", "cpu_time_multiplier",
+                                  "calibrated_threads", "threads", "charged_host_bytes",
+                                  "charged_staging_bytes"}) {
+          if (cost->contains(field))
+            row[field] = cost->at(field);
+        }
       }
     }
     rows.push_back(std::move(row));
@@ -2064,7 +2448,7 @@ NativeJson makeV4Decision(
   const auto nullable = [] (const std::optional<double>& value) -> NativeJson {
     return value ? NativeJson(*value) : NativeJson(nullptr);
   };
-  return NativeJson{
+  NativeJson decision{
     {"schema", "ndnsf-placement-decision-v4"},
     {"policy_version", V4_POLICY_VERSION},
     {"score_mode", scoreMode},
@@ -2082,6 +2466,25 @@ NativeJson makeV4Decision(
     {"selected_assignments", selectedAssignments},
     {"edge_costs", evaluation ? NativeJson(evaluation->edgeCosts) : NativeJson::array()},
     {"probe_train_estimates", trainEstimates}};
+  if (scoreMode == "request-cost-v2" && evaluation) {
+    // request-cost-v2 splits preparation from wait and reports the three-state
+    // preparation, CPU scale and cold-capacity charges. Legacy modes emit none
+    // of these keys, keeping their decision JSON unchanged.
+    const double amortized = evaluation->expectedTurns == 0 ? evaluation->providerPrepareMs :
+      evaluation->providerPrepareMs / static_cast<double>(evaluation->expectedTurns);
+    decision["prepare_ms"] = nullable(evaluation->providerPrepareMs);
+    decision["provider_prepare_ms"] = nullable(evaluation->providerPrepareMs);
+    decision["wait_ms"] = nullable(evaluation->providerWaitMs);
+    decision["provider_wait_ms"] = nullable(evaluation->providerWaitMs);
+    decision["expected_turns"] = evaluation->expectedTurns;
+    decision["amortized_prepare_ms"] = amortized;
+    decision["prefill_ms"] = nullable(evaluation->prefillMs);
+    decision["decode_ms"] = nullable(evaluation->decodeMs);
+    decision["wait_source"] = evaluation->waitSource.empty() ?
+      NativeJson(nullptr) : NativeJson(evaluation->waitSource);
+    decision["role_costs"] = NativeJson(evaluation->roleCosts);
+  }
+  return decision;
 }
 
 NativeJson v4ProbeTrainEstimates(const NativeJson& snapshot)
@@ -2256,14 +2659,25 @@ predictPlacementValue(const NativePlacementWeights& weights, const std::vector<d
   return score;
 }
 
+const NativePlacementCalibration::Timing*
+NativePlacementCalibration::timingFor(std::uint64_t degree, std::uint64_t threads) const
+{
+  if (const auto exact = byDegreeAndThreads.find({degree, threads});
+      exact != byDegreeAndThreads.end())
+    return &exact->second;
+  // A Provider with more threads than any calibrated bucket falls back to the
+  // one-thread bucket of the same degree, keeping the pair's calibrated baseline.
+  if (const auto single = byDegreeAndThreads.find({degree, 1});
+      single != byDegreeAndThreads.end())
+    return &single->second;
+  if (const auto legacy = byDegree.find(degree); legacy != byDegree.end())
+    return &legacy->second;
+  return nullptr;
+}
+
 NativePlacementCalibration
 NativePlacementCalibration::parse(const NativeJson& value)
 {
-  if (value.size() != 12 || value.at("schema") != "ndnsf-di-cpu-calibration-v1" ||
-      value.at("threads") != 1 || value.at("unit") != "ms" ||
-      !value.at("rows").is_array() || value.at("rows").empty() ||
-      value.at("rows").size() > 1024)
-    throw std::invalid_argument("invalid placement calibration schema");
   const auto positive = [](const NativeJson& field) {
     if (!field.is_number_unsigned() || field == 0)
       throw std::invalid_argument("invalid placement calibration bound");
@@ -2275,7 +2689,37 @@ NativePlacementCalibration::parse(const NativeJson& value)
       throw std::invalid_argument("invalid placement calibration duration");
     return *number;
   };
+  if (!value.is_object() || !value.contains("schema") || !value.at("schema").is_string() ||
+      (value.at("schema") != "ndnsf-di-cpu-calibration-v1" &&
+       value.at("schema") != "ndnsf-di-cpu-calibration-v2"))
+    throw std::invalid_argument("invalid placement calibration schema");
+  const bool v2 = value.at("schema") == "ndnsf-di-cpu-calibration-v2";
+  if (v2) {
+    static const std::set<std::string> keys{"schema", "unit", "source_digest", "precision",
+      "quantization", "backend", "cpu", "max_input_tokens", "max_context_tokens",
+      "result_ms", "total_layers", "rows"};
+    if (value.size() != keys.size())
+      throw std::invalid_argument("invalid placement calibration schema");
+    for (auto it = value.begin(); it != value.end(); ++it)
+      if (!keys.count(it.key()))
+        throw std::invalid_argument("invalid placement calibration schema");
+    for (const auto& key : keys)
+      if (!value.contains(key))
+        throw std::invalid_argument("invalid placement calibration schema");
+  }
+  else if (value.size() != 12 || !value.contains("threads") ||
+           !value.at("threads").is_number_unsigned() || value.at("threads") != 1) {
+    throw std::invalid_argument("invalid placement calibration schema");
+  }
+  if (value.at("unit") != "ms" || !value.at("rows").is_array() ||
+      value.at("rows").empty() || value.at("rows").size() > 1024)
+    throw std::invalid_argument("invalid placement calibration schema");
+  for (const auto* key : {"source_digest", "precision", "quantization", "backend", "cpu"}) {
+    if (!value.contains(key) || !value.at(key).is_string())
+      throw std::invalid_argument("invalid placement calibration domain");
+  }
   NativePlacementCalibration profile;
+  profile.schema = value.at("schema").get<std::string>();
   profile.sourceDigest = value.at("source_digest").get<std::string>();
   profile.precision = value.at("precision").get<std::string>();
   profile.quantization = value.at("quantization").get<std::string>();
@@ -2284,20 +2728,80 @@ NativePlacementCalibration::parse(const NativeJson& value)
   profile.maxInputTokens = positive(value.at("max_input_tokens"));
   profile.maxContextTokens = positive(value.at("max_context_tokens"));
   profile.resultMs = time(value.at("result_ms"));
+  if (v2)
+    profile.totalLayers = positive(value.at("total_layers"));
   if (profile.cpu.empty() || profile.precision.empty() || profile.quantization.empty() ||
       profile.sourceDigest.size() != 71 || profile.sourceDigest.compare(0, 7, "sha256:") != 0 ||
       profile.sourceDigest.find_first_not_of("0123456789abcdef", 7) != std::string::npos ||
       (profile.backend != "onnxruntime-cpu" && profile.backend != "onnxruntime") ||
-      profile.maxInputTokens >= profile.maxContextTokens)
+      profile.maxInputTokens >= profile.maxContextTokens ||
+      (v2 && (profile.totalLayers > 4096 || profile.resultMs > 3600000)))
     throw std::invalid_argument("invalid placement calibration domain");
   for (const auto& row : value.at("rows")) {
-    const auto degree = positive(row.at("degree"));
-    positive(row.at("samples"));
-    const Timing timing{time(row.at("cold_ms")), time(row.at("warm_ms")),
-                        time(row.at("prefill_ms_per_layer")), time(row.at("decode_ms_per_layer"))};
-    if (row.size() != 6 || degree > 1024 || timing.prefillMsPerLayer <= 0 ||
-        timing.decodeMsPerLayer <= 0 || !profile.byDegree.emplace(degree, timing).second)
+    if (!row.is_object())
       throw std::invalid_argument("invalid or duplicate placement calibration row");
+    if (!v2) {
+      if (row.size() != 6 || !row.contains("degree") || !row.contains("samples") ||
+          !row.contains("cold_ms") || !row.contains("warm_ms") ||
+          !row.contains("prefill_ms_per_layer") || !row.contains("decode_ms_per_layer"))
+        throw std::invalid_argument("invalid or duplicate placement calibration row");
+      const auto degree = positive(row.at("degree"));
+      positive(row.at("samples"));
+      Timing timing;
+      timing.coldMs = time(row.at("cold_ms"));
+      timing.warmMs = time(row.at("warm_ms"));
+      timing.prefillMsPerLayer = time(row.at("prefill_ms_per_layer"));
+      timing.decodeMsPerLayer = time(row.at("decode_ms_per_layer"));
+      // v1 never observed an assembled-only materialization, so an ASSEMBLED
+      // residency conservatively keeps the cold preparation estimate.
+      timing.assembledMs = timing.coldMs;
+      if (degree > 1024 || timing.prefillMsPerLayer <= 0 || timing.decodeMsPerLayer <= 0 ||
+          !profile.byDegree.emplace(degree, timing).second)
+        throw std::invalid_argument("invalid or duplicate placement calibration row");
+      continue;
+    }
+    // v2: the eight required keys plus the three optional fixed-term keys.
+    static const std::set<std::string> required{"degree", "threads", "samples", "cold_ms",
+      "assembled_ms", "warm_ms", "prefill_ms_per_layer", "decode_ms_per_layer"};
+    static const std::set<std::string> optional{"embedding_ms", "head_ms", "tp_sync_ms"};
+    if (row.size() < required.size() || row.size() > required.size() + optional.size())
+      throw std::invalid_argument("invalid or duplicate placement calibration row");
+    for (auto it = row.begin(); it != row.end(); ++it)
+      if (!required.count(it.key()) && !optional.count(it.key()))
+        throw std::invalid_argument("invalid or duplicate placement calibration row");
+    for (const auto& key : required)
+      if (!row.contains(key))
+        throw std::invalid_argument("invalid or duplicate placement calibration row");
+    const auto degree = positive(row.at("degree"));
+    const auto threads = positive(row.at("threads"));
+    positive(row.at("samples"));
+    if (threads > 4096 || degree > 1024)
+      throw std::invalid_argument("invalid or duplicate placement calibration row");
+    Timing timing;
+    timing.coldMs = time(row.at("cold_ms"));
+    timing.assembledMs = time(row.at("assembled_ms"));
+    timing.warmMs = time(row.at("warm_ms"));
+    timing.prefillMsPerLayer = time(row.at("prefill_ms_per_layer"));
+    timing.decodeMsPerLayer = time(row.at("decode_ms_per_layer"));
+    timing.threads = threads;
+    timing.embeddingMs = row.contains("embedding_ms") ? time(row.at("embedding_ms")) : 0.0;
+    timing.headMs = row.contains("head_ms") ? time(row.at("head_ms")) : 0.0;
+    timing.tpSyncMs = row.contains("tp_sync_ms") ? time(row.at("tp_sync_ms")) : 0.0;
+    // A single-thread-row calibrator leaves the optional keys absent; a
+    // multi-thread row must still carry an explicit zero when not TP.
+    if (timing.prefillMsPerLayer <= 0 || timing.decodeMsPerLayer <= 0 ||
+        !profile.byDegreeAndThreads.emplace(std::make_pair(degree, threads), timing).second)
+      throw std::invalid_argument("invalid or duplicate placement calibration row");
+  }
+  if (v2) {
+    // The degree-only legacy index holds only one-thread buckets. A degree
+    // calibrated solely at another thread count does not silently inherit a
+    // different thread budget: timingFor() fails closed unless the Provider's
+    // thread count matches an accepted bucket or the one-thread fallback.
+    profile.byDegree.clear();
+    for (const auto& [key, timing] : profile.byDegreeAndThreads)
+      if (key.second == 1)
+        profile.byDegree.emplace(key.first, timing);
   }
   return profile;
 }
@@ -2319,7 +2823,8 @@ NativeObservationAwarePlacementV4::NativeObservationAwarePlacementV4(
   , m_advisor(advisor)
 {
   if (advisor != NativePlacementAdvisorMode::Off &&
-      m_scoreMode != "request-cost" && m_scoreMode != "preparation-and-network")
+      m_scoreMode != "request-cost" && m_scoreMode != "request-cost-v2" &&
+      m_scoreMode != "preparation-and-network")
     throw std::invalid_argument("placement advice requires analytical scoring");
   if (m_weights) {
     if ((m_scoreMode != "linear-rank" && m_scoreMode != "learned-cost") ||
@@ -2327,7 +2832,7 @@ NativeObservationAwarePlacementV4::NativeObservationAwarePlacementV4(
       throw std::invalid_argument("V4 placement weights mismatch");
   }
   else if (m_scoreMode != "network-only" && m_scoreMode != "preparation-and-network" &&
-      m_scoreMode != "request-cost")
+      m_scoreMode != "request-cost" && m_scoreMode != "request-cost-v2")
     throw std::invalid_argument("V4 placement score mode is unsupported");
   if (m_beamWidth == 0 || m_beamWidth > 256 || m_maxAssignmentStates == 0 ||
       m_maxAssignmentStates > 65536)
@@ -2578,7 +3083,16 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
     roleByKey.emplace(key, &role);
   }
 
-  const bool requestCost = m_weights || m_scoreMode == "request-cost";
+  // request-cost-v2 is a strictly additive scoring mode. Legacy modes never
+  // read these values, so their numeric output stays byte-identical.
+  const bool v2Cost = m_scoreMode == "request-cost-v2";
+  std::map<std::string, std::uint64_t> threadsByProvider;
+  if (v2Cost) {
+    for (const auto& admitted : offers)
+      threadsByProvider.emplace(admitted.observation().provider,
+                                admitted.observation().onnxCpuThreads);
+  }
+  const bool requestCost = m_weights || m_scoreMode == "request-cost" || v2Cost;
   const auto evaluate = [&](const V4BeamState& state, bool complete) {
     V4AssignmentEvaluation result;
     const auto assigned = [&state] (const std::string& key) {
@@ -2629,6 +3143,8 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
     }
 
     std::map<std::string, double> nodeCostMs;
+    V4CostModel costModel;
+    costModel.enabled = v2Cost;
     for (const auto& key : orderedRoleKeys) {
       if (!assigned(key))
         continue;
@@ -2639,44 +3155,187 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         makeUnscoreable(result, "PROVIDER_ROSTER_MISMATCH");
         continue;
       }
+      const auto& values = offerIt->second->at("values");
       bool exactLoaded = false;
+      auto residencyTier = RoleResidencyTier::COLD;
       const auto& manifest = context.residencyManifestDigest.empty() ?
         role.modelManifestDigest : context.residencyManifestDigest;
-      const auto prep = residencyPreparationMs(*offerIt->second, role, choice, manifest, exactLoaded);
+      const auto prep = residencyPreparationMs(*offerIt->second, role, choice, manifest,
+                                                exactLoaded, &residencyTier);
       if (!prep && m_scoreMode == "preparation-and-network")
         makeUnscoreable(result, "PREPARATION_COST_UNKNOWN");
+      std::optional<std::uint64_t> observedQueueDepth;
+      if (values.contains("queue_depth"))
+        observedQueueDepth = jsonUnsigned(values.at("queue_depth"));
+      std::uint64_t workerCount = 1;
+      if (values.contains("capacity") && values.at("capacity").is_object() &&
+          values.at("capacity").contains("worker_count")) {
+        const auto count = jsonUnsigned(values.at("capacity").at("worker_count"));
+        if (count && *count != 0)
+          workerCount = *count;
+      }
+      // T_wait priority: estimated_wait_ms, then estimated_wait_bound_ms, then
+      // (request-cost-v2 only) the deterministic calibrated queue bound.
       double waitMs = 0.0;
       NativeJson waitValue(nullptr);
-      const auto& values = offerIt->second->at("values");
+      std::string waitSource;
       if (values.contains("estimated_wait_ms")) {
-        const auto observedWait = jsonNonnegativeNumber(values.at("estimated_wait_ms"));
-        if (observedWait) {
+        if (const auto observedWait = jsonNonnegativeNumber(values.at("estimated_wait_ms"))) {
           waitMs = *observedWait;
           waitValue = *observedWait;
-        }
-        else {
-          const auto bound = values.contains("estimated_wait_bound_ms") ?
-            jsonNonnegativeNumber(values.at("estimated_wait_bound_ms")) : std::nullopt;
-          if (bound) { waitMs = *bound; waitValue = *bound; }
-          else { ++result.unknownWaitCount; }
+          waitSource = "offer_estimated_wait_ms";
         }
       }
-      else {
-        const auto bound = values.contains("estimated_wait_bound_ms") ?
-          jsonNonnegativeNumber(values.at("estimated_wait_bound_ms")) : std::nullopt;
-        if (bound) { waitMs = *bound; waitValue = *bound; }
-        else { ++result.unknownWaitCount; }
+      if (waitValue.is_null() && values.contains("estimated_wait_bound_ms")) {
+        if (const auto bound = jsonNonnegativeNumber(values.at("estimated_wait_bound_ms"))) {
+          waitMs = *bound;
+          waitValue = *bound;
+          waitSource = "estimated_wait_bound_ms";
+        }
       }
+      if (v2Cost && waitValue.is_null()) {
+        if (observedQueueDepth && *observedQueueDepth == 0) {
+          // An observed empty queue has no wait; this is not an unknown bound.
+          waitMs = 0.0;
+          waitValue = 0.0;
+          waitSource = "empty_queue";
+        }
+        else if (observedQueueDepth && *observedQueueDepth != 0 &&
+                 control && control->costInput && control->costInput->calibration &&
+                 control->costInput->plan) {
+          // C9: a signed queue_depth with no Provider wait estimate uses the
+          // calibrated single-request time times queue_depth / workers. The
+          // single-request time is the role's calibrated compute over one
+          // prefill and one full decode: layers * (prefill_per_layer *
+          // input_tokens + decode_per_layer * generated_tokens), the same
+          // definition the joint coordinator's DP prices. Only a known
+          // (degree, threads) calibration bucket may supply the bound;
+          // otherwise the wait stays unknown and fail-closed.
+          const auto& profile = *control->costInput->calibration;
+          const auto threadsIt = threadsByProvider.find(choice.provider);
+          const std::uint64_t providerThreads =
+            threadsIt == threadsByProvider.end() ? 1 : threadsIt->second;
+          const auto* timing = profile.timingFor(
+            control->costInput->plan->degreeForRole(key), providerThreads);
+          if (timing && role.layerEnd > role.layerBegin &&
+              control->costInput->inputTokens != 0 &&
+              control->costInput->generatedTokens != 0) {
+            const double layers = static_cast<double>(role.layerEnd - role.layerBegin);
+            const double singleRequestMs = layers *
+              (timing->prefillMsPerLayer * static_cast<double>(control->costInput->inputTokens) +
+               timing->decodeMsPerLayer *
+                 static_cast<double>(control->costInput->generatedTokens));
+            const double bound = singleRequestMs * static_cast<double>(*observedQueueDepth) /
+              static_cast<double>(std::max<std::uint64_t>(1, workerCount));
+            if (std::isfinite(bound)) {
+              waitMs = bound;
+              waitValue = bound;
+              waitSource = "calibrated_queue_bound";
+              result.waitSource = "calibrated_queue_bound";
+            }
+          }
+        }
+      }
+      if (waitValue.is_null()) {
+        ++result.unknownWaitCount;
+      }
+      else if (waitSource == "calibrated_queue_bound") {
+        // A calibrated bound dominates the zero-wait observation of an idle
+        // role for the assignment-level wait source.
+        result.waitSource = waitSource;
+      }
+      else if (result.waitSource.empty() && waitSource != "empty_queue") {
+        result.waitSource = waitSource;
+      }
+      // Only the wait value is reported per role; a zero empty-queue wait keeps
+      // its own source there without overriding a real bound at assignment level.
       // Network-only compares one consistent objective across all candidates.
       // Report preparation/wait observations, but exclude them from the score;
       // an unavailable preparation observation remains null in roleCosts.
       auto localCost = m_scoreMode == "network-only" ? 0.0 : prep.value_or(0.0) + waitMs;
+      V4V2RoleCost v2Role;
+      bool v2RoleValid = false;
+      const NativePlacementCalibration::Timing* v2Timing = nullptr;
       if (requestCost && control && control->costInput && control->costInput->calibration &&
           control->costInput->plan) {
         const auto& profile = *control->costInput->calibration;
-        const auto bucket = profile.byDegree.find(control->costInput->plan->degreeForRole(key));
-        if (bucket != profile.byDegree.end()) {
-          // A zero load estimate for an assembled artifact is not a live session.
+        const auto degree = control->costInput->plan->degreeForRole(key);
+        if (v2Cost) {
+          const auto threadsIt = threadsByProvider.find(choice.provider);
+          const std::uint64_t providerThreads =
+            threadsIt == threadsByProvider.end() ? 1 : threadsIt->second;
+          v2Timing = profile.timingFor(degree, providerThreads);
+          if (!v2Timing || choice.backend != profile.backend) {
+            // A missing multi-thread bucket falls back to the one-thread bucket
+            // inside timingFor(); an unknown degree or backend fails closed.
+            makeUnscoreable(result, "COMPUTE_BUCKET_UNKNOWN");
+          }
+          else {
+            // s_quota(p) = min(t_p, m_p / 1000) * (1 - alpha * rho_p). The
+            // calibrated bucket was measured at `timing.threads` threads, so
+            // the wall-time multiplier is timing.threads / s_quota.
+            std::uint64_t millicores = providerThreads * 1000;
+            bool quotaValid = providerThreads != 0 && providerThreads <= 4096;
+            const NativeJson::json_pointer cpuPath(
+              "/values/resources/limits/cpu_millicores");
+            if (quotaValid && offerIt->second->contains(cpuPath)) {
+              const auto value = jsonUnsigned(offerIt->second->at(cpuPath));
+              if (!value || *value == 0)
+                quotaValid = false;
+              else
+                millicores = *value;
+            }
+            double throttled = 0.0;
+            const NativeJson::json_pointer throttlePath(
+              "/values/resources/cpu_throttled_ratio");
+            if (quotaValid && offerIt->second->contains(throttlePath)) {
+              const auto& value = offerIt->second->at(throttlePath);
+              if (!value.is_number() || !std::isfinite(value.get<double>()) ||
+                  value.get<double>() < 0.0 || value.get<double>() > 1.0)
+                quotaValid = false;
+              else
+                throttled = value.get<double>();
+            }
+            double quotaScale = 0.0;
+            if (quotaValid) {
+              try {
+                quotaScale = detail::effectiveCpuQuotaScale(providerThreads, millicores,
+                                                             throttled);
+              }
+              catch (const std::exception&) {
+                quotaScale = 0.0;
+              }
+            }
+            if (!quotaValid || !(quotaScale > 0.0) || !std::isfinite(quotaScale)) {
+              makeUnscoreable(result, "CPU_QUOTA_UNKNOWN");
+            }
+            else {
+              const double tierPrepare = residencyTier == RoleResidencyTier::EXACT_LOADED ?
+                v2Timing->warmMs : residencyTier == RoleResidencyTier::ASSEMBLED ?
+                v2Timing->assembledMs : v2Timing->coldMs;
+              v2Role.timing = v2Timing;
+              v2Role.prepareMs = tierPrepare;
+              v2Role.waitMs = waitMs;
+              v2Role.cpuMultiplier = static_cast<double>(v2Timing->threads) / quotaScale;
+              v2Role.embeddingMs = v2Timing->embeddingMs;
+              v2Role.headMs = v2Timing->headMs;
+              v2Role.tpSyncMs = v2Timing->tpSyncMs;
+              v2Role.tensorParallel = degree > 1;
+              v2Role.quotaScale = quotaScale;
+              v2Role.providerThreads = providerThreads;
+              v2RoleValid = std::isfinite(v2Role.cpuMultiplier) && v2Role.cpuMultiplier > 0.0;
+              if (!v2RoleValid) {
+                makeUnscoreable(result, "CPU_QUOTA_UNKNOWN");
+                v2Role.cpuMultiplier = 1.0;
+              }
+              localCost = tierPrepare + waitMs;
+            }
+          }
+        }
+        else if (const auto bucket = profile.byDegree.find(degree);
+                 bucket != profile.byDegree.end()) {
+          // Legacy modes keep the v1 three-state pricing: only an exact loaded
+          // session is warm; assembled and cold both use cold_ms.
           localCost = waitMs + (exactLoaded ? bucket->second.warmMs : bucket->second.coldMs);
         }
         if (waitValue.is_null() && (!values.contains("queue_depth") ||
@@ -2686,15 +3345,40 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
       if (!std::isfinite(localCost))
         makeUnscoreable(result, "NODE_COST_OVERFLOW");
       nodeCostMs.emplace(key, std::isfinite(localCost) ? localCost : 0.0);
+      if (v2Cost)
+        costModel.roles.emplace(key, v2Role);
       NativeJson queueDepth(nullptr);
       if (values.contains("queue_depth")) {
         const auto depth = jsonUnsigned(values.at("queue_depth"));
         if (depth) queueDepth = *depth;
       }
-      result.roleCosts.push_back(NativeJson{
+      NativeJson costRow{
         {"role_key", key}, {"provider", choice.provider},
         {"preparation_ms", prep ? NativeJson(*prep) : NativeJson(nullptr)},
-        {"queue_wait_ms", waitValue}, {"queue_depth", queueDepth}});
+        {"queue_wait_ms", waitValue}, {"queue_depth", queueDepth}};
+      if (v2Cost) {
+        const auto charge = ProviderResourceUsage::roleCharge(role, choice.backend);
+        const auto threadCount = threadsByProvider.find(choice.provider);
+        costRow["prepare_ms"] = v2RoleValid || v2Timing ? NativeJson(v2Role.prepareMs)
+                                                        : NativeJson(nullptr);
+        costRow["wait_ms"] = waitValue;
+        costRow["wait_source"] = waitSource.empty() ? NativeJson(nullptr)
+                                                    : NativeJson(waitSource);
+        costRow["residency_tier"] = residencyTier == RoleResidencyTier::EXACT_LOADED ?
+          "EXACT_LOADED" : residencyTier == RoleResidencyTier::ASSEMBLED ?
+          "ASSEMBLED" : "COLD";
+        costRow["effective_cpu_scale"] = v2Role.providerThreads != 0 ?
+          NativeJson(v2Role.quotaScale) : NativeJson(nullptr);
+        costRow["cpu_time_multiplier"] = NativeJson(v2Role.cpuMultiplier);
+        costRow["calibrated_threads"] = v2Timing ? NativeJson(v2Timing->threads)
+                                                 : NativeJson(nullptr);
+        costRow["threads"] = threadCount == threadsByProvider.end() ?
+          NativeJson(1U) : NativeJson(threadCount->second);
+        costRow["charged_host_bytes"] = charge ? NativeJson(charge->first) : NativeJson(nullptr);
+        costRow["charged_staging_bytes"] = charge ? NativeJson(charge->second)
+                                                  : NativeJson(nullptr);
+      }
+      result.roleCosts.push_back(std::move(costRow));
     }
 
     if (complete && requestCost) {
@@ -2711,6 +3395,22 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         std::size_t index = 0;
       };
       std::map<std::pair<std::string, std::string>, Link> links;
+      // Segment payload of the destination Provider, when its admitted offer
+      // carries one; the request-cost-v2 retransmission count uses it.
+      const auto segmentPayloadFor = [&](const std::string& provider) -> std::uint64_t {
+        if (!snapshot.contains("provider_offers") ||
+            !snapshot.at("provider_offers").is_array())
+          return V4_DEFAULT_TENSOR_SEGMENT_PAYLOAD_BYTES;
+        for (const auto& offer : snapshot.at("provider_offers")) {
+          if (!offer.is_object() || offer.value("provider", std::string{}) != provider ||
+              !offer.contains("tensor_segment_payload_bytes"))
+            continue;
+          const auto value = jsonUnsigned(offer.at("tensor_segment_payload_bytes"));
+          if (value && *value != 0)
+            return *value;
+        }
+        return V4_DEFAULT_TENSOR_SEGMENT_PAYLOAD_BYTES;
+      };
       const auto transfer = [&](const std::string& source, const std::string& target,
                                 std::optional<std::uint64_t> bytes, std::uint64_t repetitions) {
         const auto& from = state.assignments.at(source).provider;
@@ -2718,7 +3418,7 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         auto [it, inserted] = links.try_emplace({from, to});
         auto& link = it->second;
         if (inserted) {
-          const auto rate = findV4MeasuredRate(snapshot, from, to, nowMs);
+          const auto rate = findV4MeasuredRate(snapshot, from, to, nowMs, v2Cost);
           const auto rtt = observeRtt(from, to);
           if (!rate) {
             result.missingGoodputEdges.emplace_back(from, to);
@@ -2734,19 +3434,49 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
             }
             link.rtt = rtt->milliseconds;
             link.index = result.edgeCosts.size();
-            result.edgeCosts.push_back({
+            NativeJson edgeRow{
               {"src_peer", from}, {"dst_peer", to}, {"producer_role", source},
               {"consumer_role", target}, {"sample_digest", rate->sampleDigest},
               {"goodput_mbps", rate->mbps}, {"estimated_transfer_rate_mbps", link.rate},
               {"rate_method", rate->method}, {"round_trip_ms", link.rtt},
               {"round_trip_digest", rtt->sampleDigest}, {"estimated_bytes", 0U},
-              {"transfer_ms", 0.0}});
+              {"transfer_ms", 0.0}};
+            if (v2Cost) {
+              edgeRow["rate_source"] = rate->method;
+              edgeRow["wire_overhead_ratio"] = rate->wireOverheadRatio;
+              edgeRow["loss_ratio"] = rate->lossRatio;
+              edgeRow["rtt_p90_ms"] = rate->rttP90Ms
+                ? NativeJson(*rate->rttP90Ms) : NativeJson(nullptr);
+              edgeRow["retransmit_segment_payload_bytes"] = segmentPayloadFor(to);
+            }
+            result.edgeCosts.push_back(std::move(edgeRow));
           }
         }
         if (!bytes || !*bytes)
           makeUnscoreable(result, "TRANSFER_BYTES_UNKNOWN");
         if (!bytes || !*bytes || link.rate <= 0) return 0.0;
-        const auto ms = std::max(link.rtt, 8.0 * *bytes / (1000.0 * link.rate));
+        double ms = std::max(link.rtt, 8.0 * *bytes / (1000.0 * link.rate));
+        if (v2Cost) {
+          // Additive transfer model (contract §5.3):
+          // T_tx = RTT~ + 8*B*eta/(1000*R)
+          //      + N_seg(B*eta) * p/(1-min(p,0.5)) * beta_retx * max(RTT~, tau_min)
+          const auto& row = result.edgeCosts.at(link.index);
+          const double eta = row.value("wire_overhead_ratio", V4_DEFAULT_WIRE_OVERHEAD_RATIO);
+          const double loss = row.value("loss_ratio", 0.0);
+          const auto rttP90 = row.contains("rtt_p90_ms") && row.at("rtt_p90_ms").is_number() ?
+            std::optional<double>(row.at("rtt_p90_ms").get<double>()) : std::nullopt;
+          const double rttTilde = rttP90.value_or(link.rtt);
+          const double tauMin = std::max(rttTilde, V4_MIN_RETRANSMIT_RTT_MS);
+          const double wireBytes = static_cast<double>(*bytes) * eta;
+          const double segmentPayload = static_cast<double>(
+            row.value("retransmit_segment_payload_bytes",
+                      V4_DEFAULT_TENSOR_SEGMENT_PAYLOAD_BYTES));
+          const double segments = std::ceil(wireBytes / std::max(1.0, segmentPayload));
+          const double boundedLoss = std::min(std::max(0.0, loss), 0.5);
+          const double retransmit = segments * boundedLoss / (1.0 - boundedLoss) *
+            V4_RETRANSMIT_COST_FACTOR * tauMin;
+          ms = rttTilde + 8.0 * wireBytes / (1000.0 * link.rate) + retransmit;
+        }
         auto& row = result.edgeCosts.at(link.index);
         const auto total = row.at("estimated_bytes").get<std::uint64_t>();
         const auto cumulative = row.at("transfer_ms").get<double>() + ms * repetitions;
@@ -2759,7 +3489,7 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         return ms;
       };
       estimateRequestCost(input, state, roleByKey, orderedRoleKeys, edges, nodeCostMs,
-                          transfer, result, control);
+                          transfer, result, control, &costModel);
       if (!result.missingRttEdges.empty())
         result.peerRttMaxMs.reset();
       return result;
@@ -2881,6 +3611,24 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
       for (const auto& key : orderedRoleKeys) {
         if (!assigned(key)) continue;
         const auto& role = *roleByKey.at(key);
+        if (v2Cost) {
+          const auto v2Role = costModel.roles.find(key);
+          if (v2Role == costModel.roles.end() || !v2Role->second.timing ||
+              state.assignments.at(key).backend != profile.backend ||
+              role.layerEnd <= role.layerBegin) {
+            completeTiming = false;
+            break;
+          }
+          const auto& timing = *v2Role->second.timing;
+          const auto layers = static_cast<double>(role.layerEnd - role.layerBegin);
+          const auto multiplier = v2Role->second.cpuMultiplier;
+          const double steps = static_cast<double>(std::max<std::size_t>(1, operations[key]));
+          const double tpSync = costPlan.degreeForRole(key) > 1 ?
+            timing.tpSyncMs * steps * multiplier : 0.0;
+          prefill += timing.prefillMsPerLayer * layers * multiplier + tpSync;
+          decode += timing.decodeMsPerLayer * layers * multiplier + tpSync;
+          continue;
+        }
         const auto timing = profile.byDegree.find(costPlan.degreeForRole(key));
         if (timing == profile.byDegree.end() ||
             state.assignments.at(key).backend != profile.backend ||
@@ -2901,7 +3649,7 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
           if (row.contains("preparation_ms") && row.at("preparation_ms").is_number())
             prepare = std::max(prepare, row.at("preparation_ms").get<double>());
         }
-        result.prepareMs = prepare;
+        result.prepareMs = v2Cost ? result.providerPrepareMs : prepare;
       }
     }
     result.scoreMs = result.controlPathMs + result.dataFlowCriticalPathMs;

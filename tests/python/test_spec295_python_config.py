@@ -1,0 +1,489 @@
+"""Spec 295 Python configuration: prepare scripts accept the adaptive splitter."""
+
+import hashlib
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import tempfile
+from unittest.mock import patch
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "Experiments"))
+
+
+def _load(name, relative):
+    spec = importlib.util.spec_from_file_location(name, ROOT / relative)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+prepare = _load("spec295_native_deployment_preparation",
+                "Experiments/prepare-native-deployment.py")
+profile_script = _load("spec295_qwen_placement_profile",
+                       "Experiments/prepare-qwen-placement-profile.py")
+
+
+def _artifact(root, name, payload):
+    (root / name).write_bytes(payload)
+    return dict(path=name, bytes=len(payload),
+                sha256=hashlib.sha256(payload).hexdigest())
+
+
+ADAPTIVE_LAYER_PROFILE = {
+    "layers": 28, "hidden": 1024, "vocab": 151936,
+    "weight_bytes": 985894912, "embedding_bytes": 200000000,
+    "kv_bytes_per_token": 131072, "activation_bytes": 536870912,
+    "workspace_bytes": 536870912, "transient_bytes": 536870912,
+}
+
+
+def _whole_model_catalog(adaptive=True):
+    from qwen_catalog_layout import SCHEMA, planning_graph_digest
+
+    identity = planning_graph_digest("Qwen/Qwen3-0.6B", "frozen", "float32", [[0, 28]])
+    splitter = {
+        "kind": "QWEN", "roles": ["/LLM/Pipeline/Stage/0"],
+        "layer_ranges": [[0, 28]], "tensor_degrees": [1],
+        "artifact_digests_by_role": {"/LLM/Pipeline/Stage/0": "sha256:" + "e" * 64},
+        "weight_bytes_by_role": {"/LLM/Pipeline/Stage/0": 1073741824},
+        "resources_by_role": {"/LLM/Pipeline/Stage/0": {
+            "backends": ["onnxruntime"], "weight_bytes": 1073741824,
+            "workspace_bytes": 1073741824, "activation_bytes": 536870912,
+            "kv_bytes": 134217728, "transient_bytes": 536870912,
+            "safety_margin": 1.1}},
+        "input_ingress_role": "/LLM/Pipeline/Stage/0",
+        "result_egress_role": "/LLM/Pipeline/Stage/0",
+    }
+    if adaptive:
+        splitter["adaptive"] = True
+        splitter["layer_resource_profile"] = dict(ADAPTIVE_LAYER_PROFILE)
+    return dict(
+        schema=SCHEMA,
+        model=dict(model_name="Qwen/Qwen3-0.6B", source_revision="frozen",
+                   precision="float32", quantization_subtype="weight_only_int4",
+                   graph_digest=identity, content_digest="sha256:" + "c" * 64),
+        node_mapping={"layer-%02d" % index: [index] for index in range(28)},
+        recipe=dict(max_source_bytes=985894912, max_assembled_bytes=3392676128,
+                    max_nodes=10000, artifact_profile_digest="sha256:" + "d" * 64,
+                    assembler_descriptor_digest="sha256:" + "f" * 64,
+                    backend_abi="onnxruntime-cpu-v1", precision="float32",
+                    quantization="weight_only_int4", layout="native",
+                    padding="none", protection_epoch="epoch-1"),
+        splitter=splitter)
+
+
+def _grouped_catalog():
+    from qwen_catalog_layout import SCHEMA, planning_graph_digest
+
+    identity = planning_graph_digest("Qwen/Qwen3-0.6B", "frozen", "float32", [[0, 28]])
+    base = "/LLM/Pipeline/Stage/0"
+    layout = dict(
+        roles=[base, "/LLM/Pipeline/Stage/1"],
+        layer_ranges=[[0, 14], [14, 28]], tensor_degrees=[1, 1],
+        artifact_digests_by_role={base: "sha256:" + "e" * 64,
+                                  "/LLM/Pipeline/Stage/1": "sha256:" + "e" * 64},
+        weight_bytes_by_role={base: 1073741824, "/LLM/Pipeline/Stage/1": 1073741824},
+        resources_by_role={base: {"backends": ["onnxruntime"], "weight_bytes": 1073741824,
+                                  "workspace_bytes": 1073741824, "activation_bytes": 536870912,
+                                  "kv_bytes": 134217728, "transient_bytes": 536870912,
+                                  "safety_margin": 1.1}},
+        input_ingress_role=base, result_egress_role="/LLM/Pipeline/Stage/1")
+    return dict(
+        schema=SCHEMA,
+        model=dict(model_name="Qwen/Qwen3-0.6B", source_revision="frozen",
+                   precision="float32", quantization_subtype="weight_only_int4",
+                   graph_digest=identity, content_digest="sha256:" + "c" * 64),
+        node_mapping={"layer-%02d" % index: [index] for index in range(28)},
+        recipe=dict(max_source_bytes=985894912, max_assembled_bytes=3392676128,
+                    max_nodes=10000, artifact_profile_digest="sha256:" + "d" * 64),
+        splitter=dict(kind="QWEN", layouts=[layout, layout]))
+
+
+def _local_profile(root, *, adaptive=True, score="request-cost-v2", calibration=True,
+                   **overrides):
+    recipe = dict(
+        assetId="qwen3-0.6b-int4-frozen-export", recipeVersion=1,
+        repository="Qwen/Qwen3-0.6B", revision="frozen", license="test-only",
+        toolVersions={"onnx": "test"}, transforms=[], modelContract={},
+        files=dict(canonicalGraph=dict(path="graph.onnx", bytes=1, sha256="0" * 64),
+                   canonicalWeights=dict(path="weights.bin", bytes=1, sha256="1" * 64),
+                   tokenizer=dict(path="tokenizer.json", bytes=1, sha256="2" * 64)))
+    catalog = _whole_model_catalog(adaptive) if adaptive else _grouped_catalog()
+    options = dict(maxNewTokens=4, outputMode="TOKEN_STREAMING", useCache=True,
+                   sampling={"mode": "Greedy"})
+    topology = ("[nodes]\nrequester: _\nprovider0: _\nprovider1: _\nrouter: _\n"
+                "[links]\nrequester:router delay=1ms bw=1000 loss=0\n"
+                "provider0:router delay=1ms bw=1000 loss=0\n"
+                "provider1:router delay=1ms bw=1000 loss=0\n")
+    profile = dict(
+        schema="ndnsf-experiment-local-profile-v1", id="qwen-adaptive-test",
+        assetRecipe=_artifact(root, "asset-recipe.json", json.dumps(recipe).encode()),
+        catalog=_artifact(root, "catalog.json", json.dumps(catalog).encode()),
+        generationOptions=_artifact(root, "generation-options.json",
+                                    json.dumps(options).encode()),
+        model=dict(name="Qwen/Qwen3-0.6B", family="qwen",
+                   repository="Qwen/Qwen3-0.6B", revision="frozen",
+                   precision="float32", quantization="weight_only_int4"),
+        budgets=dict(maxPreparedBytes=1 << 30, conversationRetentionMs=600000,
+                     requestTimeoutMs=300000, permissionWaitMs=30000, noProgressMs=30000,
+                     publicationMarginBytes=1 << 20, storageBytes=1 << 30,
+                     bootstrapMs=60000, largeDataImsLimit=64),
+        requestIdentities={field: "sha256:" + "a" * 64 for field in
+                           ("taskDescriptor", "adapterComposition", "inputLayout")},
+        canonicalGraphIdentity=_whole_model_catalog(adaptive)["model"]["graph_digest"],
+        placementMode="dynamic", requireResourceEvidence=True,
+        placementScoreMode=score,
+        fixture=dict(turns=[
+            dict(input_tokens=[0, 3, 7], generation=dict(generationId="1" * 32)),
+            dict(input_tokens=[0, 3, 7], generation=dict(generationId="2" * 32))]),
+        platform=dict(kind="minindn",
+                      topology=_artifact(root, "topology.conf", topology.encode())),
+        providers=[
+            dict(node="provider0", gpu_devices=[], resources={
+                "cpus": 1, "limit-memory-mib": 2048, "limit-disk-mib": 4096,
+                "limit-nic-mbps": 1000, "disk-media": "ssd"}),
+            dict(node="provider1", gpu_devices=[], resources={
+                "cpus": 2, "limit-memory-mib": 2048, "limit-disk-mib": 4096,
+                "limit-nic-mbps": 1000, "disk-media": "ssd"})],
+        nodes=[dict(id=name, host=name, cpus=8, gpu_devices=[])
+               for name in ("requester", "provider0", "provider1", "router")])
+    if adaptive:
+        profile["adaptive"] = True
+    if calibration:
+        profile["placementCalibration"] = _artifact(
+            root, "calibration.json",
+            json.dumps({"schema": "ndnsf-di-cpu-calibration-v2"}).encode())
+    profile.update(overrides)
+    path = root / "profile.json"
+    path.write_text(json.dumps(profile))
+    return path
+
+
+def test_adaptive_profile_loads_request_cost_v2_with_bounded_search():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        path = _local_profile(root, expectedTurns=5, maxCandidates=8,
+                              maxPolicyMs=1500)
+        *_, projection = prepare.load_local_profile(path)
+        options = projection["placement_options"]
+        assert options["placement_score_mode"] == "request-cost-v2"
+        assert options["expected_turns"] == 5
+        assert options["max_policy_ms"] == 1500
+        assert options["max_candidates"] == 8
+        assert options["placement_strategy"] == "native-observation-aware-v4"
+
+
+def test_adaptive_profile_defaults_to_eight_candidates_and_2000ms():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        *_, projection = prepare.load_local_profile(_local_profile(root))
+        options = projection["placement_options"]
+        assert options["max_candidates"] == 8
+        assert options["max_policy_ms"] == 2000
+        assert "expected_turns" not in options
+
+
+def test_legacy_profile_keeps_candidate_and_policy_defaults():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        path = _local_profile(root, adaptive=False,
+                              score="preparation-and-network", calibration=False)
+        *_, projection = prepare.load_local_profile(path)
+        options = projection["placement_options"]
+        assert options["max_candidates"] == 2
+        assert "max_policy_ms" not in options
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"expectedTurns": 0}, "EXPECTED_TURNS_INVALID"),
+    ({"expectedTurns": True}, "EXPECTED_TURNS_INVALID"),
+    ({"expectedTurns": "5"}, "EXPECTED_TURNS_INVALID"),
+    ({"maxPolicyMs": 0}, "MAX_POLICY_INVALID"),
+    ({"maxPolicyMs": 2001}, "MAX_POLICY_INVALID"),
+    ({"maxPolicyMs": True}, "MAX_POLICY_INVALID"),
+    ({"maxCandidates": 1}, "MAX_CANDIDATES_INVALID"),
+    ({"maxCandidates": 17}, "MAX_CANDIDATES_INVALID"),
+    ({"maxCandidates": True}, "MAX_CANDIDATES_INVALID"),
+])
+def test_adaptive_profile_rejects_invalid_bounds(change, message):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        path = _local_profile(root, **change)
+        with pytest.raises(ValueError, match=message):
+            prepare.load_local_profile(path)
+
+
+def test_adaptive_profile_rejects_non_boolean_flag():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        path = _local_profile(root)
+        profile = json.loads(path.read_text())
+        profile["adaptive"] = "true"
+        path.write_text(json.dumps(profile))
+        with pytest.raises(ValueError, match="ADAPTIVE_INVALID"):
+            prepare.load_local_profile(path)
+
+
+def test_request_cost_v2_requires_calibration():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        path = _local_profile(root, adaptive=False, calibration=False,
+                              placementScoreMode="request-cost-v2")
+        with pytest.raises(ValueError, match="CALIBRATION_REQUIRED"):
+            prepare.load_local_profile(path)
+
+
+def test_legacy_policy_bound_stays_bounded_at_60s():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        path = _local_profile(root, adaptive=False,
+                              score="preparation-and-network", calibration=False,
+                              maxPolicyMs=60000, maxCandidates=4)
+        *_, projection = prepare.load_local_profile(path)
+        assert projection["placement_options"]["max_policy_ms"] == 60000
+        assert projection["placement_options"]["max_candidates"] == 4
+        path = _local_profile(root, adaptive=False,
+                              score="preparation-and-network", calibration=False,
+                              maxPolicyMs=60001)
+        with pytest.raises(ValueError, match="MAX_POLICY_INVALID"):
+            prepare.load_local_profile(path)
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"grouped": True}, "whole-model Qwen catalog"),
+    ({"drop_profile": True}, "requires layer_resource_profile"),
+])
+def test_adaptive_profile_requires_whole_model_layer_profile(change, message):
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        path = _local_profile(root, adaptive=True)
+        profile = json.loads(path.read_text())
+        catalog = json.loads((root / "catalog.json").read_text())
+        if change.get("drop_profile"):
+            catalog["splitter"].pop("layer_resource_profile")
+        else:
+            # A grouped layout set is not an adaptive whole-model catalog.
+            catalog["splitter"] = _grouped_catalog()["splitter"]
+            catalog["splitter"]["adaptive"] = True
+            catalog["splitter"]["layer_resource_profile"] = dict(ADAPTIVE_LAYER_PROFILE)
+        profile["catalog"] = _artifact(root, "catalog.json",
+                                       json.dumps(catalog).encode())
+        path.write_text(json.dumps(profile))
+        with pytest.raises(ValueError, match=message):
+            prepare.load_local_profile(path)
+
+
+def test_adaptive_profile_requires_dynamic_placement():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        path = _local_profile(root, adaptive=True)
+        profile = json.loads(path.read_text())
+        profile["placementMode"] = "fixed"
+        path.write_text(json.dumps(profile))
+        with pytest.raises(ValueError, match="ADAPTIVE_INVALID: requires dynamic placement"):
+            prepare.load_local_profile(path)
+
+
+def test_queue_wait_bound_budget_is_validated():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        path = _local_profile(root)
+        profile = json.loads(path.read_text())
+        profile["budgets"]["queueWaitBoundMsPerItem"] = -1
+        path.write_text(json.dumps(profile))
+        with pytest.raises(ValueError, match="BUDGET_INVALID: queueWaitBoundMsPerItem"):
+            prepare.load_local_profile(path)
+        profile["budgets"]["queueWaitBoundMsPerItem"] = 0
+        path.write_text(json.dumps(profile))
+        *_, projection = prepare.load_local_profile(path)
+        assert projection["provider_resources"]["provider-0"]["cpus"] == 1
+
+
+def _fake_placement_prefix(root, *, tensor=False):
+    """Copy the real profile resources into a private fake installed prefix."""
+    resources = root / "prefix/share/ndnsf/Experiments"
+    for relative in ("profiles/qwen06b-tp-cpu.json", "profiles/qwen06b-pp-cpu.json",
+                     "recipes/qwen3-0.6b-int4.json",
+                     "fixtures/native-deployment/qwen06b-full-catalog.json",
+                     "fixtures/native-deployment/qwen06b-generation-options.json"):
+        target = resources / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes((ROOT / "Experiments" / relative).read_bytes())
+    (root / "prefix/bin").mkdir(parents=True)
+    return root / "prefix"
+
+
+def _fake_tokenizer_output(text, digest, tokens=24):
+    return json.dumps({"tokenIds": [1] * tokens, "decodedText": text,
+                       "addSpecialTokens": False, "tensorBundleHex": "",
+                       "tokenizerDigest": digest}).encode()
+
+
+def _run_freeze(tmp_path, argv, *, tokens=24):
+    prefix = _fake_placement_prefix(tmp_path)
+    output = tmp_path / "profile-out"
+    manifest = tmp_path / "asset-manifest.json"
+    manifest.write_text("{}")
+    tokenizer = tmp_path / "tokenizer.json"
+    tokenizer.write_text("{}")
+    captured = {}
+
+    def check_output(command, **kwargs):
+        binary = Path(command[0]).name
+        if binary == "DI_NativeRequester":
+            request = json.loads(Path(command[-1]).read_text())
+            from qwen_catalog_layout import derive_catalog
+            spec = request["layouts"][0]
+            if max(spec["tensor_degrees"]) > 1:
+                layout = {"kind": "tp", "degree": spec["tensor_degrees"][0]}
+            else:
+                end, ranges = 0, []
+                for count in spec["layer_counts"]:
+                    ranges.append([end, end + count])
+                    end += count
+                layout = {"kind": "pipeline", "layer_ranges": ranges}
+            captured["domain"] = request
+            return json.dumps(derive_catalog(request["catalog"], layout)).encode()
+        if binary == "ndnsf-di-tokenize-input":
+            text = Path(command[command.index("--text-file") + 1]).read_text()
+            digest = command[command.index("--tokenizer-digest") + 1]
+            captured["text"] = text
+            return _fake_tokenizer_output(text, digest, tokens)
+        raise AssertionError("unexpected command: " + repr(command))
+
+    with patch.object(profile_script, "validate_manifest",
+                      return_value={"tokenizer": tokenizer}), \
+            patch.object(profile_script.subprocess, "check_output", check_output):
+        profile_script.freeze(_args(prefix, output, manifest, argv))
+    return json.loads((output / "profile.json").read_text()), output, captured
+
+
+def _args(prefix, output, manifest, argv):
+    # Mirror the script's CLI defaults without invoking its argparse block,
+    # which calls freeze() on parse.
+    options = dict(
+        asset_manifest=manifest, prefix=prefix, output=output, providers=2,
+        memory_mib=2048, first_memory_mib=None, input_tokens=24, output_tokens=2,
+        layout=None, fixed=None, rates=None, swap=False, refresh="off", score=None,
+        adaptive=False, layer_resource_profile=None, expected_turns=None,
+        max_policy_ms=None, max_candidates=None, queue_wait_bound_ms_per_item=None,
+        provider_lease_ms=None, calibration=None, advisor="off", weights=None,
+        apply_weights=False, star_topology=False, link_bandwidth=1000,
+        link_delay="1ms", link_loss="0", max_assembled_bytes=None)
+    options.update(argv)
+    return profile_script.argparse.Namespace(**options)
+
+
+def _write_calibration(tmp_path):
+    path = tmp_path / "calibration.json"
+    path.write_text(json.dumps({"schema": "ndnsf-di-cpu-calibration-v2"}))
+    return path
+
+
+def test_adaptive_profile_catalog_keeps_whole_model_layout_and_ceiling(tmp_path):
+    layer = tmp_path / "layer-profile.json"
+    layer.write_text(json.dumps(ADAPTIVE_LAYER_PROFILE))
+    profile, output, captured = _run_freeze(tmp_path, {
+        "adaptive": True, "layer_resource_profile": layer,
+        "calibration": _write_calibration(tmp_path), "expected_turns": 5,
+        "queue_wait_bound_ms_per_item": 25, "star_topology": True})
+    catalog = json.loads((output / "catalog.json").read_text())
+    assert catalog["splitter"]["adaptive"] is True
+    assert catalog["splitter"]["layer_resource_profile"] == ADAPTIVE_LAYER_PROFILE
+    assert "layouts" not in catalog["splitter"]
+    assert catalog["splitter"]["roles"] == ["/LLM/Pipeline/Stage/0"]
+    assert catalog["splitter"]["layer_ranges"] == [[0, 28]]
+    assert catalog["recipe"]["max_assembled_bytes"] == 3392676128
+    assert profile["adaptive"] is True
+    assert profile["placementScoreMode"] == "request-cost-v2"
+    assert profile["maxPolicyMs"] == 2000
+    assert profile["maxCandidates"] == 8
+    assert profile["expectedTurns"] == 5
+    assert profile["budgets"]["queueWaitBoundMsPerItem"] == 25
+    assert profile["placementCalibration"]["path"] == "calibration.json"
+    assert profile["providers"] and all(p["node"].startswith("provider") for p in profile["providers"])
+    assert "requester" in profile["platform"]["actor_nodes"]
+    # Star topology: every leaf links to the router.
+    topology = (output / "topology.conf").read_text()
+    assert "requester:router" in topology and "provider0:router" in topology
+    assert "provider1:router" in topology
+
+
+def test_adaptive_profile_accepts_single_base_layout_and_rejects_many(tmp_path):
+    layer = tmp_path / "layer-profile.json"
+    layer.write_text(json.dumps(ADAPTIVE_LAYER_PROFILE))
+    profile, output, _ = _run_freeze(tmp_path, {
+        "adaptive": True, "layer_resource_profile": layer, "layout": ["pp14"],
+        "calibration": _write_calibration(tmp_path)})
+    catalog = json.loads((output / "catalog.json").read_text())
+    assert "layouts" not in catalog["splitter"]
+    assert catalog["splitter"]["adaptive"] is True
+    with pytest.raises(ValueError, match="at most one base layout"):
+        _run_freeze(tmp_path / "bad", {
+            "adaptive": True, "layer_resource_profile": layer,
+            "layout": ["pp14", "pp12"], "calibration": _write_calibration(tmp_path)})
+
+
+def test_adaptive_profile_requires_layer_profile_and_calibration(tmp_path):
+    with pytest.raises(ValueError, match="requires --layer-resource-profile"):
+        _run_freeze(tmp_path / "a", {"adaptive": True,
+                                     "calibration": _write_calibration(tmp_path)})
+    layer = tmp_path / "layer-profile.json"
+    layer.write_text(json.dumps(ADAPTIVE_LAYER_PROFILE))
+    with pytest.raises(ValueError, match="request-cost-v2 requires a calibration"):
+        _run_freeze(tmp_path / "b", {"adaptive": True, "layer_resource_profile": layer})
+    with pytest.raises(ValueError, match="request-cost-v2 requires a calibration"):
+        _run_freeze(tmp_path / "c", {"layout": ["pp14"], "score": "request-cost-v2"})
+
+
+def test_legacy_non_tensor_keeps_1088_mib_and_tensor_keeps_twice_source(tmp_path):
+    profile, output, _ = _run_freeze(tmp_path / "pp", {"layout": ["pp14"]})
+    catalog = json.loads((output / "catalog.json").read_text())
+    assert catalog["recipe"]["max_assembled_bytes"] == 1088 * (1 << 20)
+    assert "adaptive" not in catalog["splitter"]
+    assert profile["placementScoreMode"] == "preparation-and-network"
+    assert "maxPolicyMs" not in profile
+    profile, output, _ = _run_freeze(tmp_path / "tp", {"layout": ["tp"]})
+    catalog = json.loads((output / "catalog.json").read_text())
+    assert catalog["recipe"]["max_assembled_bytes"] == 2 * catalog["recipe"]["max_source_bytes"]
+
+
+def test_explicit_max_assembled_bytes_wins_for_adaptive(tmp_path):
+    layer = tmp_path / "layer-profile.json"
+    layer.write_text(json.dumps(ADAPTIVE_LAYER_PROFILE))
+    _, output, _ = _run_freeze(tmp_path, {
+        "adaptive": True, "layer_resource_profile": layer,
+        "calibration": _write_calibration(tmp_path),
+        "max_assembled_bytes": 1140850688})
+    catalog = json.loads((output / "catalog.json").read_text())
+    assert catalog["recipe"]["max_assembled_bytes"] == 1140850688
+
+
+def test_star_topology_supports_three_and_four_providers(tmp_path):
+    for count in (3, 4):
+        profile, output, _ = _run_freeze(tmp_path / str(count), {
+            "star_topology": True, "providers": count, "layout": ["pp14"]})
+        topology = (output / "topology.conf").read_text()
+        assert "router: _" in topology
+        for index in range(count):
+            assert f"provider{index}:router" in topology
+        assert [row["node"] for row in profile["providers"]] == [
+            f"provider{index}" for index in range(count)]
+        assert "requester:router" in topology
+
+
+def test_request_cost_v2_requires_calibration(tmp_path):
+    with pytest.raises(ValueError, match="request-cost-v2 requires a calibration"):
+        _run_freeze(tmp_path, {"layout": ["pp14"], "score": "request-cost-v2"})
+
+
+def test_advisor_accepts_request_cost_v2_with_calibration(tmp_path):
+    profile, _, _ = _run_freeze(tmp_path, {
+        "layout": ["pp14", "pp12"], "score": "request-cost-v2",
+        "advisor": "shadow", "calibration": _write_calibration(tmp_path)})
+    assert profile["placementAdvisor"] == "shadow"
+    assert profile["placementScoreMode"] == "request-cost-v2"

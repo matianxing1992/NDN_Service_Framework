@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/ProviderResourceProbe.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeProviderOfferV4TestAccess.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderRunnerReuseCache.hpp"
@@ -37,6 +38,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -553,6 +555,146 @@ BOOST_AUTO_TEST_CASE(DeclaredResourceLimitsRideTheOfferAsAVersionedExtension)
                                      {"disk_bytes", 0}, {"nic_bytes_per_second", 0},
                                      {"disk_media", "unknown"}};
   BOOST_CHECK_THROW(ndnsf::di::detail::validateNativeProviderResourceRowForTest(emptyLimits), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(LinuxProviderResourceProbeReportsOptionalCgroupV2ThrottlingRatio)
+{
+  ProviderResourceProbeConfig config;
+  config.providerName = "/provider/limits";
+  config.providerBootId = "boot-limits";
+  const std::string mount = "/sys/fs/cgroup";
+  const std::string parent = mount + "/job";
+  const std::string child = parent + "/provider";
+  const std::map<std::string, std::string> base{
+    {"/proc/meminfo", "MemTotal: 8000 kB\nMemAvailable: 3000 kB\n"},
+    {"/proc/self/status", "VmRSS: 125 kB\nCpus_allowed_list: 1-2,7\n"},
+    {"/proc/self/cgroup", "0::/slurm/job/provider\n"},
+    {"/proc/self/mountinfo",
+      "33 24 0:33 /slurm /sys/fs/cgroup rw - cgroup2 cgroup rw\n"},
+    {child + "/cpu.max", "200000 100000\n"}};
+  const auto sample = [&] (const std::map<std::string, std::string>& files) {
+    LinuxProviderResourceProbe probe(config,
+      [&files] (const std::string& path, std::chrono::milliseconds) {
+        const auto it = files.find(path);
+        return it == files.end() ? ResourceTextRead{} :
+          ResourceTextRead{ResourceProbeStatus::Measured, it->second, ""};
+      });
+    return probe.sample(std::chrono::milliseconds(250));
+  };
+
+  auto files = base;
+  files[child + "/cpu.stat"] =
+    "usage_usec 1000000\nuser_usec 900000\nsystem_usec 100000\n"
+    "nr_periods 10\nnr_throttled 2\nthrottled_usec 250000\n";
+  auto snapshot = sample(files);
+  BOOST_REQUIRE(snapshot.isMeasured());
+  BOOST_REQUIRE(snapshot.cpuThrottledRatio);
+  BOOST_CHECK_CLOSE(*snapshot.cpuThrottledRatio, 0.25, 0.001);
+  BOOST_CHECK_EQUAL(snapshot.effectiveCpuMillicores(), 2000U);
+  BOOST_CHECK(snapshot.errorCode.empty());
+
+  // The tightest ancestor ratio wins when several cgroups are sampled.
+  files[parent + "/cpu.stat"] = "usage_usec 1000000\nthrottled_usec 600000\n";
+  snapshot = sample(files);
+  BOOST_REQUIRE(snapshot.isMeasured());
+  BOOST_REQUIRE(snapshot.cpuThrottledRatio);
+  BOOST_CHECK_CLOSE(*snapshot.cpuThrottledRatio, 0.6, 0.001);
+
+  // A missing cpu.stat never fails the probe and leaves the optional absent.
+  files = base;
+  snapshot = sample(files);
+  BOOST_REQUIRE(snapshot.isMeasured());
+  BOOST_CHECK(!snapshot.cpuThrottledRatio);
+  BOOST_CHECK(snapshot.errorCode.empty());
+
+  // A zero usage counter cannot yield a ratio.
+  files[child + "/cpu.stat"] = "usage_usec 0\nthrottled_usec 250000\n";
+  snapshot = sample(files);
+  BOOST_REQUIRE(snapshot.isMeasured());
+  BOOST_CHECK(!snapshot.cpuThrottledRatio);
+
+  // cgroup v1 never reads cpu.stat.
+  const std::map<std::string, std::string> v1{
+    {"/proc/meminfo", "MemTotal: 8000 kB\nMemAvailable: 3000 kB\n"},
+    {"/proc/self/status", "VmRSS: 125 kB\nCpus_allowed_list: 0-1\n"},
+    {"/proc/self/cgroup", "5:cpu,cpuacct:/slurm/job/provider\n"},
+    {"/proc/self/mountinfo",
+      "34 24 0:34 /slurm /sys/fs/cgroup/cpu rw - cgroup cgroup rw,cpu,cpuacct\n"},
+    {"/sys/fs/cgroup/cpu/job/provider/cpu.cfs_quota_us", "200000\n"},
+    {"/sys/fs/cgroup/cpu/job/provider/cpu.cfs_period_us", "100000\n"},
+    {"/sys/fs/cgroup/cpu/job/provider/cpu.stat",
+      "usage_usec 1000000\nthrottled_usec 250000\n"}};
+  snapshot = sample(v1);
+  BOOST_REQUIRE(snapshot.isMeasured());
+  BOOST_CHECK(!snapshot.cpuThrottledRatio);
+}
+
+BOOST_AUTO_TEST_CASE(CpuThrottledRatioRidesTheOfferAsAnOptionalResourceFact)
+{
+  Fixture f;
+  const auto topology = nativePlanningDigest("cpu-throttled-ratio-topology");
+  const auto baseline = f.measuredTelemetry(
+    f.roster[0], "boot-provider-a-1", topology);
+  BOOST_CHECK(!baseline.resources.cpuThrottledRatio);
+  const auto plain = issueNativeProviderOfferV4(
+    f.requestPayload(), f.offerConfig(), baseline, 3000);
+  BOOST_REQUIRE(plain);
+  const auto plainDecoded = decodeNativeProviderOfferV4(
+    plain->capabilityFieldValue);
+  BOOST_CHECK_EQUAL(plainDecoded.values.at("resources_state").get<std::string>(),
+                    "OBSERVED");
+  const auto& plainResources = plainDecoded.values.at("resources");
+  BOOST_CHECK(!plainResources.contains("cpu_throttled_ratio"));
+  BOOST_CHECK(plain->capabilityFieldValue.find("cpu_throttled_ratio") ==
+              std::string::npos);
+  BOOST_CHECK_EQUAL(nativeCanonicalJson(plainResources),
+    nativeCanonicalJson(
+      ndnsf::di::detail::nativeProviderResourceRowForTest(baseline.resources)));
+
+  auto throttled = baseline;
+  throttled.resources.cpuThrottledRatio = 0.25;
+  const auto issued = issueNativeProviderOfferV4(
+    f.requestPayload(), f.offerConfig(), throttled, 3000);
+  BOOST_REQUIRE(issued);
+  const auto decoded = decodeNativeProviderOfferV4(issued->capabilityFieldValue);
+  const auto& resources = decoded.values.at("resources");
+  BOOST_REQUIRE(resources.contains("cpu_throttled_ratio"));
+  BOOST_CHECK_CLOSE(resources.at("cpu_throttled_ratio").get<double>(), 0.25, 0.001);
+  // Removing the optional measured fact restores the exact baseline bytes.
+  auto withoutRatio = resources;
+  withoutRatio.erase("cpu_throttled_ratio");
+  BOOST_CHECK_EQUAL(nativeCanonicalJson(withoutRatio),
+                    nativeCanonicalJson(plainResources));
+
+  // Admission accepts the signed offer carrying the optional fact.
+  const auto admission = f.makeAdmission();
+  const auto admitted = admission.verifyV4(
+    f.ackFor(issued->capabilityFieldValue), f.binding(), 3100);
+  BOOST_CHECK_CLOSE(
+    admitted.observation().values.at("resources")
+      .at("cpu_throttled_ratio").get<double>(), 0.25, 0.001);
+  BOOST_CHECK_NO_THROW(admission.verifyV4(
+    f.ackFor(plain->capabilityFieldValue), f.binding(), 3100));
+
+  // Out-of-range or non-numeric values are refused at the resource boundary.
+  const auto validate = [] (const NativeJson& row) {
+    ndnsf::di::detail::validateNativeProviderResourceRowForTest(row);
+  };
+  BOOST_CHECK_NO_THROW(validate(resources));
+  for (const auto& bad : {NativeJson(1.5), NativeJson(-0.1), NativeJson(1.0001),
+       NativeJson("0.25"), NativeJson(nullptr), NativeJson(true)}) {
+    auto row = resources;
+    row["cpu_throttled_ratio"] = bad;
+    BOOST_CHECK_THROW(validate(row), std::invalid_argument);
+  }
+  // The same range check runs when an offer is decoded and admitted.
+  auto tamperedValues = decoded.values;
+  tamperedValues["resources"]["cpu_throttled_ratio"] = 1.5;
+  const auto tamperedWire = nativeCanonicalJson(tamperedValues);
+  BOOST_CHECK_THROW(decodeNativeProviderOfferV4(tamperedWire), std::invalid_argument);
+  const auto tamperedAck = f.ackFor(tamperedWire);
+  BOOST_CHECK_THROW(admission.verifyV4(tamperedAck, f.binding(), 3100),
+                    std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(AutomaticRequestVersionUsesExistingOfferAdmission)

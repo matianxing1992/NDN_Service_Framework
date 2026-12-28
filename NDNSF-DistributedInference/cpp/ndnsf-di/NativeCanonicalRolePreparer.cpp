@@ -6,10 +6,12 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-split.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/yolo/NativeYoloMergeRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/training-bindings.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
 
 #include <ndn-cxx/name.hpp>
 
 #include <cctype>
+#include <cmath>
 #include <limits>
 #include <optional>
 #include <regex>
@@ -731,6 +733,11 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
       }
     }
     std::optional<qwen::QwenTpRankRange> expandedSlice;
+    // Exact source-derived initializer bytes this role consumes. The assembled
+    // ceiling is derived from it (C11) instead of charging the whole model to
+    // every stage. A role whose bytes are not derived (a native postprocessing
+    // egress or a multi-rank non-transformed role) keeps the profile ceiling.
+    std::optional<std::uint64_t> assembledConsumedBytes;
     const auto& requirement = candidate.requirementsByRole.at(name);
     // This is a source-derived lower bound, not backend peak memory. Rank
     // sharding and native postprocessing do not load this full ONNX weight set.
@@ -897,6 +904,8 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         if (!slice.bias.empty()) material.insert(slice.bias);
         for (const auto& initializer : material) charge(initializer, slice.extent, width);
       }
+      if (residentBytes != 0)
+        assembledConsumedBytes = residentBytes;
     }
     else if (degree == 1 && !(name == candidate.resultEgressRole &&
                         candidate.mergeKind == "NATIVE_POSTPROCESS")) {
@@ -969,6 +978,8 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         throw std::invalid_argument("Qwen tensor rank recipe omits a sliced initializer");
       if (!requirement.weightBytes || *requirement.weightBytes < consumedBytes)
         throw std::invalid_argument("native role weight budget is below its consumed initializers");
+      if (consumedBytes != 0)
+        assembledConsumedBytes = consumedBytes;
     }
     const auto peak = requirement.estimatedPeakGpuMemoryBytes();
     if (!peak) throw std::invalid_argument("native role requires a known runtime memory bound");
@@ -1029,7 +1040,16 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         role.assemblerDescriptorDigest = m_profile.assemblerDescriptorDigest; role.backendAbi = m_profile.backendAbi;
         role.precision = m_profile.precision; role.quantization = m_profile.quantization;
         role.layout = m_profile.layout; role.padding = m_profile.padding;
-        role.maxSourceBytes = m_profile.maxSourceBytes; role.maxAssembledBytes = m_profile.maxAssembledBytes; role.maxNodes = m_profile.maxNodes;
+        role.maxSourceBytes = m_profile.maxSourceBytes; role.maxNodes = m_profile.maxNodes;
+        // C11: an exact consumed-initializer bound keeps a stage's staging and
+        // assembly working set proportional to its own layers. The runtime peak
+        // stays a lower bound because the assembled role must also hold the
+        // execution working set. Roles without derived bytes keep the profile
+        // ceiling, preserving legacy catalogs byte-for-byte.
+        role.maxAssembledBytes = assembledConsumedBytes
+          ? detail::roleMaxAssembledBytes(*assembledConsumedBytes, *peak,
+                                          m_profile.maxAssembledBytes)
+          : m_profile.maxAssembledBytes;
         // Two ranks of one tensor-parallel stage own the same layer interval and
         // therefore the same node set, so the plain recipe JSON would derive one
         // digest for both. Bind the rank identity; a pipeline role leaves the

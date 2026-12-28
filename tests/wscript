@@ -2802,6 +2802,29 @@ def build(bld):
                 defines=['HAVE_TESTS'], cxxflags=['-fPIC', '-O0', '-g0'],
                 linkflags=['-Wl,--no-relax'], rpath=[bld.bldnode.abspath()], install_path=None)
 
+    # Spec 295 adaptive whole-model splitter: catalog-owned materialization of
+    # dynamic joint layouts (PP/TP/Hybrid) against a real four-layer Qwen source.
+    bld.program(target='../adaptive-split', name='adaptive-split',
+                source=[bld.path.find_node('main.cpp'),
+                        bld.path.find_node('unit-tests/adaptive-split.t.cpp')],
+                includes=framework_includes,
+                use=di_integration_use + 'ndnsf-distributed-inference ndn-service-framework ' +
+                    framework_use + ' ONNXRUNTIME',
+                defines=['HAVE_TESTS',
+                         'NDNSF_TEST_SOURCE_DIR="%s"' % bld.srcnode.abspath()],
+                cxxflags=['-fPIC', '-O0', '-g0'],
+                linkflags=['-Wl,--no-relax'], rpath=[bld.bldnode.abspath()], install_path=None)
+
+    # Spec 295 Tier A offline full-chain runner: evaluates all strategies across
+    # Experiments/fixtures/spec295-dataset/tier-a-2000.jsonl against the real
+    # coordinator, calibration parser, and cold-capacity lease helpers.
+    bld.program(target='../spec295-tier-a-runner', name='spec295-tier-a-runner',
+                source=[bld.path.find_node('standalone/spec295-tier-a-runner.cpp')],
+                includes=framework_includes,
+                use='ndnsf-distributed-inference ndn-service-framework ' + framework_use,
+                defines=['HAVE_TESTS'], cxxflags=['-fPIC', '-O2', '-g0'],
+                linkflags=['-Wl,--no-relax'], rpath=[bld.bldnode.abspath()], install_path=None)
+
     # Declare resources after native targets: Waf counts install generators in the
     # per-directory index, which must not move native object paths when a fixture is added.
     # The installed check runner: one entry point, one roster, one fixture tree, all under the

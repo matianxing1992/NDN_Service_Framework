@@ -1233,7 +1233,8 @@ NativeJson requestRuntimeConfiguration(const FrozenConfig& frozen,
     {"max_segments", request.value("max_segments", 4096)},
   };
   const auto mode = request.value("placement_score_mode", std::string{});
-  if (mode == "request-cost" || mode == "learned-cost" || mode == "linear-rank" ||
+  if (mode == "request-cost" || mode == "request-cost-v2" || mode == "learned-cost" ||
+      mode == "linear-rank" ||
       (mode == "preparation-and-network" &&
        request.value("placement_advisor", std::string("off")) != "off")) {
     const auto& file = request.at("placement_calibration");
@@ -1253,6 +1254,8 @@ NativeJson requestRuntimeConfiguration(const FrozenConfig& frozen,
     result["options_transport"] = request.at("options_transport");
   if (request.contains("segment_manifest_dependency_id"))
     result["segment_manifest_dependency_id"] = request.at("segment_manifest_dependency_id");
+  if (request.contains("expected_turns"))
+    result["expected_turns"] = request.at("expected_turns");
   return result;
 }
 
@@ -3692,7 +3695,8 @@ std::shared_ptr<Runtime> Runtime::open(RuntimeConfig config)
   const auto mode = request.value("placement_score_mode", std::string("preparation-and-network"));
   const auto advisor = parsePlacementAdvisor(request.value("placement_advisor", "off"));
   if (advisor != NativePlacementAdvisorMode::Off &&
-      ((mode != "request-cost" && mode != "preparation-and-network") ||
+      ((mode != "request-cost" && mode != "request-cost-v2" &&
+        mode != "preparation-and-network") ||
        request.value("max_candidates", 0) < 2 ||
        !request.value("independent_requests", false) ||
        request.value("placement_strategy", "") != "native-observation-aware-v4"))

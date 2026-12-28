@@ -1,0 +1,916 @@
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeJointSplitPlacementCoordinator.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <limits>
+#include <numeric>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <tuple>
+
+namespace ndnsf::di {
+namespace {
+
+constexpr double INF = std::numeric_limits<double>::infinity();
+constexpr double LOSS_RETX_BETA = 1.0;
+constexpr double MIN_RETX_RTT_MS = 1.0;
+constexpr double SEGMENT_PAYLOAD_BYTES = 1200.0;
+constexpr std::uint64_t FEEDBACK_TOKEN_BYTES = 64;
+constexpr std::size_t MAX_SEQUENCE_ENUMERATION = 20000;
+
+std::uint64_t
+checkedAdd(std::uint64_t left, std::uint64_t right, const char* what)
+{
+  if (left > std::numeric_limits<std::uint64_t>::max() - right)
+    throw std::overflow_error(std::string(what) + " overflows uint64");
+  return left + right;
+}
+
+std::uint64_t
+checkedMul(std::uint64_t left, std::uint64_t right, const char* what)
+{
+  if (left != 0 && right > std::numeric_limits<std::uint64_t>::max() / left)
+    throw std::overflow_error(std::string(what) + " overflows uint64");
+  return left * right;
+}
+
+double
+ceilDiv(double numerator, double denominator)
+{
+  if (denominator <= 0)
+    throw std::invalid_argument("joint coordinator division by nonpositive value");
+  return std::ceil(numerator / denominator);
+}
+
+} // namespace
+
+void
+NativeJointSkeleton::validate() const
+{
+  if (stageCount == 0 || stageCount > 4)
+    throw std::invalid_argument("joint skeleton stage count is out of range");
+  if (stageTensorDegrees.size() != stageCount)
+    throw std::invalid_argument("joint skeleton tensor degree cover is incomplete");
+  if (!stageRankWeights.empty() && stageRankWeights.size() != stageCount)
+    throw std::invalid_argument("joint skeleton rank weight cover is incomplete");
+  for (std::size_t i = 0; i < stageCount; ++i) {
+    const auto degree = stageTensorDegrees[i];
+    if (degree == 0 || degree > 4)
+      throw std::invalid_argument("joint skeleton tensor degree is out of range");
+    if (!stageRankWeights.empty()) {
+      const auto& weights = stageRankWeights[i];
+      if (weights.size() != degree ||
+          std::any_of(weights.begin(), weights.end(),
+                      [](auto weight) { return weight == 0; }))
+        throw std::invalid_argument("joint skeleton rank weights disagree with degree");
+    }
+  }
+  if (mode == NativeJointSkeletonMode::SINGLE &&
+      (stageCount != 1 || stageTensorDegrees.front() != 1))
+    throw std::invalid_argument("joint skeleton SINGLE must be one unsharded stage");
+  if (mode == NativeJointSkeletonMode::TENSOR_PARALLEL &&
+      (stageCount != 1 || stageTensorDegrees.front() < 2))
+    throw std::invalid_argument("joint skeleton TENSOR_PARALLEL needs one sharded stage");
+  if (mode == NativeJointSkeletonMode::PIPELINE &&
+      (stageCount < 2 ||
+       std::any_of(stageTensorDegrees.begin(), stageTensorDegrees.end(),
+                   [](auto degree) { return degree != 1; })))
+    throw std::invalid_argument("joint skeleton PIPELINE needs unsharded stages");
+  if (mode == NativeJointSkeletonMode::HYBRID &&
+      (stageCount < 2 ||
+       std::none_of(stageTensorDegrees.begin(), stageTensorDegrees.end(),
+                    [](auto degree) { return degree > 1; })))
+    throw std::invalid_argument("joint skeleton HYBRID needs a sharded stage");
+}
+
+void
+NativeJointLayerResourceProfile::validate() const
+{
+  if (totalLayers == 0 || totalLayers > 4096)
+    throw std::invalid_argument("joint layer profile layer count is out of range");
+  if (weightBytesPerLayer == 0 || hiddenBytes == 0)
+    throw std::invalid_argument("joint layer profile weight or hidden width is missing");
+  if (assemblyHeadroomFactor < 1.0 || !std::isfinite(assemblyHeadroomFactor))
+    throw std::invalid_argument("joint layer profile assembly headroom is invalid");
+}
+
+std::uint64_t
+NativeJointLayerResourceProfile::assembledBytes(std::uint64_t layers,
+                                                std::uint64_t contextTokens) const
+{
+  if (layers > totalLayers)
+    throw std::invalid_argument("joint stage layer count exceeds the model");
+  const auto weight = checkedMul(weightBytesPerLayer, layers, "joint stage weight bytes");
+  // KV scales with the stage's layer share and the expected context length.
+  const auto kvPerLayer = checkedMul(kvBytesPerTokenFullModel, contextTokens,
+                                     "joint stage KV bytes");
+  const auto kv = checkedMul(kvPerLayer, layers, "joint stage KV bytes") / totalLayers;
+  const auto act = checkedMul(activationBytesPerLayer, layers, "joint stage activation bytes");
+  const auto ws = checkedMul(workspaceBytesPerLayer, layers, "joint stage workspace bytes");
+  const auto trans = checkedMul(transientBytesPerLayer, layers, "joint stage transient bytes");
+  auto base = weight;
+  base = checkedAdd(base, kv, "joint stage bytes");
+  base = checkedAdd(base, act, "joint stage bytes");
+  base = checkedAdd(base, ws, "joint stage bytes");
+  base = checkedAdd(base, trans, "joint stage bytes");
+  base = checkedAdd(base, fixedBytes, "joint stage bytes");
+  base = checkedAdd(base, embeddingBytes, "joint stage bytes");
+  base = checkedAdd(base, headBytes, "joint stage bytes");
+  const auto scaled = static_cast<std::uint64_t>(
+    std::ceil(static_cast<double>(base) * assemblyHeadroomFactor));
+  const auto withOverhead = checkedAdd(scaled, perStageOverheadBytes,
+                                       "joint stage assembled bytes");
+  return std::max(withOverhead, base);
+}
+
+std::uint64_t
+NativeJointLayerResourceProfile::hostBytes(std::uint64_t layers,
+                                           std::uint64_t contextTokens,
+                                           std::uint64_t runtimeMemoryBytes) const
+{
+  const auto assembled = assembledBytes(layers, contextTokens);
+  const auto weight = checkedMul(weightBytesPerLayer, layers, "joint stage source bytes");
+  const auto fixed = checkedAdd(embeddingBytes, headBytes, "joint stage fixed bytes");
+  const auto source = checkedAdd(weight, fixed, "joint stage source bytes");
+  const auto material = checkedAdd(source, assembled, "joint stage host bytes");
+  return std::max(material, runtimeMemoryBytes);
+}
+
+std::string
+nativeJointSkeletonLabel(const NativeJointSkeleton& skeleton)
+{
+  skeleton.validate();
+  std::ostringstream out;
+  switch (skeleton.mode) {
+    case NativeJointSkeletonMode::SINGLE: out << "Single"; break;
+    case NativeJointSkeletonMode::PIPELINE: out << "PP-" << skeleton.stageCount; break;
+    case NativeJointSkeletonMode::TENSOR_PARALLEL:
+      out << "TP-" << skeleton.stageTensorDegrees.front();
+      if (!skeleton.stageRankWeights.empty()) {
+        out << "(";
+        const auto& weights = skeleton.stageRankWeights.front();
+        for (std::size_t i = 0; i < weights.size(); ++i) {
+          if (i != 0) out << ":";
+          out << weights[i];
+        }
+        out << ")";
+      }
+      break;
+    case NativeJointSkeletonMode::HYBRID:
+      out << "Hybrid(";
+      for (std::size_t i = 0; i < skeleton.stageTensorDegrees.size(); ++i) {
+        if (i != 0) out << "-";
+        out << skeleton.stageTensorDegrees[i];
+      }
+      out << ")";
+      break;
+  }
+  return out.str();
+}
+
+std::vector<NativeJointSkeleton>
+NativeJointSplitPlacementCoordinator::defaultSkeletons(std::uint64_t layers)
+{
+  std::vector<NativeJointSkeleton> result;
+  result.push_back({NativeJointSkeletonMode::SINGLE, 1, {1}, {}});
+  for (std::size_t stages = 2; stages <= 4; ++stages) {
+    if (layers < stages) break;
+    result.push_back({NativeJointSkeletonMode::PIPELINE, stages,
+                      std::vector<std::uint64_t>(stages, 1), {}});
+  }
+  if (layers >= 2) {
+    // TP-2 symmetric plus the maintained asymmetric 1:2 and 1:3 rank weights.
+    result.push_back({NativeJointSkeletonMode::TENSOR_PARALLEL, 1, {2}, {{1, 1}}});
+    result.push_back({NativeJointSkeletonMode::TENSOR_PARALLEL, 1, {2}, {{1, 2}}});
+    result.push_back({NativeJointSkeletonMode::TENSOR_PARALLEL, 1, {2}, {{1, 3}}});
+    // Hybrid: one tensor-parallel stage plus one pipeline stage.
+    result.push_back({NativeJointSkeletonMode::HYBRID, 2, {2, 1}, {{1, 1}, {1}}});
+    result.push_back({NativeJointSkeletonMode::HYBRID, 2, {1, 2}, {{1}, {1, 1}}});
+  }
+  return result;
+}
+
+NativeJointSplitPlacementCoordinator::NativeJointSplitPlacementCoordinator(
+  std::size_t maxStages, std::size_t maxProviders)
+  : m_maxStages(std::max<std::size_t>(1, std::min<std::size_t>(maxStages, 4)))
+  , m_maxProviders(std::max<std::size_t>(1, std::min<std::size_t>(maxProviders, 16)))
+{
+}
+
+namespace {
+
+struct ProviderRuntime
+{
+  const NativeJointProviderProfile* profile = nullptr;
+  double waitMs = 0.0;
+  double singleRequestMs = 0.0;
+  std::uint64_t cpu = 0;
+  std::uint64_t host = 0;
+  std::uint64_t staging = 0;
+};
+
+struct RoleRuntime
+{
+  std::uint64_t layerBegin = 0;
+  std::uint64_t layerEnd = 0;
+  std::uint64_t rank = 0;
+  std::size_t providerIndex = 0;
+  std::uint64_t cpu = 0;
+  std::uint64_t host = 0;
+  std::uint64_t staging = 0;
+  double prepareMs = 0.0;
+  double waitMs = 0.0;
+  std::uint64_t tensorDegree = 1;
+  std::uint64_t rankWeight = 1;
+};
+
+struct StageRuntime
+{
+  std::uint64_t layerBegin = 0;
+  std::uint64_t layerEnd = 0;
+  std::vector<std::size_t> providers;
+  std::vector<std::uint64_t> rankWeights;
+  std::vector<RoleRuntime> roles;
+  double prefillMs = 0.0;
+  double decodeMs = 0.0;
+  double prepareMs = 0.0;
+  double waitMs = 0.0;
+};
+
+struct Solver
+{
+  const NativeJointSplitPlacementRequest& request;
+  std::vector<ProviderRuntime> providers;
+  double contextTokens = 0.0;
+  std::size_t maxStages = 4;
+
+  explicit Solver(const NativeJointSplitPlacementRequest& value,
+                  std::size_t maxStagesValue = 4)
+    : request(value), maxStages(maxStagesValue)
+  {
+    request.layerProfile.validate();
+    if (request.providers.empty() || request.providers.size() > 16)
+      throw std::invalid_argument("joint coordinator provider roster is out of range");
+    if (request.expectedTurns == 0 || request.inputTokens == 0 ||
+        request.generatedTokens == 0)
+      throw std::invalid_argument("joint coordinator workload bounds are invalid");
+    if (request.maxCandidates == 0 || request.maxPolicyMs <= 0)
+      throw std::invalid_argument("joint coordinator budget is invalid");
+    contextTokens = static_cast<double>(request.inputTokens + request.generatedTokens);
+    std::set<std::string> seen;
+    for (const auto& profile : request.providers) {
+      if (profile.provider.empty() || !seen.insert(profile.provider).second)
+        throw std::invalid_argument("joint coordinator provider identity is empty or duplicated");
+      ProviderRuntime runtime;
+      runtime.profile = &profile;
+      runtime.cpu = profile.cpuMillicores;
+      runtime.host = profile.hostMemoryBytes;
+      runtime.staging = profile.stagingBytes;
+      // C9 calibrated queue bound: an explicit estimate wins; otherwise a
+      // signed queue depth is priced against the provider's calibrated single
+      // request time. Wait is never amortized by expected turns.
+      if (profile.estimatedWaitMs > 0.0)
+        runtime.waitMs = profile.estimatedWaitMs;
+      else if (profile.queueDepth > 0) {
+        runtime.singleRequestMs = static_cast<double>(request.layerProfile.totalLayers) *
+          (profile.prefillMsPerLayer * static_cast<double>(request.inputTokens) +
+           profile.decodeMsPerLayer * static_cast<double>(request.generatedTokens));
+        const auto workers = std::max<std::uint64_t>(1, profile.workerCount);
+        runtime.waitMs = runtime.singleRequestMs *
+          static_cast<double>(profile.queueDepth) / static_cast<double>(workers);
+      }
+      if (!std::isfinite(runtime.waitMs) || runtime.waitMs < 0.0)
+        throw std::invalid_argument("joint coordinator provider wait estimate is invalid");
+      providers.push_back(runtime);
+    }
+  }
+
+  std::size_t providerIndex(const std::string& name) const
+  {
+    for (std::size_t i = 0; i < request.providers.size(); ++i)
+      if (request.providers[i].provider == name) return i;
+    return request.providers.size();
+  }
+
+  bool accepts(std::size_t index) const
+  {
+    const auto& profile = *providers[index].profile;
+    return profile.acceptsRoles && profile.cpuMillicores > 0 &&
+           profile.hostMemoryBytes > 0 && profile.stagingBytes > 0 &&
+           profile.prefillMsPerLayer > 0.0 && profile.decodeMsPerLayer > 0.0;
+  }
+
+  /** Directed transfer cost from `from` to `to` for `payloadBytes`, or INF when
+   * no measured observation exists for a cross-provider direction. */
+  double
+  transferMs(std::size_t from, std::size_t to, double payloadBytes) const
+  {
+    if (from == to) return 0.0;
+    if (payloadBytes <= 0.0) return 0.0;
+    const auto& source = *providers[from].profile;
+    const auto& target = *providers[to].profile;
+    const auto found = request.edges.find({source.provider, target.provider});
+    if (found == request.edges.end()) return INF;
+    const auto& edge = found->second;
+    if (!edge.measured || edge.bandwidthMbps <= 0.0 || edge.rttMs <= 0.0 ||
+        edge.lossRatio < 0.0 || edge.lossRatio >= 1.0 ||
+        edge.wireOverheadRatio < 1.0 || !std::isfinite(edge.bandwidthMbps) ||
+        !std::isfinite(edge.rttMs) || !std::isfinite(edge.lossRatio) ||
+        !std::isfinite(edge.wireOverheadRatio))
+      return INF;
+    double rate = edge.bandwidthMbps;
+    if (source.bandwidthMbps > 0.0) rate = std::min(rate, source.bandwidthMbps);
+    if (target.bandwidthMbps > 0.0) rate = std::min(rate, target.bandwidthMbps);
+    if (rate <= 0.0) return INF;
+    const auto wireBytes = payloadBytes * edge.wireOverheadRatio;
+    const auto transmission = 8.0 * wireBytes / (1000.0 * rate);
+    const auto segments = std::ceil(wireBytes / SEGMENT_PAYLOAD_BYTES);
+    const auto loss = std::min(edge.lossRatio, 0.5);
+    const auto retransmission = segments * (edge.lossRatio / (1.0 - loss)) *
+      LOSS_RETX_BETA * std::max(edge.rttMs, MIN_RETX_RTT_MS);
+    const auto total = edge.rttMs + transmission + retransmission;
+    return std::isfinite(total) && total >= 0.0 ? total : INF;
+  }
+
+  bool anchorMatches(std::uint64_t begin, std::uint64_t end, std::uint64_t rank) const
+  {
+    return std::any_of(request.anchors.begin(), request.anchors.end(),
+      [&](const auto& anchor) {
+        return anchor.layerBegin == begin && anchor.layerEnd == end && anchor.rank == rank;
+      });
+  }
+
+  double
+  prepareMs(std::size_t provider, std::uint64_t begin, std::uint64_t end,
+            std::uint64_t rank) const
+  {
+    const auto& profile = *providers[provider].profile;
+    if (anchorMatches(begin, end, rank)) {
+      if (profile.warmMs > 0.0) return profile.warmMs;
+      if (profile.assembledMs > 0.0) return profile.assembledMs;
+    }
+    if (profile.coldMs > 0.0) return profile.coldMs;
+    if (profile.assembledMs > 0.0) return profile.assembledMs;
+    return profile.warmMs > 0.0 ? profile.warmMs : 0.0;
+  }
+
+  /** Build one stage's roles and compute/memory costs. Returns false when the
+   * stage cannot fit any involved provider. */
+  bool buildStage(std::uint64_t begin, std::uint64_t end,
+                  const std::vector<std::size_t>& stageProviders,
+                  const std::vector<std::uint64_t>& weights,
+                  bool isFirst, bool isLast, StageRuntime& out) const
+  {
+    if (begin >= end || stageProviders.empty() ||
+        stageProviders.size() != weights.size())
+      return false;
+    const auto layers = end - begin;
+    const auto& layerProfile = request.layerProfile;
+    std::uint64_t weightTotal = 0;
+    for (const auto weight : weights)
+      weightTotal = checkedAdd(weightTotal, weight, "joint rank weight");
+    if (weightTotal == 0) return false;
+    out.layerBegin = begin;
+    out.layerEnd = end;
+    out.providers = stageProviders;
+    out.rankWeights = weights;
+    out.roles.clear();
+    double maxPrefill = 0.0;
+    double maxDecode = 0.0;
+    double maxPrepare = 0.0;
+    double maxWait = 0.0;
+    for (std::size_t rank = 0; rank < stageProviders.size(); ++rank) {
+      const auto provider = stageProviders[rank];
+      if (provider >= providers.size() || !accepts(provider)) return false;
+      const auto& runtime = providers[provider];
+      const auto& profile = *runtime.profile;
+      const auto fraction = static_cast<double>(weights[rank]) /
+                            static_cast<double>(weightTotal);
+      // Weight and KV bytes follow the rank's shard fraction; working set and
+      // boundary fixed terms stay conservative per rank.
+      const auto weightBytes = static_cast<std::uint64_t>(
+        std::ceil(static_cast<double>(checkedMul(layerProfile.weightBytesPerLayer,
+                                                 layers, "joint rank weight bytes")) *
+                  fraction));
+      const auto kvFull = checkedMul(
+        checkedMul(layerProfile.kvBytesPerTokenFullModel,
+                   static_cast<std::uint64_t>(std::ceil(contextTokens)),
+                   "joint rank KV bytes"),
+        layers, "joint rank KV bytes") / layerProfile.totalLayers;
+      const auto kvBytes = static_cast<std::uint64_t>(
+        std::ceil(static_cast<double>(kvFull) * fraction));
+      auto base = weightBytes;
+      base = checkedAdd(base, kvBytes, "joint rank bytes");
+      base = checkedAdd(base, checkedMul(layerProfile.activationBytesPerLayer, layers,
+                                         "joint rank activation bytes"), "joint rank bytes");
+      base = checkedAdd(base, checkedMul(layerProfile.workspaceBytesPerLayer, layers,
+                                         "joint rank workspace bytes"), "joint rank bytes");
+      base = checkedAdd(base, checkedMul(layerProfile.transientBytesPerLayer, layers,
+                                         "joint rank transient bytes"), "joint rank bytes");
+      const auto fixed = checkedAdd(isFirst ? layerProfile.embeddingBytes : 0,
+                                    isLast ? layerProfile.headBytes : 0,
+                                    "joint rank fixed bytes");
+      base = checkedAdd(base, fixed, "joint rank bytes");
+      const auto scaled = static_cast<std::uint64_t>(
+        std::ceil(static_cast<double>(base) * layerProfile.assemblyHeadroomFactor));
+      const auto assembled = std::max(
+        checkedAdd(scaled, layerProfile.perStageOverheadBytes, "joint rank assembled bytes"),
+        base);
+      const auto source = checkedAdd(weightBytes, fixed, "joint rank source bytes");
+      const auto material = checkedAdd(source, assembled, "joint rank host bytes");
+      const auto host = std::max(material, profile.runtimeMemoryBytes);
+      const auto cpu = profile.roleCpuMillicores;
+      if (cpu == 0 || cpu > runtime.cpu || host > runtime.host ||
+          assembled > runtime.staging)
+        return false;
+      RoleRuntime role;
+      role.layerBegin = begin;
+      role.layerEnd = end;
+      role.rank = rank;
+      role.providerIndex = provider;
+      role.cpu = cpu;
+      role.host = host;
+      role.staging = assembled;
+      role.prepareMs = prepareMs(provider, begin, end, rank);
+      role.waitMs = runtime.waitMs;
+      role.tensorDegree = stageProviders.size();
+      role.rankWeight = weights[rank];
+      out.roles.push_back(role);
+      maxPrefill = std::max(maxPrefill,
+        fraction * static_cast<double>(layers) * profile.prefillMsPerLayer);
+      maxDecode = std::max(maxDecode,
+        fraction * static_cast<double>(layers) * profile.decodeMsPerLayer);
+      maxPrepare = std::max(maxPrepare, role.prepareMs);
+      maxWait = std::max(maxWait, role.waitMs);
+    }
+    // A tensor-parallel stage runs an all-reduce per layer over its ranks.
+    double collectivePrefill = 0.0;
+    double collectiveDecode = 0.0;
+    if (stageProviders.size() > 1) {
+      for (std::size_t i = 0; i < stageProviders.size(); ++i) {
+        for (std::size_t j = 0; j < stageProviders.size(); ++j) {
+          if (i == j) continue;
+          const auto prefill = transferMs(stageProviders[i], stageProviders[j],
+            static_cast<double>(layerProfile.hiddenBytes) *
+              static_cast<double>(request.inputTokens));
+          const auto decode = transferMs(stageProviders[i], stageProviders[j],
+            static_cast<double>(layerProfile.hiddenBytes));
+          if (!std::isfinite(prefill) || !std::isfinite(decode)) return false;
+          collectivePrefill = std::max(collectivePrefill, prefill);
+          collectiveDecode = std::max(collectiveDecode, decode);
+        }
+      }
+    }
+    out.prefillMs = maxPrefill + static_cast<double>(layers) * collectivePrefill;
+    out.decodeMs = maxDecode + static_cast<double>(layers) * collectiveDecode;
+    out.prepareMs = maxPrepare;
+    out.waitMs = maxWait;
+    if (!std::isfinite(out.prefillMs) || !std::isfinite(out.decodeMs))
+      return false;
+    return true;
+  }
+
+  /** Cross-stage transfer time: every producer rank sends to every consumer
+   * rank (the conservative worst case for a hybrid stage boundary). */
+  double
+  boundaryMs(const StageRuntime& producer, const StageRuntime& consumer,
+             std::uint64_t sequenceTokens) const
+  {
+    double worst = 0.0;
+    for (const auto& source : producer.roles) {
+      for (const auto& target : consumer.roles) {
+        const auto payload = static_cast<double>(request.layerProfile.hiddenBytes) *
+          static_cast<double>(sequenceTokens);
+        const auto ms = transferMs(source.providerIndex, target.providerIndex, payload);
+        if (!std::isfinite(ms)) return INF;
+        worst = std::max(worst, ms);
+      }
+    }
+    return worst;
+  }
+
+  double
+  feedbackMs(const StageRuntime& first, const StageRuntime& last) const
+  {
+    // Decode feeds the sampled token from the egress rank back to the ingress
+    // rank, so a cross-provider loop pays one directed transfer per token.
+    const auto source = last.roles.back().providerIndex;
+    const auto target = first.roles.front().providerIndex;
+    return transferMs(source, target, static_cast<double>(FEEDBACK_TOKEN_BYTES));
+  }
+
+  NativeJointCandidate
+  finishCandidate(NativeJointSkeletonMode mode,
+                  const std::vector<StageRuntime>& stages,
+                  const NativeJointSkeleton& skeleton, std::uint32_t skeletonIndex,
+                  bool mergedAdjacent) const
+  {
+    NativeJointCandidate candidate;
+    candidate.mode = mode;
+    candidate.skeletonIndex = skeletonIndex;
+    candidate.skeletonLabel = nativeJointSkeletonLabel(skeleton);
+    candidate.mergedAdjacentStages = mergedAdjacent;
+    double prefill = 0.0;
+    double decode = 0.0;
+    double prepare = 0.0;
+    double wait = 0.0;
+    double transfer = 0.0;
+    for (std::size_t s = 0; s < stages.size(); ++s) {
+      const auto& stage = stages[s];
+      const auto base = "stage-" + std::to_string(s);
+      candidate.stageOrder.push_back(base);
+      candidate.stageLayers.emplace_back(stage.layerBegin, stage.layerEnd);
+      std::string providerLabel;
+      for (std::size_t rank = 0; rank < stage.roles.size(); ++rank) {
+        const auto& role = stage.roles[rank];
+        NativeJointRolePlacement placement;
+        placement.stage = base;
+        placement.role = stage.roles.size() == 1 ? base : base + "/Rank/" + std::to_string(rank);
+        placement.rank = rank;
+        placement.layerBegin = role.layerBegin;
+        placement.layerEnd = role.layerEnd;
+        placement.provider = providers[role.providerIndex].profile->provider;
+        placement.cpuMillicores = role.cpu;
+        placement.hostBytes = role.host;
+        placement.stagingBytes = role.staging;
+        placement.estimatedWaitMs = role.waitMs;
+        placement.tensorDegree = role.tensorDegree;
+        placement.rankWeight = role.rankWeight;
+        candidate.roles.push_back(std::move(placement));
+        if (!providerLabel.empty()) providerLabel += "+";
+        providerLabel += providers[role.providerIndex].profile->provider;
+      }
+      candidate.stageProviders.push_back(std::move(providerLabel));
+      prefill += stage.prefillMs;
+      decode += stage.decodeMs;
+      prepare = std::max(prepare, stage.prepareMs);
+      wait += stage.waitMs;
+      if (s != 0) {
+        const auto forward = boundaryMs(stages[s - 1], stage, request.inputTokens);
+        const auto forwardDecode = boundaryMs(stages[s - 1], stage, 1);
+        if (!std::isfinite(forward) || !std::isfinite(forwardDecode)) return {};
+        prefill += forward;
+        decode += forwardDecode;
+        transfer += forward + forwardDecode * static_cast<double>(request.generatedTokens - 1);
+      }
+    }
+    const auto feedback = feedbackMs(stages.front(), stages.back());
+    if (!std::isfinite(feedback)) return {};
+    decode += feedback;
+    const auto decodeSteps = static_cast<double>(request.generatedTokens - 1);
+    const auto amortizedPrepare = prepare / static_cast<double>(request.expectedTurns);
+    candidate.estimatedPrepareMs = amortizedPrepare;
+    candidate.estimatedQueueWaitMs = wait;
+    candidate.estimatedPrefillMs = prefill;
+    candidate.estimatedDecodeMs = decode * decodeSteps;
+    candidate.estimatedTransferMs = transfer + feedback * decodeSteps;
+    const auto cost = amortizedPrepare + wait + prefill + decode * decodeSteps;
+    if (!std::isfinite(cost) || cost < 0.0) return {};
+    candidate.estimatedCostMs = cost;
+    return candidate;
+  }
+
+  /** Enumerate ordered distinct-provider tuples of length `degree`. */
+  void
+  providerTuples(std::size_t degree, std::vector<std::vector<std::size_t>>& out) const
+  {
+    out.clear();
+    if (degree == 0 || degree > request.providers.size()) return;
+    std::vector<std::size_t> current;
+    std::vector<bool> used(request.providers.size(), false);
+    const std::function<void()> visit = [&] {
+      if (current.size() == degree) {
+        out.push_back(current);
+        return;
+      }
+      for (std::size_t i = 0; i < request.providers.size(); ++i) {
+        if (used[i] || !accepts(i)) continue;
+        used[i] = true;
+        current.push_back(i);
+        visit();
+        current.pop_back();
+        used[i] = false;
+      }
+    };
+    visit();
+  }
+
+  /** Enumerate ordered sequences of distinct single providers of length up to
+   * `maxStages`; each prefix is one feasible segment assignment. */
+  void
+  providerSequences(std::size_t maxStages,
+                    std::vector<std::vector<std::size_t>>& out) const
+  {
+    out.clear();
+    std::vector<std::size_t> current;
+    std::vector<bool> used(request.providers.size(), false);
+    const std::function<void()> visit = [&] {
+      if (!current.empty()) out.push_back(current);
+      if (current.size() == maxStages || out.size() >= MAX_SEQUENCE_ENUMERATION) return;
+      for (std::size_t i = 0; i < request.providers.size(); ++i) {
+        if (used[i] || !accepts(i)) continue;
+        used[i] = true;
+        current.push_back(i);
+        visit();
+        current.pop_back();
+        used[i] = false;
+      }
+    };
+    visit();
+  }
+
+  std::optional<NativeJointCandidate>
+  solvePipeline(const NativeJointSkeleton& skeleton, std::uint32_t skeletonIndex) const
+  {
+    const auto layers = request.layerProfile.totalLayers;
+    const auto maxStages = std::min<std::size_t>(skeleton.stageCount, this->maxStages);
+    if (layers < 1) return std::nullopt;
+    // Stage cost cache: [provider][begin][end] -> StageRuntime for a single
+    // unsharded stage. The DP then solves the exact cut placement per provider
+    // sequence in O(K * L^2).
+    std::map<std::tuple<std::size_t, std::uint64_t, std::uint64_t>, StageRuntime> cache;
+    const auto stageFor = [&](std::size_t provider, std::uint64_t begin, std::uint64_t end)
+      -> const StageRuntime* {
+      const auto key = std::make_tuple(provider, begin, end);
+      const auto found = cache.find(key);
+      if (found != cache.end()) return &found->second;
+      StageRuntime stage;
+      if (!buildStage(begin, end, {provider}, {1}, begin == 0, end == layers, stage))
+        return nullptr;
+      return &cache.emplace(key, std::move(stage)).first->second;
+    };
+
+    std::vector<std::vector<std::size_t>> sequences;
+    providerSequences(maxStages, sequences);
+    std::optional<NativeJointCandidate> best;
+    double bestCost = INF;
+    // A pipeline with fewer segments than the skeleton declares means adjacent
+    // layers that would have been separate stages were merged on one Provider.
+    for (const auto& sequence : sequences) {
+      const auto segmentCount = sequence.size();
+      // dp[s][l] = (cost, previous layer cut) for s segments covering [0,l).
+      std::vector<std::vector<double>> dp(segmentCount + 1,
+        std::vector<double>(layers + 1, INF));
+      std::vector<std::vector<std::uint64_t>> cut(segmentCount + 1,
+        std::vector<std::uint64_t>(layers + 1, 0));
+      dp[0][0] = 0.0;
+      for (std::size_t s = 1; s <= segmentCount; ++s) {
+        const auto provider = sequence[s - 1];
+        for (std::uint64_t end = 1; end <= layers; ++end) {
+          for (std::uint64_t begin = 0; begin < end; ++begin) {
+            if (!std::isfinite(dp[s - 1][begin])) continue;
+            if (s > 1 && begin == 0) continue;
+            const auto* stage = stageFor(provider, begin, end);
+            if (stage == nullptr) continue;
+            double edgeCost = 0.0;
+            if (s > 1) {
+              const auto* previous = stageFor(sequence[s - 2], cut[s - 1][begin], begin);
+              if (previous == nullptr) continue;
+              const auto forward = boundaryMs(*previous, *stage, request.inputTokens);
+              const auto forwardDecode = boundaryMs(*previous, *stage, 1);
+              if (!std::isfinite(forward) || !std::isfinite(forwardDecode)) continue;
+              edgeCost = forward + forwardDecode *
+                static_cast<double>(request.generatedTokens - 1);
+            }
+            const auto cost = dp[s - 1][begin] + edgeCost + stage->prefillMs +
+              stage->decodeMs * static_cast<double>(request.generatedTokens - 1) +
+              stage->waitMs;
+            if (cost < dp[s][end]) {
+              dp[s][end] = cost;
+              cut[s][end] = begin;
+            }
+          }
+        }
+      }
+      for (std::size_t s = 1; s <= segmentCount; ++s) {
+        if (!std::isfinite(dp[s][layers])) continue;
+        // Reconstruct the cuts for this sequence and segment count.
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges(s);
+        std::uint64_t cursor = layers;
+        for (std::size_t index = s; index >= 1; --index) {
+          const auto begin = cut[index][cursor];
+          ranges[index - 1] = {begin, cursor};
+          cursor = begin;
+        }
+        std::vector<StageRuntime> stages;
+        bool valid = true;
+        for (std::size_t index = 0; index < s; ++index) {
+          const auto* stage = stageFor(sequence[index], ranges[index].first,
+                                       ranges[index].second);
+          if (stage == nullptr) {
+            valid = false;
+            break;
+          }
+          stages.push_back(*stage);
+        }
+        if (!valid) continue;
+        const bool merged = skeleton.mode == NativeJointSkeletonMode::PIPELINE &&
+          s < skeleton.stageCount;
+        auto candidate = finishCandidate(skeleton.mode, stages, skeleton,
+                                         skeletonIndex, merged);
+        if (candidate.roles.empty()) continue;
+        if (request.expectedCostOracle) {
+          auto scored = request.expectedCostOracle(candidate);
+          if (!scored) continue;
+          candidate.estimatedCostMs = *scored;
+        }
+        if (!best || candidate.estimatedCostMs < bestCost) {
+          best = std::move(candidate);
+          bestCost = best->estimatedCostMs;
+        }
+      }
+    }
+    return best;
+  }
+
+  std::optional<NativeJointCandidate>
+  solveTensorParallel(const NativeJointSkeleton& skeleton, std::uint32_t skeletonIndex) const
+  {
+    const auto layers = request.layerProfile.totalLayers;
+    const auto degree = skeleton.stageTensorDegrees.front();
+    std::vector<std::uint64_t> weights = skeleton.stageRankWeights.empty() ?
+      std::vector<std::uint64_t>(degree, 1) : skeleton.stageRankWeights.front();
+    std::vector<std::vector<std::size_t>> tuples;
+    providerTuples(degree, tuples);
+    std::optional<NativeJointCandidate> best;
+    for (const auto& tuple : tuples) {
+      StageRuntime stage;
+      if (!buildStage(0, layers, tuple, weights, true, true, stage)) continue;
+      auto candidate = finishCandidate(skeleton.mode, {stage}, skeleton,
+                                       skeletonIndex, false);
+      if (candidate.roles.empty()) continue;
+      if (request.expectedCostOracle) {
+        auto scored = request.expectedCostOracle(candidate);
+        if (!scored) continue;
+        candidate.estimatedCostMs = *scored;
+      }
+      if (!best || candidate.estimatedCostMs < best->estimatedCostMs)
+        best = std::move(candidate);
+    }
+    return best;
+  }
+
+  std::optional<NativeJointCandidate>
+  solveHybrid(const NativeJointSkeleton& skeleton, std::uint32_t skeletonIndex) const
+  {
+    const auto layers = request.layerProfile.totalLayers;
+    const auto stageCount = skeleton.stageCount;
+    if (layers < stageCount) return std::nullopt;
+    // Enumerate each stage's provider tuples; all providers across the candidate
+    // must be distinct so per-Provider cold capacity stays exact and no host
+    // double-charges two stages.
+    std::vector<std::vector<std::vector<std::size_t>>> stageTuples(stageCount);
+    std::vector<std::vector<std::uint64_t>> stageWeights(stageCount);
+    for (std::size_t s = 0; s < stageCount; ++s) {
+      const auto degree = skeleton.stageTensorDegrees[s];
+      if (degree > request.providers.size()) return std::nullopt;
+      stageWeights[s] = skeleton.stageRankWeights.empty() ?
+        std::vector<std::uint64_t>(degree, 1) : skeleton.stageRankWeights[s];
+      providerTuples(degree, stageTuples[s]);
+      if (stageTuples[s].empty()) return std::nullopt;
+    }
+    std::optional<NativeJointCandidate> best;
+    std::vector<StageRuntime> chosen(stageCount);
+    std::vector<std::size_t> used;
+    const std::function<void(std::size_t)> assign = [&](std::size_t s) {
+      if (s == stageCount) {
+        auto candidate = finishCandidate(skeleton.mode, chosen, skeleton,
+                                         skeletonIndex, false);
+        if (candidate.roles.empty()) return;
+        if (request.expectedCostOracle) {
+          auto scored = request.expectedCostOracle(candidate);
+          if (!scored) return;
+          candidate.estimatedCostMs = *scored;
+        }
+        if (!best || candidate.estimatedCostMs < best->estimatedCostMs)
+          best = std::move(candidate);
+        return;
+      }
+      for (const auto& tuple : stageTuples[s]) {
+        bool disjoint = true;
+        for (const auto provider : tuple) {
+          if (std::find(used.begin(), used.end(), provider) != used.end()) {
+            disjoint = false;
+            break;
+          }
+        }
+        if (!disjoint) continue;
+        // Boundary cuts: enumerate every contiguous split of the layers across
+        // the stage count once, then assign providers. This keeps the hybrid
+        // search exact and bounded for the small maintained stage counts.
+        for (const auto provider : tuple) used.push_back(provider);
+        const auto begin = s == 0 ? std::uint64_t{0} : chosen[s - 1].layerEnd;
+        const auto lastEnd = layers - (stageCount - s - 1);
+        for (std::uint64_t end = begin + 1; end <= lastEnd; ++end) {
+          if (s + 1 == stageCount && end != layers) continue;
+          StageRuntime stage;
+          if (!buildStage(begin, end, tuple, stageWeights[s], s == 0,
+                          s + 1 == stageCount, stage)) {
+            continue;
+          }
+          chosen[s] = std::move(stage);
+          assign(s + 1);
+          chosen[s] = StageRuntime{};
+        }
+        for (std::size_t i = 0; i < tuple.size(); ++i) used.pop_back();
+      }
+    };
+    assign(0);
+    return best;
+  }
+
+  std::size_t m_maxStages = 4;
+};
+
+} // namespace
+
+NativeJointSplitPlacementResult
+NativeJointSplitPlacementCoordinator::run(const NativeJointSplitPlacementRequest& request) const
+{
+  const auto started = std::chrono::steady_clock::now();
+  Solver solver(request, m_maxStages);
+  NativeJointSplitPlacementResult result;
+  auto skeletons = request.skeletons.empty() ?
+    defaultSkeletons(request.layerProfile.totalLayers) : request.skeletons;
+  for (std::size_t index = 0; index < skeletons.size(); ++index) {
+    const auto elapsed = std::chrono::duration<double, std::milli>(
+      std::chrono::steady_clock::now() - started).count();
+    if (elapsed >= request.maxPolicyMs) {
+      result.budgetExhausted = true;
+      break;
+    }
+    const auto& skeleton = skeletons[index];
+    skeleton.validate();
+    if (skeleton.stageCount > m_maxStages) continue;
+    std::optional<NativeJointCandidate> candidate;
+    switch (skeleton.mode) {
+      case NativeJointSkeletonMode::SINGLE:
+      case NativeJointSkeletonMode::PIPELINE:
+        candidate = solver.solvePipeline(skeleton, static_cast<std::uint32_t>(index));
+        break;
+      case NativeJointSkeletonMode::TENSOR_PARALLEL:
+        candidate = solver.solveTensorParallel(skeleton, static_cast<std::uint32_t>(index));
+        break;
+      case NativeJointSkeletonMode::HYBRID:
+        candidate = solver.solveHybrid(skeleton, static_cast<std::uint32_t>(index));
+        break;
+    }
+    ++result.skeletonsEvaluated;
+    if (candidate) result.candidates.push_back(std::move(*candidate));
+  }
+  // Deterministic Top-B ranking, then deduplicate identical physical layouts.
+  std::sort(result.candidates.begin(), result.candidates.end(),
+    [](const auto& left, const auto& right) {
+      if (left.estimatedCostMs != right.estimatedCostMs)
+        return left.estimatedCostMs < right.estimatedCostMs;
+      if (left.skeletonIndex != right.skeletonIndex)
+        return left.skeletonIndex < right.skeletonIndex;
+      if (left.stageProviders != right.stageProviders)
+        return left.stageProviders < right.stageProviders;
+      return left.stageLayers < right.stageLayers;
+    });
+  std::vector<NativeJointCandidate> unique;
+  std::set<std::string> seen;
+  for (auto& candidate : result.candidates) {
+    std::ostringstream signature;
+    for (const auto& role : candidate.roles) {
+      signature << role.provider << '|' << role.layerBegin << '-' << role.layerEnd
+                << '|' << role.rank << '|' << role.tensorDegree << '|'
+                << role.rankWeight << ';';
+    }
+    if (!seen.insert(signature.str()).second) continue;
+    unique.push_back(std::move(candidate));
+    if (unique.size() >= request.maxCandidates) break;
+  }
+  result.candidates = std::move(unique);
+  return result;
+}
+
+std::optional<NativeJointCandidate>
+NativeJointSplitPlacementCoordinator::solve(
+  const NativeJointSplitPlacementRequest& request, const NativeJointSkeleton& skeleton,
+  const std::vector<NativeJointAnchor>& anchors) const
+{
+  skeleton.validate();
+  if (skeleton.stageCount > m_maxStages) return std::nullopt;
+  auto scoped = request;
+  scoped.anchors = anchors;
+  scoped.maxCandidates = 1;
+  scoped.maxPolicyMs = std::max(scoped.maxPolicyMs, 60'000.0);
+  scoped.skeletons = {skeleton};
+  Solver solver(scoped, m_maxStages);
+  switch (skeleton.mode) {
+    case NativeJointSkeletonMode::SINGLE:
+    case NativeJointSkeletonMode::PIPELINE:
+      return solver.solvePipeline(skeleton, 0);
+    case NativeJointSkeletonMode::TENSOR_PARALLEL:
+      return solver.solveTensorParallel(skeleton, 0);
+    case NativeJointSkeletonMode::HYBRID:
+      return solver.solveHybrid(skeleton, 0);
+  }
+  return std::nullopt;
+}
+
+} // namespace ndnsf::di

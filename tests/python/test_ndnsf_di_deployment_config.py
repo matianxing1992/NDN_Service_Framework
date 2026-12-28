@@ -10311,3 +10311,320 @@ def test_shared_gpu_device_requires_explicit_sharing(ops, deployment):
     frozen = parser.load_deployment(write_config(root, config))
     assert [actor['resources']['gpu_devices'] for actor in frozen['actors']
             if actor['kind'] == 'provider'] == [['0'], ['0']]
+
+
+def _spec295_calibration(root, schema=None, raw=None):
+    path = root / "spec295-calibration.json"
+    payload = raw if raw is not None else json.dumps(
+        {"schema": schema or "ndnsf-di-cpu-calibration-v2"}).encode()
+    path.write_bytes(payload)
+    return dict(path=path.name, sha256="sha256:" + hashlib.sha256(payload).hexdigest())
+
+
+def _spec295_adaptive_deployment(root, config, *, score="request-cost-v2",
+                                 profile=True, adaptive=True):
+    """A MiniNDN deployment whose catalog requests the Spec 295 adaptive splitter."""
+    _independent_deployment(root, config)
+    request = config["requester"]["request"]
+    request.update(
+        placement_strategy="native-observation-aware-v4", max_candidates=8,
+        max_policy_ms=2000, independent_requests=True,
+        placement_score_mode=score, require_resource_evidence=True,
+        placement_calibration=_spec295_calibration(root))
+    for row in config["actors"]:
+        if row["kind"] == "provider":
+            row["resources"]["gpu_devices"] = []
+    catalog = config["requester"]["catalog"]
+    catalog["splitter"] = {
+        "kind": "QWEN", "roles": ["/LLM/Pipeline/Stage/0"],
+        "layer_ranges": [[0, 28]], "tensor_degrees": [1]}
+    if adaptive:
+        catalog["splitter"]["adaptive"] = True
+    if profile:
+        catalog["splitter"]["layer_resource_profile"] = {
+            "layers": 28, "hidden": 1024, "vocab": 151936,
+            "weight_bytes": 985894912, "embedding_bytes": 200000000,
+            "kv_bytes_per_token": 131072, "activation_bytes": 536870912,
+            "workspace_bytes": 536870912, "transient_bytes": 536870912}
+    return config
+
+
+def test_spec295_request_cost_v2_accepts_v2_calibration_and_turns(ops, minindn_deployment):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config, adaptive=False)
+    request = config["requester"]["request"]
+    request["expected_turns"] = 5
+    loaded = parser.load_deployment(write_config(root, config))
+    assert loaded["requester"]["request"]["placement_score_mode"] == "request-cost-v2"
+    assert loaded["requester"]["request"]["expected_turns"] == 5
+    assert loaded["requester"]["request"]["max_policy_ms"] == 2000
+    # A v1 calibration object and an empty legacy object stay valid.
+    for schema, raw in (("ndnsf-di-cpu-calibration-v1", None), (None, b"{}")):
+        request["placement_calibration"] = _spec295_calibration(root, schema, raw)
+        assert parser.load_deployment(write_config(root, config))[
+            "requester"]["request"]["placement_calibration"]["sha256"].startswith("sha256:")
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"expected_turns": 0}, "expected_turns"),
+    ({"expected_turns": True}, "expected_turns"),
+    ({"expected_turns": "5"}, "expected_turns"),
+    ({"queue_wait_bound_ms_per_item": 0}, "queue_wait_bound_ms_per_item"),
+    ({"queue_wait_bound_ms_per_item": -1}, "queue_wait_bound_ms_per_item"),
+    ({"queue_wait_bound_ms_per_item": True}, "queue_wait_bound_ms_per_item"),
+    ({"max_policy_ms": 2001}, "max_policy_ms"),
+    ({"max_policy_ms": 0}, "max_policy_ms"),
+])
+def test_spec295_request_cost_v2_rejects_out_of_range_fields(
+        ops, minindn_deployment, change, message):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config, adaptive=False)
+    config["requester"]["request"].update(change)
+    with pytest.raises(parser.DeploymentConfigError, match=message):
+        parser.load_deployment(write_config(root, config))
+
+
+def test_spec295_request_cost_v2_requires_calibration(ops, minindn_deployment):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config, adaptive=False)
+    config["requester"]["request"].pop("placement_calibration")
+    with pytest.raises(parser.DeploymentConfigError, match="placement_calibration"):
+        parser.load_deployment(write_config(root, config))
+
+
+@pytest.mark.parametrize("raw, message", [
+    (b"not json", "placement_calibration"),
+    (b"[]", "placement_calibration"),
+    (b'{"schema":"ndnsf-di-cpu-calibration-v9"}', "placement_calibration"),
+])
+def test_spec295_rejects_malformed_or_unknown_calibration(ops, minindn_deployment, raw, message):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config, adaptive=False)
+    config["requester"]["request"]["placement_calibration"] = _spec295_calibration(
+        root, raw=raw)
+    with pytest.raises(parser.DeploymentConfigError, match=message):
+        parser.load_deployment(write_config(root, config))
+
+
+def test_spec295_adaptive_catalog_accepts_request_cost_v2(ops, minindn_deployment):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config)
+    loaded = parser.load_deployment(write_config(root, config))
+    request = loaded["requester"]["request"]
+    assert request["placement_score_mode"] == "request-cost-v2"
+    assert request["max_candidates"] == 8
+    assert request["max_policy_ms"] == 2000
+    assert loaded["requester"]["catalog"]["splitter"]["adaptive"] is True
+    assert loaded["requester"]["catalog"]["splitter"]["layer_resource_profile"]["layers"] == 28
+    # A request-level queue-wait hint is accepted as a positive number.
+    config["requester"]["request"]["queue_wait_bound_ms_per_item"] = 12.5
+    assert parser.load_deployment(write_config(root, config))[
+        "requester"]["request"]["queue_wait_bound_ms_per_item"] == 12.5
+
+
+def test_spec295_adaptive_catalog_with_legacy_score_mode_is_bounded(ops, minindn_deployment):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(
+        root, config, score="preparation-and-network")
+    request = config["requester"]["request"]
+    request.pop("placement_calibration")
+    request["max_policy_ms"] = 1000
+    assert parser.load_deployment(write_config(root, config))[
+        "requester"]["request"]["max_policy_ms"] == 1000
+    request["max_policy_ms"] = 2001
+    with pytest.raises(parser.DeploymentConfigError, match="max_policy_ms"):
+        parser.load_deployment(write_config(root, config))
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"max_policy_ms": 2001}, "max_policy_ms"),
+    ({"max_policy_ms": 60000}, "max_policy_ms"),
+    ({"max_candidates": 1}, "max_candidates"),
+    ({"max_candidates": 17}, "max_candidates"),
+    ({"max_candidates": None}, "max_candidates"),
+    ({"max_policy_ms": None}, "max_policy_ms"),
+])
+def test_spec295_adaptive_catalog_rejects_unbounded_search(
+        ops, minindn_deployment, change, message):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config)
+    request = config["requester"]["request"]
+    for key, value in change.items():
+        if value is None:
+            request.pop(key)
+        else:
+            request[key] = value
+    with pytest.raises(parser.DeploymentConfigError, match=message):
+        parser.load_deployment(write_config(root, config))
+
+
+def test_spec295_adaptive_catalog_requires_layer_resource_profile(ops, minindn_deployment):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config, profile=False)
+    with pytest.raises(parser.DeploymentConfigError, match="layer_resource_profile"):
+        parser.load_deployment(write_config(root, config))
+    profile = config["requester"]["catalog"]["splitter"].setdefault(
+        "layer_resource_profile", {})
+    profile.update(layers=28, hidden=1024, vocab=151936, weight_bytes=985894912,
+                   embedding_bytes=200000000, kv_bytes_per_token=131072,
+                   activation_bytes=536870912, workspace_bytes=536870912,
+                   transient_bytes=536870912)
+    assert parser.load_deployment(write_config(root, config))["requester"][
+        "catalog"]["splitter"]["layer_resource_profile"]["layers"] == 28
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"layers": 0}, "layer_resource_profile"),
+    ({"layers": True}, "layer_resource_profile"),
+    ({"hidden": -1}, "layer_resource_profile"),
+    ({"kv_bytes_per_token": -1}, "layer_resource_profile"),
+    ({"weight_bytes": 1.5}, "layer_resource_profile"),
+    ({"unknown": 1}, "layer_resource_profile"),
+    ({"ref_context_tokens": 0}, "layer_resource_profile"),
+])
+def test_spec295_rejects_invalid_layer_resource_profile(
+        ops, minindn_deployment, change, message):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config)
+    profile = config["requester"]["catalog"]["splitter"]["layer_resource_profile"]
+    if "ref_context_tokens" in change:
+        profile.pop("kv_bytes_per_token", None)
+        profile["kv_bytes_at_ref_context"] = 16 * 1024 * 1024
+    profile.update(change)
+    with pytest.raises(parser.DeploymentConfigError, match=message):
+        parser.load_deployment(write_config(root, config))
+
+
+def test_spec295_layer_resource_profile_accepts_ref_context_alternative(
+        ops, minindn_deployment):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config)
+    profile = config["requester"]["catalog"]["splitter"]["layer_resource_profile"]
+    profile.pop("kv_bytes_per_token")
+    profile.update(ref_context_tokens=128, kv_bytes_at_ref_context=16 * 1024 * 1024)
+    assert parser.load_deployment(write_config(root, config))["requester"]["catalog"][
+        "splitter"]["layer_resource_profile"]["ref_context_tokens"] == 128
+
+
+@pytest.mark.parametrize("link, accepted", [
+    ({"jitter_us": 0}, True), ({"jitter_us": 1000}, True), ({"jitter_us": 100000}, True),
+    ({"loss_percent": 0}, True), ({"loss_percent": 1}, True),
+    ({"loss_percent": 2.5}, True), ({"loss_percent": 100}, True),
+    ({"jitter_us": 1000, "loss_percent": 1.5}, True),
+    ({"jitter_us": -1}, False), ({"jitter_us": 100001}, False),
+    ({"jitter_us": True}, False), ({"jitter_us": "5"}, False), ({"jitter_us": 1.5}, False),
+    ({"loss_percent": -0.1}, False), ({"loss_percent": 100.1}, False),
+    ({"loss_percent": True}, False), ({"loss_percent": "1"}, False),
+])
+def test_minindn_egress_optional_jitter_and_loss(ops, minindn_deployment, link, accepted):
+    parser, _ = ops
+    base, config = minindn_deployment
+    row = {"from": "a", "to": "b", "mbps": 20, "delay_us": 500,
+           "queue_packets": 100, **link}
+    config["platform"]["egress"] = [row]
+    if accepted:
+        loaded = parser.load_deployment(write_config(base, config))
+        assert loaded["platform"]["egress"] == [row]
+    else:
+        with pytest.raises(parser.DeploymentConfigError, match="platform.egress"):
+            parser.load_deployment(write_config(base, config))
+
+
+def test_spec295_minindn_netem_arguments_keep_defaults_and_add_optional_fields(
+        ops, minindn_deployment):
+    parser, _ = ops
+    module = importlib.import_module("_spec217_ops.minindn")
+    base = {"queue_packets": 100, "delay_us": 500, "mbps": 20}
+    assert module.egress_netem_arguments(base, 20, "a-eth0") == [
+        "tc", "qdisc", "replace", "dev", "a-eth0", "root", "handle", "7:",
+        "netem", "limit", "100", "delay", "500us", "rate", "20mbit"]
+    assert module.egress_netem_arguments(
+        dict(base, jitter_us=1000), 20, "a-eth0") == [
+        "tc", "qdisc", "replace", "dev", "a-eth0", "root", "handle", "7:",
+        "netem", "limit", "100", "delay", "500us", "1000us", "rate", "20mbit"]
+    assert module.egress_netem_arguments(
+        dict(base, loss_percent=2.5), 20, "a-eth0") == [
+        "tc", "qdisc", "replace", "dev", "a-eth0", "root", "handle", "7:",
+        "netem", "limit", "100", "delay", "500us", "rate", "20mbit", "loss", "2.5%"]
+    assert module.egress_netem_arguments(
+        dict(base, jitter_us=0, loss_percent=0), 20, "a-eth0") == [
+        "tc", "qdisc", "replace", "dev", "a-eth0", "root", "handle", "7:",
+        "netem", "limit", "100", "delay", "500us", "0us", "rate", "20mbit",
+        "loss", "0%"]
+    assert module.egress_netem_arguments(
+        dict(base, jitter_us=100, loss_percent=1), 50, "a-eth0") == [
+        "tc", "qdisc", "replace", "dev", "a-eth0", "root", "handle", "7:",
+        "netem", "limit", "100", "delay", "500us", "100us", "rate", "50mbit",
+        "loss", "1%"]
+
+
+def test_spec295_minindn_shape_applies_optional_jitter_and_loss(
+        ops, minindn_deployment, monkeypatch, tmp_path):
+    parser, _ = ops
+    module = importlib.import_module("_spec217_ops.minindn")
+    base, config = minindn_deployment
+    row = {"from": "a", "to": "b", "mbps": 20, "delay_us": 500,
+           "queue_packets": 100, "jitter_us": 1000, "loss_percent": 1.5}
+    config["platform"]["egress"] = [row]
+    loaded = parser.load_deployment(write_config(base, config))
+    state = dict(boot_id="a" * 32, configuration_sha256="b" * 64)
+    directory = tmp_path / "shape"
+    module.cluster._private_directory(directory)
+    facility = module.MiniNdnFacility(loaded, directory, state, time.monotonic() + 10)
+    facility.egress = [("a", "a-eth0", "10.0.0.2", loaded["platform"]["egress"][0])]
+    calls = []
+
+    class Child:
+        returncode = 0
+        def __init__(self, argv):
+            self.argv = argv
+        def communicate(self, **kwargs):
+            if self.argv[1:4] == ["-j", "route", "get"]:
+                return b'[{"dev":"a-eth0"}]', b""
+            if self.argv[1:3] == ["-j", "-s"]:
+                return b'[{"kind":"netem","handle":"7:","root":true}]', b""
+            return b"", b""
+        def poll(self):
+            return 0
+        def wait(self):
+            return 0
+
+    def launch(source):
+        def run(argv, **kwargs):
+            calls.append((source, list(argv)))
+            return Child(list(argv))
+        return run
+
+    monkeypatch.setattr(facility, "launcher", launch)
+    facility.shape(directory, lambda: None, "initial")
+    netem = [argv for source, argv in calls if "netem" in argv]
+    assert netem == [["tc", "qdisc", "replace", "dev", "a-eth0", "root",
+                      "handle", "7:", "netem", "limit", "100", "delay",
+                      "500us", "1000us", "rate", "20mbit", "loss", "1.5%"]]
+    evidence = json.loads((directory / "egress-initial.json").read_text())
+    assert evidence["interfaces"][0]["target"] == loaded["platform"]["egress"][0]
+
+
+def test_spec295_provider_queue_wait_bound_parameter(ops, minindn_deployment):
+    parser, _ = ops
+    root, config = minindn_deployment
+    provider = next(actor for actor in config["actors"] if actor["kind"] == "provider")
+    provider.setdefault("parameters", {})["queue-wait-bound-ms-per-item"] = 0
+    assert parser.load_deployment(write_config(root, config))["actors"][-2][
+        "parameters"]["queue-wait-bound-ms-per-item"] == 0
+    provider["parameters"]["queue-wait-bound-ms-per-item"] = 25
+    assert parser.load_deployment(write_config(root, config))["actors"][-2][
+        "parameters"]["queue-wait-bound-ms-per-item"] == 25
+    provider["parameters"]["queue-wait-bound-ms-per-item"] = -1
+    with pytest.raises(parser.DeploymentConfigError, match="queue-wait-bound-ms-per-item"):
+        parser.load_deployment(write_config(root, config))
