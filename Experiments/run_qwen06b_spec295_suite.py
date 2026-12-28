@@ -710,6 +710,7 @@ def _provider_resources(provider: dict, index: int, link: dict) -> dict:
         # Tier B provider rows do not carry disk_media (only Tier A does);
         # the maintained MiniNDN CPU host uses nvme for local assembly.
         "disk-media": provider.get("disk_media", "nvme"),
+        "exact-packet-disk-mib": min(1024, disk_mib),
         "nic-interface": f"provider{index}-eth0",
         "workers": max(1, int(provider["worker_count"])),
     }
@@ -1239,21 +1240,32 @@ def parse_requester_statistics(path: Path) -> list:
             row = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if row.get("type") != "request":
-            continue
-        start = row.get("startedSteadyNs")
-        finish = row.get("finishedSteadyNs")
-        wall = None if start is None or finish is None else (finish - start) / 1e6
-        turns.append(
-            {
-                "turn": row.get("turn"),
-                "completed": row.get("completed"),
-                "wall_ms": wall,
-                "requestId": row.get("requestId"),
-                "planDigest": row.get("planDigest"),
-                "observedEvents": row.get("observedEvents"),
-            }
-        )
+        row_type = row.get("type")
+        if row_type == "request":
+            start = row.get("startedSteadyNs")
+            finish = row.get("finishedSteadyNs")
+            wall = None if start is None or finish is None else (finish - start) / 1e6
+            turns.append(
+                {
+                    "turn": row.get("turn"),
+                    "completed": row.get("completed"),
+                    "wall_ms": wall,
+                    "requestId": row.get("requestId"),
+                    "planDigest": row.get("planDigest"),
+                    "observedEvents": row.get("observedEvents"),
+                }
+            )
+        elif row_type == "workload-request":
+            turns.append(
+                {
+                    "turn": row.get("requestIndex"),
+                    "completed": bool(row.get("responseStatus")),
+                    "wall_ms": row.get("elapsedMs"),
+                    "requestId": row.get("requestId"),
+                    "planDigest": row.get("planDigest"),
+                    "observedEvents": None,
+                }
+            )
     return turns
 
 
@@ -1734,6 +1746,7 @@ def run_attempt(run: dict, attempt: int, args, *, base_profile: dict,
     result = finalize_result(result, attempt_dir, state, state_path, Path(args.prefix),
                              oracle_log=oracle_log, work_root=work_root)
     shutil.rmtree(work_root, ignore_errors=True)
+    shutil.rmtree(shared_cache, ignore_errors=True)
     return result
 
 
@@ -1898,6 +1911,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="explicit deployment mode: run check/up/oracle without profile generation")
     parser.add_argument("--scenario-id", default=None,
                         help="restrict S1..S8 runs to one scenario id (or name a --deployment scenario)")
+    parser.add_argument("--run-ids", type=Path, default=None,
+                        help="optional file with one run_id per line to filter expanded runs")
     parser.add_argument("--all", action="store_true",
                         help="with --deployment: run the whole explicit deployment set")
     parser.add_argument("--attempts", type=int, default=2,
@@ -2019,6 +2034,26 @@ def main(argv=None) -> int:
             return 2
         suites = None if args.suite == "all" else [args.suite]
         runs = expand_runs(manifest, suites=suites, scenario_id=args.scenario_id)
+        if args.run_ids is not None:
+            if not args.run_ids.is_file():
+                print(f"ERROR: run-ids file not found: {args.run_ids}", file=sys.stderr)
+                return 2
+            wanted = {
+                line.strip()
+                for line in args.run_ids.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            }
+            order = [
+                line.strip()
+                for line in args.run_ids.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.strip().startswith("#")
+            ]
+            by_id = {run["run_id"]: run for run in runs if run["run_id"] in wanted}
+            missing = [rid for rid in order if rid not in by_id]
+            if missing:
+                print(f"ERROR: unknown run_ids in {args.run_ids}: {missing[:10]}", file=sys.stderr)
+                return 2
+            runs = [by_id[rid] for rid in order]
         if not runs:
             print("ERROR: no runs selected", file=sys.stderr)
             return 2

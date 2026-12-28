@@ -448,7 +448,7 @@ main(int argc, char** argv)
         {"single", runStrategy("single", makeRequest(providers, v2Edges, {sSingle}, 1))},
         {"pp-equal", runStrategy("pp-equal", makeRequest(providers, v2Edges, {sPp2}, 1))},
         {"pp-2", runStrategy("pp-2", makeRequest(providers, v2Edges, {sPp2}, 4))},
-        {"pp-3", runStrategy("pp-3", makeRequest(providers, v2Edges, {sPp3}, 4))},
+        {"pp-3-equal", runStrategy("pp-3-equal", makeRequest(providers, v2Edges, {sPp3}, 4))},
         {"pp-4", runStrategy("pp-4", makeRequest(providers, v2Edges, {sPp4}, 4))},
         {"tp-2-sym", runStrategy("tp-2-sym", makeRequest(providers, v2Edges, {sTpSym}, 2))},
         {"tp-2-asym", runStrategy("tp-2-asym", makeRequest(providers, v2Edges, {sTpAsym}, 2))},
