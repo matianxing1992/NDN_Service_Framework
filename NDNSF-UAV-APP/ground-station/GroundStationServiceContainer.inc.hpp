@@ -1246,7 +1246,7 @@ public:
 
         if (const auto commandIt = m_commandByDrone.find(droneId);
             commandIt != m_commandByDrone.end()) {
-          const auto& command = commandIt->second;
+          const auto& command = commandIt->second.latest;
           RuntimeCommandSnapshot runtimeCommand;
           runtimeCommand.command = command.command;
           runtimeCommand.lifecycle = commandLifecycle(command);
@@ -1441,7 +1441,7 @@ public:
     if (found == m_commandByDrone.end()) {
       return std::nullopt;
     }
-    return found->second;
+    return found->second.latest;
   }
 
   std::optional<SafetyState>
@@ -1890,27 +1890,22 @@ public:
     {
       std::mutex mutex;
       bool done = false;
-      bool ok = false;
-      std::string ackResult = "unknown";
     };
     const auto state = std::make_shared<AsyncCommandState>();
-    updateCommandState(FlightCommandState::makePending(
+    const auto generation = updateCommandState(FlightCommandState::makePending(
       droneId, commandName, requestStartMs, m_timeoutMs));
     auto releaseInFlight = [this, isManualControl, isEmergencyStop] {
       mavlinkInFlightFlag(isManualControl, isEmergencyStop) = false;
     };
     auto finishTimeout = [this, state, releaseInFlight, droneId, commandName,
-                          requestStartMs] {
+                          requestStartMs, generation] {
       {
         std::lock_guard<std::mutex> guard(state->mutex);
         if (state->done) {
           return;
         }
         state->done = true;
-        state->ok = false;
-        state->ackResult = "timeout";
       }
-      releaseInFlight();
       const auto timeoutMs = nowMilliseconds();
       NDN_LOG_INFO("UAV_CONTROL_COMMAND phase=timeout drone=" << droneId
                    << " command=" << commandName
@@ -1919,13 +1914,14 @@ public:
                    << " accepted=false reason=timeout");
       auto timeoutState = FlightCommandState::makeTimeout(
         droneId, commandName, requestStartMs, timeoutMs, m_timeoutMs);
-      updateCommandState(timeoutState);
+      updateCommandState(timeoutState, generation);
+      releaseInFlight();
       publishStatus("MAVLink " + commandName +
                     " timed out for drone=" + droneId +
                     " accepted=false ack=timeout forwarded_bytes=0" +
                     " detail=operator-timeout-decision");
     };
-    auto finishBlocked = [this, state, releaseInFlight, droneId, commandName](
+    auto finishBlocked = [this, state, releaseInFlight, droneId, commandName, generation](
                            const std::string& reason) {
       {
         std::lock_guard<std::mutex> guard(state->mutex);
@@ -1933,11 +1929,9 @@ public:
           return;
         }
         state->done = true;
-        state->ok = false;
-        state->ackResult = "blocked";
       }
+      recordBlockedCommand(droneId, commandName, reason, generation);
       releaseInFlight();
-      recordBlockedCommand(droneId, commandName, reason);
       NDN_LOG_INFO("UAV_CONTROL_COMMAND phase=blocked drone=" << droneId
                    << " command=" << commandName
                    << " timestamp_ms=" << nowMilliseconds()
@@ -1949,7 +1943,7 @@ public:
       droneIdentity(m_config, droneId),
       m_config.serviceMavlinkExecute,
       payload,
-      [this, state, commandName, isManualControl, isEmergencyStop, droneId,
+      [this, state, commandName, droneId, generation,
        requestStartMs, deadline, releaseInFlight, finishTimeout](
         const std::string& responsePayload) {
         const auto fields = decodeFields(responsePayload);
@@ -1964,8 +1958,6 @@ public:
         }
         const auto accepted = fieldOr(fields, "accepted", "false");
         const auto ackResult = fieldOr(fields, "ack_result", "unknown");
-        const bool ok = accepted == "true" &&
-                        (ackResult == "accepted" || ackResult.rfind("mock", 0) == 0);
         if (std::chrono::steady_clock::now() >= deadline) {
           finishTimeout();
           return;
@@ -1979,11 +1971,9 @@ public:
             return;
           }
           state->done = true;
-          state->ok = ok;
-          state->ackResult = ackResult;
         }
+        updateCommandState(commandState, generation);
         releaseInFlight();
-        updateCommandState(commandState);
         const auto bytes = fieldOr(fields, "forwarded_bytes", "0");
         const auto fcState = fieldOr(fields, "fc_state", "");
         const auto altitude = fieldOr(fields, "altitude_m", "");
@@ -2073,8 +2063,8 @@ public:
     auto pendingState = FlightCommandState::makePending(
       droneId, commandName, requestStartMs, m_timeoutMs);
     pendingState.detail = "sync-targeted-request-sent";
-    updateCommandState(pendingState);
-    auto finishTimeout = [this, state, droneId, commandName, requestStartMs] {
+    const auto generation = updateCommandState(pendingState);
+    auto finishTimeout = [this, state, droneId, commandName, requestStartMs, generation] {
       std::lock_guard<std::mutex> guard(state->mutex);
       if (state->done) {
         return;
@@ -2084,14 +2074,14 @@ public:
       state->ackResult = "timeout";
       const auto timeoutMs = nowMilliseconds();
       updateCommandState(FlightCommandState::makeTimeout(
-        droneId, commandName, requestStartMs, timeoutMs, m_timeoutMs));
+        droneId, commandName, requestStartMs, timeoutMs, m_timeoutMs), generation);
       publishStatus("MAVLink " + commandName +
                     " timed out for drone=" + droneId +
                     " accepted=false ack=timeout forwarded_bytes=0" +
                     " detail=operator-timeout-decision");
       state->cv.notify_all();
     };
-    auto finishAdmissionRejected = [this, state, droneId, commandName](
+    auto finishAdmissionRejected = [this, state, droneId, commandName, generation](
                                      const std::string& reason) {
       {
         std::lock_guard<std::mutex> guard(state->mutex);
@@ -2101,15 +2091,15 @@ public:
         state->done = true;
         state->ok = false;
         state->ackResult = "lease-blocked";
+        recordBlockedCommand(droneId, commandName, reason, generation);
       }
-      recordBlockedCommand(droneId, commandName, reason);
       state->cv.notify_all();
     };
     postTargetedRequest(
       droneIdentity(m_config, droneId),
       m_config.serviceMavlinkExecute,
       payload,
-      [this, state, droneId, commandName, requestStartMs, deadline, finishTimeout](
+      [this, state, droneId, commandName, requestStartMs, deadline, generation, finishTimeout](
         const std::string& responsePayload) {
         const auto fields = decodeFields(responsePayload);
         const auto ackResult = fieldOr(fields, "ack_result", "unknown");
@@ -2137,7 +2127,7 @@ public:
             state->done = true;
             state->ok = ok;
             state->ackResult = ackResult;
-            updateCommandState(commandState);
+            updateCommandState(commandState, generation);
             state->cv.notify_all();
             return;
           }
@@ -6808,14 +6798,23 @@ private:
     return m_mavlinkCommandInFlight;
   }
 
-  void
-  updateCommandState(const FlightCommandState& command)
+  // Different command classes can overlap on one drone. Keep every outcome in
+  // history, but only the latest invocation can change the current display.
+  uint64_t
+  updateCommandState(const FlightCommandState& command,
+                     std::optional<uint64_t> generation = std::nullopt)
   {
     if (command.droneId.empty() || command.droneId == "unknown") {
-      return;
+      return 0;
     }
     std::lock_guard<std::mutex> guard(m_telemetryMutex);
-    m_commandByDrone[command.droneId] = command;
+    auto& current = m_commandByDrone[command.droneId];
+    if (!generation) {
+      ++current.generation;
+    }
+    if (!generation || *generation == current.generation) {
+      current.latest = command;
+    }
     auto runtimeCommand = RuntimeCommandSnapshot{
       command.command,
       commandLifecycle(command),
@@ -6830,6 +6829,7 @@ private:
       commandHistory.erase(commandHistory.begin());
     }
     NDN_LOG_INFO("GS_COMMAND_STATE " << command.statusLine());
+    return current.generation;
   }
 
   CommandLifecycle
@@ -6852,7 +6852,7 @@ private:
 
   void
   recordBlockedCommand(const std::string& droneId, const std::string& commandName,
-                       const std::string& reason)
+                       const std::string& reason, std::optional<uint64_t> generation = std::nullopt)
   {
     updateCommandState(FlightCommandState{
       droneId,
@@ -6866,7 +6866,7 @@ private:
       "0",
       reason,
       nowMilliseconds(),
-    });
+    }, generation);
   }
 
   bool
@@ -10416,7 +10416,12 @@ private:
   std::map<std::string, MissionState> m_missionByDrone;
   std::map<std::string, VideoState> m_videoByDrone;
   std::map<std::string, VideoAdaptiveState> m_videoAdaptiveByDrone;
-  std::map<std::string, FlightCommandState> m_commandByDrone;
+  struct DroneCommandState
+  {
+    FlightCommandState latest;
+    uint64_t generation = 0;
+  };
+  std::map<std::string, DroneCommandState> m_commandByDrone;
   std::map<std::string, std::vector<RuntimeCommandSnapshot>> m_commandHistoryByDrone;
   std::map<std::string, SafetyState> m_safetyByDrone;
   ndn::Name m_streamPrefix;

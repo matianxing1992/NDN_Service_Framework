@@ -3,6 +3,8 @@
 #include "tests/fixtures/uav-tracking-core-flow.hpp"
 #include "ndn-service-framework/utils.hpp"
 
+#include <future>
+
 namespace {
 
 std::unique_ptr<Gtk::Main> trackingGtkRuntime;
@@ -826,6 +828,53 @@ BOOST_FIXTURE_TEST_CASE(AsyncCommandPublishesAndAcceptsMatchingResponse,
   shutdown();
 }
 
+BOOST_FIXTURE_TEST_CASE(OlderReplyPreservesNewerCommandOnSameDrone, MainAppTrackingFixture)
+{
+  using namespace std::chrono;
+  using Access = GroundStationTrackingTestAccess;
+  auto publication = std::make_shared<SyncRequestPublication>();
+  const auto provider = Access::droneProvider(*runtime, "UAV1");
+  Access::installLocalUser(*runtime, environment->userFace(),
+    {{provider, UavRuntimeConfig{}.serviceMavlinkExecute}}, publication);
+
+  // Ordinary and emergency commands have independent in-flight slots.
+  BOOST_REQUIRE(runtime->sendMavlinkCommandToDrone("UAV1", "start_mission"));
+  BOOST_REQUIRE(Access::pumpOwnFace(*runtime, [&] {
+    return publication->publicationCount() == 1U;
+  }, seconds(2)));
+  const auto first = publication->publishedRequestId();
+  BOOST_REQUIRE(runtime->sendMavlinkCommandToDrone("UAV1", "emergency_stop"));
+  BOOST_REQUIRE(Access::pumpOwnFace(*runtime, [&] {
+    return publication->publicationCount() == 2U;
+  }, seconds(2)));
+  const auto next = publication->publishedRequestId();
+  BOOST_REQUIRE(first != next);
+  BOOST_REQUIRE(Access::deliverResponse(*runtime, first, provider,
+    {{"drone_id", "UAV1"}, {"command", "start_mission"},
+     {"ack_result", "accepted"}, {"accepted", "true"}, {"detail", "earlier"}}));
+  BOOST_CHECK(!Access::mavlinkCommandInFlight(*runtime));
+  auto command = runtime->commandForDrone("UAV1");
+  BOOST_REQUIRE(command);
+  BOOST_CHECK_EQUAL(command->command, "emergency_stop");
+  BOOST_CHECK_EQUAL(command->ackResult, "unknown");
+  const auto snapshot = runtime->runtimeSnapshot();
+  const auto* drone = snapshot.findDrone("UAV1");
+  BOOST_REQUIRE(drone);
+  BOOST_CHECK_EQUAL(drone->commandStates.count("emergency_stop"), 1U);
+  BOOST_REQUIRE_EQUAL(drone->commandHistory.size(), 3U);
+  BOOST_CHECK_EQUAL(drone->commandHistory.back().detail, "earlier");
+
+  BOOST_REQUIRE(Access::deliverResponse(*runtime, next, provider,
+    {{"drone_id", "UAV1"}, {"command", "emergency_stop"},
+     {"ack_result", "accepted"}, {"accepted", "true"}, {"detail", "latest"}}));
+  command = runtime->commandForDrone("UAV1");
+  BOOST_REQUIRE(command);
+  BOOST_CHECK_EQUAL(command->command, "emergency_stop");
+  BOOST_CHECK_EQUAL(command->detail, "latest");
+  Access::clearLocalUser(*runtime);
+  shutdown();
+}
+
 BOOST_FIXTURE_TEST_CASE(RevokedLeaseWhileAsyncCommandQueuedBlocksAtDispatch,
                         MainAppTrackingFixture)
 {
@@ -963,12 +1012,11 @@ BOOST_FIXTURE_TEST_CASE(LateReplyForTimedOutCommandArrivesDuringNextCommand,
   const auto secondRequest = publication->publishedRequestId();
   BOOST_REQUIRE(!secondRequest.empty());
   BOOST_CHECK(secondRequest != firstRequest);
-  // The old reply either finds no pending call or reaches the old command's
-  // response callback, which sees its local outcome already decided.
-  Access::deliverResponse(*runtime, firstRequest, provider,
+  // The user's Face has not drained the older timer. Exercise the callback.
+  BOOST_CHECK(Access::deliverResponse(*runtime, firstRequest, provider,
     {{"drone_id", "UAV1"}, {"command", "start_mission"},
      {"ack_result", "rejected"}, {"accepted", "false"},
-     {"fc_state", "mock"}, {"detail", "idle"}});
+     {"fc_state", "mock"}, {"detail", "idle"}}));
   auto command = runtime->commandForDrone("UAV1");
   BOOST_REQUIRE(command);
   BOOST_CHECK_EQUAL(command->command, "start_mission");
@@ -1098,6 +1146,7 @@ BOOST_FIXTURE_TEST_CASE(QueuedUploadRechecksLeaseAndDeadlineAtDispatch,
   BOOST_REQUIRE(Access::pumpOwnFace(*runtime, [&] { return done->load(); },
                                     seconds(3)));
   expired.join();
+  Access::drainOwnFace(*runtime);
   BOOST_CHECK(!expiredResult);
   BOOST_CHECK_EQUAL(publication->publicationCount(), 0U);
   Access::clearLocalUser(*runtime);
@@ -1157,56 +1206,54 @@ BOOST_FIXTURE_TEST_CASE(LateUploadResponseCannotApplyDuringNextUpload,
   Access::installLocalUser(*runtime, environment->userFace(),
     {{provider, service}}, publication);
 
-  // First upload publishes, never receives a reply, and times out locally.
-  bool firstResult = true;
-  std::thread first([&] {
-    firstResult = runtime->runSingleDroneMissionUploadTest(seconds(1), false);
+  auto select = [&] (const ndn::Name& request, size_t count) {
+    const auto token = [&] {
+      std::lock_guard<std::mutex> guard(publication->mutex);
+      return publication->userToken;
+    }();
+    BOOST_REQUIRE(Access::deliverAck(*runtime, request, provider, service,
+      {{"drone_id", "UAV1"}, {"mission_busy", "false"},
+       {"mission_phase", "idle"}, {"mission_detail", "mission-slot-available"}},
+      token));
+    environment->pumpUntilWithAttributeAuthority([&] {
+      return publication->publishedSelectionCount() >= count;
+    });
+    BOOST_REQUIRE_EQUAL(publication->publishedSelectionCount(), count);
+  };
+
+  // Let the first upload reach Selection before its caller times out.
+  auto first = std::async(std::launch::async, [&] {
+    return runtime->runSingleDroneMissionUploadTest(seconds(3), false);
   });
   BOOST_REQUIRE(Access::pumpOwnFace(*runtime, [&] {
     return publication->publicationCount() == 1U;
   }, seconds(2)));
   const auto firstRequest = publication->publishedRequestId();
   BOOST_REQUIRE(!firstRequest.empty());
-  first.join();
-  BOOST_CHECK(!firstResult);
+  select(firstRequest, 1);
+  BOOST_REQUIRE(first.wait_for(milliseconds(0)) == std::future_status::timeout);
+  BOOST_CHECK(!first.get());
 
-  // Second upload publishes while the first upload's late response arrives.
-  bool secondResult = false;
-  auto done = std::make_shared<std::atomic<bool>>(false);
-  std::thread second([&] {
-    secondResult = runtime->runSingleDroneMissionUploadTest(seconds(4), false);
-    done->store(true);
+  // The user Face stays idle until the first response arrives.
+  auto second = std::async(std::launch::async, [&] {
+    return runtime->runSingleDroneMissionUploadTest(seconds(4), false);
   });
   BOOST_REQUIRE(Access::pumpOwnFace(*runtime, [&] {
     return publication->publicationCount() == 2U;
   }, seconds(2)));
   const auto secondRequest = publication->publishedRequestId();
   BOOST_REQUIRE(!secondRequest.empty());
-  BOOST_CHECK(secondRequest != firstRequest);
-  // The old request's late refusal must not update the mission state even if
-  // it still reaches the first upload's response callback (the callback sees
-  // its local outcome already decided and the deadline passed).
-  Access::deliverResponse(*runtime, firstRequest, provider,
+  BOOST_REQUIRE(secondRequest != firstRequest);
+  BOOST_CHECK(Access::deliverResponse(*runtime, firstRequest, provider,
     {{"drone_id", "UAV1"}, {"mission_phase", "stale"},
-     {"mission_detail", "stale-upload"}, {"accepted", "false"}});
+     {"mission_detail", "stale-upload"}, {"accepted", "false"}}));
   BOOST_CHECK(!runtime->missionForDrone("UAV1"));
 
-  const auto token = [&] {
-    std::lock_guard<std::mutex> guard(publication->mutex);
-    return publication->userToken;
-  }();
-  BOOST_REQUIRE(Access::deliverAck(*runtime, secondRequest, provider, service,
-    {{"drone_id", "UAV1"}, {"mission_busy", "false"},
-     {"mission_phase", "idle"}, {"mission_detail", "mission-slot-available"}},
-    token));
-  environment->pumpUntilWithAttributeAuthority([&] {
-    return publication->publishedSelectionCount() >= 1U;
-  });
+  select(secondRequest, 2);
   BOOST_CHECK(Access::deliverResponse(*runtime, secondRequest, provider,
     {{"drone_id", "UAV1"}, {"mission_phase", "uploaded"},
      {"mission_detail", "second-upload"}, {"accepted", "true"}}));
-  second.join();
-  BOOST_CHECK(secondResult);
+  BOOST_CHECK(second.get());
   auto mission = runtime->missionForDrone("UAV1");
   BOOST_REQUIRE(mission);
   BOOST_CHECK_EQUAL(mission->phase, "uploaded");
