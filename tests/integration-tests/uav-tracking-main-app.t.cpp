@@ -320,6 +320,12 @@ struct GroundStationTrackingTestAccess
   }
 
   static bool
+  mavlinkCommandInFlight(GroundStationServiceContainer& runtime)
+  {
+    return runtime.m_mavlinkCommandInFlight.load();
+  }
+
+  static bool
   deliverResponse(GroundStationServiceContainer& runtime, const ndn::Name& requestId,
                   const ndn::Name& provider, const Fields& fields)
   {
@@ -340,7 +346,7 @@ using namespace tracking_flow;
 
 struct MainAppTrackingFixture : JobFlowFixture
 {
-  MainAppTrackingFixture()
+  explicit MainAppTrackingFixture(int commandTimeoutMs = 10000)
     : JobFlowFixture(true, {UavRuntimeConfig{}.serviceTelemetryStatus})
   {
     stopAndDrainJob();
@@ -353,7 +359,7 @@ struct MainAppTrackingFixture : JobFlowFixture
     config.groundStationIdentity = ndn::Name("/example/uav/gs");
     config.droneIdentityPrefix = ndn::Name("/example/uav/drone");
     runtime = std::make_unique<GroundStationServiceContainer>(
-      false, 1000, 10000, config, "UAV1", 1000, 10, 640, 0);
+      false, 1000, commandTimeoutMs, config, "UAV1", 1000, 10, 640, 0);
     GroundStationTrackingTestAccess::attach(*runtime, environment->user(), environment->userFace());
   }
 
@@ -459,6 +465,14 @@ struct MainAppTrackingFixture : JobFlowFixture
     std::make_shared<std::atomic<bool>>(false);
   std::shared_ptr<std::atomic<bool>> holdTelemetry = std::make_shared<std::atomic<bool>>(false);
   std::shared_ptr<std::atomic<bool>> telemetryEntered = std::make_shared<std::atomic<bool>>(false);
+};
+
+struct ShortCommandTimeoutFixture : MainAppTrackingFixture
+{
+  ShortCommandTimeoutFixture()
+    : MainAppTrackingFixture(400)
+  {
+  }
 };
 
 BOOST_AUTO_TEST_SUITE(UavTrackingMainGroundStation)
@@ -733,6 +747,159 @@ BOOST_FIXTURE_TEST_CASE(RejectedSyncResponseIsVisibleAndDoesNotBlockNextCommand,
   BOOST_CHECK_EQUAL(command->ackResult, "accepted");
   BOOST_CHECK_EQUAL(command->accepted, "true");
   BOOST_CHECK_EQUAL(publication->publicationCount(), 2U);
+  Access::clearLocalUser(*runtime);
+  shutdown();
+}
+
+BOOST_FIXTURE_TEST_CASE(AsyncCommandPublishesAndAcceptsMatchingResponse,
+                        MainAppTrackingFixture)
+{
+  using namespace std::chrono;
+  using Access = GroundStationTrackingTestAccess;
+  auto publication = std::make_shared<SyncRequestPublication>();
+  const auto provider = Access::droneProvider(*runtime, "UAV1");
+  Access::installLocalUser(*runtime, environment->userFace(),
+    {{provider, UavRuntimeConfig{}.serviceMavlinkExecute}}, publication);
+
+  // The ordinary asynchronous command owns its own budget: it publishes on
+  // the Face and records the matching response without any caller waiting.
+  BOOST_CHECK(runtime->sendMavlinkCommandToDrone("UAV1", "start_mission"));
+  BOOST_CHECK(Access::mavlinkCommandInFlight(*runtime));
+  BOOST_REQUIRE(Access::pumpOwnFace(*runtime, [&] {
+    return publication->publicationCount() == 1U;
+  }, seconds(2)));
+  const auto requestId = publication->publishedRequestId();
+  BOOST_REQUIRE(!requestId.empty());
+  BOOST_CHECK(Access::deliverResponse(*runtime, requestId, provider,
+    {{"drone_id", "UAV1"}, {"command", "start_mission"},
+     {"ack_result", "accepted"}, {"accepted", "true"},
+     {"fc_state", "mock"}, {"detail", "idle"}}));
+  auto command = runtime->commandForDrone("UAV1");
+  BOOST_REQUIRE(command);
+  BOOST_CHECK_EQUAL(command->ackResult, "accepted");
+  BOOST_CHECK_EQUAL(command->accepted, "true");
+  BOOST_CHECK_EQUAL(command->detail, "response-accepted");
+  BOOST_CHECK(!Access::mavlinkCommandInFlight(*runtime));
+
+  // The command class is free again, so the next command publishes and
+  // completes on its own record.
+  BOOST_CHECK(runtime->sendMavlinkCommandToDrone("UAV1", "start_mission"));
+  BOOST_REQUIRE(Access::pumpOwnFace(*runtime, [&] {
+    return publication->publicationCount() == 2U;
+  }, seconds(2)));
+  const auto second = publication->publishedRequestId();
+  BOOST_REQUIRE(!second.empty());
+  BOOST_CHECK(second != requestId);
+  BOOST_CHECK(Access::deliverResponse(*runtime, second, provider,
+    {{"drone_id", "UAV1"}, {"command", "start_mission"},
+     {"ack_result", "accepted"}, {"accepted", "true"},
+     {"fc_state", "mock"}, {"detail", "idle"}}));
+  command = runtime->commandForDrone("UAV1");
+  BOOST_REQUIRE(command);
+  BOOST_CHECK_EQUAL(command->ackResult, "accepted");
+  BOOST_CHECK(!Access::mavlinkCommandInFlight(*runtime));
+  Access::drainOwnFace(*runtime);
+  BOOST_CHECK_EQUAL(publication->publicationCount(), 2U);
+  Access::clearLocalUser(*runtime);
+  shutdown();
+}
+
+BOOST_FIXTURE_TEST_CASE(RevokedLeaseWhileAsyncCommandQueuedBlocksAtDispatch,
+                        MainAppTrackingFixture)
+{
+  using namespace std::chrono;
+  using Access = GroundStationTrackingTestAccess;
+  auto publication = std::make_shared<SyncRequestPublication>();
+  const auto provider = Access::droneProvider(*runtime, "UAV1");
+  Access::installLocalUser(*runtime, environment->userFace(),
+    {{provider, UavRuntimeConfig{}.serviceMavlinkExecute}}, publication);
+
+  const auto permitted = runtime->operatorAuthorityLease();
+  BOOST_CHECK(runtime->sendMavlinkCommandToDrone("UAV1", "start_mission"));
+  BOOST_CHECK_EQUAL(publication->publicationCount(), 0U);
+  auto revoked = permitted;
+  revoked.revoked = true;
+  runtime->setOperatorAuthorityLease(revoked);
+  BOOST_REQUIRE(Access::pumpOwnFace(*runtime, [&] {
+    const auto command = runtime->commandForDrone("UAV1");
+    return command && command->ackResult == "blocked";
+  }, seconds(2)));
+  BOOST_CHECK_EQUAL(publication->publicationCount(), 0U);
+  auto command = runtime->commandForDrone("UAV1");
+  BOOST_REQUIRE(command);
+  BOOST_CHECK_EQUAL(command->accepted, "false");
+  BOOST_CHECK(!command->isTimeout());
+  BOOST_CHECK_NE(command->detail.find("lease"), std::string::npos);
+  BOOST_CHECK(!Access::mavlinkCommandInFlight(*runtime));
+
+  // Restoring the lease lets a fresh command publish and complete; the
+  // blocked attempt left nothing occupying the command class.
+  runtime->setOperatorAuthorityLease(permitted);
+  BOOST_CHECK(runtime->sendMavlinkCommandToDrone("UAV1", "start_mission"));
+  BOOST_REQUIRE(Access::pumpOwnFace(*runtime, [&] {
+    return publication->publicationCount() == 1U;
+  }, seconds(2)));
+  const auto requestId = publication->publishedRequestId();
+  BOOST_REQUIRE(!requestId.empty());
+  BOOST_CHECK(Access::deliverResponse(*runtime, requestId, provider,
+    {{"drone_id", "UAV1"}, {"command", "start_mission"},
+     {"ack_result", "accepted"}, {"accepted", "true"},
+     {"fc_state", "mock"}, {"detail", "idle"}}));
+  command = runtime->commandForDrone("UAV1");
+  BOOST_REQUIRE(command);
+  BOOST_CHECK_EQUAL(command->ackResult, "accepted");
+  BOOST_CHECK_EQUAL(command->accepted, "true");
+  BOOST_CHECK_EQUAL(command->detail, "response-accepted");
+  BOOST_CHECK(!Access::mavlinkCommandInFlight(*runtime));
+  Access::clearLocalUser(*runtime);
+  shutdown();
+}
+
+BOOST_FIXTURE_TEST_CASE(ExpiredQueuedAsyncCommandPublishesNothing,
+                        ShortCommandTimeoutFixture)
+{
+  using namespace std::chrono;
+  using Access = GroundStationTrackingTestAccess;
+  auto publication = std::make_shared<SyncRequestPublication>();
+  const auto provider = Access::droneProvider(*runtime, "UAV1");
+  Access::installLocalUser(*runtime, environment->userFace(),
+    {{provider, UavRuntimeConfig{}.serviceMavlinkExecute}}, publication);
+
+  // Nothing runs the station Face while the command waits, so its own timeout
+  // elapses before the queued dispatch. The dispatch must not publish.
+  BOOST_CHECK(runtime->sendMavlinkCommandToDrone("UAV1", "start_mission"));
+  std::this_thread::sleep_for(std::chrono::milliseconds(500));
+  BOOST_REQUIRE(Access::pumpOwnFace(*runtime, [&] {
+    const auto command = runtime->commandForDrone("UAV1");
+    return command && command->isTimeout();
+  }, seconds(2)));
+  BOOST_CHECK_EQUAL(publication->publicationCount(), 0U);
+  auto command = runtime->commandForDrone("UAV1");
+  BOOST_REQUIRE(command);
+  BOOST_CHECK_EQUAL(command->ackResult, "timeout");
+  BOOST_CHECK_EQUAL(command->detail, "operator-timeout-decision");
+  BOOST_CHECK(!Access::mavlinkCommandInFlight(*runtime));
+  auto snapshot = runtime->runtimeSnapshot();
+  const auto* drone = snapshot.findDrone("UAV1");
+  BOOST_REQUIRE(drone);
+  BOOST_REQUIRE_EQUAL(drone->commandHistory.size(), 2U);
+
+  // The expired attempt released the command class; a new command publishes.
+  BOOST_CHECK(runtime->sendMavlinkCommandToDrone("UAV1", "start_mission"));
+  BOOST_REQUIRE(Access::pumpOwnFace(*runtime, [&] {
+    return publication->publicationCount() == 1U;
+  }, seconds(2)));
+  const auto requestId = publication->publishedRequestId();
+  BOOST_REQUIRE(!requestId.empty());
+  BOOST_CHECK(Access::deliverResponse(*runtime, requestId, provider,
+    {{"drone_id", "UAV1"}, {"command", "start_mission"},
+     {"ack_result", "accepted"}, {"accepted", "true"},
+     {"fc_state", "mock"}, {"detail", "idle"}}));
+  command = runtime->commandForDrone("UAV1");
+  BOOST_REQUIRE(command);
+  BOOST_CHECK_EQUAL(command->ackResult, "accepted");
+  BOOST_CHECK_EQUAL(command->accepted, "true");
+  BOOST_CHECK(!Access::mavlinkCommandInFlight(*runtime));
   Access::clearLocalUser(*runtime);
   shutdown();
 }

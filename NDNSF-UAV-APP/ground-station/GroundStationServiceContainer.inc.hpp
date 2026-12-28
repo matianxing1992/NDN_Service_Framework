@@ -1884,15 +1884,74 @@ public:
     const auto missionId = "manual-" + commandName + "-" + std::to_string(nowMilliseconds());
     const auto payload = makeMavlinkCommandPayload(commandName, missionId, params);
     const auto requestStartMs = nowMilliseconds();
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(m_timeoutMs);
+    struct AsyncCommandState
+    {
+      std::mutex mutex;
+      bool done = false;
+      bool ok = false;
+      std::string ackResult = "unknown";
+    };
+    const auto state = std::make_shared<AsyncCommandState>();
     updateCommandState(FlightCommandState::makePending(
       droneId, commandName, requestStartMs, m_timeoutMs));
+    auto releaseInFlight = [this, isManualControl, isEmergencyStop] {
+      mavlinkInFlightFlag(isManualControl, isEmergencyStop) = false;
+    };
+    auto finishTimeout = [this, state, releaseInFlight, droneId, commandName,
+                          requestStartMs] {
+      {
+        std::lock_guard<std::mutex> guard(state->mutex);
+        if (state->done) {
+          return;
+        }
+        state->done = true;
+        state->ok = false;
+        state->ackResult = "timeout";
+      }
+      releaseInFlight();
+      const auto timeoutMs = nowMilliseconds();
+      NDN_LOG_INFO("UAV_CONTROL_COMMAND phase=timeout drone=" << droneId
+                   << " command=" << commandName
+                   << " timestamp_ms=" << timeoutMs
+                   << " elapsed_ms=" << (timeoutMs - requestStartMs)
+                   << " accepted=false reason=timeout");
+      auto timeoutState = FlightCommandState::makeTimeout(
+        droneId, commandName, requestStartMs, timeoutMs, m_timeoutMs);
+      updateCommandState(timeoutState);
+      publishStatus("MAVLink " + commandName +
+                    " timed out for drone=" + droneId +
+                    " accepted=false ack=timeout forwarded_bytes=0" +
+                    " detail=operator-timeout-decision");
+    };
+    auto finishBlocked = [this, state, releaseInFlight, droneId, commandName](
+                           const std::string& reason) {
+      {
+        std::lock_guard<std::mutex> guard(state->mutex);
+        if (state->done) {
+          return;
+        }
+        state->done = true;
+        state->ok = false;
+        state->ackResult = "blocked";
+      }
+      releaseInFlight();
+      recordBlockedCommand(droneId, commandName, reason);
+      NDN_LOG_INFO("UAV_CONTROL_COMMAND phase=blocked drone=" << droneId
+                   << " command=" << commandName
+                   << " timestamp_ms=" << nowMilliseconds()
+                   << " accepted=false reason=" << reason);
+      publishStatus("MAVLink " + commandName + " blocked at dispatch drone=" +
+                    droneId + " reason=" + reason);
+    };
     postTargetedRequest(
       droneIdentity(m_config, droneId),
       m_config.serviceMavlinkExecute,
       payload,
-      [this, commandName, isManualControl, isEmergencyStop, droneId, requestStartMs](
+      [this, state, commandName, isManualControl, isEmergencyStop, droneId,
+       requestStartMs, deadline, releaseInFlight, finishTimeout](
         const std::string& responsePayload) {
-        mavlinkInFlightFlag(isManualControl, isEmergencyStop) = false;
         const auto fields = decodeFields(responsePayload);
         auto commandState = FlightCommandState::fromFields(fields);
         commandState.droneId = droneId;
@@ -1903,10 +1962,29 @@ public:
         if (commandState.detail == "idle") {
           commandState.detail = commandState.isAccepted() ? "response-accepted" : "response-rejected";
         }
-        updateCommandState(commandState);
         const auto accepted = fieldOr(fields, "accepted", "false");
-        const auto bytes = fieldOr(fields, "forwarded_bytes", "0");
         const auto ackResult = fieldOr(fields, "ack_result", "unknown");
+        const bool ok = accepted == "true" &&
+                        (ackResult == "accepted" || ackResult.rfind("mock", 0) == 0);
+        if (std::chrono::steady_clock::now() >= deadline) {
+          finishTimeout();
+          return;
+        }
+        {
+          std::lock_guard<std::mutex> guard(state->mutex);
+          if (state->done) {
+            NDN_LOG_INFO("UAV_CONTROL_COMMAND phase=late-response drone=" << droneId
+                         << " command=" << commandName
+                         << " ignored=local-completion");
+            return;
+          }
+          state->done = true;
+          state->ok = ok;
+          state->ackResult = ackResult;
+        }
+        releaseInFlight();
+        updateCommandState(commandState);
+        const auto bytes = fieldOr(fields, "forwarded_bytes", "0");
         const auto fcState = fieldOr(fields, "fc_state", "");
         const auto altitude = fieldOr(fields, "altitude_m", "");
         const auto speed = fieldOr(fields, "groundspeed_mps", "");
@@ -1927,22 +2005,14 @@ public:
                       (speed.empty() ? "" : " speed=" + speed + "m/s") +
                       (battery.empty() ? "" : " battery=" + battery + "%"));
       },
-      [this, commandName, isManualControl, isEmergencyStop, droneId, requestStartMs] {
-        mavlinkInFlightFlag(isManualControl, isEmergencyStop) = false;
-        const auto timeoutMs = nowMilliseconds();
-        NDN_LOG_INFO("UAV_CONTROL_COMMAND phase=timeout drone=" << droneId
-                     << " command=" << commandName
-                     << " timestamp_ms=" << timeoutMs
-                     << " elapsed_ms=" << (timeoutMs - requestStartMs)
-                     << " accepted=false reason=timeout");
-        auto timeoutState = FlightCommandState::makeTimeout(
-          droneId, commandName, requestStartMs, timeoutMs, m_timeoutMs);
-        updateCommandState(timeoutState);
-        publishStatus("MAVLink " + commandName +
-                      " timed out for drone=" + droneId +
-                      " accepted=false ack=timeout forwarded_bytes=0" +
-                      " detail=operator-timeout-decision");
-      });
+      [finishTimeout] {
+        finishTimeout();
+      },
+      -1, deadline,
+      [this, droneId, commandName](std::string& reason) {
+        return validateOperatorLease(droneId, commandName, reason);
+      },
+      finishBlocked);
     return true;
   }
 
