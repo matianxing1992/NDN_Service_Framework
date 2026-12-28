@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeJointSplitPlacementCoordinator.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
@@ -196,6 +197,14 @@ BOOST_AUTO_TEST_CASE(WholeModelFallbackKeepsAdaptiveIdentityAndPreparedRole)
   BOOST_CHECK(loaded.adaptiveSplitter);
   BOOST_CHECK(loaded.dynamicLayoutMaterializer);
   BOOST_CHECK_EQUAL(loaded.jointLayerProfile.totalLayers, 4U);
+  BOOST_CHECK_EQUAL(loaded.jointLayerProfile.headBytes, 0U);
+  auto withFixed = fixture.configuration;
+  withFixed["splitter"]["layer_resource_profile"]["embedding_bytes"] = 1U << 20;
+  const auto priced = NativeRequestCatalog::load(nativeCanonicalJson(withFixed),
+                                                 fixture.source, fixture.control);
+  BOOST_CHECK_GT(priced.jointLayerProfile.headBytes, 0U);
+  BOOST_CHECK_EQUAL(priced.jointLayerProfile.headBytes + priced.jointLayerProfile.embeddingBytes,
+                    1U << 20);
   BOOST_REQUIRE(loaded.planningCache);
   BOOST_REQUIRE_EQUAL(loaded.planningCache->candidates.size(), 1U);
   const std::vector<std::string> peers{"/p/a", "/p/b"};
@@ -333,6 +342,15 @@ BOOST_AUTO_TEST_CASE(AdaptiveCatalogRejectsGroupedAndMissingProfiles)
                                                fixture.control), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(ScoredPlacementKeepsCutOrderOnlyWithinRoundoff)
+{
+  const double cost = 155000.0;
+  BOOST_CHECK_EQUAL(*chooseNativePlanningCandidate(
+    {{cost, true}, {std::nextafter(cost, 0.0), true}}), 0U);
+  BOOST_CHECK_EQUAL(*chooseNativePlanningCandidate(
+    {{cost, true}, {cost - 0.001, true}}), 1U);
+}
+
 BOOST_AUTO_TEST_CASE(CoordinatorCoversSkeletonsMergesAdjacentAndSplitsPrepareWait)
 {
   constexpr std::uint64_t GiB = 1ULL << 30;
@@ -446,6 +464,17 @@ BOOST_AUTO_TEST_CASE(CoordinatorCoversSkeletonsMergesAdjacentAndSplitsPrepareWai
   const auto tied = coordinator.run(pair);
   BOOST_REQUIRE_EQUAL(tied.candidates.size(), 1U);
   BOOST_CHECK_EQUAL(tied.candidates.front().stageLayers.front().second, 14U);
+  // The ingress now carries six extra layers' worth of embedding bytes.
+  // Equal compute should favor balanced material while retaining the control.
+  pair.layerProfile.embeddingBytes += 6 * pair.layerProfile.weightBytesPerLayer;
+  const auto heavyFirst = coordinator.run(pair);
+  BOOST_REQUIRE_EQUAL(heavyFirst.candidates.size(), 2U);
+  BOOST_CHECK_EQUAL(heavyFirst.candidates.front().stageLayers.front().second, 11U);
+  BOOST_CHECK_EQUAL(heavyFirst.candidates.back().stageLayers.front().second, 14U);
+  std::swap(pair.layerProfile.embeddingBytes, pair.layerProfile.headBytes);
+  const auto heavyLast = coordinator.run(pair);
+  BOOST_REQUIRE_EQUAL(heavyLast.candidates.size(), 2U);
+  BOOST_CHECK_EQUAL(heavyLast.candidates.front().stageLayers.front().second, 17U);
   pair.providers[1].hostMemoryBytes = 5 * GiB;
   BOOST_CHECK(coordinator.run(pair).candidates.empty());
 

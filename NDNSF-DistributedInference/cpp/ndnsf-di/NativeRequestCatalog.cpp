@@ -1689,6 +1689,30 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     split.at("tensor_degrees").at(0).get<std::uint64_t>() > 1 &&
     entry.sourceGraphInspection && qwen::supportsQwenSharedInitEmbedding(
       *entry.sourceGraphInspection, split.at("layer_ranges").at(0).at(1).get<std::uint64_t>());
+  // The catalog groups non-layer weights in embedding_bytes. Move only
+  // initializers used exclusively by the final stage out of the ingress
+  // estimate. Tied weights stay in the shared budget. Exact admission still
+  // uses each materialized role's consumed initializer set.
+  std::uint64_t headBytes = 0;
+  if (adaptiveRequested && adaptiveProfile && adaptiveProfile->embeddingBytes > 0 &&
+      planningGraphInspection && entry.nodes.count("final-norm-head")) {
+    const auto& indices = entry.nodes.at("final-norm-head");
+    const std::set<std::uint64_t> head(indices.begin(), indices.end());
+    const auto metadata = nativeParseJson(planningGraphInspection->graphMetadataJson);
+    for (const auto& [name, users] : planningGraphInspection->initializerConsumers) {
+      if (users.empty() || !std::all_of(users.begin(), users.end(),
+            [&] (auto node) { return head.count(node) > 0; }))
+        continue;
+      const auto& size = metadata.at("tensors").at(name).at("sizeBytes");
+      if (!size.is_number_unsigned() ||
+          size.get<std::uint64_t>() > adaptiveProfile->embeddingBytes - headBytes) {
+        // A legacy profile may cover the embedding alone.
+        headBytes = 0;
+        break;
+      }
+      headBytes += size.get<std::uint64_t>();
+    }
+  }
   entry.source = std::move(source);
   const auto assemblyByteLimit = entry.recipe.maxAssembledBytes;
   std::vector<NativeCanonicalCatalogEntry> entries;
@@ -1934,6 +1958,8 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     result.cooperativeSplitter = adaptiveStrategy;
     result.adaptiveSplitter = true;
     result.jointLayerProfile = profile.toJointProfile();
+    result.jointLayerProfile.embeddingBytes -= headBytes;
+    result.jointLayerProfile.headBytes = headBytes;
     result.jointLayerProfile.sourceLimitBytes = recipe.at("max_source_bytes");
     result.jointLayerProfile.assemblyLimitBytes = recipe.at("max_assembled_bytes");
     result.jointLayerProfile.runtimePeakBytes =

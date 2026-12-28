@@ -1859,7 +1859,9 @@ preferCandidateCost(const NativeCandidateCostObservation& candidate,
   };
   // Keep the first feasible split for ties or when every score is unknown.
   return comparable(candidate) &&
-         (!comparable(incumbent) || *candidate.scoreMs < *incumbent.scoreMs);
+         (!comparable(incumbent) ||
+          (*candidate.scoreMs < *incumbent.scoreMs &&
+           !detail::equivalentPlacementCost(*candidate.scoreMs, *incumbent.scoreMs)));
 }
 
 struct NativeStrategyPorts

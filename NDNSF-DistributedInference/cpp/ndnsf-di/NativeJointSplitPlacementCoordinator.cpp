@@ -219,6 +219,7 @@ struct RoleRuntime
 
 struct StageRuntime
 {
+  std::uint64_t materialBytes = 0;
   std::uint64_t layerBegin = 0;
   std::uint64_t layerEnd = 0;
   std::vector<std::size_t> providers;
@@ -406,6 +407,7 @@ struct Solver
         checkedAdd(scaled, layerProfile.perStageOverheadBytes, "joint rank assembled bytes"),
         base);
       const auto consumed = checkedAdd(weightBytes, fixed, "joint rank source bytes");
+      out.materialBytes = std::max(out.materialBytes, consumed);
       auto source = consumed;
       if (layerProfile.sourceLimitBytes != 0) {
         source = layerProfile.sourceLimitBytes;
@@ -620,6 +622,7 @@ struct Solver
     providerTuples(skeleton.stageCount, sequences);
     std::optional<NativeJointCandidate> best;
     double bestCost = INF;
+    std::uint64_t bestPeak = 0;
     // Shorter layouts already have their own skeleton. Keep a real split
     // available if the whole-model candidate fails exact material admission.
     for (const auto& sequence : sequences) {
@@ -634,6 +637,10 @@ struct Solver
         std::vector<double>(layers + 1, 0.0));
       std::vector<std::vector<std::uint64_t>> cut(segmentCount + 1,
         std::vector<std::uint64_t>(layers + 1, 0));
+      // The CPU calibration has one cold bucket for a degree. Equal compute
+      // does not imply equal work during concurrent assembly, especially at
+      // the embedding and output stages. Minimize the largest shard on ties.
+      auto peak = cut;
       dp[0][0] = 0.0;
       for (std::size_t s = 1; s <= segmentCount; ++s) {
         const auto provider = sequence[s - 1];
@@ -658,7 +665,10 @@ struct Solver
             const auto cost = dp[s - 1][begin] + edgeCost + stage->prefillMs +
               stage->decodeMs * static_cast<double>(request.generatedTokens - 1) +
               std::max(0.0, stage->waitMs - prior);
-            if (cost < dp[s][end]) {
+            const auto bytes = std::max(peak[s - 1][begin], stage->materialBytes);
+            const bool tied = detail::equivalentPlacementCost(cost, dp[s][end]);
+            if (tied ? bytes < peak[s][end] : cost < dp[s][end]) {
+              peak[s][end] = bytes;
               dp[s][end] = cost;
               waits[s][end] = std::max(prior, stage->waitMs);
               cut[s][end] = begin;
@@ -695,7 +705,9 @@ struct Solver
           if (!scored) continue;
           candidate.estimatedCostMs = *scored;
         }
-        if (!best || candidate.estimatedCostMs < bestCost) {
+        const auto tied = detail::equivalentPlacementCost(candidate.estimatedCostMs, bestCost);
+        if (!best || (tied ? peak[s][layers] < bestPeak : candidate.estimatedCostMs < bestCost)) {
+          bestPeak = peak[s][layers];
           best = std::move(candidate);
           bestCost = best->estimatedCostMs;
         }
@@ -832,14 +844,12 @@ NativeJointSplitPlacementCoordinator::run(const NativeJointSplitPlacementRequest
         if (candidate && skeleton.stageCount > 1 && request.layerProfile.sourceLimitBytes) {
           auto balanced = solver.solvePipeline(skeleton, static_cast<std::uint32_t>(index), true);
           if (balanced && balanced->stageLayers != candidate->stageLayers) {
-            // Equal per-layer rates leave the cut undetermined. Avoid rebuilding
-            // different shards across requests due to floating-point roundoff.
-            const auto scale = std::max(1.0, std::abs(candidate->estimatedCostMs));
-            if (std::abs(balanced->estimatedCostMs - candidate->estimatedCostMs) <=
-                8 * std::numeric_limits<double>::epsilon() * scale)
-              candidate = std::move(balanced);
-            else
-              result.candidates.push_back(std::move(*balanced));
+            // Retain the equal cut for exact admission, after the DP optimum.
+            if (detail::equivalentPlacementCost(candidate->estimatedCostMs,
+                                                balanced->estimatedCostMs))
+              balanced->estimatedCostMs = candidate->estimatedCostMs;
+            result.candidates.push_back(std::move(*candidate));
+            candidate = std::move(balanced);
           }
         }
         break;
@@ -855,15 +865,11 @@ NativeJointSplitPlacementCoordinator::run(const NativeJointSplitPlacementRequest
   }
   result.budgetExhausted |= solver.expired();
   // Deterministic Top-B ranking, then deduplicate identical physical layouts.
-  std::sort(result.candidates.begin(), result.candidates.end(),
+  std::stable_sort(result.candidates.begin(), result.candidates.end(),
     [](const auto& left, const auto& right) {
       if (left.estimatedCostMs != right.estimatedCostMs)
         return left.estimatedCostMs < right.estimatedCostMs;
-      if (left.skeletonIndex != right.skeletonIndex)
-        return left.skeletonIndex < right.skeletonIndex;
-      if (left.stageProviders != right.stageProviders)
-        return left.stageProviders < right.stageProviders;
-      return left.stageLayers < right.stageLayers;
+      return left.skeletonIndex < right.skeletonIndex;
     });
   std::vector<NativeJointCandidate> unique;
   std::set<std::string> seen;

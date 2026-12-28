@@ -31,6 +31,15 @@ inline constexpr std::uint64_t MIN_STAGE_ASSEMBLED_BYTES = 64ULL << 20;
 /** Weight of the measured cgroup CPU throttling ratio in the quota scale. */
 inline constexpr double CPU_THROTTLE_SCALE = 0.5;
 
+/** Preserve proposal order when summing the same stage costs rounds differently. */
+inline bool
+equivalentPlacementCost(double a, double b)
+{
+  const auto scale = std::max({1.0, std::abs(a), std::abs(b)});
+  return std::isfinite(scale) &&
+         std::abs(a - b) <= 8 * std::numeric_limits<double>::epsilon() * scale;
+}
+
 /** One prefill produces the first token. Only later tokens require decoding.
  * The caller supplies CPU-adjusted times for the proposed role. */
 inline double
