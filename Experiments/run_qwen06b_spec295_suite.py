@@ -50,6 +50,7 @@ import argparse
 import copy
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -98,7 +99,7 @@ QWEN06B_LAYER_RESOURCE_PROFILE = {
     "layers": QWEN06B_TOTAL_LAYERS,
     "hidden": 1024,
     "vocab": 151936,
-    "weight_bytes": 9839616,
+    "weight_bytes": 9839616 * QWEN06B_TOTAL_LAYERS,
     "embedding_bytes": 622329856,
     "kv_bytes_per_token": 131072,
     "activation_bytes": 8388608,
@@ -113,6 +114,7 @@ QWEN06B_LAYER_RESOURCE_PROFILE = {
 # is the whole-model catalog with the adaptive splitter enabled.
 LAYOUTS = {
     "single": {"layer_counts": [28], "tensor_degrees": [1], "roles": 1},
+    "pp-offset": {"layer_counts": [10, 18], "tensor_degrees": [1, 1], "roles": 2},
     "pp-equal": {"layer_counts": [14, 14], "tensor_degrees": [1, 1], "roles": 2},
     "pp-3-equal": {"layer_counts": [9, 10, 9], "tensor_degrees": [1, 1, 1], "roles": 3},
     "tp-2-sym": {"layer_counts": [28], "tensor_degrees": [2], "roles": 2},
@@ -123,6 +125,7 @@ STRATEGY_LAYOUT = {
     "spec295-joint": "adaptive-joint",
     "single": "single",
     "pp-equal": "pp-equal",
+    "pp-offset": "pp-offset",
     "pp-3-equal": "pp-3-equal",
     "tp-2-sym": "tp-2-sym",
     "tp-2-asym": "tp-2-asym",
@@ -131,13 +134,14 @@ STRATEGY_LAYOUT = {
 STRATEGIES = (
     "single",
     "pp-equal",
+    "pp-offset",
     "pp-3-equal",
     "tp-2-sym",
     "tp-2-asym",
     "v4-legacy",
     "spec295-joint",
 )
-ALLOWED_SCORE_MODES = ("request-cost", "request-cost-v2")
+ALLOWED_SCORE_MODES = ("request-cost", "request-cost-v2", "network-only")
 S9_ABLATION_CALIBRATION_V1 = "ablate-cpu-v2"
 S9_ABLATION_JOINT_DP = "ablate-joint-dp"
 S9_ABLATION_NETWORK = "ablate-network-loss-wire"
@@ -448,6 +452,16 @@ def load_manifest(path: Path) -> dict:
     manifest = load_json(path)
     if manifest.get("schema") != "ndnsf-spec295-tier-b-manifest-v1":
         raise SuiteError(f"unexpected manifest schema in {path}")
+    if manifest.get("study") == "paired-capacity":
+        ids = [s["scenario_id"] for s in manifest["scenarios"]]
+        if not ids or len(set(ids)) != len(ids) or any(
+            not re.fullmatch(r"[A-Za-z0-9-]+", name) for name in ids
+        ) or any(s["suite"] not in {f"S{i}" for i in range(1, 9)}
+                 for s in manifest["scenarios"]):
+            raise SuiteError("invalid capacity study scenario identifiers")
+        if len(expand_runs(manifest)) != manifest["planned_boots"]:
+            raise SuiteError("capacity study boot count mismatch")
+        return manifest
     if len(manifest.get("scenarios", [])) != 132:
         raise SuiteError(f"manifest must contain 132 scenarios, got {len(manifest.get('scenarios', []))}")
     if len(manifest.get("s9_runs", [])) != 50:
@@ -487,10 +501,16 @@ def expand_runs(manifest: dict, *, suites: list | None = None, scenario_id: str 
         if scenario_id is not None and sid != scenario_id:
             continue
         n_providers = int(scenario["topology"]["providers"])
+        if manifest.get("study") == "paired-capacity" and not 2 <= n_providers <= 16:
+            raise SuiteError("V4 dynamic placement requires a roster of 2..16 providers")
         for strategy in scenario["strategies"]:
             layout = STRATEGY_LAYOUT[strategy]
             adaptive = layout == "adaptive-joint"
             score_mode = "request-cost" if strategy == "v4-legacy" else "request-cost-v2"
+            if scenario.get("calibration_probe"):
+                if strategy != "single":
+                    raise SuiteError("calibration needs one whole-model provider")
+                score_mode = "network-only"
             required = _layout_requirement(layout)
             for repeat in range(1, int(scenario["repeats"]) + 1):
                 run_id = f"{sid}-{strategy}-r{repeat}"
@@ -719,6 +739,19 @@ def _provider_resources(provider: dict, index: int, link: dict) -> dict:
     return resources
 
 
+def deployment_provider_resources(deployment: dict) -> dict:
+    """Extract only effective limits from the deployment checked by the launcher."""
+    budgets = {}
+    for actor in deployment["actors"]:
+        if actor["kind"] == "provider":
+            limits = {k: v for k, v in actor["parameters"].items()
+                      if k.startswith("limit-") or k in (
+                          "onnx-cpu-threads", "workers", "disk-media", "nic-interface",
+                          "exact-packet-disk-mib")}
+            budgets[actor["id"]] = dict(limits, cpus=actor["resources"]["cpus"])
+    return budgets
+
+
 def _calibration_bytes(run: dict, *, dry_run: bool, calibration_v2: Path, calibration_v1: Path) -> tuple[bytes, str]:
     """Select calibration artifact bytes for one run and report provenance.
 
@@ -727,6 +760,8 @@ def _calibration_bytes(run: dict, *, dry_run: bool, calibration_v2: Path, calibr
     mode.  Dry-run falls back to the v1 fixture bytes as a structural stand-in
     when calibration-v2.json is absent and says so.
     """
+    if run["score_mode"] == "network-only":
+        return b"", ""
     if run["calibration"] == "v1":
         if not calibration_v1.is_file():
             raise SuiteError(f"calibration-v1 fixture missing: {calibration_v1}")
@@ -821,25 +856,41 @@ def build_profile(
     ]
 
     catalog = copy.deepcopy(full_catalog)
+    layers = catalog["splitter"]["layer_ranges"][-1][1]
+    material_profile = scenario.get("layer_resource_profile")
+    if material_profile and material_profile["layers"] != layers:
+        raise ProfileError("layer profile and source catalog disagree")
     if adaptive:
         splitter = catalog["splitter"]
         splitter["adaptive"] = True
-        splitter["layer_resource_profile"] = copy.deepcopy(QWEN06B_LAYER_RESOURCE_PROFILE)
-        max_assembled = FULL_MAX_ASSEMBLED_BYTES
+        splitter["layer_resource_profile"] = copy.deepcopy(material_profile or QWEN06B_LAYER_RESOURCE_PROFILE)
+        max_assembled = (catalog["recipe"]["max_assembled_bytes"] if material_profile
+                         else FULL_MAX_ASSEMBLED_BYTES)
         if max_assembled_override is not None:
             max_assembled = int(max_assembled_override)
         catalog["recipe"]["max_assembled_bytes"] = max_assembled
         catalog_source = "adaptive-whole-model"
     else:
         layout_spec = LAYOUTS[layout]
+        counts = layout_spec["layer_counts"]
+        if material_profile:
+            n = len(counts)
+            counts = [(i + 1) * layers // n - i * layers // n for i in range(n)]
+        if layout == "pp-offset":
+            cut = scenario.get("control_cut", layers * 3 // 8)
+            if type(cut) is not int or not 0 < cut < layers or cut * 2 == layers:
+                raise ProfileError("expected a noncentral PP cut inside the model")
+            counts = [cut, layers - cut]
         catalog, catalog_source = derive_layout_catalog_with_prefix(
             full_catalog,
-            layout_spec["layer_counts"],
+            counts,
             layout_spec["tensor_degrees"],
             prefix=prefix,
             use_native=use_native,
         )
         max_assembled = (
+            full_catalog["recipe"]["max_assembled_bytes"] if material_profile or
+            scenario.get("assembly_probe") else
             FULL_MAX_ASSEMBLED_BYTES
             if layout == "single"
             else 2 * int(catalog["recipe"]["max_source_bytes"])
@@ -869,6 +920,8 @@ def build_profile(
                 "resources": _provider_resources(provider, index, link),
             }
         )
+        if material_profile:
+            providers[-1]["resources"]["admission-lease-ttl-ms"] = base_profile["budgets"]["requestTimeoutMs"]
     # The requester node hosts controller+authority+requester+repo (one CPU
     # each) plus the NFD forwarder; provider nodes host one Provider plus NFD.
     nodes = [
@@ -886,11 +939,13 @@ def build_profile(
             }
         )
 
+    # Keep workloads paired even though deployments and generation IDs differ.
+    input_key = scenario.get("input_group", scenario["scenario_id"]) + "-" + run_id.rsplit("-", 1)[-1]
     turns = []
     for turn_index in range(2):
         turns.append(
             {
-                "input_tokens": synthetic_tokens(run_id, turn_index, int(workload["input_tokens"])),
+                "input_tokens": synthetic_tokens(input_key, turn_index, int(workload["input_tokens"])),
                 "generation": {
                     "generationId": generation_id(run_id, turn_index),
                     "maxNewTokens": int(workload["generated_tokens"]),
@@ -908,9 +963,10 @@ def build_profile(
         "calibration.json": bytes(calibration_bytes),
     }
     budgets = copy.deepcopy(base_profile["budgets"])
-    budgets["maxPreparedBytes"] = 6417469728
-    budgets["storageBytes"] = 8589934592
-    if base_pp_budgets and isinstance(base_pp_budgets.get("storageBytes"), int):
+    if not material_profile:
+        budgets["maxPreparedBytes"] = 6417469728
+        budgets["storageBytes"] = 8589934592
+    if not material_profile and base_pp_budgets and isinstance(base_pp_budgets.get("storageBytes"), int):
         budgets["storageBytes"] = base_pp_budgets["storageBytes"]
     budgets["queueWaitBoundMsPerItem"] = int(placement["queue_wait_bound_ms_per_item"])
 
@@ -947,6 +1003,9 @@ def build_profile(
         "providers": providers,
         "nodes": nodes,
     }
+    if score_mode == "network-only":
+        del profile["placementCalibration"]
+        del artifacts["calibration.json"]
     if adaptive:
         profile["adaptive"] = True
     if tensor_rank_weights is not None:
@@ -1100,7 +1159,9 @@ def validate_profile_structure(profile: dict, artifacts: dict) -> None:
     if profile.get("placementScoreMode") not in ALLOWED_SCORE_MODES:
         errors.append("placementScoreMode")
     calibration_row = profile.get("placementCalibration")
-    if not isinstance(calibration_row, dict) or calibration_row.get("path") not in artifacts:
+    if profile.get("placementScoreMode") != "network-only" and (
+        not isinstance(calibration_row, dict) or calibration_row.get("path") not in artifacts
+    ):
         errors.append("placementCalibration")
     catalog = json.loads(artifacts["catalog.json"].decode("utf-8"))
     split = catalog.get("splitter", {})
@@ -1192,7 +1253,7 @@ def prepare_run_inputs(run: dict, args, *, base_profile: dict, full_catalog: dic
                        base_pp_budgets: dict | None) -> tuple[Path, dict, dict, list]:
     """Build + write one run's profile; returns (profile_dir, profile, artifacts, notes)."""
     calibration_bytes, calibration_note = _calibration_bytes(
-        run, dry_run=False, calibration_v2=CALIBRATION_V2_PATH,
+        run, dry_run=False, calibration_v2=args.calibration_v2,
         calibration_v1=CALIBRATION_V1_PATH,
     )
     profile, artifacts, notes = build_profile(
@@ -1291,7 +1352,8 @@ def parse_planning_evidence(requester_log: Path) -> dict:
                     duration_us = float(fields.get("duration_us", "0"))
                 except ValueError:
                     continue
-                phases.setdefault(request, {})[phase] = duration_us / 1000.0
+                totals = phases.setdefault(request, {})
+                totals[phase] = totals.get(phase, 0.0) + duration_us / 1000.0
             elif "NDNSF_DI_NATIVE_PLACEMENT_DECISION " in line:
                 fields = _marker_fields(line, "NDNSF_DI_NATIVE_PLACEMENT_DECISION ")
                 decision = None
@@ -1308,6 +1370,9 @@ def parse_planning_evidence(requester_log: Path) -> dict:
                             "status": decision.get("status"),
                             "fallback_reason": decision.get("fallback_reason"),
                             "score_mode": decision.get("score_mode"),
+                            "score_ms": decision.get("score_ms"),
+                            "prepare_ms": decision.get("provider_prepare_ms"),
+                            "edge_costs": decision.get("edge_costs", []),
                             "wait_source": decision.get("wait_source"),
                             "rate_sources": sorted(
                                 {
@@ -1437,15 +1502,13 @@ def _command(argv: list, *, timeout: float, log: Path | None = None,
              cwd: Path | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("wb") as output:
-        return subprocess.run(
-            argv,
-            cwd=str(cwd) if cwd else None,
-            env=env,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            timeout=timeout,
-            check=False,
-        )
+        try:
+            return subprocess.run(
+                argv, cwd=str(cwd) if cwd else None, env=env, stdout=output,
+                stderr=subprocess.STDOUT, timeout=timeout, check=False)
+        except subprocess.TimeoutExpired:
+            output.write(f"\n{log.name} timed out after {timeout}s\n".encode())
+            return subprocess.CompletedProcess(argv, 124)
 
 
 # ---------------------------------------------------------------------------
@@ -1463,11 +1526,33 @@ def finalize_result(result: dict, attempt_dir: Path, state: dict, state_path: Pa
     turns = parse_requester_statistics(stats_file)
     result["turns"] = turns
     wall_values = [turn["wall_ms"] for turn in turns if turn["completed"] and turn["wall_ms"] is not None]
-    result["cost_ms"] = round(sum(wall_values), 4) if wall_values else None
+    complete_pair = (len(wall_values) == len(turns) == 2
+                     and len({t["requestId"] for t in turns if t["requestId"]}) == 2
+                     and all(math.isfinite(v) and v > 0 for v in wall_values))
+    result["cost_ms"] = round(sum(wall_values), 4) if complete_pair else None
+    # The solver's proposal may differ from the actual Selection.
+    assignments = {}
+    for log in attempt_dir.glob("provider-*.log"):
+        for line in log.read_text(errors="replace").splitlines():
+            marker = "NDNSF_DI_NATIVE_SELECTION_ACCEPTED "
+            if marker not in line:
+                continue
+            fields = _marker_fields(line, marker)
+            if not fields.get("planDigest") or "layerBegin" not in fields:
+                continue
+            assignments.setdefault((fields.get("requestId"), fields["planDigest"]), []).append([
+                log.stem, fields["role"], int(fields["layerBegin"]),
+                int(fields["layerEnd"]), int(fields["tensorRank"])])
+    result["physical_layouts"] = [
+        sorted(assignments.get((t["requestId"], t["planDigest"]), [])) for t in turns]
     planning = parse_planning_evidence(attempt_dir / "requester.log")
     result["planning_ms"] = planning["planning_ms"]
     result["planning_policy_totals_ms"] = planning["policy_phase_totals"]
     result["placement_decisions"] = planning["decisions"]
+    scored = {d["requestId"] for d in planning["decisions"] if d["status"] == "SCORED"
+              and (not result.get("score_mode") or d["score_mode"] == result["score_mode"])
+              and not d["fallback_reason"]}
+    complete_pair = complete_pair and all(t["requestId"] in scored for t in turns)
     result["rate_source"] = planning["rate_source"]
     result["wait_source"] = planning["wait_source"]
     result["fallback_reason"] = planning["fallback_reason"]
@@ -1493,6 +1578,7 @@ def finalize_result(result: dict, attempt_dir: Path, state: dict, state_path: Pa
     )
 
     if state.get("execution") == "COMPLETE" and state.get("status") == "STOPPED":
+        started = time.monotonic()
         oracle = _command(
             [
                 str(prefix / "bin" / "multiturn-oracle"),
@@ -1506,6 +1592,7 @@ def finalize_result(result: dict, attempt_dir: Path, state: dict, state_path: Pa
             cwd=REPO,
             env=_command_env(prefix),
         )
+        result["oracle_wall_s"] = time.monotonic() - started
         result["oracle_exit"] = oracle.returncode
         result["oracle_pass"] = oracle.returncode == 0
     else:
@@ -1516,6 +1603,7 @@ def finalize_result(result: dict, attempt_dir: Path, state: dict, state_path: Pa
         "COMPLETE"
         if (
             result.get("cluster_up_exit") == 0
+            and complete_pair and all(result["physical_layouts"])
             and result.get("oracle_pass")
             and cleanup_ok
             and assertions_ok
@@ -1524,6 +1612,8 @@ def finalize_result(result: dict, attempt_dir: Path, state: dict, state_path: Pa
     )
     if result["status"] != "COMPLETE":
         reasons = list(result.get("failure_reasons") or [])
+        if not complete_pair or not all(result["physical_layouts"]):
+            reasons.append("incomplete-turn-evidence")
         if result.get("cluster_up_exit") != 0:
             reasons.append("cluster-up-exit")
         if not result.get("oracle_pass"):
@@ -1636,6 +1726,8 @@ def run_attempt(run: dict, attempt: int, args, *, base_profile: dict,
         return result
     result["profile"] = str(profile_dir / "profile.json")
     result["profile_notes"] = notes
+    result["input_digest"] = sha256_digest(canonical_json(
+        [t["input_tokens"] for t in profile["fixture"]["turns"]]).encode())
     result["unsupported_scenario_fields"] = [
         "cpu_throttled_ratio", "queue_depth", "estimated_wait_ms", "residency",
     ]
@@ -1651,6 +1743,7 @@ def run_attempt(run: dict, attempt: int, args, *, base_profile: dict,
     check_log = attempt_dir / "cluster-check.log"
     up_log = attempt_dir / "cluster-up.log"
     oracle_log = attempt_dir / "oracle.log"
+    started = time.monotonic()
     prepare = _command(
         [
             sys.executable,
@@ -1676,6 +1769,7 @@ def run_attempt(run: dict, attempt: int, args, *, base_profile: dict,
         cwd=REPO,
         env=_command_env(Path(args.prefix)),
     )
+    result["prepare_wall_s"] = time.monotonic() - started
     result["prepare_exit"] = prepare.returncode
     if prepare.returncode != 0:
         result.update(status="FAILED", failure="prepare", failure_reasons=["prepare"])
@@ -1693,12 +1787,14 @@ def run_attempt(run: dict, attempt: int, args, *, base_profile: dict,
         write_json(attempt_dir / "result.json", result)
         shutil.rmtree(work_root, ignore_errors=True)
         return result
+    result["provider_resources"] = deployment_provider_resources(deployment)
     result["deployment_id"] = deployment.get("deployment_id")
     result["configuration_sha256"] = hashlib.sha256(deployment_path.read_bytes()).hexdigest()
     result["topology_sha256"] = deployment.get("platform", {}).get("topology_sha256")
     result["catalog_digest"] = (
-        deployment.get("requester", {}).get("catalog", {}).get("content_digest")
+        deployment.get("requester", {}).get("catalog", {}).get("model", {}).get("content_digest")
     )
+    started = time.monotonic()
     check = _command(
         [str(args.prefix / "bin" / "ndnsf-di"), "cluster", "check", "--config", str(deployment_path)],
         timeout=300,
@@ -1706,6 +1802,7 @@ def run_attempt(run: dict, attempt: int, args, *, base_profile: dict,
         cwd=REPO,
         env=_command_env(Path(args.prefix)),
     )
+    result["check_wall_s"] = time.monotonic() - started
     result["check_exit"] = check.returncode
     if check.returncode != 0:
         result.update(status="FAILED", failure="cluster-check", failure_reasons=["cluster-check"])
@@ -1713,6 +1810,7 @@ def run_attempt(run: dict, attempt: int, args, *, base_profile: dict,
         shutil.rmtree(work_root, ignore_errors=True)
         return result
     result["status"] = "RUNNING"
+    started = time.monotonic()
     upstream = _command(
         [
             str(args.prefix / "bin" / "ndnsf-di"),
@@ -1729,7 +1827,12 @@ def run_attempt(run: dict, attempt: int, args, *, base_profile: dict,
         cwd=REPO,
         env=_command_env(Path(args.prefix)),
     )
+    result["cluster_up_wall_s"] = time.monotonic() - started
     result["cluster_up_exit"] = upstream.returncode
+    if upstream.returncode == 124:
+        _command([str(args.prefix / "bin" / "ndnsf-di"), "cluster", "down",
+                  "--config", str(deployment_path)], timeout=180,
+                 log=attempt_dir / "cluster-down.log", cwd=REPO, env=_command_env(args.prefix))
     state_candidates = sorted((work_root / "state").glob("*/state.json"))
     if not state_candidates:
         result.update(status="FAILED", failure="missing-state",
@@ -1858,7 +1961,9 @@ def run_deployment_mode(args) -> int:
         return 1
     state = load_json(state_path)
     try:
-        actors = load_json(deployment).get("actors", [])
+        config = load_json(deployment)
+        actors = config.get("actors", [])
+        result["score_mode"] = config.get("requester", {}).get("request", {}).get("placement_score_mode")
     except (OSError, json.JSONDecodeError):
         actors = []
     result["provider_count"] = sum(1 for actor in actors if actor.get("kind") == "provider")
@@ -1897,6 +2002,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="installed native prefix (default /usr/local)")
     parser.add_argument("--asset-manifest", type=Path, default=DEFAULT_ASSET_MANIFEST,
                         help="sealed Qwen3-0.6B INT4 asset manifest")
+    parser.add_argument("--model-dir", type=Path,
+                        help="prepared directory with single.json, single-catalog.json, generation.json and assets.json")
+    parser.add_argument("--calibration-v2", type=Path, default=CALIBRATION_V2_PATH)
     parser.add_argument("--model-cache", type=Path, default=DEFAULT_MODEL_CACHE,
                         help="host prepared model cache (read-only source for the owned cache)")
     parser.add_argument("--source-cache-base", type=Path, default=DEFAULT_CACHE_BASE,
@@ -1920,15 +2028,22 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def model_inputs(args):
+    if args.model_dir:
+        if args.calibration_v2 == CALIBRATION_V2_PATH:
+            raise SuiteError("provide the model-specific --calibration-v2 path")
+        root = args.model_dir
+        return (load_json(root / "single.json"), None, load_json(root / "single-catalog.json"),
+                load_json(root / "generation.json"), load_json(root / "assets.json"))
+    return (load_json(BASE_PROFILE_PATH), load_json(BASE_PP_PROFILE_PATH),
+            load_json(FULL_CATALOG_PATH), load_json(GENERATION_OPTIONS_PATH), load_json(RECIPE_PATH))
+
+
 def dry_run(args, manifest: dict) -> int:
     suites = None if args.suite == "all" else [args.suite]
     plan = build_plan(manifest, suites=suites, scenario_id=args.scenario_id,
                       manifest_path=args.manifest)
-    base_profile = load_json(BASE_PROFILE_PATH)
-    base_pp = load_json(BASE_PP_PROFILE_PATH)
-    full_catalog = load_json(FULL_CATALOG_PATH)
-    generation_options = load_json(GENERATION_OPTIONS_PATH)
-    recipe = load_json(RECIPE_PATH)
+    base_profile, base_pp, full_catalog, generation_options, recipe = model_inputs(args)
     runs = expand_runs(manifest, suites=suites, scenario_id=args.scenario_id)
     notes_by_run = {}
     profile_errors = []
@@ -1940,7 +2055,7 @@ def dry_run(args, manifest: dict) -> int:
             continue
         try:
             calibration_bytes, calibration_note = _calibration_bytes(
-                run, dry_run=True, calibration_v2=CALIBRATION_V2_PATH,
+                run, dry_run=True, calibration_v2=args.calibration_v2,
                 calibration_v1=CALIBRATION_V1_PATH,
             )
             profile, artifacts, notes = build_profile(
@@ -1974,7 +2089,7 @@ def dry_run(args, manifest: dict) -> int:
             entry["profile_error"] = str(error)
             profile_errors.append(f"{run['run_id']}: {error}")
     plan["profile_errors"] = profile_errors
-    plan["calibration_v2_present"] = CALIBRATION_V2_PATH.is_file()
+    plan["calibration_v2_present"] = args.calibration_v2.is_file()
     plan["profile_notes_sample"] = dict(list(notes_by_run.items())[:1])
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
@@ -2059,11 +2174,7 @@ def main(argv=None) -> int:
             return 2
         for path in (args.output, args.work_root, args.source_cache_base, args.profile_dir):
             path.mkdir(parents=True, exist_ok=True)
-        base_profile = load_json(BASE_PROFILE_PATH)
-        base_pp = load_json(BASE_PP_PROFILE_PATH)
-        full_catalog = load_json(FULL_CATALOG_PATH)
-        generation_options = load_json(GENERATION_OPTIONS_PATH)
-        recipe = load_json(RECIPE_PATH)
+        base_profile, base_pp, full_catalog, generation_options, recipe = model_inputs(args)
         model_cache = _shared_model_cache(args)
         context = {
             "base_profile": base_profile,

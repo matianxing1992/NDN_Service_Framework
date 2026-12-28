@@ -1428,6 +1428,106 @@ def run_check(output_dir: Path, seed: int) -> int:
         return 0
 
 
+def generate_capacity_study(output_dir: Path, seed: int):
+    """Pair each environment with a single bound or ordering change."""
+    rng = random.Random(seed)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with (output_dir / "capacity.jsonl").open("w", encoding="utf-8") as stream:
+        for pair in range(1000):
+            n = [2, 3, 4][pair % 3]
+            peers = []
+            for index in range(n):
+                peers.append(dict(
+                    cpu_threads=4, cpu_millicores=4000,
+                    cpu_throttled_ratio=rng.choice([0, .2, .5, .75]),
+                    host_memory_gib=rng.choice([8, 39, 40, 41, 42, 44, 64]),
+                    staging_gib=rng.choice([16, 22, 24, 32, 64]),
+                    worker_count=1, queue_depth=rng.choice([0, 1]),
+                    estimated_wait_ms=rng.choice([0, 250, 2000, None]),
+                    residency="COLD", execution_factor=rng.uniform(.95, 1.05)))
+            axis = pair % 8
+            peers[0]["staging_gib"] = 32
+            peers[1]["staging_gib"] = 32
+            peers[0]["host_memory_gib"] = 41
+            peers[1]["host_memory_gib"] = 41
+            row = dict(
+                schema="ndnsf-spec295-scenario-sample-v1",
+                split=("calibration" if pair < 600 else "validation" if pair < 800
+                       else "heldout_test"),
+                suite=f"S{axis + 1}", topology="star", provider_count=n,
+                workload=dict(input_tokens=4, generated_tokens=4, context_tokens=8,
+                              expected_turns=rng.choice([1, 2, 5, 10])),
+                network=dict(bandwidth_mbps=rng.choice([10, 100, 1000]),
+                             delay_ms=rng.choice([.05, 1, 10, 50]),
+                             loss_percent=rng.choice([0, .1, 1]), jitter_ms=rng.choice([0, 1, 5]),
+                             asymmetry_ratio=rng.choice(["1:1", "2:1", "4:1"]),
+                             observation_state="complete"), resources=peers)
+            for side in range(2):
+                if side:
+                    if axis == 0:
+                        peers[0]["host_memory_gib"] = 64
+                    elif axis == 1:
+                        peers[1]["host_memory_gib"] = 8
+                    elif axis == 2:
+                        old = peers[0]["cpu_throttled_ratio"]
+                        peers[0]["cpu_throttled_ratio"] = .75 if old < .5 else 0
+                    elif axis == 3:
+                        peers[1]["staging_gib"] = 16
+                    elif axis == 4:
+                        row["network"]["bandwidth_mbps"] = 1000 if row["network"]["bandwidth_mbps"] != 1000 else 10
+                    elif axis == 5:
+                        peers[0]["estimated_wait_ms"] = 5000
+                    elif axis == 6:
+                        row["network"]["observation_state"] = "expired"
+                    else:
+                        peers.reverse()
+                row["scenario_id"] = f"capacity-{pair:04d}-{side}"
+                stream.write(json.dumps(row, separators=(",", ":")) + "\n")
+
+    # The external ONNX inventory has 48 linear attention layers and 16 full
+    # attention layers. The catalog separates head-only tensors from the
+    # non-layer total using the inspected source initializer consumers.
+    model = dict(layers=64, hidden=5120, vocab=248320, weight_bytes=12946796416,
+                 embedding_bytes=5828163340, kv_bytes_per_token=131072,
+                 activation_bytes=536870912, workspace_bytes=1073741824,
+                 transient_bytes=536870912)
+    scenarios = []
+    for name, memory, strategies in [
+        ("pilot27", [64, 8], ["single"]),
+        ("reject8", [8, 8], ["spec295-joint"]),
+        ("split41", [41, 41], ["spec295-joint", "pp-offset", "pp-equal", "single"]),
+        ("large0", [64, 41], ["spec295-joint", "single", "pp-equal", "pp-offset"]),
+        ("large1", [41, 64], ["spec295-joint", "single", "pp-equal", "pp-offset"]),
+        ("only1", [8, 64], ["spec295-joint"]),
+    ]:
+        scenarios.append(dict(
+            scenario_id=name, suite="S1", split="calibration" if name == "pilot27" else "validation",
+            strategies=strategies, repeats=1, calibration_probe=name == "pilot27", input_group="q36",
+            topology=dict(kind="star", providers=len(memory), link=dict(
+                bandwidth_mbps=1000, delay_us=50, loss_percent=0, jitter_us=0)),
+            providers=[dict(cpu_threads=4, cpu_millicores=4000, host_memory_gib=ram,
+                            staging_gib=80, worker_count=1) for ram in memory],
+            workload=dict(input_tokens=4, generated_tokens=4, expected_turns=2),
+            placement=dict(expected_turns=2, queue_wait_bound_ms_per_item=200),
+            layer_resource_profile=model))
+    manifest = dict(schema="ndnsf-spec295-tier-b-manifest-v1", study="paired-capacity",
+                    scenarios=scenarios, planned_boots=sum(len(s["strategies"]) for s in scenarios))
+    (output_dir / "capacity-minindn.json").write_text(json.dumps(manifest, indent=2) + "\n")
+
+    # Exercise the assembly boundaries using actual materialization on 0.6B.
+    probes = []
+    for cut in (1, 10, 14):
+        scenario = dict(scenarios[2], scenario_id=f"assembly{cut}", assembly_probe=True,
+                        input_group="q06", control_cut=cut, strategies=[
+                            "pp-equal" if cut == 14 else "pp-offset"],
+                        providers=[dict(p, host_memory_gib=6, staging_gib=8)
+                                   for p in scenarios[2]["providers"]])
+        del scenario["layer_resource_profile"]
+        probes.append(scenario)
+    (output_dir / "assembly-minindn.json").write_text(json.dumps(
+        dict(manifest, scenarios=probes, planned_boots=len(probes)), indent=2) + "\n")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Generate/check Spec 295 deterministic Tier A/Tier B fixtures."
@@ -1454,7 +1554,14 @@ def main(argv=None) -> int:
             "byte-compare with existing fixtures; does not write fixtures"
         ),
     )
+    parser.add_argument("--qwen27b", action="store_true",
+                        help="generate a paired 27B capacity study in a separate directory")
     args = parser.parse_args(argv)
+    if args.qwen27b:
+        if not args.output_dir or args.check:
+            parser.error("--qwen27b requires --output-dir and cannot use --check")
+        generate_capacity_study(Path(args.output_dir), args.seed)
+        return 0
     if args.output_dir is None:
         output_dir = DEFAULT_OUTPUT_DIR
     else:

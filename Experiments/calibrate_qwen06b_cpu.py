@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host driver for the Spec 295 Qwen3-0.6B INT4 CPU calibration v2 artifact.
+"""Host driver for the Spec 295 Qwen INT4 CPU calibration v2 artifact.
 
 The artifact schema is ``ndnsf-di-cpu-calibration-v2`` as parsed by
 ``NativePlacementCalibration::parse`` in
@@ -14,13 +14,20 @@ validation failure here predicts a native rejection).  Schema summary:
 * Every row carries the eight required keys ``degree``, ``threads``,
   ``samples``, ``cold_ms``, ``assembled_ms``, ``warm_ms``,
   ``prefill_ms_per_layer``, ``decode_ms_per_layer`` and optionally
-  ``embedding_ms``, ``head_ms``, ``tp_sync_ms``.
+  ``embedding_ms``, ``head_ms``, ``tp_sync_ms``. A degree-one row can
+  include ``pipeline_cold_ms`` with up to 64 unique [begin, end, ms]
+  observations for partial, half-open layer ranges.
 * ``(degree, threads)`` pairs are unique; degrees, threads, samples and
   ``total_layers`` are positive integers; all times are finite, nonnegative
   and <= 3,600,000 ms; ``prefill_ms_per_layer`` and ``decode_ms_per_layer``
   are strictly positive; ``max_input_tokens < max_context_tokens``.
 
-What this script does (honest about measurement boundaries):
+Measurement modes:
+
+``--pilot DIR [--pipeline-pilot DIR] --output FILE``
+    Use two independent requests per installed MiniNDN attempt. The
+    single-Provider pilot supplies the base bucket. An optional PP pilot
+    contributes only measured cold preparation for its exact stage ranges.
 
 ``--validate-only FILE``
     Validate an existing v2 JSON against the C++ rules above.  This is the
@@ -89,6 +96,7 @@ Measurement extraction contract (documented for the lead/operator):
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -127,7 +135,7 @@ ROW_REQUIRED_KEYS = {
     "prefill_ms_per_layer",
     "decode_ms_per_layer",
 }
-ROW_OPTIONAL_KEYS = {"embedding_ms", "head_ms", "tp_sync_ms"}
+ROW_OPTIONAL_KEYS = {"embedding_ms", "head_ms", "tp_sync_ms", "pipeline_cold_ms"}
 ALLOWED_BACKENDS = {"onnxruntime-cpu", "onnxruntime"}
 MAX_TIME_MS = 3_600_000.0
 TOTAL_LAYERS = 28
@@ -258,7 +266,22 @@ def validate_calibration(value: object) -> list[str]:
         prefill = _time_ms(row["prefill_ms_per_layer"], f"{label}.prefill_ms_per_layer", strictly_positive=True)
         decode = _time_ms(row["decode_ms_per_layer"], f"{label}.decode_ms_per_layer", strictly_positive=True)
         assert prefill > 0 and decode > 0
-        for key in sorted(ROW_OPTIONAL_KEYS & keys):
+        if "pipeline_cold_ms" in row:
+            samples = row["pipeline_cold_ms"]
+            if row["degree"] != 1 or not isinstance(samples, list) or not 1 <= len(samples) <= 64:
+                raise CalibrationError("invalid pipeline cold measurements")
+            seen = set()
+            for item in samples:
+                if not isinstance(item, list) or len(item) != 3:
+                    raise CalibrationError("invalid pipeline cold measurement")
+                begin, end, ms = item
+                if (type(begin) is not int or type(end) is not int
+                        or not 0 <= begin < end <= value["total_layers"]
+                        or end - begin == value["total_layers"] or (begin, end) in seen):
+                    raise CalibrationError("invalid or duplicate pipeline cold range")
+                seen.add((begin, end))
+                _time_ms(ms, "pipeline_cold_ms", strictly_positive=True)
+        for key in sorted((ROW_OPTIONAL_KEYS & keys) - {"pipeline_cold_ms"}):
             _time_ms(row[key], f"{label}.{key}")
         pair = (row["degree"], row["threads"])
         if pair in seen_pairs:
@@ -617,6 +640,117 @@ def parse_provider_evidence(text: str) -> dict:
     }
 
 
+def calibration_from_pilot(attempt: Path) -> dict:
+    """Extract a cold/warm degree-one CPU bucket from two verified independent requests."""
+    from statistics import median
+
+    result = json.loads((attempt / "result.json").read_text())
+    if (result["status"] != "COMPLETE"
+            or not result["oracle_pass"] or not result["cleanup_ok"]):
+        raise CalibrationError("pilot requires a qualified whole-model execution")
+    prefix = "SPEC220_CPP_MODEL_REFERENCE_PASS "
+    oracle, = [json.loads(line[len(prefix):]) for line in
+               (attempt / "oracle.log").read_text().splitlines() if line.startswith(prefix)]
+    reference = oracle["modelReference"]
+    document = json.loads((attempt / "deployment.json").read_text())
+    catalog = document["requester"]["catalog"]
+    if reference["sourceDigest"] != catalog["source"]["digest"]:
+        raise CalibrationError("oracle and deployed source differ")
+    providers = {a["id"]: a for a in document["actors"] if a["kind"] == "provider"}
+    ids = [t["requestId"] for t in result["turns"]]
+    if len(ids) != 2 or len(set(ids)) != 2:
+        raise CalibrationError("need two distinct requests")
+    records = [(pid, r) for pid, rows in result["provider_statistics"].items()
+               for r in rows if r.get("type") == "request"]
+    if ([r["requestId"] for _, r in records] != ids or len({p for p, _ in records}) != 1
+            or not all(r["completionAdmitted"] for _, r in records)):
+        raise CalibrationError("pilot does not have a single owner")
+    pid = records[0][0]
+    text = (attempt / (pid + ".log")).read_text()
+    layers = set()
+    prep = []
+    for idx, rid in enumerate(ids):
+        lines = [line for line in text.splitlines() if f"requestId={rid} " in line]
+        selected, = [line for line in lines if "NDNSF_DI_NATIVE_SELECTION_ACCEPTED " in line]
+        start, end = map(int, re.search(r"layerBegin=(\d+) layerEnd=(\d+)", selected).groups())
+        if start:
+            raise CalibrationError("not a whole model")
+        layers.add(end)
+        timing = parse_provider_evidence("\n".join(lines))
+        interval, = timing["cold_intervals_ms"]
+        if interval <= 0 or bool(timing["reuse_hits"]) != (idx == 1):
+            raise CalibrationError("missing distinct cold and warm evidence")
+        prep.append(interval)
+    depth, = layers
+    if catalog["splitter"]["layer_ranges"] != [[0, depth]]:
+        raise CalibrationError("need an unsplit source")
+    phases = [[e["phases"]["onnx-run-envelope"]["exclusiveWallNs"] / (1e6 * depth)
+               for e in r["workStatistics"]["epochs"]] for _, r in records]
+    workload = result["workload"]
+    if any(len(row) != workload["generated_tokens"] or len(row) < 2 for row in phases):
+        raise CalibrationError("incomplete generation")
+    cpu = next(line.split(":", 1)[1].strip() for line in
+               Path("/proc/cpuinfo").read_text().splitlines() if line.startswith("model name"))
+    row = dict(degree=1, threads=providers[pid]["parameters"]["onnx-cpu-threads"],
+               samples=len(phases), cold_ms=prep[0], warm_ms=prep[1],
+               # This probe does not observe assembly without a live session.
+               assembled_ms=prep[0], prefill_ms_per_layer=median(r[0] for r in phases),
+               decode_ms_per_layer=median(v for r in phases for v in r[1:]))
+    profile = json.loads(Path(result["profile"]).read_text())
+    model = profile["model"]
+    calibration = dict(schema=SCHEMA, unit="ms", source_digest=catalog["model"]["content_digest"],
+                       backend="onnxruntime-cpu", precision=model["precision"],
+                       quantization=model["quantization"], cpu=cpu,
+                       max_input_tokens=workload["input_tokens"],
+                       max_context_tokens=workload["input_tokens"] + workload["generated_tokens"],
+                       result_ms=0.0, total_layers=depth, rows=[row])
+    validate_calibration(calibration)
+    return calibration
+
+
+def add_pipeline_pilot(calibration, attempt):
+    """Collect cold stage intervals, never the overall cost or winning label."""
+    result = json.loads((attempt / "result.json").read_text())
+    raw = (attempt / "deployment.json").read_bytes()
+    if (hashlib.sha256(raw).hexdigest() != result["configuration_sha256"]
+            or result["status"] != "COMPLETE" or not result["oracle_pass"]
+            or not result["cleanup_ok"] or not result["assertions_ok"]):
+        raise CalibrationError("requires a qualified pipeline attempt")
+    config = json.loads(raw)
+    if config["requester"]["catalog"]["model"]["content_digest"] != calibration["source_digest"]:
+        raise CalibrationError("pipeline pilot uses another source")
+    providers = {a["id"]: a["parameters"] for a in config["actors"] if a["kind"] == "provider"}
+    row, = calibration["rows"]
+    layouts = result["physical_layouts"]
+    if len(layouts) != 2 or layouts[0] != layouts[1] or len(layouts[0]) < 2:
+        raise CalibrationError("expected two matching pipeline placements")
+    cold, warm = result["turns"]
+    if cold["requestId"] == warm["requestId"]:
+        raise CalibrationError("pilot needs independent requests")
+    samples = []
+    cursor = 0
+    for pid, role, begin, end, rank in sorted(layouts[0], key=lambda item: item[2]):
+        if (begin != cursor or rank or providers[pid]["onnx-cpu-threads"] != row["threads"]
+                or not re.fullmatch(r"provider-[0-9]+", pid)):
+            raise CalibrationError("incompatible pipeline role or CPU bucket")
+        cursor = end
+        lines = (attempt / (pid + ".log")).read_text().splitlines()
+        for turn in (cold, warm):
+            rid = turn["requestId"]
+            matching = [line for line in lines if f"requestId={rid} " in line
+                        and f"role={role} " in line]
+            interval = parse_provider_evidence("\n".join(matching))
+            if bool(interval["reuse_hits"]) != (turn is warm):
+                raise CalibrationError("missing pipeline cold/warm evidence")
+            if turn is cold:
+                ms, = interval["cold_intervals_ms"]
+                samples.append([begin, end, ms])
+    if cursor != calibration["total_layers"]:
+        raise CalibrationError("incomplete pipeline")
+    row["pipeline_cold_ms"] = samples
+    validate_calibration(calibration)
+
+
 def run_measurement_plan(args) -> int:
     """Real measurement: requires prefix, root and MiniNDN; delegates via --measure-command."""
     prefix = Path(args.prefix)
@@ -800,6 +934,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="explicit acknowledgement required with --synthetic-dry-run")
     parser.add_argument("--cpu", default="placeholder-cpu",
                         help="CPU label for --synthetic-dry-run (default placeholder-cpu)")
+    parser.add_argument("--pipeline-pilot", type=Path,
+                        help="also derive exact stage cold times from a qualified pipeline attempt")
+    parser.add_argument("--pilot", type=Path, help="verified Spec 295 single attempt directory")
     parser.add_argument("--source-digest", default=None,
                         help="source_digest for --synthetic-dry-run (default all-zero placeholder)")
     return parser
@@ -809,6 +946,16 @@ def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.pipeline_pilot and not args.pilot:
+        parser.error("--pipeline-pilot requires --pilot")
+    if args.pilot is not None:
+        if args.output == DEFAULT_OUTPUT:
+            parser.error("--pilot needs its own --output")
+        document = calibration_from_pilot(args.pilot)
+        if args.pipeline_pilot:
+            add_pipeline_pilot(document, args.pipeline_pilot)
+        args.output.write_text(json.dumps(document, indent=2) + "\n")
+        return 0
     if args.validate_only is not None:
         try:
             value = load_and_validate(args.validate_only)

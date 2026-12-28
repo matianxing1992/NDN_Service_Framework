@@ -41,23 +41,9 @@ def _shape_expression(expression):
     return convert(ast.parse(expression, mode="eval").body)
 
 
-def initial_transfer_profile(source: Path, source_digest: str, node_mapping: dict,
-                             stages: list[dict], ranges: list, input_payload: bytes,
-                             token_count: int, *, include_decode=False) -> dict:
-    """Analyse source shapes without saving or replacing the inference graph.
-
-    The initial estimate binds the exact input digest and empty KV context.
-    Native planning may rebind its source shape template to the current input
-    and a validated APPEND parent context; recovery does not reuse this hint.
-    """
-    import onnx
+def _infer_shapes(model):
     from onnxruntime.tools.symbolic_shape_infer import SymbolicShapeInference
 
-    source_bytes = source.read_bytes()
-    if "sha256:" + hashlib.sha256(source_bytes).hexdigest() != source_digest:
-        raise ValueError("transfer profile source digest mismatch")
-    model = onnx.load_model_from_string(source_bytes)
-    del source_bytes
     inference = SymbolicShapeInference(2**31 - 1, True, False, 0)
     # ORT's installed analyser handles ReduceSum axes inputs but leaves
     # opset-18 ReduceMean without a rank. Both have the same shape rule.
@@ -80,9 +66,29 @@ def initial_transfer_profile(source: Path, source_digest: str, node_mapping: dic
             any(a.SerializeToString() != b.SerializeToString()
                 for a, b in zip(model.graph.initializer, inferred.graph.initializer))):
         raise ValueError("shape analysis changed source computation")
-    ports = {value.name: value for value in
-             list(inferred.graph.value_info) + list(inferred.graph.input) +
-             list(inferred.graph.output)}
+    return inferred
+
+
+def _ports(graph):
+    return {v.name: v for group in (graph.value_info, graph.input, graph.output) for v in group}
+
+
+def initial_transfer_profile(source: Path, source_digest: str, node_mapping: dict,
+                             stages: list[dict], ranges: list, input_payload: bytes,
+                             token_count: int, *, include_decode=False) -> dict:
+    """Analyse source shapes without saving or replacing the inference graph.
+
+    The initial estimate binds the exact input digest and empty KV context.
+    Native planning may rebind its source shape template to the current input
+    and a validated APPEND parent context; recovery does not reuse this hint.
+    """
+    import onnx
+
+    source_bytes = source.read_bytes()
+    if "sha256:" + hashlib.sha256(source_bytes).hexdigest() != source_digest:
+        raise ValueError("transfer profile source digest mismatch")
+    model = onnx.load_model_from_string(source_bytes)
+    del source_bytes
     weights = {value.name for value in model.graph.initializer}
     owners = []
     for index, (begin, end) in enumerate(ranges):
@@ -103,8 +109,30 @@ def initial_transfer_profile(source: Path, source_digest: str, node_mapping: dic
         boundaries.append(((inputs - outputs) - weights,
                            {name for name in outputs
                             if all_consumers.get(name, set()) - owned}))
-    bindings = {"batch_size": 1, "sequence_length": token_count,
-                "past_sequence_length": 0}
+    # Empty ONNX input names denote omitted optional operands. A graph with
+    # declared boundary types needs no inference through unrelated custom ops.
+    shared_edges = [((inputs | outputs) & following) - {""}
+                    for (inputs, outputs), (following, _) in zip(boundaries, boundaries[1:])]
+    ports = _ports(model.graph)
+    if any(name not in ports or not ports[name].type.tensor_type.HasField("shape")
+           for shared in shared_edges for name in shared):
+        ports = _ports(_infer_shapes(model).graph)
+    token_input = next((value for value in model.graph.input if value.name == "input_ids"), None)
+    if token_input is None:
+        raise ValueError("source token input is missing")
+    input_bindings = []
+    bindings = {"past_sequence_length": 0}
+    decode_bindings = {}
+    if len(token_input.type.tensor_type.shape.dim) != 2:
+        raise ValueError("expected batched token input")
+    for axis, dim in enumerate(token_input.type.tensor_type.shape.dim):
+        if dim.dim_param:
+            if not dim.dim_param.isidentifier() or dim.dim_param in bindings:
+                raise ValueError("unsupported source input dimension")
+            bindings[dim.dim_param] = token_count if axis else 1
+            decode_bindings[dim.dim_param] = 1
+            input_bindings.append({"symbol": dim.dim_param, "tensor": token_input.name,
+                                   "axis": axis})
     dtype_names = {onnx.TensorProto.FLOAT: "float32",
                    onnx.TensorProto.FLOAT16: "float16",
                    onnx.TensorProto.INT32: "int32",
@@ -113,8 +141,9 @@ def initial_transfer_profile(source: Path, source_digest: str, node_mapping: dic
                    onnx.TensorProto.UINT8: "uint8"}
     dependencies = []
     template_dependencies = []
-    for index in range(len(stages) - 1):
-        shared = (boundaries[index][0] | boundaries[index][1]) & boundaries[index + 1][0]
+    if len(stages) != len(boundaries):
+        raise ValueError("stage count differs from source ranges")
+    for index, shared in enumerate(shared_edges):
         if not shared:
             raise ValueError("empty transfer bundle")
         tensors = []
@@ -134,7 +163,7 @@ def initial_transfer_profile(source: Path, source_digest: str, node_mapping: dic
                 # A constant decode cost is valid only for context-independent
                 # boundaries. Leave the estimate unknown for a growing KV axis.
                 try:
-                    shape = [_dimension(x, {"batch_size": 1, "sequence_length": 1})
+                    shape = [_dimension(x, decode_bindings)
                              for x in expressions]
                 except ValueError:
                     pass
@@ -152,16 +181,6 @@ def initial_transfer_profile(source: Path, source_digest: str, node_mapping: dic
         if include_decode and len(decode_tensors) == len(tensors):
             for row in (dependencies[-1], template_dependencies[-1]):
                 row["decode_tensors"] = decode_tensors
-    token_input = next((value for value in model.graph.input if value.name == "input_ids"), None)
-    if token_input is None:
-        raise ValueError("source token input is missing")
-    input_bindings = []
-    for axis, dim in enumerate(token_input.type.tensor_type.shape.dim):
-        if dim.dim_param:
-            if not dim.dim_param.isidentifier():
-                raise ValueError("unsupported source input dimension")
-            input_bindings.append({"symbol": dim.dim_param, "tensor": token_input.name,
-                                   "axis": axis})
     return {"schema": "ndnsf-di-request-transfer-profile-v1",
             "source_digest": source_digest,
             "input_digest": "sha256:" + hashlib.sha256(input_payload).hexdigest(),

@@ -2822,10 +2822,11 @@ NativePlacementCalibration::parse(const NativeJson& value)
         throw std::invalid_argument("invalid or duplicate placement calibration row");
       continue;
     }
-    // v2: the eight required keys plus the three optional fixed-term keys.
+    // v2 fixed terms and measured cold ranges are optional.
     static const std::set<std::string> required{"degree", "threads", "samples", "cold_ms",
       "assembled_ms", "warm_ms", "prefill_ms_per_layer", "decode_ms_per_layer"};
-    static const std::set<std::string> optional{"embedding_ms", "head_ms", "tp_sync_ms"};
+    static const std::set<std::string> optional{
+      "embedding_ms", "head_ms", "tp_sync_ms", "pipeline_cold_ms"};
     if (row.size() < required.size() || row.size() > required.size() + optional.size())
       throw std::invalid_argument("invalid or duplicate placement calibration row");
     for (auto it = row.begin(); it != row.end(); ++it)
@@ -2846,6 +2847,21 @@ NativePlacementCalibration::parse(const NativeJson& value)
     timing.prefillMsPerLayer = time(row.at("prefill_ms_per_layer"));
     timing.decodeMsPerLayer = time(row.at("decode_ms_per_layer"));
     timing.threads = threads;
+    if (row.contains("pipeline_cold_ms")) {
+      const auto& samples = row.at("pipeline_cold_ms");
+      if (degree != 1 || !samples.is_array() || samples.empty() || samples.size() > 64)
+        throw std::invalid_argument("invalid pipeline cold measurements");
+      for (const auto& sample : samples) {
+        if (!sample.is_array() || sample.size() != 3 || !sample.at(0).is_number_unsigned())
+          throw std::invalid_argument("invalid pipeline cold measurement");
+        const auto begin = sample.at(0).get<std::uint64_t>();
+        const auto end = positive(sample.at(1));
+        const auto ms = time(sample.at(2));
+        if (begin >= end || end > profile.totalLayers || end - begin == profile.totalLayers ||
+            ms <= 0 || !timing.pipelineColdMs.emplace(std::make_pair(begin, end), ms).second)
+          throw std::invalid_argument("invalid or duplicate pipeline cold range");
+      }
+    }
     timing.embeddingMs = row.contains("embedding_ms") ? time(row.at("embedding_ms")) : 0.0;
     timing.headMs = row.contains("head_ms") ? time(row.at("head_ms")) : 0.0;
     timing.tpSyncMs = row.contains("tp_sync_ms") ? time(row.at("tp_sync_ms")) : 0.0;
@@ -3326,9 +3342,14 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
               makeUnscoreable(result, "CPU_QUOTA_UNKNOWN");
             }
             else {
-              const double tierPrepare = residencyTier == RoleResidencyTier::EXACT_LOADED ?
+              double tierPrepare = residencyTier == RoleResidencyTier::EXACT_LOADED ?
                 v2Timing->warmMs : residencyTier == RoleResidencyTier::ASSEMBLED ?
                 v2Timing->assembledMs : v2Timing->coldMs;
+              if (residencyTier == RoleResidencyTier::COLD && providerThreads == v2Timing->threads) {
+                const auto fit = v2Timing->pipelineColdMs.find({role.layerBegin, role.layerEnd});
+                if (fit != v2Timing->pipelineColdMs.end())
+                  tierPrepare = fit->second;
+              }
               v2Role.timing = v2Timing;
               v2Role.prepareMs = tierPrepare;
               v2Role.cpuMultiplier = static_cast<double>(v2Timing->threads) / quotaScale;

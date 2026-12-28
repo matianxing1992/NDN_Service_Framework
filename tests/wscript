@@ -2818,12 +2818,15 @@ def build(bld):
     # Spec 295 Tier A offline full-chain runner: evaluates all strategies across
     # Experiments/fixtures/spec295-dataset/tier-a-2000.jsonl against the real
     # coordinator, calibration parser, and cold-capacity lease helpers.
+    study_flags = ['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] \
+        if bld.env.sanitize_di else []
     bld.program(target='../spec295-tier-a-runner', name='spec295-tier-a-runner',
                 source=[bld.path.find_node('standalone/spec295-tier-a-runner.cpp')],
                 includes=framework_includes,
                 use='ndnsf-distributed-inference ndn-service-framework ' + framework_use,
-                defines=['HAVE_TESTS'], cxxflags=['-fPIC', '-O2', '-g0'],
-                linkflags=['-Wl,--no-relax'], rpath=[bld.bldnode.abspath()], install_path=None)
+                defines=['HAVE_TESTS'], cxxflags=['-fPIC', '-O0' if study_flags else '-O2', '-g0'] + study_flags,
+                linkflags=['-Wl,--no-relax'] + study_flags,
+                rpath=[bld.bldnode.abspath()], install_path=None)
 
     # Declare resources after native targets: Waf counts install generators in the
     # per-directory index, which must not move native object paths when a fixture is added.

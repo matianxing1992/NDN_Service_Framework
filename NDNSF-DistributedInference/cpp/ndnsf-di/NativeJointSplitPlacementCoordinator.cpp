@@ -332,12 +332,17 @@ struct Solver
 
   double
   prepareMs(std::size_t provider, std::uint64_t begin, std::uint64_t end,
-            std::uint64_t rank) const
+            std::uint64_t rank, std::size_t degree) const
   {
     const auto& profile = *providers[provider].profile;
     if (anchorMatches(begin, end, rank)) {
       if (profile.warmMs > 0.0) return profile.warmMs;
       if (profile.assembledMs > 0.0) return profile.assembledMs;
+    }
+    if (degree == 1) {
+      const auto fit = profile.pipelineColdMs.find({begin, end});
+      if (fit != profile.pipelineColdMs.end())
+        return fit->second;
     }
     if (profile.coldMs > 0.0) return profile.coldMs;
     if (profile.assembledMs > 0.0) return profile.assembledMs;
@@ -428,7 +433,7 @@ struct Solver
       role.cpu = cpu;
       role.host = host;
       role.staging = assembled;
-      role.prepareMs = prepareMs(provider, begin, end, rank);
+      role.prepareMs = prepareMs(provider, begin, end, rank, stageProviders.size());
       const double rankLayers = fraction * static_cast<double>(layers);
       const double prefill = rankLayers * profile.prefillMsPerLayer;
       const double decode = rankLayers * profile.decodeMsPerLayer;
@@ -604,8 +609,7 @@ struct Solver
     if (skeleton.stageCount > maxStages || skeleton.stageCount > layers)
       return std::nullopt;
     // Stage cost cache: [provider][begin][end] -> StageRuntime for a single
-    // unsharded stage. The DP then solves the exact cut placement per provider
-    // sequence in O(K * L^2).
+    // unsharded stage. The DP visits O(K * L^2) transitions per sequence.
     std::map<std::tuple<std::size_t, std::uint64_t, std::uint64_t>, StageRuntime> cache;
     const auto stageFor = [&](std::size_t provider, std::uint64_t begin, std::uint64_t end)
       -> const StageRuntime* {
@@ -627,19 +631,18 @@ struct Solver
     // available if the whole-model candidate fails exact material admission.
     for (const auto& sequence : sequences) {
       const auto segmentCount = sequence.size();
-      // Keep the cheapest prefix for each endpoint. Its wait is already part
-      // of the cost, so only charge the increase in the longest queue. For
-      // three or more stages with length-dependent bounds this prunes some
-      // compute/wait tradeoffs. The balanced candidate is scored separately.
+      // Keep the cheapest prefix for each endpoint. Charge only increases
+      // in the maximum wait and preparation times, as in finishCandidate.
+      // For three or more stages a later maximum may mask a prefix cost,
+      // so pruning to one prefix can miss a better tradeoff.
       std::vector<std::vector<double>> dp(segmentCount + 1,
         std::vector<double>(layers + 1, INF));
       std::vector<std::vector<double>> waits(segmentCount + 1,
         std::vector<double>(layers + 1, 0.0));
+      auto prepares = waits;
       std::vector<std::vector<std::uint64_t>> cut(segmentCount + 1,
         std::vector<std::uint64_t>(layers + 1, 0));
-      // The CPU calibration has one cold bucket for a degree. Equal compute
-      // does not imply equal work during concurrent assembly, especially at
-      // the embedding and output stages. Minimize the largest shard on ties.
+      // Minimize the largest shard when stage timings cannot break a tie.
       auto peak = cut;
       dp[0][0] = 0.0;
       for (std::size_t s = 1; s <= segmentCount; ++s) {
@@ -662,15 +665,18 @@ struct Solver
             const auto* stage = stageFor(provider, begin, end);
             if (stage == nullptr) continue;
             const auto prior = waits[s - 1][begin];
+            const auto prepared = prepares[s - 1][begin];
             const auto cost = dp[s - 1][begin] + edgeCost + stage->prefillMs +
               stage->decodeMs * static_cast<double>(request.generatedTokens - 1) +
-              std::max(0.0, stage->waitMs - prior);
+              std::max(0.0, stage->waitMs - prior) +
+              std::max(0.0, stage->prepareMs - prepared) / request.expectedTurns;
             const auto bytes = std::max(peak[s - 1][begin], stage->materialBytes);
             const bool tied = detail::equivalentPlacementCost(cost, dp[s][end]);
             if (tied ? bytes < peak[s][end] : cost < dp[s][end]) {
               peak[s][end] = bytes;
               dp[s][end] = cost;
               waits[s][end] = std::max(prior, stage->waitMs);
+              prepares[s][end] = std::max(prepared, stage->prepareMs);
               cut[s][end] = begin;
             }
           }

@@ -1975,6 +1975,8 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
         if (calibration->timingFor(2, threads))
           ++tensorPeers;
         profile.coldMs = timing->coldMs;
+        if (threads == timing->threads)
+          profile.pipelineColdMs = timing->pipelineColdMs;
         profile.assembledMs = timing->assembledMs;
         profile.warmMs = timing->warmMs;
       }

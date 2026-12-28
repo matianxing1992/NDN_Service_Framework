@@ -40,8 +40,8 @@ bindJointPlacementLinks(NativeJointSplitPlacementRequest& request,
  *   quantization, backend, cpu, max_input_tokens, max_context_tokens,
  *   result_ms, total_layers, rows. Every row carries the eight required keys
  *   (degree, threads, samples, cold_ms, assembled_ms, warm_ms,
- *   prefill_ms_per_layer, decode_ms_per_layer) plus the three optional keys
- *   above. Unknown, duplicate, missing or out-of-range fields are rejected.
+ *   prefill_ms_per_layer, decode_ms_per_layer) plus optional fixed terms and at most 64
+ *   pipeline_cold_ms samples for degree 1. Unknown, duplicate, missing or out-of-range fields are rejected.
  */
 struct NativePlacementCalibration
 {
@@ -62,6 +62,8 @@ struct NativePlacementCalibration
     double embeddingMs = 0.0;
     double headMs = 0.0;
     double tpSyncMs = 0.0;
+    /** Optional v2 pipeline_cold_ms rows [layer begin, layer end, milliseconds]. */
+    std::map<std::pair<std::uint64_t, std::uint64_t>, double> pipelineColdMs;
   };
 
   std::string schema;

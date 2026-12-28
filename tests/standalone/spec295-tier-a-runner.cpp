@@ -9,7 +9,9 @@
 #include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
+#include <numeric>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -20,7 +22,6 @@ namespace {
 
 using namespace ndnsf::di;
 
-constexpr std::uint64_t kModelLayers = 28;
 constexpr std::uint64_t kGiB = 1ULL << 30;
 constexpr std::uint64_t kMiB = 1ULL << 20;
 constexpr double kDefaultWireOverhead = 1.31;
@@ -34,6 +35,9 @@ struct ScenarioOptions
   std::string calibrationPath;
   std::string outputPath;
   std::size_t limit = 0;
+  bool simulateRanks = false;
+  bool dropProbe = false;
+  bool ablate = false;
 };
 
 ScenarioOptions
@@ -53,6 +57,12 @@ parseArgs(int argc, char** argv)
       opts.calibrationPath = next();
     else if (arg == "--output")
       opts.outputPath = next();
+    else if (arg == "--ablate")
+      opts.ablate = true;
+    else if (arg == "--drop-probe")
+      opts.dropProbe = true;
+    else if (arg == "--simulate-ranks")
+      opts.simulateRanks = true;
     else if (arg == "--limit")
       opts.limit = static_cast<std::size_t>(std::stoull(next()));
     else
@@ -60,27 +70,34 @@ parseArgs(int argc, char** argv)
   }
   if (opts.datasetPath.empty() || opts.calibrationPath.empty() || opts.outputPath.empty())
     throw std::invalid_argument(
-      "usage: spec295-tier-a-runner --dataset PATH --calibration PATH --output PATH [--limit N]");
+      "usage: spec295-tier-a-runner --dataset PATH --calibration PATH --output PATH "
+      "[--limit N] [--simulate-ranks] [--drop-probe] [--ablate]");
   return opts;
 }
 
 NativeJointLayerResourceProfile
-qwen06bLayerProfile()
+studyProfile(const NativePlacementCalibration& calibration)
 {
   NativeJointLayerResourceProfile profile;
-  profile.totalLayers = kModelLayers;
-  // Derived from qwen3-0.6b-int4 canonical weights (918.8 MB across 28 layers + emb/head).
-  profile.weightBytesPerLayer = 26ULL * kMiB;
-  profile.kvBytesPerTokenFullModel = 112ULL * 1024ULL;
-  profile.activationBytesPerLayer = 1ULL * kMiB;
-  profile.workspaceBytesPerLayer = 2ULL * kMiB;
-  profile.transientBytesPerLayer = 1ULL * kMiB;
-  profile.fixedBytes = 64ULL * kMiB;
-  profile.embeddingBytes = 96ULL * kMiB;
-  profile.headBytes = 96ULL * kMiB;
-  profile.perStageOverheadBytes = 16ULL * kMiB;
-  profile.hiddenBytes = 2048; // 1024 * fp16 / compact transport proxy
-  profile.assemblyHeadroomFactor = 1.25;
+  const bool large = calibration.totalLayers == 64;
+  const std::string digest = large
+    ? "sha256:5f6ebabfc1d433115bcffcf6e8e00717ba1680e9b52859ccb99776f749c1624c"
+    : "sha256:8eb17a80e52cbf79110c881ecf0fcaa5df36304792666e0a50381333f28a6ad5";
+  if (calibration.sourceDigest != digest || (!large && calibration.totalLayers != 28))
+    throw std::invalid_argument("calibration does not match a study source");
+  profile.totalLayers = calibration.totalLayers;
+  profile.weightBytesPerLayer = large ? 12946796416ULL / 64 : 9839616ULL;
+  // Pinned ONNX initializers consumed only by final-norm-head, including
+  // final normalization. The small model shares its embedding weights.
+  profile.headBytes = large ? 675450880ULL : 4096ULL;
+  profile.embeddingBytes = (large ? 5828163340ULL : 622329856ULL) - profile.headBytes;
+  profile.hiddenBytes = (large ? 5120 : 1024) * sizeof(float);
+  profile.kvBytesPerTokenFullModel = 131072;
+  profile.sourceLimitBytes = large ? 18792569480ULL : kProfileMaxSource;
+  profile.assemblyLimitBytes = large ? 37585138960ULL : kProfileMaxAssembled;
+  const uint64_t weight = large ? profile.sourceLimitBytes : kGiB;
+  const uint64_t kv = large ? 165281792 : 134217728;
+  profile.runtimePeakBytes = static_cast<uint64_t>((weight + 2 * kGiB + kv) * 1.1);
   profile.validate();
   return profile;
 }
@@ -119,8 +136,7 @@ buildEdges(const std::vector<NativeJointProviderProfile>& providers,
            double jitterMs,
            double lossRatio,
            double asymRatio,
-           const std::string& obsState,
-           bool legacyMode)
+           const std::string& obsState)
 {
   std::map<std::pair<std::string, std::string>, NativeJointEdgeObservation> edges;
   const double p90Rtt = 2.0 * oneWayDelayMs + 1.28 * jitterMs;
@@ -129,7 +145,7 @@ buildEdges(const std::vector<NativeJointProviderProfile>& providers,
     for (std::size_t j = 0; j < providers.size(); ++j) {
       if (i == j)
         continue;
-      double hops = 1.0;
+      double hops = topology == "star" ? 2.0 : 1.0;
       if (topology == "chain")
         hops = static_cast<double>(std::abs(static_cast<long>(i) - static_cast<long>(j)));
       else if (topology == "tree")
@@ -145,9 +161,9 @@ buildEdges(const std::vector<NativeJointProviderProfile>& providers,
                              : bwMbps;
       NativeJointEdgeObservation edge;
       edge.bandwidthMbps = measured ? dirBw : std::max(1.0, dirBw * 0.5);
-      edge.rttMs = legacyMode ? (2.0 * oneWayDelayMs * hops) : (p90Rtt * hops);
-      edge.lossRatio = legacyMode ? 0.0 : lossRatio;
-      edge.wireOverheadRatio = legacyMode ? 1.0 : kDefaultWireOverhead;
+      edge.rttMs = p90Rtt * hops;
+      edge.lossRatio = lossRatio;
+      edge.wireOverheadRatio = kDefaultWireOverhead;
       edge.payloadBytes = 4096;
       edge.measured = measured;
       edges.emplace(std::make_pair(providers[i].provider, providers[j].provider), edge);
@@ -156,90 +172,328 @@ buildEdges(const std::vector<NativeJointProviderProfile>& providers,
   return edges;
 }
 
-/** Independent physical reference cost for a materialized joint candidate. */
-double
-evaluateGroundTruthCostMs(
-  const NativeJointCandidate& candidate,
-  const std::vector<NativeJointProviderProfile>& providers,
-  const std::map<std::pair<std::string, std::string>, NativeJointEdgeObservation>& trueEdges,
-  const NativeJointLayerResourceProfile& profile,
-  std::uint64_t inputTokens,
-  std::uint64_t generatedTokens,
-  std::uint64_t expectedTurns)
+/** Model one successful reply per requested direction at the observation
+ * boundary. No probe signatures, timers or network RTT are simulated here. */
+void
+refreshExpired(NativeJointSplitPlacementRequest& request, bool drop)
 {
-  std::map<std::string, const NativeJointProviderProfile*> byId;
-  for (const auto& p : providers)
-    byId.emplace(p.provider, &p);
-
-  double prepareMs = 0.0;
-  double waitMs = 0.0;
-  double prefillMs = 0.0;
-  double decodeMs = 0.0;
-  for (const auto& role : candidate.roles) {
-    const auto* p = byId.at(role.provider);
-    const double layers = static_cast<double>(role.layerEnd - role.layerBegin);
-    const double share = role.tensorDegree > 1
-                           ? static_cast<double>(role.rankWeight) /
-                               static_cast<double>(std::max<std::uint64_t>(1, role.tensorDegree))
-                           : 1.0;
-    prepareMs = std::max(prepareMs, p->coldMs / static_cast<double>(std::max<std::uint64_t>(1, expectedTurns)));
-    waitMs = std::max(waitMs, p->estimatedWaitMs);
-    prefillMs += p->prefillMsPerLayer * layers * share;
-    decodeMs += p->decodeMsPerLayer * layers * share *
-                static_cast<double>(std::max<std::uint64_t>(1, generatedTokens));
+  NativeOfferBindingContext context;
+  context.placementObservationSnapshot = NativeJson::object();
+  for (const auto& [edge, sample] : request.edges) {
+    const NativeJson pair{{"src_provider", edge.first}, {"dst_provider", edge.second}};
+    context.allowedGoodputEdges.push_back(pair);
+    context.allowedRttPairs.push_back(pair);
   }
-  double transferMs = 0.0;
-  for (std::size_t i = 1; i < candidate.stageProviders.size(); ++i) {
-    const auto& src = candidate.stageProviders[i - 1];
-    const auto& dst = candidate.stageProviders[i];
-    if (src == dst || src.find('+') != std::string::npos || dst.find('+') != std::string::npos)
-      continue;
-    const auto it = trueEdges.find({src, dst});
-    if (it == trueEdges.end())
-      continue;
-    const auto& edge = it->second;
-    const double bytes = static_cast<double>(profile.hiddenBytes) *
-                         static_cast<double>(inputTokens + generatedTokens) *
-                         edge.wireOverheadRatio;
-    const double tx = (bytes * 8.0) / (1000.0 * std::max(0.5, edge.bandwidthMbps));
-    const double segs = std::max(1.0, std::ceil(bytes / kSegmentPayloadBytes));
-    const double pLoss = std::min(edge.lossRatio, 0.5);
-    const double retx = segs * (pLoss / (1.0 - pLoss)) * std::max(edge.rttMs, 1.0);
-    transferMs += edge.rttMs + tx + retx;
+  auto observations = std::move(request.edges);
+  const auto intent = bindJointPlacementLinks(request, context, 1);
+  if (drop)
+    return;
+  for (const auto& observer : intent.observers) {
+    for (const auto& entry : observer.goodputEdges) {
+      const auto& from = entry.sourceProvider;
+      const auto& to = entry.destinationProvider;
+      const auto& pairs = observer.rttPairs;
+      if (std::any_of(pairs.begin(), pairs.end(), [&](const auto& pair) {
+            return pair.sourceProvider == to && pair.destinationProvider == from;
+          })) {
+        auto& link = request.edges[{from, to}] = observations.at({from, to});
+        link.measured = true;
+      }
+    }
   }
-  return prepareMs + waitMs + prefillMs + decodeMs + transferMs;
 }
 
-NativeJson
-makeResultRow(const std::string& scenarioId,
-              const std::string& strategy,
-              const std::string& status,
-              std::optional<double> costMs,
-              double planningMs,
-              const std::optional<std::string>& fallbackReason,
-              const std::string& rateSource,
-              const std::string& waitSource,
-              bool leaseParity,
-              const std::optional<NativeJointCandidate>& chosen = std::nullopt)
+/** Exhaust the small domain independently. A stage is one contiguous range
+ * on one Provider or a two-rank group. No planner, DP table, top-B candidate,
+ * lease helper or strategy label supplies the reference optimum. */
+struct Layout
 {
-  NativeJson row = {
-    {"schema", "ndnsf-spec295-tier-a-result-v1"},
-    {"scenario_id", scenarioId},
-    {"strategy", strategy},
-    {"status", status},
-    {"cost_ms", costMs ? NativeJson(*costMs) : NativeJson(nullptr)},
-    {"planning_ms", planningMs},
-    {"fallback_reason", fallbackReason ? NativeJson(*fallbackReason) : NativeJson(nullptr)},
-    {"rate_source", rateSource.empty() ? NativeJson(nullptr) : NativeJson(rateSource)},
-    {"wait_source", waitSource.empty() ? NativeJson(nullptr) : NativeJson(waitSource)},
-    {"lease_charge_parity", leaseParity},
-  };
-  if (chosen) {
-    row["skeleton"] = chosen->skeletonLabel;
-    row["merged_adjacent"] = chosen->mergedAdjacentStages;
-    row["predicted_cost_ms"] = chosen->estimatedCostMs;
+  std::vector<std::size_t> providers;
+  std::vector<unsigned> ends;
+  std::vector<unsigned> degrees;
+  unsigned secondWeight = 1;
+};
+
+struct Best
+{
+  Layout layout;
+  double cost = std::numeric_limits<double>::infinity();
+  uint64_t count = 0;
+
+  void
+  observe(const Layout& plan, double ms)
+  {
+    ++count;
+    if (ms < cost) {
+      cost = ms;
+      layout = plan;
+    }
   }
-  return row;
+};
+
+NativeJson
+describe(const Layout& plan)
+{
+  return {{"providers", plan.providers}, {"ends", plan.ends},
+          {"degrees", plan.degrees}, {"second_weight", plan.secondWeight}};
+}
+
+struct Reference
+{
+  const NativeJointSplitPlacementRequest& input;
+  const NativeJointLayerResourceProfile& model;
+  std::vector<double> compute;
+  std::vector<std::vector<double>> forward;
+  std::vector<std::vector<double>> feedback;
+  Best optimum;
+  std::map<std::string, Best> fixed;
+
+  explicit Reference(const NativeJointSplitPlacementRequest& request)
+    : input(request)
+    , model(request.layerProfile)
+  {
+    const auto n = input.providers.size();
+    if (n < 1 || n > 6 || model.totalLayers > 64)
+      throw std::runtime_error("exhaustive study supports 1..6 peers and 1..64 layers");
+    forward.assign(n, std::vector<double>(n));
+    feedback = forward;
+    const auto steps = input.generatedTokens - 1;
+    for (size_t i = 0; i < n; ++i) {
+      const auto& p = input.providers[i];
+      compute.push_back(p.prefillMsPerLayer + steps * p.decodeMsPerLayer);
+      for (size_t j = 0; j < n; ++j) {
+        if (i == j) continue;
+        const auto& q = input.providers[j];
+        const auto& edge = input.edges.at({p.provider, q.provider});
+        const auto rate = std::min({p.bandwidthMbps, q.bandwidthMbps, edge.bandwidthMbps});
+        const auto transmit = [&](double bytes) {
+          const auto wire = bytes * edge.wireOverheadRatio;
+          const auto retries = std::ceil(wire / kSegmentPayloadBytes) *
+                               edge.lossRatio / (1.0 - edge.lossRatio);
+          return edge.rttMs + wire / (rate * 125) + retries * std::max(1.0, edge.rttMs);
+        };
+        forward[i][j] = transmit(model.hiddenBytes * input.inputTokens) +
+                        steps * transmit(model.hiddenBytes);
+        feedback[i][j] = steps * transmit(64);
+      }
+    }
+  }
+
+  bool
+  fits(size_t provider, unsigned begin, unsigned end, unsigned weight, unsigned total) const
+  {
+    const auto& p = input.providers[provider];
+    const auto layers = end - begin;
+    const auto consumed = (layers * model.weightBytesPerLayer * weight + total - 1) / total +
+                          (begin == 0 ? model.embeddingBytes : 0) +
+                          (end == model.totalLayers ? model.headBytes : 0);
+    const auto bound = (consumed * 29 + 19) / 20 + (32ULL << 20);
+    const auto disk = std::min<uint64_t>(model.assemblyLimitBytes,
+      std::max<uint64_t>({64ULL << 20, model.runtimePeakBytes, bound}));
+    return p.cpuMillicores >= p.roleCpuMillicores && p.stagingBytes >= disk &&
+           p.hostMemoryBytes >= std::max(model.sourceLimitBytes + disk, p.runtimeMemoryBytes);
+  }
+
+  double
+  evaluate(const Layout& plan) const
+  {
+    unsigned begin = 0;
+    size_t offset = 0;
+    double ready = 0, elapsed = 0, wait = 0;
+    for (size_t i = 0; i < plan.ends.size(); ++i) {
+      const auto degree = plan.degrees[i];
+      const auto end = plan.ends[i];
+      double transfer = 0, service = 0, collective = 0;
+      const auto total = degree == 1 ? 1 : 1 + plan.secondWeight;
+      for (unsigned rank = 0; rank < degree; ++rank) {
+        const auto id = plan.providers[offset + rank];
+        const auto weight = rank ? plan.secondWeight : 1;
+        if (!fits(id, begin, end, weight, total))
+          return std::numeric_limits<double>::infinity();
+        const auto& p = input.providers[id];
+        ready = std::max(ready, p.coldMs);
+        const double queued = compute[id] * (end - begin) * weight / total *
+                              p.queueDepth / p.workerCount;
+        wait = std::max(wait, p.estimatedWaitMs.value_or(queued));
+        service = std::max(service, compute[id] * weight / total);
+        if (i != 0) {
+          for (auto j = offset - plan.degrees[i - 1]; j < offset; ++j)
+            transfer = std::max(transfer, forward[plan.providers[j]][id]);
+        }
+        if (degree == 2)
+          collective = std::max(collective, forward[id][plan.providers[offset + 1 - rank]]);
+      }
+      elapsed += transfer + (end - begin) * (service + collective);
+      begin = end;
+      offset += degree;
+    }
+    return elapsed + wait + ready / input.expectedTurns +
+           feedback[plan.providers.back()][plan.providers.front()];
+  }
+
+  void
+  search(bool simulateRanks)
+  {
+    Layout layout;
+    const auto layers = static_cast<unsigned>(model.totalLayers);
+    const auto n = input.providers.size();
+    const auto enumerate = [&](std::vector<unsigned> degrees, unsigned secondWeight) {
+      const unsigned ranks = std::accumulate(degrees.begin(), degrees.end(), 0U);
+      if (ranks > n) return;
+      layout.degrees = degrees;
+      layout.ends.resize(degrees.size());
+      layout.secondWeight = secondWeight;
+      const auto visit = [&](auto&& self, size_t stage, unsigned start) -> void {
+        if (stage == degrees.size()) {
+          const double ms = evaluate(layout);
+          if (!std::isfinite(ms)) return;
+          optimum.observe(layout, ms);
+          if (degrees.size() == 1) {
+            if (ranks == 1) fixed["single"].observe(layout, ms);
+            else if (secondWeight <= 2)
+              fixed[secondWeight == 1 ? "tp-2-sym" : "tp-2-asym"].observe(layout, ms);
+          }
+          else if (degrees.size() == ranks) {
+            for (size_t i = 1; i < ranks; ++i) {
+              if (layout.ends[i - 1] != (layers * i + (layers == 28 ? ranks / 2 : 0)) / ranks)
+                return;
+            }
+            fixed[ranks == 2 ? "pp-equal" : ranks == 3 ? "pp-3-equal" : "pp-4-equal"]
+              .observe(layout, ms);
+          }
+          return;
+        }
+        const auto count = degrees[stage];
+        const auto offset = layout.providers.size();
+        const auto choose = [&](auto&& next) -> void {
+          if (layout.providers.size() < offset + count) {
+            for (size_t id = 0; id < n; ++id) {
+              if (std::find(layout.providers.begin(), layout.providers.end(), id) !=
+                  layout.providers.end()) continue;
+              layout.providers.push_back(id);
+              next(next);
+              layout.providers.pop_back();
+            }
+            return;
+          }
+          const auto left = degrees.size() - stage - 1;
+          for (unsigned end = left ? start + 1 : layers; end + left <= layers; ++end) {
+            if (!fits(layout.providers[offset], start, end, 1, count == 1 ? 1 : 1 + secondWeight))
+              break;
+            if (count == 2 && !fits(layout.providers.back(), start, end,
+                                    secondWeight, 1 + secondWeight))
+              break;
+            layout.ends[stage] = end;
+            self(self, stage + 1, end);
+          }
+        };
+        choose(choose);
+      };
+      visit(visit, 0, 0);
+    };
+    for (unsigned count = 1; count <= 4; ++count)
+      enumerate(std::vector<unsigned>(count, 1), 1);
+    if (simulateRanks) {
+      for (unsigned weight = 1; weight <= 3; ++weight)
+        enumerate({2}, weight);
+      enumerate({1, 2}, 1);
+      enumerate({2, 1}, 1);
+    }
+  }
+};
+
+Layout
+readLayout(const NativeJointCandidate& chosen, const NativeJointSplitPlacementRequest& request)
+{
+  Layout plan;
+  for (const auto& role : chosen.roles) {
+    const auto found = std::find_if(request.providers.begin(), request.providers.end(),
+      [&](const auto& p) { return role.provider == p.provider; });
+    const auto id = static_cast<size_t>(found - request.providers.begin());
+    if (found == request.providers.end() ||
+        std::find(plan.providers.begin(), plan.providers.end(), id) != plan.providers.end())
+      throw std::runtime_error("unexpected or repeated provider");
+    if (!role.rank) {
+      if (role.layerBegin != (plan.ends.empty() ? 0 : plan.ends.back()) ||
+          role.layerEnd <= role.layerBegin || role.tensorDegree > 2 || role.rankWeight != 1)
+        throw std::runtime_error("invalid stage or cut");
+      plan.ends.push_back(role.layerEnd);
+      plan.degrees.push_back(role.tensorDegree);
+    }
+    else {
+      if (role.rank != 1 || plan.ends.empty() || plan.degrees.back() != 2 ||
+          role.layerBegin != (plan.ends.size() == 1 ? 0 : plan.ends[plan.ends.size() - 2]) ||
+          role.layerEnd != plan.ends.back() || role.rankWeight < 1 || role.rankWeight > 3)
+        throw std::runtime_error("invalid TP rank");
+      plan.secondWeight = role.rankWeight;
+    }
+    plan.providers.push_back(id);
+  }
+  if (plan.ends.empty() || plan.ends.back() != request.layerProfile.totalLayers ||
+      plan.providers.size() != std::accumulate(plan.degrees.begin(), plan.degrees.end(), 0U))
+    throw std::runtime_error("incomplete placement");
+  return plan;
+}
+
+/** Vary the information available at decision time only. Always evaluate the
+ * resulting placement under the original resource, queue and link conditions. */
+NativeJson
+ablationCosts(const NativeJointSplitPlacementRequest& request,
+              const NativeJointSplitPlacementResult& baseline, const Reference& ref)
+{
+  NativeJson costs = NativeJson::object();
+  const auto measure = [&](const char* name, const NativeJointSplitPlacementRequest& variant) {
+    const auto run = NativeJointSplitPlacementCoordinator().run(variant);
+    if (run.budgetExhausted)
+      throw std::runtime_error("incomplete ablation search");
+    costs[name] = nullptr;
+    if (!run.candidates.empty()) {
+      const double cost = ref.evaluate(readLayout(run.candidates.front(), variant));
+      if (!std::isfinite(cost))
+        throw std::runtime_error("ablation selected an infeasible assignment");
+      costs[name] = cost;
+    }
+  };
+  auto variant = request;
+  // Without role-sized cold admission every slice pays the whole-model ceiling.
+  const auto& model = request.layerProfile;
+  variant.layerProfile.runtimePeakBytes = detail::roleMaxAssembledBytes(
+    model.weightBytesPerLayer * model.totalLayers + model.embeddingBytes + model.headBytes,
+    model.runtimePeakBytes, model.assemblyLimitBytes);
+  measure("ablate-cold-capacity", variant);
+
+  variant = request;
+  for (auto& peer : variant.providers) {
+    const double ratio = 1.0 - detail::CPU_THROTTLE_SCALE * peer.cpuThrottledRatio;
+    peer.prefillMsPerLayer *= ratio;
+    peer.decodeMsPerLayer *= ratio;
+    peer.cpuThrottledRatio = 0;
+  }
+  measure("ignore-throttling", variant);
+
+  variant = request;
+  for (auto& [edge, link] : variant.edges) {
+    link.lossRatio = 0;
+    link.wireOverheadRatio = 1;
+  }
+  measure("ablate-network-loss-wire", variant);
+
+  // The production list is ranked and retains the equal PP fallback.
+  costs["only-single-and-equal-pp2"] = nullptr;
+  for (const auto& candidate : baseline.candidates) {
+    const auto layout = readLayout(candidate, request);
+    if (layout.degrees == std::vector<unsigned>{1} ||
+        (layout.degrees == std::vector<unsigned>{1, 1} &&
+         layout.ends.front() == model.totalLayers / 2)) {
+      costs["only-single-and-equal-pp2"] = ref.evaluate(layout);
+      break;
+    }
+  }
+  variant = request;
+  variant.anchors.clear();
+  variant.expectedTurns = 1;
+  measure("one-turn-horizon", variant);
+  return costs;
 }
 
 } // namespace
@@ -249,6 +503,8 @@ main(int argc, char** argv)
 {
   try {
     const auto opts = parseArgs(argc, argv);
+    if (opts.ablate && opts.simulateRanks)
+      throw std::invalid_argument("fixed PP controls require the degree-one study");
 
     std::ifstream calStream(opts.calibrationPath);
     if (!calStream)
@@ -256,8 +512,12 @@ main(int argc, char** argv)
     std::string calText((std::istreambuf_iterator<char>(calStream)),
                         std::istreambuf_iterator<char>());
     const auto calibration = NativePlacementCalibration::parse(nativeParseJson(calText));
+    for (const auto& entry : calibration.byDegreeAndThreads) {
+      if (!entry.second.pipelineColdMs.empty())
+        throw std::invalid_argument("Tier A requires the base calibration without PP pilots");
+    }
 
-    const auto profile = qwen06bLayerProfile();
+    const auto profile = studyProfile(calibration);
     NativeJointSplitPlacementCoordinator coordinator(4, 16);
 
     std::ifstream in(opts.datasetPath);
@@ -293,10 +553,9 @@ main(int argc, char** argv)
       const double jitterMs = net.at("jitter_ms").get<double>();
       const double asymRatio = parseAsymmetryRatio(net.at("asymmetry_ratio").get<std::string>());
       const auto obsState = net.at("observation_state").get<std::string>();
-      const auto rateSource = mapRateSource(obsState);
+      auto rateSource = mapRateSource(obsState);
 
       std::vector<NativeJointProviderProfile> providers;
-      std::vector<NativeJointProviderProfile> legacyProviders;
       std::string waitSource = "offer_estimated_wait_ms";
       bool sawNullWait = false;
       bool sawZeroWait = true;
@@ -307,7 +566,6 @@ main(int argc, char** argv)
         const double throttled = res.at("cpu_throttled_ratio").get<double>();
         const auto hostBytes = static_cast<std::uint64_t>(res.at("host_memory_gib").get<double>() * kGiB);
         const auto stagingBytes = static_cast<std::uint64_t>(res.at("staging_gib").get<double>() * kGiB);
-        const auto residency = res.at("residency").get<std::string>();
         const auto queueDepth = res.at("queue_depth").get<std::uint64_t>();
 
         const auto* bucket = calibration.timingFor(1, threads);
@@ -317,8 +575,8 @@ main(int argc, char** argv)
           throw std::runtime_error("calibration missing degree-1 fallback bucket");
 
         const double scale = detail::effectiveCpuQuotaScale(threads, cpuMillicores, throttled);
-        const double basePrefill = bucket->prefillMsPerLayer;
-        const double baseDecode = bucket->decodeMsPerLayer;
+        const double basePrefill = bucket->prefillMsPerLayer * bucket->threads / scale;
+        const double baseDecode = bucket->decodeMsPerLayer * bucket->threads / scale;
 
         double waitMs = 0.0;
         if (res.contains("estimated_wait_ms") && res.at("estimated_wait_ms").is_number()) {
@@ -329,12 +587,6 @@ main(int argc, char** argv)
         else if (queueDepth > 0) {
           sawNullWait = true;
           sawZeroWait = false;
-          // C9 deterministic calibrated queue bound.
-          const double singleReqMs =
-            (basePrefill * static_cast<double>(kModelLayers)) +
-            (baseDecode * static_cast<double>(kModelLayers) *
-             static_cast<double>(std::max<std::uint64_t>(1, generatedTokens)));
-          waitMs = singleReqMs * static_cast<double>(queueDepth);
         }
 
         NativeJointProviderProfile p;
@@ -344,10 +596,10 @@ main(int argc, char** argv)
                                                         static_cast<std::uint32_t>(threads));
         p.hostMemoryBytes = hostBytes;
         p.stagingBytes = stagingBytes;
-        p.runtimeMemoryBytes = 256ULL * kMiB;
-        p.workerCount = 1;
-        p.prefillMsPerLayer = basePrefill / std::max(0.1, scale);
-        p.decodeMsPerLayer = baseDecode / std::max(0.1, scale);
+        p.runtimeMemoryBytes = (profile.runtimePeakBytes + kMiB - 1) / kMiB * kMiB;
+        p.workerCount = res.value("worker_count", 1U);
+        p.prefillMsPerLayer = basePrefill;
+        p.decodeMsPerLayer = baseDecode;
         p.coldMs = bucket->coldMs;
         p.assembledMs = bucket->assembledMs;
         p.warmMs = bucket->warmMs;
@@ -355,18 +607,10 @@ main(int argc, char** argv)
         p.rttMs = 2.0 * delayMs + 1.28 * jitterMs;
         p.lossRatio = lossRatio;
         p.queueDepth = queueDepth;
-        p.estimatedWaitMs = waitMs;
+        if (res.contains("estimated_wait_ms") && res.at("estimated_wait_ms").is_number())
+          p.estimatedWaitMs = waitMs;
         p.cpuThrottledRatio = throttled;
-        p.artifactBytes = (residency == "COLD") ? kProfileMaxSource : 0;
         providers.push_back(p);
-
-        auto lp = p;
-        lp.prefillMsPerLayer = basePrefill;
-        lp.decodeMsPerLayer = baseDecode;
-        lp.assembledMs = bucket->coldMs; // legacy v1 alias
-        lp.lossRatio = 0.0;
-        lp.rttMs = 2.0 * delayMs;
-        legacyProviders.push_back(lp);
         ++pid;
       }
       if (sawNullWait)
@@ -374,97 +618,121 @@ main(int argc, char** argv)
       else if (sawZeroWait)
         waitSource = "";
 
-      const auto v2Edges = buildEdges(providers, topology, bwMbps, delayMs, jitterMs,
-                                      lossRatio, asymRatio, obsState, false);
-      const auto trueEdges = buildEdges(providers, topology, bwMbps, delayMs, jitterMs,
-                                        lossRatio, asymRatio, "complete", false);
-      const auto legacyEdges = buildEdges(legacyProviders, topology, bwMbps, delayMs, jitterMs,
-                                          lossRatio, asymRatio, obsState, true);
-
-      // Verify C1/C2 deterministic cold-capacity parity against detail helper.
-      const auto sampleMaxAsm = detail::roleMaxAssembledBytes(
-        profile.weightBytesPerLayer * 14ULL, 512ULL * kMiB, kProfileMaxAssembled);
-      const auto sampleCharge = detail::roleHostMemoryCharge(
-        kProfileMaxSource, sampleMaxAsm, "onnxruntime-cpu", 512);
-      const bool leaseParity = sampleCharge.has_value() &&
-                               sampleCharge->stagingBytes == sampleMaxAsm &&
-                               sampleCharge->hostBytes >= kProfileMaxSource + sampleMaxAsm;
-      if (!leaseParity)
-        ++parityFailures;
-
-      const auto makeRequest = [&](const std::vector<NativeJointProviderProfile>& provs,
-                                   const auto& edges,
-                                   const std::vector<NativeJointSkeleton>& skels,
-                                   std::size_t maxCands) {
-        NativeJointSplitPlacementRequest req;
-        req.layerProfile = profile;
-        req.providers = provs;
-        req.edges = edges;
-        req.inputTokens = inputTokens;
-        req.generatedTokens = generatedTokens;
-        req.expectedTurns = expectedTurns;
-        req.maxCandidates = maxCands;
-        req.maxPolicyMs = 1000.0;
-        req.skeletons = skels;
-        return req;
-      };
-
-      const auto runStrategy = [&](const std::string& name,
-                                   const NativeJointSplitPlacementRequest& req,
-                                   bool expiredFallback = false) {
-        const auto t0 = std::chrono::steady_clock::now();
-        const auto res = coordinator.run(req);
-        const auto t1 = std::chrono::steady_clock::now();
-        const double planningMs =
-          std::chrono::duration<double, std::milli>(t1 - t0).count();
-        if (expiredFallback && obsState == "expired") {
-          return makeResultRow(scenarioId, name, "FAILED", std::nullopt, planningMs,
-                               std::string("SNAPSHOT_STALE"), "", waitSource, leaseParity);
+      NativeJointSplitPlacementRequest req;
+      req.layerProfile = profile;
+      req.providers = providers;
+      req.edges = buildEdges(providers, topology, bwMbps, delayMs, jitterMs,
+                             lossRatio, asymRatio, "complete");
+      req.inputTokens = inputTokens;
+      req.generatedTokens = generatedTokens;
+      req.expectedTurns = expectedTurns;
+      req.maxCandidates = 8;
+      req.maxPolicyMs = 2000;
+      if (!opts.simulateRanks) {
+        for (auto sk : NativeJointSplitPlacementCoordinator::defaultSkeletons(profile.totalLayers)) {
+          if (sk.mode == NativeJointSkeletonMode::SINGLE ||
+              sk.mode == NativeJointSkeletonMode::PIPELINE)
+            req.skeletons.push_back(sk);
         }
-        if (res.candidates.empty()) {
-          return makeResultRow(scenarioId, name, "FAILED", std::nullopt, planningMs,
-                               std::string("NO_FEASIBLE_LAYOUT"), rateSource, waitSource,
-                               leaseParity);
-        }
-        const auto& chosen = res.candidates.front();
-        const double gtCost = evaluateGroundTruthCostMs(
-          chosen, providers, trueEdges, profile, inputTokens, generatedTokens, expectedTurns);
-        return makeResultRow(scenarioId, name, "COMPLETE", gtCost, planningMs,
-                             std::nullopt, rateSource, waitSource, leaseParity, chosen);
-      };
-
-      const auto sSingle = NativeJointSkeleton{NativeJointSkeletonMode::SINGLE, 1, {1}, {}};
-      const auto sPp2 = NativeJointSkeleton{NativeJointSkeletonMode::PIPELINE, 2, {1, 1}, {}};
-      const auto sPp3 = NativeJointSkeleton{NativeJointSkeletonMode::PIPELINE, 3, {1, 1, 1}, {}};
-      const auto sPp4 = NativeJointSkeleton{NativeJointSkeletonMode::PIPELINE, 4, {1, 1, 1, 1}, {}};
-      const auto sTpSym = NativeJointSkeleton{
-        NativeJointSkeletonMode::TENSOR_PARALLEL, 1, {2}, {{1, 1}}};
-      const auto sTpAsym = NativeJointSkeleton{
-        NativeJointSkeletonMode::TENSOR_PARALLEL, 1, {2}, {{1, 2}}};
-      const auto sHybrid = NativeJointSkeleton{
-        NativeJointSkeletonMode::HYBRID, 2, {2, 1}, {{1, 1}, {1}}};
-
-      const std::vector<std::pair<std::string, NativeJson>> outputs = {
-        {"single", runStrategy("single", makeRequest(providers, v2Edges, {sSingle}, 1))},
-        {"pp-equal", runStrategy("pp-equal", makeRequest(providers, v2Edges, {sPp2}, 1))},
-        {"pp-2", runStrategy("pp-2", makeRequest(providers, v2Edges, {sPp2}, 4))},
-        {"pp-3-equal", runStrategy("pp-3-equal", makeRequest(providers, v2Edges, {sPp3}, 4))},
-        {"pp-4", runStrategy("pp-4", makeRequest(providers, v2Edges, {sPp4}, 4))},
-        {"tp-2-sym", runStrategy("tp-2-sym", makeRequest(providers, v2Edges, {sTpSym}, 2))},
-        {"tp-2-asym", runStrategy("tp-2-asym", makeRequest(providers, v2Edges, {sTpAsym}, 2))},
-        {"hybrid", runStrategy("hybrid", makeRequest(providers, v2Edges, {sHybrid}, 2))},
-        {"v4-legacy", runStrategy("v4-legacy",
-          makeRequest(legacyProviders, legacyEdges, {sSingle, sPp2}, 4), true)},
-        {"spec295-joint", runStrategy("spec295-joint",
-          makeRequest(providers, v2Edges, {}, 8))},
-      };
-
-      for (const auto& [name, resultRow] : outputs) {
-        (void)name;
-        out << nativeCanonicalJson(resultRow) << '\n';
-        ++rowsWritten;
       }
-      (void)contextTokens;
+      const auto start = std::chrono::steady_clock::now();
+      if (obsState == "expired") {
+        refreshExpired(req, opts.dropProbe);
+        if (!req.edges.empty())
+          rateSource = "SIMULATED_REFRESH";
+      }
+      const auto result = coordinator.run(req);
+      const auto planning = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - start).count();
+
+      // The reference sees all directions, including lost probes. Apply the
+      // hidden per-machine slowdown only after the native decision is frozen.
+      auto truth = req;
+      truth.edges = buildEdges(providers, topology, bwMbps, delayMs, jitterMs,
+                               lossRatio, asymRatio, "complete");
+      for (size_t i = 0; i < providers.size(); ++i) {
+        const double factor = row.at("resources").at(i).value("execution_factor", 1.0);
+        if (!std::isfinite(factor) || factor <= 0)
+          throw std::invalid_argument("invalid execution factor");
+        truth.providers[i].prefillMsPerLayer *= factor;
+        truth.providers[i].decodeMsPerLayer *= factor;
+      }
+      Reference ref(truth);
+      ref.search(opts.simulateRanks);
+      NativeJson scores = NativeJson::array();
+      bool parity = true;
+      double retained = std::numeric_limits<double>::infinity();
+      const auto emit = [&](const std::string& name, const Best& best, bool planned) {
+        const bool ok = std::isfinite(best.cost);
+        NativeJson sample{
+          {"schema", "ndnsf-spec295-tier-a-result-v1"}, {"scenario_id", scenarioId},
+          {"split", row.at("split")}, {"strategy", name}, {"simulated_ranks", opts.simulateRanks},
+          {"status", ok ? "COMPLETE" : "FAILED"}, {"cost_ms", ok ? NativeJson(best.cost) : nullptr},
+          {"planning_ms", planned ? NativeJson(planning) : nullptr},
+          {"context_tokens", contextTokens}, {"rate_source", rateSource}, {"wait_source", waitSource},
+          {"fallback_reason", ok ? NativeJson(nullptr) : NativeJson("NO_FEASIBLE_LAYOUT")},
+          {"oracle_feasible_count", ref.optimum.count}, {"candidate_count", best.count}};
+        if (ok) {
+          sample["layout"] = describe(best.layout);
+          double setup = 0;
+          for (const auto id : best.layout.providers)
+            setup = std::max(setup, providers[id].coldMs);
+          sample["service_ms"] = best.cost - setup / expectedTurns;
+        }
+        if (planned) {
+          sample["candidate_scores"] = scores;
+          if (opts.ablate)
+            sample["ablation_costs_ms"] = ablationCosts(req, result, ref);
+          if (std::isfinite(retained))
+            sample["best_retained_ms"] = retained;
+          sample["observed_edges"] = req.edges.size();
+          sample["budget_exhausted"] = result.budgetExhausted;
+          sample["lease_charge_parity"] = parity;
+          if (!result.candidates.empty()) {
+            const auto& selected = result.candidates.front();
+            sample["skeleton"] = selected.skeletonLabel;
+            sample["predicted_cost_ms"] = selected.estimatedCostMs;
+            sample["predicted_service_ms"] = selected.estimatedCostMs - selected.estimatedPrepareMs;
+            if (!ok) sample["fallback_reason"] = "FALSE_ADMIT";
+            if (ok && ref.optimum.count && best.cost + 1e-5 < ref.optimum.cost)
+              throw std::logic_error("chosen candidate outside reference domain");
+          }
+          else if (ref.optimum.count) {
+            sample["fallback_reason"] = obsState == "expired" ? "EXPIRED_LINKS" : "FALSE_REJECT";
+          }
+        }
+        out << nativeCanonicalJson(sample) << '\n';
+        ++rowsWritten;
+      };
+      Best joint;
+      for (const auto& candidate : result.candidates) {
+        const auto layout = readLayout(candidate, req);
+        const auto cost = ref.evaluate(layout);
+        scores.push_back({candidate.estimatedCostMs, cost});
+        retained = std::min(retained, cost);
+        if (!joint.count) {
+          joint.cost = cost;
+          joint.layout = layout;
+        }
+        ++joint.count;
+        for (const auto& role : candidate.roles) {
+          const auto charge = detail::roleHostMemoryCharge(
+            profile.sourceLimitBytes, role.stagingBytes, "onnxruntime-cpu",
+            (profile.runtimePeakBytes + kMiB - 1) / kMiB);
+          parity &= charge && charge->hostBytes == role.hostBytes &&
+                    charge->stagingBytes == role.stagingBytes;
+        }
+        parity &= std::isfinite(cost);
+      }
+      if (!parity) ++parityFailures;
+      emit("spec295-joint", joint, true);
+      emit("oracle-best", ref.optimum, false);
+      for (const auto* baseline : {"single", "pp-equal", "pp-3-equal", "pp-4-equal"})
+        emit(baseline, ref.fixed[baseline], false);
+      if (opts.simulateRanks) {
+        emit("tp-2-sym", ref.fixed["tp-2-sym"], false);
+        emit("tp-2-asym", ref.fixed["tp-2-asym"], false);
+      }
     }
 
     std::cout << "SPEC295_TIER_A_DONE scenarios=" << scenarios

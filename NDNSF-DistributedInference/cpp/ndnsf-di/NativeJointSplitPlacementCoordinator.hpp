@@ -76,6 +76,8 @@ struct NativeJointProviderProfile
   double cpuThrottledRatio = 0.0;
   std::uint64_t artifactBytes = 0;
   bool acceptsRoles = true;
+  /** Cold-only measurements for unsharded pipeline roles, indexed by [begin, end). */
+  std::map<std::pair<std::uint64_t, std::uint64_t>, double> pipelineColdMs;
 };
 
 /** Supported directed transfer observation for one provider pair. */

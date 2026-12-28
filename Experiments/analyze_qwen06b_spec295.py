@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Spec 295 Qwen3-0.6B analysis: per-strategy metrics, Regret, held-out and S9.
+"""Spec 295 Qwen analysis: per-strategy metrics, Regret, held-out and S9.
 
 Inputs
 ------
@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import shutil
@@ -69,7 +70,9 @@ SCHEMA_RUN_RESULT = "ndnsf-spec295-run-result-v1"
 STRATEGIES = (
     "single",
     "pp-equal",
+    "pp-offset",
     "pp-3-equal",
+    "pp-4-equal",
     "tp-2-sym",
     "tp-2-asym",
     "v4-legacy",
@@ -122,6 +125,7 @@ def percentile_summary(values) -> dict:
         "count": len(data),
         "min": min(data) if data else None,
         "p50": percentile(data, 50),
+        "p90": percentile(data, 90),
         "p95": percentile(data, 95),
         "p99": percentile(data, 99),
         "max": max(data) if data else None,
@@ -186,6 +190,22 @@ def load_tier_a_results(path: Path) -> list:
     return rows
 
 
+def _recorded_resources(document, directory):
+    if "provider_resources" in document:
+        return document["provider_resources"]
+    if not document.get("configuration_sha256"):
+        return None
+    # Earlier attempts retained the exact deployment alongside their result.
+    try:
+        raw = (directory / "deployment.json").read_bytes()
+    except OSError:
+        return None
+    if hashlib.sha256(raw).hexdigest() != document["configuration_sha256"]:
+        return None
+    from run_qwen06b_spec295_suite import deployment_provider_resources
+    return deployment_provider_resources(json.loads(raw))
+
+
 def load_tier_b_results(root: Path) -> list:
     """Load Tier B run results under ``<root>/<suite>/<run_id>/attempt-N/result.json``.
 
@@ -229,12 +249,19 @@ def load_tier_b_results(root: Path) -> list:
                         or _strategy_from_run_id(run_dir.name),
                         "attempt": int(document.get("attempt", 1) or 1),
                         "status": document.get("status"),
+                        "physical_layouts": document.get("physical_layouts"),
+                        "provider_resources": _recorded_resources(document, file.parent),
+                        "catalog_digest": document.get("catalog_digest"),
+                        "input_digest": document.get("input_digest"),
                         "cost_ms": document.get("cost_ms"),
                         "planning_ms": document.get("planning_ms"),
                         "fallback_reason": document.get("fallback_reason"),
                         "rate_source": document.get("rate_source"),
                         "wait_source": document.get("wait_source"),
                         "oracle_pass": document.get("oracle_pass"),
+                        "cleanup_ok": document.get("cleanup_ok"),
+                        "workload": document.get("workload"),
+                        "link": document.get("link"),
                         "assertions_ok": document.get("assertions_ok"),
                         "source_file": str(file),
                     }
@@ -282,18 +309,23 @@ def aggregate_tier_a(rows: list) -> dict:
     strategy_rate: dict[str, dict] = {strategy: {} for strategy in STRATEGIES}
     strategy_wait: dict[str, dict] = {strategy: {} for strategy in STRATEGIES}
     for (scenario_id, strategy), group in per_pair.items():
+        if strategy == ORACLE:
+            costs = [float(row["cost_ms"]) for row in group if row["status"] == "COMPLETE"]
+            if costs:
+                scenario_costs.setdefault(scenario_id, {})[ORACLE] = statistics.median(costs)
+            continue
         if strategy not in STRATEGIES or scenario_id is None:
             continue
         strategy_total[strategy] += len(group)
         costs = []
         for row in group:
-            if row.get("status") != "COMPLETE":
-                continue
-            strategy_complete[strategy] += 1
             if row.get("fallback_reason"):
                 strategy_fallbacks[strategy] += 1
             if row.get("planning_ms") is not None:
                 strategy_planning[strategy].append(float(row["planning_ms"]))
+            if row.get("status") != "COMPLETE":
+                continue
+            strategy_complete[strategy] += 1
             if row.get("rate_source"):
                 strategy_rate[strategy][row["rate_source"]] = (
                     strategy_rate[strategy].get(row["rate_source"], 0) + 1
@@ -379,6 +411,41 @@ def aggregate_tier_b(rows: list, manifest: dict) -> dict:
             scenario_costs.setdefault(scenario_id, {}).setdefault(strategy, []).append(
                 float(row["cost_ms"])
             )
+    # Compare matched inputs, including when repeats use different prompts.
+    # Ignore role names, which can differ for the same physical assignment.
+    evidence = {}
+    model_by_scenario = {}
+    for row in rows:
+        if row["suite"] == "S9" or row["status"] != "COMPLETE":
+            continue
+        sid = row["scenario_id"]
+        if row["strategy"] not in scenario_costs.get(sid, {}):
+            continue
+        layouts = row.get("physical_layouts")
+        digest = row.get("input_digest")
+        scenario = by_id[sid]
+        if "providers" in scenario:
+            from run_qwen06b_spec295_suite import _provider_resources
+            expected = {f"provider-{i}": _provider_resources(p, i, scenario["topology"]["link"])
+                        for i, p in enumerate(scenario["providers"])}
+            model = row.get("catalog_digest")
+            if (not model or model != model_by_scenario.setdefault(sid, model)
+                    or expected != row.get("provider_resources")):
+                scenario_costs.pop(sid, None)
+                continue
+        if (not digest or not layouts or not all(layouts) or not row.get("oracle_pass")
+                or not row.get("cleanup_ok") or not row.get("assertions_ok")
+                or row.get("workload") != scenario.get("workload")
+                or row.get("link") != scenario.get("topology", {}).get("link")):
+            scenario_costs.pop(sid, None)
+            continue
+        physical = tuple(tuple(sorted((a[0], *a[2:]) for a in turn)) for turn in layouts)
+        evidence.setdefault(sid, {}).setdefault(digest, {})[row["strategy"]] = physical
+    for sid in list(scenario_costs):
+        inputs = evidence.get(sid, {})
+        if not inputs or any(set(plans) != set(scenario_costs[sid])
+                             or len(set(plans.values())) < 2 for plans in inputs.values()):
+            del scenario_costs[sid]
     collapsed = {
         scenario_id: {strategy: statistics.median(costs) for strategy, costs in strategies.items()}
         for scenario_id, strategies in scenario_costs.items()
@@ -404,7 +471,8 @@ def compute_strategy_metrics(scenario_costs: dict) -> dict:
     for scenario_id, strategies in scenario_costs.items():
         if not strategies:
             continue
-        best_strategy = min(strategies, key=lambda name: (strategies[name], name))
+        best_strategy = ORACLE if ORACLE in strategies else min(
+            strategies, key=lambda name: (strategies[name], name))
         oracle_costs[scenario_id] = strategies[best_strategy]
         oracle_strategy[scenario_id] = best_strategy
     metrics = {}
@@ -601,7 +669,7 @@ def _fmt(value, digits=4):
 
 def render_markdown(summary: dict) -> str:
     lines = []
-    lines.append("# Spec 295 Qwen3-0.6B tier analysis")
+    lines.append(f"# Spec 295 {summary['model']} tier analysis")
     lines.append("")
     lines.append(f"- Tier A result rows: {summary['tier_a']['rows']}")
     lines.append(
@@ -613,6 +681,21 @@ def render_markdown(summary: dict) -> str:
         f"- Tier B scenarios with costs: {summary['tier_b']['scenarios_with_costs']} "
         f"/ {summary['tier_b']['manifest_scenarios']}"
     )
+    search = summary["tier_a"]["search"]
+    if search:
+        lines.extend(["", "## Tier A against exhaustive enumeration", "",
+                      "| split | feasible | false admits | false rejects | median regret | "
+                      "P90 regret | service P90 regret | planning P95 (ms) |",
+                      "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"])
+        for group, counts in summary["tier_a"]["admission"].items():
+            row = search[group]
+            ratios = [row["regret"]["median"], row["regret"]["p90"], row["service_regret"]["p90"]]
+            values = " | ".join("-" if x is None else f"{x:.3%}" for x in ratios)
+            lines.append(f"| {group} | {counts['feasible']}/{counts['total']} | "
+                         f"{counts['false_admit']} | {counts['false_reject']} | "
+                         f"{values} | {row['planning_ms']['p95']} |")
+        lines.extend(["", "Service regret excludes amortized preparation. Tier B compares "
+                      "observed layouts with matched inputs."])
     for scope_name, scope in (("Tier A", summary["tier_a"]), ("Tier B", summary["tier_b"])):
         lines.append("")
         lines.append(f"## {scope_name} per-strategy metrics")
@@ -721,6 +804,121 @@ def write_outputs(output_dir: Path, summary: dict, boundary_rows: list) -> None:
 # ---------------------------------------------------------------------------
 
 
+def _spearman(pairs):
+    """Correlation of average ranks, including ties. Constant columns have no rank signal."""
+    if len(pairs) < 3:
+        return None
+
+    def centered_ranks(values):
+        positions = {}
+        for i, value in enumerate(sorted(values)):
+            positions.setdefault(value, []).append(i)
+        center = (len(values) - 1) / 2
+        means = {v: statistics.fmean(indices) - center for v, indices in positions.items()}
+        return [means[v] for v in values]
+
+    x, y = (centered_ranks(column) for column in zip(*pairs))
+    denom = math.sqrt(sum(v * v for v in x) * sum(v * v for v in y))
+    return sum(a * b for a, b in zip(x, y)) / denom if denom else None
+
+
+def search_quality(rows, dataset):
+    """Keep failures, held-out results and service-only regret visible."""
+    joint = {}
+    references = {}
+    for row in rows:
+        if "oracle_feasible_count" not in row or row["strategy"] not in ("spec295-joint", ORACLE):
+            continue
+        key = row["scenario_id"]
+        target = references if row["strategy"] == ORACLE else joint
+        if key in target or key not in dataset or row["split"] != dataset[key]["split"]:
+            raise ValueError(f"mismatched or repeated study point {key}")
+        target[key] = row
+    if joint.keys() != references.keys():
+        raise ValueError("missing joint or reference decision")
+    if not joint:
+        return {}
+    result = {}
+    for group in ["all"] + sorted({r["split"] for r in joint.values()}):
+        sample = {k: v for k, v in joint.items() if group == "all" or v["split"] == group}
+        valid = {k: v for k, v in sample.items() if v["status"] == "COMPLETE"}
+        regret = {k: regret_value(v["cost_ms"], references[k]["cost_ms"])
+                  for k, v in valid.items()}
+        service = {k: regret_value(v["service_ms"], references[k]["service_ms"])
+                   for k, v in valid.items()}
+        selected = [v["skeleton"] for v in valid.values()]
+        ranks = [_spearman(v.get("candidate_scores", [])) for v in valid.values()]
+        effects = {}
+        for name in sorted({k for v in valid.values() for k in v.get("ablation_costs_ms", {})}):
+            matched, unavailable = [], 0
+            for key, v in valid.items():
+                costs = v.get("ablation_costs_ms", {})
+                if name not in costs:
+                    continue
+                if costs[name] is None:
+                    unavailable += 1
+                else:
+                    matched.append((costs[name] - v["cost_ms"]) / v["service_ms"])
+            if matched or unavailable:
+                effects[name] = dict(unavailable=unavailable,
+                                     relative_service_change=percentile_summary(matched))
+        result[group] = dict(
+            within_candidate_spearman=percentile_summary(ranks), ablations=effects,
+            total=len(sample), accepted=len(valid), selected=_count_values(selected),
+            exhaustive_optimum_retained=sum(
+                math.isclose(v["best_retained_ms"], references[k]["cost_ms"], abs_tol=1e-6)
+                for k, v in valid.items()),
+            search_timeout=sum(v["budget_exhausted"] for v in sample.values()),
+            parity_errors=sum(not v["lease_charge_parity"] for v in sample.values()),
+            planning_ms=percentile_summary(v["planning_ms"] for v in sample.values()),
+            regret=percentile_summary(regret.values()),
+            service_regret=percentile_summary(service.values()),
+            service_spearman_across_scenarios=_spearman(
+                [(v["predicted_service_ms"], v["service_ms"]) for v in valid.values()]),
+            worst_service=sorted(service.items(), key=lambda kv: -kv[1])[:5])
+    changes = {}
+    for sid, left in joint.items():
+        if not sid.startswith("capacity-") or not sid.endswith("-0"):
+            continue
+        right = joint.get(sid[:-1] + "1")
+        if right is None:
+            continue
+        suite = dataset[sid]["suite"]
+        entry = changes.setdefault(suite, dict(pairs=0, admission=0, layout=0, placement_only=0))
+        entry["pairs"] += 1
+        if left["status"] != right["status"]:
+            entry["admission"] += 1
+        elif left["status"] == "COMPLETE":
+            a, b = left["layout"], right["layout"]
+            if any(a[k] != b[k] for k in ("degrees", "ends", "second_weight")):
+                entry["layout"] += 1
+            elif a["providers"] != b["providers"]:
+                entry["placement_only"] += 1
+    result["paired_changes"] = changes
+    result["missing"] = len(dataset) - len(joint)
+    return result
+
+
+def admission_summary(rows):
+    summary = {}
+    for row in rows:
+        if row["strategy"] != "spec295-joint" or "oracle_feasible_count" not in row:
+            continue
+        key = row["split"]
+        for group in (key, "all"):
+            counts = summary.setdefault(group, dict(total=0, feasible=0, false_reject=0,
+                                                   false_admit=0, expired=0, no_solution=0))
+            counts["total"] += 1
+            if row["oracle_feasible_count"]:
+                counts["feasible"] += 1
+                counts["false_reject"] += not row["candidate_count"]
+            else:
+                counts["no_solution"] += 1
+            counts["false_admit"] += row["fallback_reason"] == "FALSE_ADMIT"
+            counts["expired"] += row["fallback_reason"] == "EXPIRED_LINKS"
+    return summary
+
+
 def analyze(
     *,
     tier_a_dataset: Path,
@@ -728,6 +926,7 @@ def analyze(
     tier_a_results: Path | None,
     tier_b_results: Path | None,
     output_dir: Path,
+    model: str = "Qwen3-0.6B",
 ) -> dict:
     tier_a_dataset_rows = load_tier_a_dataset(tier_a_dataset)
     manifest = load_manifest(manifest_path)
@@ -779,6 +978,7 @@ def analyze(
     boundary_rows = phase_boundary_rows(tier_a_dataset_rows, tier_a_agg["scenario_costs"])
     summary = {
         "schema": "ndnsf-spec295-analysis-v1",
+        "model": model,
         "inputs": {
             "tier_a_dataset": str(tier_a_dataset),
             "manifest": str(manifest_path),
@@ -787,6 +987,8 @@ def analyze(
         },
         "tier_a": {
             "rows": len(tier_a_rows),
+            "admission": admission_summary(tier_a_rows),
+            "search": search_quality(tier_a_rows, tier_a_dataset_rows),
             "dataset_scenarios": len(tier_a_dataset_rows),
             "scenarios_with_costs": len(tier_a_agg["scenario_costs"]),
             "metrics": tier_a_metrics,
@@ -971,7 +1173,12 @@ def _self_test() -> int:
                 "fallback_reason": None,
                 "rate_source": None,
                 "wait_source": None,
+                "input_digest": run_id.rsplit("-", 1)[-1],
+                "physical_layouts": [[["provider-0", "role", 0, 28, 0]]]
+                    if strategy == "single" else [[["provider-0", "a", 0, 14, 0],
+                                                   ["provider-1", "b", 14, 28, 0]]],
                 "oracle_pass": status == "COMPLETE",
+                "cleanup_ok": True,
                 "assertions_ok": True,
             }
             document.update(extra)
@@ -1191,6 +1398,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--dataset-dir", type=Path, default=DATASET_DIR,
                         help=f"fixture dataset dir (default {DATASET_DIR})")
+    parser.add_argument("--qwen27b", action="store_true",
+                        help="read the capacity study files from --dataset-dir")
     parser.add_argument("--tier-a-results", type=Path, default=None,
                         help="Tier A results JSONL (or directory); default <dataset-dir>/tier-a-results.jsonl")
     parser.add_argument("--tier-b-results", type=Path, default=None,
@@ -1209,14 +1418,17 @@ def main(argv=None) -> int:
         return _self_test()
     tier_a_results = args.tier_a_results
     if tier_a_results is None:
-        tier_a_results = Path(args.dataset_dir) / "tier-a-results.jsonl"
+        tier_a_results = args.dataset_dir / ("main.jsonl" if args.qwen27b else "tier-a-results.jsonl")
+    dataset = "capacity.jsonl" if args.qwen27b else "tier-a-2000.jsonl"
+    manifest = "capacity-minindn.json" if args.qwen27b else "tier-b-minindn-manifest.json"
     try:
         summary = analyze(
-            tier_a_dataset=Path(args.dataset_dir) / "tier-a-2000.jsonl",
-            manifest_path=Path(args.dataset_dir) / "tier-b-minindn-manifest.json",
+            tier_a_dataset=args.dataset_dir / dataset,
+            manifest_path=args.dataset_dir / manifest,
             tier_a_results=tier_a_results,
             tier_b_results=args.tier_b_results,
             output_dir=args.output_dir,
+            model="Qwen3.6-27B-INT4" if args.qwen27b else "Qwen3-0.6B",
         )
     except (OSError, ValueError, json.JSONDecodeError) as error:
         print(f"ERROR: {error}", file=sys.stderr)

@@ -49,3 +49,36 @@ def test_shared_scalar_input_keeps_declared_dtype(tmp_path, length_type):
         assert decoded['length'] == tensors['length']
         assert decoded['hidden']['shape'] == [1, 1]
     assert source.read_bytes() == model.SerializeToString()
+
+
+def test_declared_boundary_uses_token_symbol_and_skips_omitted_inputs(tmp_path, monkeypatch):
+    helper = onnx.helper
+    tensor = onnx.TensorProto.INT64
+    token = helper.make_tensor_value_info("input_ids", tensor, [1, "sequence"])
+    hidden = helper.make_tensor_value_info("hidden", tensor, [1, "sequence"])
+    output = helper.make_tensor_value_info("result", tensor, [1, "sequence"])
+    graph = helper.make_graph([
+        helper.make_node("Clip", ["input_ids", "", ""], ["hidden"]),
+        helper.make_node("Clip", ["hidden", "", ""], ["result"]),
+    ], "declared", [token], [output], value_info=[hidden])
+
+    def unexpected_inference(_):
+        pytest.fail("complete boundary metadata does not need symbolic inference")
+
+    monkeypatch.setattr(profiles, "_infer_shapes", unexpected_inference)
+    source = tmp_path / "model.onnx"
+    mapping = {"embedding": [], "final-norm-head": [], "layer-00": [0], "layer-01": [1]}
+
+    def profile():
+        source.write_bytes(helper.make_model(graph).SerializeToString())
+        digest = "sha256:" + hashlib.sha256(source.read_bytes()).hexdigest()
+        return profiles.initial_transfer_profile(
+            source, digest, mapping, [{"role": "a"}, {"role": "b"}], [[0, 1], [1, 2]],
+            b"input", 4, include_decode=True)
+
+    edge = profile()["dependencies"][0]
+    assert edge["tensors"] == [dict(name="hidden", dtype="int64", shape=[1, 4])]
+    assert edge["decode_tensors"] == [dict(name="hidden", dtype="int64", shape=[1, 1])]
+    graph.value_info[0].type.tensor_type.shape.dim[1].dim_param = "unknown_length"
+    with pytest.raises(ValueError, match="unresolved source shape"):
+        profile()

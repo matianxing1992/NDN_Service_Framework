@@ -464,6 +464,17 @@ BOOST_AUTO_TEST_CASE(CoordinatorCoversSkeletonsMergesAdjacentAndSplitsPrepareWai
   const auto tied = coordinator.run(pair);
   BOOST_REQUIRE_EQUAL(tied.candidates.size(), 1U);
   BOOST_CHECK_EQUAL(tied.candidates.front().stageLayers.front().second, 14U);
+  auto measured = pair;
+  measured.providers[1].prefillMsPerLayer += 0.1;
+  for (auto& provider : measured.providers) {
+    provider.coldMs = 1000;
+    provider.pipelineColdMs[{0, 11}] = 40;
+    provider.pipelineColdMs[{11, 28}] = 55;
+  }
+  const auto priced = coordinator.run(measured);
+  BOOST_REQUIRE(!priced.candidates.empty());
+  BOOST_CHECK_EQUAL(priced.candidates.front().stageLayers.front().second, 11U);
+  BOOST_CHECK_EQUAL(priced.candidates.front().estimatedPrepareMs, 55.0 / pair.expectedTurns);
   // The ingress now carries six extra layers' worth of embedding bytes.
   // Equal compute should favor balanced material while retaining the control.
   pair.layerProfile.embeddingBytes += 6 * pair.layerProfile.weightBytesPerLayer;
@@ -580,6 +591,19 @@ BOOST_AUTO_TEST_CASE(CalibrationV2ThreeStateAndV1BackwardCompatibility)
   BOOST_CHECK_CLOSE(t2->prefillMsPerLayer, 1.2, 1e-6);
   BOOST_CHECK_CLOSE(t2->embeddingMs, 1.0, 1e-6);
   BOOST_CHECK_CLOSE(t2->headMs, 2.0, 1e-6);
+  auto scoped = v2;
+  auto& ranges = scoped["rows"][1]["pipeline_cold_ms"];
+  ranges = NativeJson::array({NativeJson::array({0U, 14U, 22.5})});
+  const auto calibrated = NativePlacementCalibration::parse(scoped);
+  BOOST_CHECK_EQUAL(calibrated.timingFor(1, 4)->pipelineColdMs.at({0, 14}), 22.5);
+  BOOST_CHECK(calibrated.timingFor(1, 1)->pipelineColdMs.empty());
+  ranges.push_back(ranges.front());
+  BOOST_CHECK_THROW(NativePlacementCalibration::parse(scoped), std::invalid_argument);
+  ranges = NativeJson::array({NativeJson::array({0U, 28U, 10.0})});
+  BOOST_CHECK_THROW(NativePlacementCalibration::parse(scoped), std::invalid_argument);
+  ranges[0][1] = 10U;
+  scoped["rows"][1]["degree"] = 2U;
+  BOOST_CHECK_THROW(NativePlacementCalibration::parse(scoped), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

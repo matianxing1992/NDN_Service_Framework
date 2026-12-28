@@ -228,13 +228,32 @@ def test_adaptive_profile_rejects_non_boolean_flag():
             prepare.load_local_profile(path)
 
 
-def test_request_cost_v2_requires_calibration():
+def test_local_request_cost_v2_requires_calibration():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         path = _local_profile(root, adaptive=False, calibration=False,
                               placementScoreMode="request-cost-v2")
         with pytest.raises(ValueError, match="CALIBRATION_REQUIRED"):
             prepare.load_local_profile(path)
+
+
+def test_pipeline_calibration_matches_native_range_contract():
+    import calibrate_qwen06b_cpu as calibration
+
+    path = ROOT / "Experiments/fixtures/spec295-dataset/calibration-qwen36-27b-v2.json"
+    doc = calibration.load_and_validate(path)
+    row, = doc["rows"]
+    row["pipeline_cold_ms"] = [[0, 21, 251420.392], [21, 64, 251469.506]]
+    assert calibration.validate_calibration(doc) == []
+    row["degree"] = 2
+    with pytest.raises(calibration.CalibrationError):
+        calibration.validate_calibration(doc)
+    row["degree"] = 1
+    for invalid in ([], [[0, 64, 7]], [[21, 65, 7]], [[2, 2, 7]], [[1, 2, 0]],
+                    [[0, 21, 9], [0, 21, 10]], [[0, 21, float("nan")]], [[True, 2, 1]]):
+        row["pipeline_cold_ms"] = invalid
+        with pytest.raises(calibration.CalibrationError):
+            calibration.validate_calibration(doc)
 
 
 def test_legacy_policy_bound_stays_bounded_at_60s():
@@ -487,3 +506,84 @@ def test_advisor_accepts_request_cost_v2_with_calibration(tmp_path):
         "advisor": "shadow", "calibration": _write_calibration(tmp_path)})
     assert profile["placementAdvisor"] == "shadow"
     assert profile["placementScoreMode"] == "request-cost-v2"
+
+
+def test_capacity_study_pairs_and_disjoint_holdout(tmp_path):
+    import generate_qwen06b_spec295_dataset as generator
+    import run_qwen06b_spec295_suite as suite
+
+    generator.generate_capacity_study(tmp_path, generator.DEFAULT_SEED)
+    rows = [json.loads(line) for line in (tmp_path / "capacity.jsonl").read_text().splitlines()]
+    assert len(rows) == 2000
+    assert len({row["scenario_id"] for row in rows}) == len(rows)
+    assert sum(row["split"] == "heldout_test" for row in rows) == 400
+    for left, right in zip(rows[::2], rows[1::2]):
+        assert left["split"] == right["split"]
+        assert left["workload"] == right["workload"]
+        assert left["scenario_id"][:-1] == right["scenario_id"][:-1]
+        assert left["resources"] != right["resources"] or left["network"] != right["network"]
+    manifest = suite.load_manifest(tmp_path / "capacity-minindn.json")
+    only, = suite.expand_runs(manifest, scenario_id="only1")
+    assert only["layout"] == "adaptive-joint"
+    runs = suite.expand_runs(manifest, scenario_id="split41")
+    assert {run["layout"] for run in runs} == {"adaptive-joint", "single", "pp-equal", "pp-offset"}
+
+
+def test_regret_requires_matched_inputs_and_distinct_physical_plans():
+    import analyze_qwen06b_spec295 as analysis
+
+    manifest = {"scenarios": [{"scenario_id": "case"}]}
+    a = dict(scenario_id="case", suite="S1", run_id="a", strategy="spec295-joint",
+             status="COMPLETE", cost_ms=100, oracle_pass=True, input_digest="input",
+             cleanup_ok=True, assertions_ok=True,
+             physical_layouts=[[["provider-0", "stage", 0, 64, 0]]])
+    b = dict(a, strategy="single", run_id="b", cost_ms=90,
+             physical_layouts=[[["provider-0", "fixed", 0, 64, 0]]])
+    costs = lambda rows: analysis.aggregate_tier_b(rows, manifest)["scenario_costs"]
+    assert not costs([a])
+    assert not costs([a, b])
+    b["physical_layouts"][0][0][0] = "provider-1"
+    assert costs([a, b])["case"]["single"] == 90
+    assert not costs([a, dict(b, input_digest="other")])
+    assert not costs([a, dict(b, oracle_pass=False)])
+    assert not costs([a, dict(b, cleanup_ok=False)])
+    assert not costs([a, dict(b, assertions_ok=False)])
+    assert not costs([a, dict(b, workload={"generated_tokens": 8})])
+    assert not costs([a, dict(b, link={"delay_us": 500})])
+    assert not costs([a, dict(b, physical_layouts=None)])
+    assert analysis._spearman([(1, 4), (1, 4), (2, 1)]) == pytest.approx(-1)
+
+
+def test_capacity_comparison_checks_model_and_each_provider(tmp_path):
+    import analyze_qwen06b_spec295 as analysis
+    import run_qwen06b_spec295_suite as suite
+
+    providers = [dict(host_memory_gib=ram, cpu_threads=4, cpu_millicores=4000,
+                      staging_gib=80, worker_count=1) for ram in (64, 41)]
+    link = dict(bandwidth_mbps=1000)
+    scenario = dict(scenario_id="case", providers=providers, topology=dict(link=link))
+    actors = []
+    for i, p in enumerate(providers):
+        params = suite._provider_resources(p, i, link)
+        actors.append(dict(id=f"provider-{i}", kind="provider",
+                           resources=dict(cpus=params.pop("cpus")), parameters=params))
+    raw = json.dumps(dict(actors=actors)).encode()
+    (tmp_path / "deployment.json").write_bytes(raw)
+    record = dict(configuration_sha256=hashlib.sha256(raw).hexdigest())
+    facts = analysis._recorded_resources(record, tmp_path)
+    assert facts["provider-1"]["limit-memory-mib"] == 41 * 1024
+    assert not analysis._recorded_resources(dict(configuration_sha256="wrong"), tmp_path)
+    a = dict(scenario_id="case", suite="S1", run_id="a", strategy="spec295-joint",
+             status="COMPLETE", cost_ms=100, oracle_pass=True, input_digest="input",
+             cleanup_ok=True, assertions_ok=True, provider_resources=facts, link=link,
+             catalog_digest="same", physical_layouts=[[["provider-0", "stage", 0, 64, 0]]])
+    b = dict(a, strategy="pp-equal", run_id="b",
+             physical_layouts=[[["provider-0", "a", 0, 32, 0], ["provider-1", "b", 32, 64, 0]]])
+
+    def matched(other):
+        return analysis.aggregate_tier_b([a, other], {"scenarios": [scenario]})["scenario_costs"]
+
+    assert matched(b)
+    assert not matched(dict(b, catalog_digest="different"))
+    providers.reverse()
+    assert not matched(b)
