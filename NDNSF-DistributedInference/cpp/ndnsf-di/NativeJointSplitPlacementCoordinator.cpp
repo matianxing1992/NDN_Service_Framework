@@ -78,6 +78,23 @@ NativeJointSkeleton::validate() const
     throw std::invalid_argument("joint skeleton HYBRID needs a sharded stage");
 }
 
+bool
+NativeJointLayerResourceProfile::mayFitRole(const NativeJointProviderProfile& p) const
+{
+  if (!p.acceptsRoles || !p.roleCpuMillicores || p.cpuMillicores < p.roleCpuMillicores ||
+      !p.hostMemoryBytes || !p.stagingBytes || p.hostMemoryBytes < p.runtimeMemoryBytes ||
+      !(p.prefillMsPerLayer > 0) || !(p.decodeMsPerLayer > 0))
+    return false;
+  if (!sourceLimitBytes)
+    return true;
+
+  // Even a fractional tensor rank stages the source. Zero consumed weights
+  // give a lower bound without assuming a cut, rank ratio or endpoint role.
+  const auto floor = detail::roleMaxAssembledBytes(0, runtimePeakBytes, assemblyLimitBytes);
+  return p.stagingBytes >= floor && p.hostMemoryBytes >= sourceLimitBytes &&
+         p.hostMemoryBytes - sourceLimitBytes >= floor;
+}
+
 void
 NativeJointLayerResourceProfile::validate() const
 {
@@ -282,14 +299,6 @@ struct Solver
     return request.providers.size();
   }
 
-  bool accepts(std::size_t index) const
-  {
-    const auto& profile = *providers[index].profile;
-    return profile.acceptsRoles && profile.cpuMillicores > 0 &&
-           profile.hostMemoryBytes > 0 && profile.stagingBytes > 0 &&
-           profile.prefillMsPerLayer > 0.0 && profile.decodeMsPerLayer > 0.0;
-  }
-
   /** Directed transfer cost from `from` to `to` for `payloadBytes`, or INF when
    * no measured observation exists for a cross-provider direction. */
   double
@@ -376,7 +385,7 @@ struct Solver
     double maxWait = 0.0;
     for (std::size_t rank = 0; rank < stageProviders.size(); ++rank) {
       const auto provider = stageProviders[rank];
-      if (provider >= providers.size() || !accepts(provider)) return false;
+      if (provider >= providers.size()) return false;
       const auto& runtime = providers[provider];
       const auto& profile = *runtime.profile;
       const auto fraction = static_cast<double>(weights[rank]) /
@@ -590,7 +599,7 @@ struct Solver
         return;
       }
       for (std::size_t i = 0; i < request.providers.size(); ++i) {
-        if (used[i] || !accepts(i)) continue;
+        if (used[i] || !request.layerProfile.mayFitRole(*providers[i].profile)) continue;
         used[i] = true;
         current.push_back(i);
         visit();
@@ -631,6 +640,10 @@ struct Solver
     // available if the whole-model candidate fails exact material admission.
     for (const auto& sequence : sequences) {
       const auto segmentCount = sequence.size();
+      // A missing return path rules out every cut of this provider sequence.
+      if (segmentCount > 1 &&
+          !std::isfinite(transferMs(sequence.back(), sequence.front(), FEEDBACK_TOKEN_BYTES)))
+        continue;
       // Keep the cheapest prefix for each endpoint. Charge only increases
       // in the maximum wait and preparation times, as in finishCandidate.
       // For three or more stages a later maximum may mask a prefix cost,

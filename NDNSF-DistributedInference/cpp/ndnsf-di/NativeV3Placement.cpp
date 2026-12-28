@@ -2566,12 +2566,22 @@ bindJointPlacementLinks(NativeJointSplitPlacementRequest& request,
   const auto& snapshot = context.placementObservationSnapshot;
   Bundle selected;
   request.edges.clear();
-  std::vector<std::string> peers;
+  if (request.generatedTokens == 0)
+    throw std::invalid_argument("joint placement probe needs a positive token count");
+  // When a full mesh exceeds the budget, make low-wait, fast peers neighbors.
+  // Price just one unsharded layer here: no split or network cost is known yet.
+  std::vector<std::pair<double, std::string>> peers;
   for (const auto& p : request.providers) {
-    if (p.acceptsRoles && p.hostMemoryBytes && p.stagingBytes &&
-        p.cpuMillicores >= p.roleCpuMillicores && p.prefillMsPerLayer > 0 &&
-        p.decodeMsPerLayer > 0)
-      peers.push_back(p.provider);
+    if (!request.layerProfile.mayFitRole(p))
+      continue;
+    const auto wait = p.estimatedWaitMs.value_or(detail::calibratedQueueWait(
+      p.prefillMsPerLayer, p.decodeMsPerLayer, request.generatedTokens,
+      p.queueDepth, p.workerCount));
+    const double cost = wait + p.prefillMsPerLayer +
+                        p.decodeMsPerLayer * static_cast<double>(request.generatedTokens - 1);
+    if (!std::isfinite(cost) || wait < 0)
+      throw std::invalid_argument("invalid joint placement probe cost");
+    peers.emplace_back(cost, p.provider);
   }
   std::sort(peers.begin(), peers.end());
   // Cover a bidirectional ring first. A 4-node ring fits the 16-item
@@ -2582,8 +2592,9 @@ bindJointPlacementLinks(NativeJointSplitPlacementRequest& request,
       if (offset * 2 == peers.size() && j < i) continue;
       Bundle pair;
       bool permitted = true;
-      for (const auto& edge : {Bundle::Edge{peers[i], peers[j]},
-                               Bundle::Edge{peers[j], peers[i]}}) {
+      const auto& a = peers[i].second;
+      const auto& b = peers[j].second;
+      for (const auto& edge : {Bundle::Edge{a, b}, Bundle::Edge{b, a}}) {
         const auto& [from, to] = edge;
         const auto rate = findV4MeasuredRate(snapshot, from, to, nowMs, true);
         const auto rtt = findV4MeasuredRtt(snapshot, from, to, nowMs);

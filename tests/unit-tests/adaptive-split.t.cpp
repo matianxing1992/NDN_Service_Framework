@@ -351,6 +351,87 @@ BOOST_AUTO_TEST_CASE(ScoredPlacementKeepsCutOrderOnlyWithinRoundoff)
     {{cost, true}, {cost - 0.001, true}}), 1U);
 }
 
+BOOST_AUTO_TEST_CASE(ProbeBudgetReachesTheOnlyFeasiblePair)
+{
+  constexpr std::uint64_t GiB = 1ULL << 30;
+  NativeJointSplitPlacementRequest req;
+  req.layerProfile.totalLayers = 4;
+  req.layerProfile.weightBytesPerLayer = GiB / 4;
+  req.layerProfile.hiddenBytes = 4096;
+  req.layerProfile.sourceLimitBytes = GiB;
+  req.layerProfile.runtimePeakBytes = GiB;
+  req.layerProfile.assemblyLimitBytes = 2 * GiB;
+  req.generatedTokens = 2;
+  req.skeletons = {{NativeJointSkeletonMode::PIPELINE, 2, {1, 1}, {}}};
+  for (const auto* id : {"/a", "/b", "/c", "/d"}) {
+    NativeJointProviderProfile p;
+    p.provider = id;
+    p.cpuMillicores = p.roleCpuMillicores;
+    p.hostMemoryBytes = 2 * GiB;
+    p.stagingBytes = GiB;
+    p.prefillMsPerLayer = p.decodeMsPerLayer = 1;
+    req.providers.push_back(p);
+  }
+  NativeOfferBindingContext context;
+  context.placementObservationSnapshot = NativeJson::object();
+  for (const auto& from : req.providers) {
+    for (const auto& to : req.providers) {
+      if (from.provider != to.provider)
+        context.allowedGoodputEdges.push_back(
+          NativeJson{{"src_provider", from.provider}, {"dst_provider", to.provider}});
+    }
+  }
+  context.allowedRttPairs = context.allowedGoodputEdges;
+  const auto full = bindJointPlacementLinks(req, context, 1);
+  std::size_t items = 0;
+  for (const auto& observer : full.observers)
+    items += observer.rttPairs.size() + observer.goodputEdges.size();
+  BOOST_CHECK_EQUAL(items, 16U);
+
+  // The two least loaded peers are opposite each other in name order.
+  req.providers[1].estimatedWaitMs = 500;
+  req.providers[3].queueDepth = 2;
+  const auto ranked = bindJointPlacementLinks(req, context, 1);
+  std::size_t direct = 0;
+  items = 0;
+  for (const auto& observer : ranked.observers) {
+    items += observer.rttPairs.size() + observer.goodputEdges.size();
+    for (const auto& e : observer.goodputEdges) {
+      if ((e.sourceProvider == "/a" && e.destinationProvider == "/c") ||
+          (e.sourceProvider == "/c" && e.destinationProvider == "/a"))
+        ++direct;
+    }
+  }
+  BOOST_CHECK_EQUAL(direct, 2U);
+  BOOST_CHECK_EQUAL(items, 16U);
+
+  --req.providers[1].hostMemoryBytes;
+  --req.providers[3].stagingBytes;
+  const auto intent = bindJointPlacementLinks(req, context, 1);
+  BOOST_REQUIRE_EQUAL(intent.observers.size(), 2U);
+  NativeJointSplitPlacementCoordinator coordinator;
+  BOOST_CHECK(coordinator.run(req).candidates.empty());
+  for (const auto& observer : intent.observers) {
+    BOOST_REQUIRE_EQUAL(observer.rttPairs.size(), 1U);
+    BOOST_REQUIRE_EQUAL(observer.goodputEdges.size(), 1U);
+    const auto& rate = observer.goodputEdges.front();
+    BOOST_CHECK_EQUAL(observer.rttPairs.front().sourceProvider, rate.destinationProvider);
+    BOOST_CHECK_EQUAL(observer.rttPairs.front().destinationProvider, rate.sourceProvider);
+    req.edges[{rate.sourceProvider, rate.destinationProvider}] = {1000, 1, 0, 1, 4096, true};
+  }
+  BOOST_REQUIRE_EQUAL(req.edges.count({"/a", "/c"}), 1U);
+  BOOST_REQUIRE_EQUAL(req.edges.count({"/c", "/a"}), 1U);
+  BOOST_REQUIRE(!coordinator.run(req).candidates.empty());
+  req.edges.erase({"/c", "/a"});
+  BOOST_CHECK(coordinator.run(req).candidates.empty());
+
+  ++req.providers[1].hostMemoryBytes;
+  BOOST_CHECK_EQUAL(bindJointPlacementLinks(req, context, 1).observers.size(), 3U);
+  req.providers[1].acceptsRoles = false;
+  context.allowedRttPairs.clear();
+  BOOST_CHECK(bindJointPlacementLinks(req, context, 1).observers.empty());
+}
+
 BOOST_AUTO_TEST_CASE(CoordinatorCoversSkeletonsMergesAdjacentAndSplitsPrepareWait)
 {
   constexpr std::uint64_t GiB = 1ULL << 30;

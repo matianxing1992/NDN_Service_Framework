@@ -118,6 +118,10 @@ struct NativeJointLayerResourceProfile
   std::uint64_t assemblyLimitBytes = 0;
   std::uint64_t runtimePeakBytes = 0;
 
+  /** Necessary conditions for any rank, before choosing layers or probing links. */
+  bool
+  mayFitRole(const NativeJointProviderProfile& provider) const;
+
   /** Deterministic cold-staged bytes for `layers` decoder layers at the
    * expected generated/context length, covering embedding and head. */
   std::uint64_t
