@@ -1055,6 +1055,55 @@ BOOST_FIXTURE_TEST_CASE(SingleMissionUploadSelectsIdleDroneAndAppliesMatchingRes
   shutdown();
 }
 
+BOOST_FIXTURE_TEST_CASE(QueuedUploadRechecksLeaseAndDeadlineAtDispatch,
+                        MainAppTrackingFixture)
+{
+  using Access = GroundStationTrackingTestAccess;
+  using namespace std::chrono;
+  auto publication = std::make_shared<SyncRequestPublication>();
+  const auto provider = Access::droneProvider(*runtime, "UAV1");
+  const auto service = UavRuntimeConfig{}.serviceMissionAssign;
+  Access::installLocalUser(*runtime, environment->userFace(),
+    {{provider, service}}, publication);
+
+  // Lease revoked after acceptance but before the queued upload dispatch runs.
+  const auto permitted = runtime->operatorAuthorityLease();
+  auto revoked = permitted;
+  revoked.revoked = true;
+  bool result = true;
+  auto done = std::make_shared<std::atomic<bool>>(false);
+  std::thread caller([&] {
+    result = runtime->runSingleDroneMissionUploadTest(seconds(10), false);
+    done->store(true);
+  });
+  // The caller posts its dispatch on the runtime Face and waits; pump that
+  // Face only after the lease is revoked, so the dispatch sees the revocation.
+  std::this_thread::sleep_for(milliseconds(150));
+  runtime->setOperatorAuthorityLease(revoked);
+  BOOST_REQUIRE(Access::pumpOwnFace(*runtime, [&] { return done->load(); },
+                                    seconds(3)));
+  caller.join();
+  BOOST_CHECK(!result);
+  BOOST_CHECK_EQUAL(publication->publicationCount(), 0U);
+  BOOST_CHECK(!runtime->missionForDrone("UAV1"));
+  runtime->setOperatorAuthorityLease(permitted);
+
+  // A caller budget already exhausted when the queued dispatch runs.
+  bool expiredResult = true;
+  done->store(false);
+  std::thread expired([&] {
+    expiredResult = runtime->runSingleDroneMissionUploadTest(seconds(0), false);
+    done->store(true);
+  });
+  BOOST_REQUIRE(Access::pumpOwnFace(*runtime, [&] { return done->load(); },
+                                    seconds(3)));
+  expired.join();
+  BOOST_CHECK(!expiredResult);
+  BOOST_CHECK_EQUAL(publication->publicationCount(), 0U);
+  Access::clearLocalUser(*runtime);
+  shutdown();
+}
+
 BOOST_FIXTURE_TEST_CASE(DeparturePointRequiresFreshMatchingFiniteTelemetry, MainAppTrackingFixture)
 {
   const std::string drone = "UAV1";
