@@ -1215,6 +1215,79 @@ BOOST_FIXTURE_TEST_CASE(LateUploadResponseCannotApplyDuringNextUpload,
   shutdown();
 }
 
+BOOST_FIXTURE_TEST_CASE(RejectedUploadResponseReturnsFalseAndRecordsReason,
+                        MainAppTrackingFixture)
+{
+  using Access = GroundStationTrackingTestAccess;
+  using namespace std::chrono;
+  auto publication = std::make_shared<SyncRequestPublication>();
+  const auto provider = Access::droneProvider(*runtime, "UAV1");
+  const auto service = UavRuntimeConfig{}.serviceMissionAssign;
+  Access::installLocalUser(*runtime, environment->userFace(),
+    {{provider, service}}, publication);
+
+  bool uploadResult = true;
+  std::thread caller([&] {
+    uploadResult = runtime->runSingleDroneMissionUploadTest(seconds(2), false);
+  });
+  BOOST_REQUIRE(Access::pumpOwnFace(*runtime, [&] {
+    return publication->publicationCount() == 1U;
+  }, seconds(2)));
+  const auto requestId = publication->publishedRequestId();
+  BOOST_REQUIRE(!requestId.empty());
+  const auto token = [&] {
+    std::lock_guard<std::mutex> guard(publication->mutex);
+    return publication->userToken;
+  }();
+  BOOST_REQUIRE(Access::deliverAck(*runtime, requestId, provider, service,
+    {{"drone_id", "UAV1"}, {"mission_busy", "false"},
+     {"mission_phase", "idle"}, {"mission_detail", "mission-slot-available"}},
+    token));
+  environment->pumpUntilWithAttributeAuthority([&] {
+    return publication->publishedSelectionCount() >= 1U;
+  });
+  // The provider accepts the request but rejects the upload itself.
+  BOOST_CHECK(Access::deliverResponse(*runtime, requestId, provider,
+    {{"drone_id", "UAV1"}, {"mission_phase", "rejected"},
+     {"mission_detail", "route-too-long"}, {"accepted", "false"}}));
+  caller.join();
+  BOOST_CHECK(!uploadResult);
+  auto mission = runtime->missionForDrone("UAV1");
+  BOOST_REQUIRE(mission);
+  BOOST_CHECK_EQUAL(mission->phase, "rejected");
+  BOOST_CHECK_EQUAL(mission->detail, "route-too-long");
+  Access::clearLocalUser(*runtime);
+  shutdown();
+}
+
+BOOST_FIXTURE_TEST_CASE(UploadWithoutMissionAssignPermissionPublishesNothing,
+                        MainAppTrackingFixture)
+{
+  using Access = GroundStationTrackingTestAccess;
+  using namespace std::chrono;
+  auto publication = std::make_shared<SyncRequestPublication>();
+  const auto provider = Access::droneProvider(*runtime, "UAV1");
+  // The requester holds only the command permission, not mission assignment.
+  Access::installLocalUser(*runtime, environment->userFace(),
+    {{provider, UavRuntimeConfig{}.serviceMavlinkExecute}}, publication);
+
+  bool uploadResult = true;
+  auto done = std::make_shared<std::atomic<bool>>(false);
+  std::thread caller([&] {
+    uploadResult = runtime->runSingleDroneMissionUploadTest(seconds(2), false);
+    done->store(true);
+  });
+  BOOST_REQUIRE(Access::pumpOwnFace(*runtime, [&] { return done->load(); },
+                                    seconds(3)));
+  caller.join();
+  BOOST_CHECK(!uploadResult);
+  BOOST_CHECK_EQUAL(publication->publicationCount(), 0U);
+  BOOST_CHECK_EQUAL(publication->publishedSelectionCount(), 0U);
+  BOOST_CHECK(!runtime->missionForDrone("UAV1"));
+  Access::clearLocalUser(*runtime);
+  shutdown();
+}
+
 BOOST_FIXTURE_TEST_CASE(DeparturePointRequiresFreshMatchingFiniteTelemetry, MainAppTrackingFixture)
 {
   const std::string drone = "UAV1";
