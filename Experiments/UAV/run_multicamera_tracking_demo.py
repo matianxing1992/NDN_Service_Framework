@@ -2379,6 +2379,11 @@ def _run_minindn(plan: dict[str, Any], output: Path, *, wall_timeout_seconds: fl
             f"export NDN_LOG={shlex.quote(child_ndn_log)}",
             f"export NDNSF_SPEC191_RUN_ROOT={shlex.quote(str(output))}",
         ]
+        if spec.name == "controller":
+            keyring = private / "controller-abe.keyring"
+            with open(keyring, "x", opener=lambda path, flags: os.open(path, flags, 0o600)) as stream:
+                stream.write("controller-abe " + secrets.token_hex(32) + "\n")
+            env.append("export NDNSF_FILE_KEYRING=" + shlex.quote(str(keyring)))
         if spec.name in {"compute", "uav1-camera", "uav2-camera", "uav3-camera"}:
             env.append("export NDNSF_REQUEST_LARGE_FETCH_TIMEOUT_MS=" +
                        str(plan["settings"]["trackingHostRequestTimeoutMs"]))
