@@ -992,7 +992,7 @@ def build_profile(
         "requireResourceEvidence": True,
         "placementScoreMode": score_mode,
         "expectedTurns": int(expected_turns),
-        "maxPolicyMs": 15000 if (not adaptive and layout in ("tp-2-sym", "tp-4-sym")) else 2000,
+        "maxPolicyMs": 15000 if (not adaptive and score_mode != "request-cost-v2" and layout in ("tp-2-sym", "tp-4-sym")) else 2000,
         "maxCandidates": 8,
         "placementCalibration": artifact("calibration.json", artifacts["calibration.json"]),
         "fixture": {"turns": turns},
