@@ -24,6 +24,8 @@ parser.add_argument('--run-root', type=Path, default=None,
                     help='retain the raw run under this directory')
 parser.add_argument('--restart-provider2', action='store_true',
                     help='stop and restart the second Provider before a second request')
+parser.add_argument('--repeat', action='store_true',
+                    help='repeat the standard two-cut request with both Providers still running')
 parser.add_argument('--no-local-nfd', action='store_true',
                     help='use external per-actor transports instead of a private NFD')
 parser.add_argument('--revoke', action='store_true',
@@ -71,6 +73,9 @@ if args.int8_weights and (args.memory_cut_pair or args.cross_candidate_links or
 if args.cross_candidate_links or args.int8_weights:
  args.compare_cuts = True
 wide_conv = args.memory_cut_pair or args.cross_candidate_links
+if args.repeat and (not args.compare_cuts or args.restart_provider2 or args.revoke or
+                    wide_conv or args.int8_weights or args.source_model):
+ parser.error('--repeat requires stored --compare-cuts without restart or revocation')
 if args.source_model and (not args.compare_cuts or wide_conv or args.int8_weights):
  parser.error('--source-model requires the standard --compare-cuts model')
 compare_placements = args.compare_cuts or args.whole_model_tp
@@ -427,6 +432,12 @@ if uses_repo:
  (run_root/'requester/prepare.json').write_text(json.dumps(prepare_config))
  rc['catalog']['source'].pop('file')
  rc['model_input'] = stored_input
+if args.repeat:
+ rc['request']['independent_requests'] = True
+ (run_root/'requester/options.json').write_text('{}')
+ rc['turns'] = [{'input_file': 'input.bin', 'options_file': 'options.json', 'output_file': name}
+                for name in ('output.bin', 'output-warm.bin')]
+ rc['statistics_file'] = 'statistics.jsonl'
 if hybrid_placement:
  rc['fixed_placement'] = {'role_providers': {role: provider_ids[tag]
                                              for role, tag in hybrid_placement.items()}}
@@ -455,7 +466,10 @@ def wrap_for(role):
  # the PID of that node's init process is handed over per role.
  pid=os.environ.get('SPEC261_NETNS_PID_'+role,'')
  if not pid: return []
- return ['/usr/bin/mnexec','-a',pid]
+ command = shutil.which('mnexec')
+ if not command:
+  raise RuntimeError('mnexec is required for a network namespace')
+ return [command,'-a',pid]
 
 def launch(cmd,env,name,role=''):
  full=wrap_for(role)+[str(value) for value in cmd]
@@ -610,16 +624,27 @@ try:
   # startup/transport margin instead of a shorter fixed timeout.
   revoke_wait_seconds=max(30, int(revoke_after_ms / 1000) + 30)
   b.wait_marker(c,run_root/'controller.log','NDNSF_REVOCATION_APPLIED success=1',revoke_wait_seconds)
- # requester direct first
- rq=launch([str(REQUESTER),'--config',str(run_root/'requester/config.json'),'--input',str(run_root/'requester/input.bin'),'--output',str(run_root/'requester/output.bin')],re,'requester','requester');children.append(rq)
- try:
-  rq.wait(timeout=120)
- except subprocess.TimeoutExpired:
-  b.stop(rq)
-  raise RuntimeError('requester did not finish within 120s')
- print('requester rc',rq.returncode)
- if rq.returncode != 0:
-  raise SystemExit(rq.returncode)
+ def request_once(tag, output):
+  cmd = [str(REQUESTER), '--config', run_root/'requester/config.json']
+  if not args.repeat:
+   cmd.extend(['--input', run_root/'requester/input.bin', '--output', run_root/'requester'/output])
+  start = time.monotonic()
+  process = launch(cmd, re, tag, 'requester')
+  children.append(process)
+  try:
+   process.wait(timeout=120)
+  except subprocess.TimeoutExpired:
+   b.stop(process)
+   raise RuntimeError(tag + ' did not finish within 120s')
+  print(tag, 'rc', process.returncode, 'wall_ms', round(1000 * (time.monotonic() - start), 3))
+  if process.returncode != 0:
+   raise SystemExit(process.returncode)
+ request_once('requester', 'output.bin')
+ if args.repeat:
+  text = (run_root/'requester.log').read_text()
+  if (text.count(f'NATIVE_NUMERICAL_ORACLE_PASS tensor=predictions values={len(oracle["float32"])}') != 2
+      or 'NATIVE_INDEPENDENT_REQUESTS_SUCCEEDED count=2' not in text):
+   raise RuntimeError('both independent requests must pass the native oracle')
  if args.central_permit or hybrid_placement:
   text = (run_root/'requester.log').read_text()
   request_id, = regex.findall(r'^NATIVE_REQUEST_SUCCEEDED request=(\S+) ', text, regex.M)
@@ -660,15 +685,7 @@ try:
   cap = 634 if args.memory_cut_pair else None
   running['provider2']=start_provider('/example/hello/provider2',second_roles,'provider2',offer_keys['provider2'],
                                       memory_mib=cap,log_tag='provider2-restarted')
-  rq2=launch([str(REQUESTER),'--config',str(run_root/'requester/config.json'),'--input',str(run_root/'requester/input.bin'),'--output',str(run_root/'requester/output-restarted.bin')],re,'requester-restarted','requester');children.append(rq2)
-  try:
-   rq2.wait(timeout=120)
-  except subprocess.TimeoutExpired:
-   b.stop(rq2)
-   raise RuntimeError('restarted-provider requester did not finish within 120s')
-  print('requester after restart rc',rq2.returncode)
-  if rq2.returncode != 0:
-   raise SystemExit(rq2.returncode)
+  request_once('requester-restarted', 'output-restarted.bin')
  if args.ndnping_reference:
   # Run after inference so the independent diagnostic cannot warm the planner's links.
   for observer, target in (('provider', 'provider2'), ('provider2', 'provider')):

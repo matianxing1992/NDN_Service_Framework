@@ -4754,7 +4754,7 @@ NativeInferenceClient::requestCooperative(
         (options.stream || options.conversation || !input.repositoryReference.empty() ||
          (m_runtime && m_runtime->requiresStoredModelParts)))
       throw NativeDiError("UNSUPPORTED_FEATURE", "local", "request",
-                          "stream, KV, external input or stored model keys require another contract");
+                          "stream, KV, external input or multipart stored models require another contract");
     const NativeRequestContract* requestContract =
       m_runtime ? &m_runtime->contract : m_requestContract.get();
     if (options.requireTensorSegmentManifests && !m_runtime)

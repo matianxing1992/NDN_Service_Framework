@@ -2207,7 +2207,8 @@ NativePlannedRequest planNativeRequestImpl(
     logPlanPhase(control.requestId, "candidate_role_copy", candidateCopyTiming);
     context.requiredExecutionCapabilities = nativePlanRequiredCapabilities(candidate);
     context.requireTensorRecipient = closure.invocationV3 &&
-      (!candidate.executionPlan.dependencies.empty() || !stateless);
+      (runtime.requiresStoredModelRecipient || !candidate.executionPlan.dependencies.empty() ||
+       !stateless);
     context.distinctProviderPairs = nativeDistinctProviderPairs(candidate);
     context.placementCandidateDigest = candidate.candidateDigest;
     if (runtime.queryChatCacheHint && candidateCount == 1 && !conversationTurn &&
@@ -2779,11 +2780,16 @@ NativePlannedRequest planNativeRequestImpl(
     logPlanPhase(control.requestId, "sealing_input_prepare", sealingInputTiming);
     phaseStarted = planPhaseStarted();
     auto core = NativePlanSealer::sealCore(model, candidate, proposal, execution, offers, closure.digest, sealing);
-    if (closure.invocationV3 && (core.artifacts.ownerRecoverableObjects ||
-        (core.artifacts.modelObjectKeyIndex && core.artifacts.modelObjectKeyIndex->storedPublication)))
-      throw NativeDiError("UNSUPPORTED_FEATURE", "planning", "model-keys",
-                          "model key distribution requires recipient key admission",
-                          control.requestId, control.attempt);
+    const bool hasStoredModelObjects = core.artifacts.modelObjectKeyIndex &&
+      core.artifacts.modelObjectKeyIndex->storedPublication.has_value();
+    if (closure.invocationV3) {
+      if (core.artifacts.ownerRecoverableObjects)
+        throw NativeDiError("UNSUPPORTED_FEATURE", "planning", "model-keys",
+                            "owner model key distribution requires a separate contract",
+                            control.requestId, control.attempt);
+      if (hasStoredModelObjects != runtime.requiresStoredModelRecipient)
+        throw std::invalid_argument("stored model binding differs from the prepared request");
+    }
     if (runtime.fixedRoleAssignments) {
       const auto& previous = sealing.previousFixedCore;
       core = NativePlanSealer::shareFixedCore(std::move(core), previous);
@@ -2960,8 +2966,6 @@ NativePlannedRequest planNativeRequestImpl(
     NativeWorkScope projectionWork(control.workStatistics, "projection-build", NativeWorkKind::LOCAL);
     phaseStarted = planPhaseStarted();
     std::unique_ptr<NativeGroupKeyAdmission> recipientKeys;
-    const bool hasStoredModelObjects = core.artifacts.modelObjectKeyIndex &&
-      core.artifacts.modelObjectKeyIndex->storedPublication.has_value();
     if (!execution.dependencies.empty() || restoring || core.artifacts.ownerRecoverableObjects ||
         hasStoredModelObjects) {
       std::vector<ndn_service_framework::AckSelectionCandidate> selectedAcks;

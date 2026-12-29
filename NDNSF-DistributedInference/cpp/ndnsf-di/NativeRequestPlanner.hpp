@@ -71,6 +71,8 @@ struct NativeRequestRuntime
     const NativeArtifactBinding&, const NativeSelectionProjectionV3&,
     const NativeFixedRoleAssignmentV1&, const NativeRecipientKeyMaterialV1&,
     const std::string&, std::uint64_t, const NativeRequestControl&)> modelObjectKeyPublisher;
+  // Known before placement, even for a single role without tensor edges.
+  bool requiresStoredModelRecipient = false;
   bool requiresStoredModelParts = false;
   // Adapter-owned synchronous binding; captures only immutable source facts.
   // The borrowed control and prepared payload must not escape the call.
