@@ -5,7 +5,11 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <cstdint>
 #include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
 #include <unistd.h>
 
 namespace {
@@ -93,6 +97,34 @@ BOOST_AUTO_TEST_CASE(TerminalFlushMatchesFinalForMaxEosStopAndReplay)
     BOOST_CHECK_EQUAL(result.prefixTokensRecomputed, scenario == 3 ? 1 : 0);
     if (events.size() == 2) BOOST_CHECK_EQUAL(events.front().at("textDelta"), "");
   }
+}
+
+BOOST_AUTO_TEST_CASE(ReplayChecksTheAcceptedTokenBeforePublishing)
+{
+  using namespace ndnsf::di;
+  std::vector<NativeJson> events;
+  const auto replay = [&] (std::int64_t accepted) {
+    return test::runSamplingEpochs(epochLogits({102, 260}), [&] (auto& config) {
+      config.attemptEpoch = 2;
+      config.committedPrefixTokenIds = {accepted};
+      config.eventSink = [&] (const auto& bytes) {
+        events.push_back(NativeJson::parse(bytes));
+        return true;
+      };
+    });
+  };
+
+  BOOST_CHECK_EXCEPTION(replay(103), std::runtime_error, [] (const auto& e) {
+    return std::string(e.what()) == "native epoch coordinator recomputed prefix mismatch";
+  });
+  BOOST_CHECK(events.empty());
+
+  const auto result = replay(102);
+  BOOST_REQUIRE(result.finalPayload.has_value());
+  BOOST_CHECK_EQUAL(result.prefixTokensRecomputed, 1U);
+  BOOST_REQUIRE_EQUAL(events.size(), 1U);
+  BOOST_CHECK_EQUAL(events.front().at("tokenId").get<int>(), 260);
+  BOOST_CHECK_EQUAL(events.front().at("tokenEpoch").get<int>(), 2);
 }
 
 BOOST_AUTO_TEST_CASE(FinalDecoderMismatchRejectsBeforeEventAcceptance)
