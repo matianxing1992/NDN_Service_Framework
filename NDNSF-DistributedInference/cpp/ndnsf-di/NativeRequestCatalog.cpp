@@ -30,6 +30,7 @@
 #include <cstring>
 #include <limits>
 #include <locale>
+#include <mutex>
 #include <set>
 #include <string_view>
 
@@ -148,6 +149,198 @@ public:
 
 private:
   NativeSplitCandidate m_candidate;
+};
+
+std::map<std::string, NativeRoleResourceRequirement>
+resourceProfilesFromCatalog(const NativeJson& split, const std::vector<std::string>& roles,
+                            const std::vector<std::string>& allowedBackends);
+
+/** Adaptive whole-model GGUF folder splitter supporting SINGLE and dynamic PP-2. */
+class AdaptiveGgufFolderSplitStrategy final : public CooperativeModelSplitStrategy
+{
+public:
+  AdaptiveGgufFolderSplitStrategy(NativeJson rootConfig,
+                                  NativeModelDescriptor descriptor,
+                                  NativeSplitCandidate wholeCandidate,
+                                  std::vector<NativeSelectionRoleV3> wholeRoles,
+                                  qwen::QwenLayerResourceProfile profile,
+                                  std::string recipeDigest,
+                                  std::uint64_t totalLayers,
+                                  std::uint64_t maxSourceBytes)
+    : m_rootConfig(std::move(rootConfig))
+    , m_descriptor(std::move(descriptor))
+    , m_wholeCandidate(std::move(wholeCandidate))
+    , m_wholeRoles(std::move(wholeRoles))
+    , m_profile(std::move(profile))
+    , m_recipeDigest(std::move(recipeDigest))
+    , m_totalLayers(totalLayers)
+    , m_maxSourceBytes(maxSourceBytes)
+  {
+    const NativeJson configJson{
+      {"graph_digest", m_wholeCandidate.graphDigest},
+      {"source_digest", m_descriptor.contentDigest},
+      {"recipe_digest", m_recipeDigest},
+      {"profile", m_profile.canonicalJson()}};
+    m_identity = {"native-gguf-folder-adaptive-split", "1",
+                  nativePlanningDigest(nativeCanonicalJson(configJson))};
+    m_wholeCandidate.splitter = m_identity;
+    m_wholeCandidate.candidateDigest = m_wholeCandidate.computedDigest();
+  }
+
+  NativeStrategyIdentity
+  identity() const override
+  {
+    return m_identity;
+  }
+
+  std::vector<NativeSplitCandidate>
+  enumerate(const NativeModelDescriptor& model, const NativeGraphSnapshot& graph,
+            const NativeCandidateBudget& budget, const ExtensionControl& control) const override
+  {
+    control.requireActive();
+    budget.validate();
+    if (model.canonicalJson() != m_wholeCandidate.model.canonicalJson() ||
+        graph.graphDigest != m_wholeCandidate.graphDigest)
+      throw std::invalid_argument("DI_GGUF_PIPELINE_CATALOG_CANDIDATE_MISMATCH");
+    m_wholeCandidate.validate(graph);
+    control.requireActive();
+    return {m_wholeCandidate};
+  }
+
+  std::optional<NativeDynamicLayoutResult>
+  materializeLayout(const NativeJson& layout, const NativeRequestControl& control) const
+  {
+    control.requireActive();
+    if (!layout.is_object() ||
+        layout.value("schema", std::string{}) != "ndnsf-di-joint-layout-v1") {
+      return std::nullopt;
+    }
+    const auto stageLayers = layout.find("stage_layers");
+    const auto degrees = layout.find("tensor_degrees");
+    if (stageLayers == layout.end() || !stageLayers->is_array() ||
+        stageLayers->empty() || stageLayers->size() > 2 ||
+        degrees == layout.end() || !degrees->is_array() ||
+        degrees->size() != stageLayers->size()) {
+      return std::nullopt;
+    }
+    const auto unsignedValue = [] (const NativeJson& value) -> std::optional<std::uint64_t> {
+      if (value.is_number_unsigned()) return value.get<std::uint64_t>();
+      if (value.is_number_integer() && value.get<std::int64_t>() >= 0)
+        return static_cast<std::uint64_t>(value.get<std::int64_t>());
+      return std::nullopt;
+    };
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    std::uint64_t expectedBegin = 0;
+    for (std::size_t i = 0; i < stageLayers->size(); ++i) {
+      const auto& range = stageLayers->at(i);
+      const auto degree = unsignedValue(degrees->at(i));
+      if (!range.is_array() || range.size() != 2 || !degree || *degree != 1)
+        return std::nullopt;
+      const auto begin = unsignedValue(range.at(0));
+      const auto finish = unsignedValue(range.at(1));
+      if (!begin || !finish || *begin != expectedBegin || *finish <= *begin ||
+          *finish > m_totalLayers)
+        return std::nullopt;
+      ranges.emplace_back(*begin, *finish);
+      expectedBegin = *finish;
+    }
+    if (expectedBegin != m_totalLayers)
+      return std::nullopt;
+
+    const auto cacheKey = nativeCanonicalJson(NativeJson{
+      {"stage_layers", *stageLayers}, {"tensor_degrees", *degrees}});
+    {
+      std::lock_guard<std::mutex> lock(m_cacheMutex);
+      const auto found = m_cache.find(cacheKey);
+      if (found != m_cache.end())
+        return found->second;
+    }
+
+    std::optional<NativeDynamicLayoutResult> result;
+    if (ranges.size() == 1) {
+      result = NativeDynamicLayoutResult{m_wholeCandidate, m_wholeRoles};
+    }
+    else {
+      const auto& split = m_rootConfig.at("splitter");
+      const auto baseRole = split.at("roles").at(0).get<std::string>();
+      const auto slash = baseRole.rfind('/');
+      const std::string stage0 = slash == std::string::npos
+        ? baseRole + "/0"
+        : baseRole.substr(0, slash + 1) + "0";
+      const std::string stage1 = slash == std::string::npos
+        ? baseRole + "/1"
+        : baseRole.substr(0, slash + 1) + "1";
+      const std::vector<std::string> stageRoles{stage0, stage1};
+      const auto baseResourceJson = split.at("resources_by_role").at(baseRole);
+      const auto baseResources = resourceProfilesFromCatalog(
+        split, {baseRole}, m_descriptor.adapter.backends).at(baseRole);
+      const std::uint64_t cut = ranges[0].second;
+      NativeJson stageRoot = m_rootConfig;
+      auto& stageSplit = stageRoot.at("splitter");
+      stageSplit.erase("adaptive");
+      stageSplit.erase("layer_resource_profile");
+      stageSplit["roles"] = stageRoles;
+      stageSplit["cuts"] = NativeJson::array({cut});
+      NativeJson resourcesJson = NativeJson::object();
+      std::map<std::string, NativeRoleResourceRequirement> stageResourceMap;
+      for (std::size_t i = 0; i < 2; ++i) {
+        const std::uint64_t span = ranges[i].second - ranges[i].first;
+        auto req = baseResources;
+        if (req.weightBytes && *req.weightBytes > 0) {
+          req.weightBytes = std::max<std::uint64_t>(
+            1, (*req.weightBytes * span + m_totalLayers - 1) / m_totalLayers);
+        }
+        auto reqJson = baseResourceJson;
+        if (reqJson.is_object() && reqJson.contains("weight_bytes") &&
+            req.weightBytes && *req.weightBytes > 0)
+          reqJson["weight_bytes"] = *req.weightBytes;
+        resourcesJson[stageRoles[i]] = std::move(reqJson);
+        stageResourceMap.emplace(stageRoles[i], std::move(req));
+      }
+      stageSplit["resources_by_role"] = std::move(resourcesJson);
+      auto& stageRecipe = stageRoot.at("recipe");
+      const auto wholeAbi = stageRecipe.at("backend_abi").get<std::string>();
+      if (wholeAbi == GGUF_FOLDER_WHOLE_ABI)
+        stageRecipe["backend_abi"] = GGUF_FOLDER_RANGE_ABI;
+      else if (wholeAbi == GGUF_STRATA_WHOLE_ABI)
+        stageRecipe["backend_abi"] = GGUF_STRATA_RANGE_ABI;
+      else
+        return std::nullopt;
+      try {
+        const NativeAssemblyControl stageControl{
+          control.deadline, control.cancelled, m_maxSourceBytes, m_maxSourceBytes};
+        auto built = buildNativeGgufFolderCatalog(
+          stageRoot, m_descriptor, std::move(stageResourceMap), stageControl, nullptr);
+        built.candidate.splitter = m_identity;
+        built.candidate.candidateDigest = built.candidate.computedDigest();
+        result = NativeDynamicLayoutResult{std::move(built.candidate), std::move(built.roles)};
+      }
+      catch (const std::exception&) {
+        return std::nullopt;
+      }
+    }
+
+    if (result) {
+      std::lock_guard<std::mutex> lock(m_cacheMutex);
+      if (m_cache.size() >= 32)
+        m_cache.clear();
+      m_cache.emplace(cacheKey, *result);
+    }
+    return result;
+  }
+
+private:
+  NativeJson m_rootConfig;
+  NativeModelDescriptor m_descriptor;
+  NativeSplitCandidate m_wholeCandidate;
+  std::vector<NativeSelectionRoleV3> m_wholeRoles;
+  qwen::QwenLayerResourceProfile m_profile;
+  std::string m_recipeDigest;
+  std::uint64_t m_totalLayers = 0;
+  std::uint64_t m_maxSourceBytes = 0;
+  NativeStrategyIdentity m_identity;
+  mutable std::mutex m_cacheMutex;
+  mutable std::map<std::string, NativeDynamicLayoutResult> m_cache;
 };
 
 CatalogRoute
@@ -727,6 +920,31 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       throw std::invalid_argument("DI_GGUF_PIPELINE_CATALOG_CONFIGURATION");
     auto resources = resourceProfilesFromCatalog(split,
       split.at("roles").get<std::vector<std::string>>(), model.descriptor.adapter.backends);
+    const bool adaptiveGguf = [&] {
+      const auto found = split.find("adaptive");
+      if (found == split.end()) return false;
+      if (!found->is_boolean())
+        throw std::invalid_argument("splitter.adaptive must be a boolean");
+      return found->get<bool>();
+    }();
+    if (!adaptiveGguf && split.contains("layer_resource_profile"))
+      throw std::invalid_argument("layer_resource_profile requires splitter.adaptive=true");
+    std::optional<qwen::QwenLayerResourceProfile> ggufProfile;
+    if (adaptiveGguf) {
+      const auto backendAbi = root.at("recipe").at("backend_abi").get<std::string>();
+      if (split.at("kind") != GGUF_FOLDER_SPLITTER || storedGguf ||
+          model.descriptor.adapterId != GGUF_FOLDER_ADAPTER ||
+          !split.at("roles").is_array() || split.at("roles").size() != 1 ||
+          split.contains("cuts") ||
+          (backendAbi != GGUF_FOLDER_WHOLE_ABI && backendAbi != GGUF_STRATA_WHOLE_ABI) ||
+          !split.contains("layer_resource_profile"))
+        throw std::invalid_argument(
+          "adaptive GGUF_FOLDER splitter requires a single whole-model folder catalog");
+      ggufProfile = qwen::QwenLayerResourceProfile::parse(split.at("layer_resource_profile"));
+    }
+    const auto descriptorCopy = model.descriptor;
+    const auto baseRole = split.at("roles").at(0).get<std::string>();
+    const auto baseResources = resources.at(baseRole);
     auto layout = split.at("kind") == GGUF_FOLDER_SPLITTER
       ? buildNativeGgufFolderCatalog(root, std::move(model.descriptor), std::move(resources),
                                     control, storedGguf)
@@ -734,11 +952,66 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
           root, std::move(model.descriptor), std::move(resources), control);
     NativeRequestCatalog result;
     result.model = std::move(layout.model);
+    std::shared_ptr<const CooperativeModelSplitStrategy> splitter;
+    if (adaptiveGguf) {
+      const auto totalLayers = static_cast<std::uint64_t>(result.model.graph.nodes.size());
+      if (ggufProfile->layers != totalLayers)
+        throw std::invalid_argument(
+          "adaptive GGUF_FOLDER layer_resource_profile layers disagree with the model");
+      // Populate legal cut edges for all interior layer boundaries so every
+      // dynamically materialized PP-2 candidate validates against loaded.model.graph.
+      const auto wholeAbi = root.at("recipe").at("backend_abi").get<std::string>();
+      const bool strataRange = wholeAbi == GGUF_STRATA_WHOLE_ABI;
+      const auto folder = openNativeGgufFolder(
+        localSource.at("gguf_folder").get<std::string>(),
+        result.model.canonicalSourceDigest, control.maxSourceBytes, false,
+        [&] { control.requireActive(); });
+      if (totalLayers > 1 && folder.architecture == "qwen4exp" &&
+          folder.residualStreams == GGUF_STRATA_QWEN4_STREAMS) {
+        const std::string tokens = "tokens";
+        const auto hWidth = strataRange
+          ? static_cast<std::int64_t>(nativeGgufStrataGeometry(folder).verifyWidth)
+          : static_cast<std::int64_t>(folder.embeddingWidth);
+        const std::int64_t hStreams = strataRange ? 1 : 4;
+        auto& graph = result.model.graph;
+        for (std::uint64_t cut = 1; cut < totalLayers; ++cut) {
+          const auto suffix = "." + std::to_string(cut);
+          const std::vector<NativeTensorContract> boundary{
+            {"h" + suffix, "float32", {tokens, hStreams, hWidth}, {}},
+            {"position_ids" + suffix, "int64", {tokens}, {}},
+            {"input_ids" + suffix, "int64", {std::int64_t{1}, tokens}, {}}};
+          for (const auto& port : boundary) {
+            graph.edges.push_back({port.name, graph.topologicalOrder[cut - 1],
+                                   {graph.topologicalOrder[cut]}, port});
+            graph.legalCutEdges.push_back(port.name);
+          }
+        }
+      }
+      auto adaptiveStrategy = std::make_shared<AdaptiveGgufFolderSplitStrategy>(
+        root, descriptorCopy, layout.candidate, layout.roles, *ggufProfile,
+        layout.recipeDigest, totalLayers, control.maxSourceBytes);
+      layout.candidate.splitter = adaptiveStrategy->identity();
+      layout.candidate.candidateDigest = layout.candidate.computedDigest();
+      splitter = adaptiveStrategy;
+      result.adaptiveSplitter = true;
+      result.jointLayerProfile = ggufProfile->toJointProfile();
+      result.jointLayerProfile.sourceLimitBytes = result.model.canonicalSourceBytes;
+      result.jointLayerProfile.assemblyLimitBytes = 0;
+      result.jointLayerProfile.runtimePeakBytes =
+        baseResources.estimatedPeakGpuMemoryBytes().value();
+      result.dynamicLayoutMaterializer =
+        [adaptiveStrategy] (const NativeDynamicLayoutRequest& request,
+                            const NativeRequestControl& requestControl)
+        -> std::optional<NativeDynamicLayoutResult> {
+          return adaptiveStrategy->materializeLayout(request.layout, requestControl);
+        };
+    }
     result.preparation = std::shared_ptr<const NativeCanonicalPreparationCatalog>(
       new const NativeCanonicalPreparationCatalog(result.model, layout.candidate.candidateDigest,
         layout.roles, std::move(layout.recipeDigest),
         root.at("max_payload_bytes").get<std::size_t>()));
-    const auto splitter = std::make_shared<PreparedGgufPipelineSplit>(layout.candidate);
+    if (!splitter)
+      splitter = std::make_shared<PreparedGgufPipelineSplit>(layout.candidate);
     result.cooperativeSplitter = splitter;
     std::vector<NativePreparedPlanningCandidate> candidates;
     candidates.push_back({std::move(layout.candidate), std::move(layout.roles)});
@@ -824,14 +1097,14 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       ranges.at(0).is_array() && ranges.at(0).size() == 2;
     const auto wholeBegin = wholeRange ? unsignedAt(ranges.at(0).at(0)) : std::nullopt;
     const auto wholeEnd = wholeRange ? unsignedAt(ranges.at(0).at(1)) : std::nullopt;
-    if (route != CatalogRoute::QWEN || groupedTransformer ||
+    if ((route != CatalogRoute::QWEN && route != CatalogRoute::LLAMA) || groupedTransformer ||
         !split.at("roles").is_array() || split.at("roles").size() != 1 ||
         !split.at("roles").at(0).is_string() || split.at("roles").at(0).get<std::string>().empty() ||
         !degrees.is_array() || degrees.size() != 1 ||
         unsignedAt(degrees.at(0)) != std::optional<std::uint64_t>(1) ||
         !wholeBegin || *wholeBegin != 0 || !wholeEnd || *wholeEnd == 0)
       throw std::invalid_argument(
-        "adaptive Qwen splitter requires a single whole-model Qwen catalog");
+        "adaptive transformer splitter requires a single whole-model Qwen or Llama catalog");
     if (!split.contains("layer_resource_profile"))
       throw std::invalid_argument("adaptive Qwen splitter requires layer_resource_profile");
     try {
@@ -1791,11 +2064,12 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     const auto baseMapping = result.stateMapping;
     const auto baseResources = resourceProfiles.at(baseRole);
     auto roleIdentity = std::make_shared<NativeStrategyIdentity>();
+    const auto adaptiveFamily = std::string(route == CatalogRoute::LLAMA ? "llama" : "qwen");
     auto materializer =
       [preparation = result.preparation,
        ownedModel = result.preparation->modelRefFor(result.model.descriptor),
        shape, inspection, contentDigest, artifactProfileDigest, baseRole, prefix, baseArtifact,
-       baseWeightBytes, baseResources, baseMapping, totalLayers, roleIdentity]
+       baseWeightBytes, baseResources, baseMapping, totalLayers, roleIdentity, adaptiveFamily]
       (const NativeJson& layout, const NativeRequestControl& requestControl)
       -> std::optional<NativeDynamicLayoutResult> {
         requestControl.requireActive();
@@ -1905,7 +2179,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
         const ExtensionControl extension{requestControl.deadline, requestControl.cancelled};
         if (stageRoles.empty()) return std::nullopt;
         qwen::NativeQwenLayerSplit splitter(ranges, artifacts, weightBytes, stageRoles,
-          stageDegrees, stageRoles.front(), stageRoles.back(), "qwen", rankArtifacts);
+          stageDegrees, stageRoles.front(), stageRoles.back(), adaptiveFamily, rankArtifacts);
         NativeSplitCandidate candidate;
         NativeStateTensorMapping mapping;
         if (sharded) {
@@ -1953,7 +2227,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
         }
       };
     auto adaptiveStrategy = std::make_shared<qwen::NativeAdaptiveQwenSplitStrategy>(
-      profile, contentDigest, transformerStrategy, materializer);
+      profile, contentDigest, transformerStrategy, materializer, adaptiveFamily);
     *roleIdentity = adaptiveStrategy->identity();
     result.cooperativeSplitter = adaptiveStrategy;
     result.adaptiveSplitter = true;

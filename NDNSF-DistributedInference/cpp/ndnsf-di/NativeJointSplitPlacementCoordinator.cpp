@@ -410,6 +410,7 @@ struct Solver
     double maxPrepare = 0.0;
     double maxWait = 0.0;
     bool allMeasuredDegree = stageProviders.size() > 1;
+    double minMeasuredSyncMs = std::numeric_limits<double>::infinity();
     for (std::size_t rank = 0; rank < stageProviders.size(); ++rank) {
       const auto provider = stageProviders[rank];
       if (provider >= providers.size()) return false;
@@ -484,6 +485,7 @@ struct Solver
             static_cast<double>(layers) * degIt->second.tpSyncMs;
           decode = scale * static_cast<double>(layers) * degIt->second.decodeMsPerLayer +
             static_cast<double>(layers) * degIt->second.tpSyncMs;
+          minMeasuredSyncMs = std::min(minMeasuredSyncMs, degIt->second.tpSyncMs);
         }
         else {
           allMeasuredDegree = false;
@@ -517,12 +519,19 @@ struct Solver
         }
       }
     }
-    // Measured per-degree timings already include collective execution; still
-    // verify all directed peer edges exist so unmeasured links fail closed.
-    out.prefillMs = allMeasuredDegree ? maxPrefill :
-      maxPrefill + static_cast<double>(layers) * collectivePrefill;
-    out.decodeMs = allMeasuredDegree ? maxDecode :
-      maxDecode + static_cast<double>(layers) * collectiveDecode;
+    // Measured per-degree timings only capture compute + baseline sync from the
+    // calibration network. Add any live excess collective transfer time so a
+    // fast-LAN TP calibration cannot hide WAN RTT/bandwidth penalties.
+    const double baselineSync =
+      allMeasuredDegree && std::isfinite(minMeasuredSyncMs) ? minMeasuredSyncMs : 0.0;
+    const double extraPrefill = allMeasuredDegree
+      ? std::max(0.0, collectivePrefill - baselineSync)
+      : collectivePrefill;
+    const double extraDecode = allMeasuredDegree
+      ? std::max(0.0, collectiveDecode - baselineSync)
+      : collectiveDecode;
+    out.prefillMs = maxPrefill + static_cast<double>(layers) * extraPrefill;
+    out.decodeMs = maxDecode + static_cast<double>(layers) * extraDecode;
     out.prepareMs = maxPrepare;
     out.waitMs = maxWait;
     if (!std::isfinite(out.prefillMs) || !std::isfinite(out.decodeMs))
@@ -1004,6 +1013,38 @@ NativeJointSplitPlacementCoordinator::run(const NativeJointSplitPlacementRequest
     if (!seen.insert(signature.str()).second) continue;
     unique.push_back(std::move(candidate));
     if (unique.size() >= request.maxCandidates) break;
+  }
+  // Defense-in-depth: if Top-B is filled exclusively with TP/Hybrid candidates,
+  // retain the best feasible non-TP candidate (SINGLE or PIPELINE) so the
+  // authoritative V4 scorer can always compare against a low-communication option.
+  const auto isNonTp = [] (const NativeJointCandidate& c) {
+    return c.mode == NativeJointSkeletonMode::SINGLE ||
+           c.mode == NativeJointSkeletonMode::PIPELINE;
+  };
+  if (request.maxCandidates >= 2 && unique.size() == request.maxCandidates &&
+      std::none_of(unique.begin(), unique.end(), isNonTp)) {
+    std::set<std::string> uniqueSigs;
+    for (const auto& c : unique) {
+      std::ostringstream sig;
+      for (const auto& role : c.roles) {
+        sig << role.provider << '|' << role.layerBegin << '-' << role.layerEnd
+            << '|' << role.rank << '|' << role.tensorDegree << '|'
+            << role.rankWeight << ';';
+      }
+      uniqueSigs.insert(sig.str());
+    }
+    for (const auto& candidate : result.candidates) {
+      if (!isNonTp(candidate)) continue;
+      std::ostringstream sig;
+      for (const auto& role : candidate.roles) {
+        sig << role.provider << '|' << role.layerBegin << '-' << role.layerEnd
+            << '|' << role.rank << '|' << role.tensorDegree << '|'
+            << role.rankWeight << ';';
+      }
+      if (uniqueSigs.count(sig.str())) continue;
+      unique.back() = candidate;
+      break;
+    }
   }
   result.candidates = std::move(unique);
   return result;

@@ -9,6 +9,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "tests/fixtures/test-resource-paths.hpp"
 
 #include <boost/test/unit_test.hpp>
@@ -16,12 +17,15 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
 #include <set>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -1071,6 +1075,523 @@ BOOST_AUTO_TEST_CASE(FourNodeBindJointPlacementLinksCoversAllEdgesInTwoRounds)
   const auto round3 = bindJointPlacementLinks(req, context, 100);
   BOOST_CHECK(round3.observers.empty());
   BOOST_CHECK_EQUAL(req.edges.size(), 12U);
+}
+
+namespace {
+
+struct ScopedTempDir
+{
+  std::filesystem::path root;
+  explicit ScopedTempDir(const std::string& tag)
+  {
+    root = std::filesystem::temp_directory_path() /
+      ("ndnsf-adaptive-test-" + tag + "-" + std::to_string(getpid()) + "-" +
+       std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(root);
+  }
+  ~ScopedTempDir()
+  {
+    std::error_code ec;
+    std::filesystem::remove_all(root, ec);
+  }
+};
+
+struct GgufBytes
+{
+  std::vector<std::uint8_t> value;
+  void raw(const char* s)
+  {
+    value.insert(value.end(), s, s + std::strlen(s));
+  }
+  void u32(std::uint32_t v)
+  {
+    for (int i = 0; i < 4; ++i) value.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xff));
+  }
+  void u64(std::uint64_t v)
+  {
+    for (int i = 0; i < 8; ++i) value.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xff));
+  }
+  void str(const std::string& s)
+  {
+    u64(s.size());
+    value.insert(value.end(), s.begin(), s.end());
+  }
+  void scalarU32(std::uint32_t v)
+  {
+    u32(4);
+    u32(v);
+  }
+  void scalarU16(std::uint16_t v)
+  {
+    u32(2);
+    value.push_back(static_cast<std::uint8_t>(v & 0xff));
+    value.push_back(static_cast<std::uint8_t>((v >> 8) & 0xff));
+  }
+};
+
+std::vector<std::uint8_t>
+makeMinimalGgufQwen4ExpShard(std::uint32_t layerCount)
+{
+  GgufBytes bytes;
+  bytes.raw("GGUF");
+  bytes.u32(3);
+  bytes.u64(1); // 1 tensor
+  bytes.u64(7); // 7 metadata KV pairs
+  bytes.str("general.architecture");
+  bytes.u32(8);
+  bytes.str("qwen4exp");
+  bytes.str("qwen4exp.block_count");
+  bytes.scalarU32(layerCount);
+  bytes.str("qwen4exp.context_length");
+  bytes.scalarU32(128);
+  bytes.str("qwen4exp.embedding_length");
+  bytes.scalarU32(64);
+  bytes.str("qwen4exp.hyper_connection.count");
+  bytes.scalarU32(4);
+  bytes.str("tokenizer.ggml.eos_token_id");
+  bytes.scalarU32(1);
+  bytes.str("split.count");
+  bytes.scalarU16(1);
+  // Single embedding tensor [embeddingWidth=2, vocabSize=4] float32.
+  bytes.str("token_embd.weight");
+  bytes.u32(2);
+  bytes.u64(2);
+  bytes.u64(4);
+  bytes.u32(0); // F32
+  bytes.u64(0);
+  bytes.value.resize((bytes.value.size() + 31) / 32 * 32 + 8 * sizeof(float), 0);
+  return bytes.value;
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(AdaptiveLlamaOnnxDynamicLayoutsAndCoordinator)
+{
+  auto fixture = makeFixture();
+  const auto digest = nativePlanningDigest("spec295-llama-adaptive-fixture");
+  auto descriptor = qwenDescriptor();
+  descriptor.modelName = "llama-fixture";
+  descriptor.adapterId = "llama";
+  descriptor.adapter.name = "llama";
+  descriptor.contentDigest = digest;
+  descriptor.semanticsDigest = digest;
+  descriptor.graphDigest = digest;
+  fixture.configuration["model"] = nativeParseJson(descriptor.canonicalJson());
+  // Recompute planning graph digest for modelName="llama-fixture".
+  std::vector<std::string> llamaOrder{"embedding"};
+  for (std::uint64_t layer = 0; layer < 4; ++layer)
+    llamaOrder.push_back("layer-0" + std::to_string(layer));
+  llamaOrder.push_back("final-norm-head");
+  std::vector<std::string> llamaEdges;
+  for (std::size_t index = 1; index < llamaOrder.size(); ++index)
+    llamaEdges.push_back(index == 1
+      ? "hidden-embedding-to-layer-00"
+      : index == llamaOrder.size() - 1
+        ? "hidden-layer-3-to-final"
+        : "hidden-layer-" + std::to_string(index - 2) + "-to-" +
+          std::to_string(index - 1));
+  fixture.configuration["model"]["graph_digest"] = nativePlanningDigest(nativeCanonicalJson(
+    NativeJson{
+      {"model", descriptor.modelName}, {"revision", descriptor.sourceRevision},
+      {"precision", descriptor.precision}, {"decode_mode", "single-token-autoregressive"},
+      {"modality", "text-only"}, {"mtp_enabled", false}, {"thinking_mode", "disabled"},
+      {"layer_ranges", NativeJson::array({NativeJson::array({0, 4})})},
+      {"nodes", llamaOrder}, {"edges", llamaEdges}, {"legal_cuts", llamaEdges}}));
+  fixture.configuration["splitter"]["kind"] = "LLAMA";
+
+  const auto loaded = NativeRequestCatalog::load(
+    nativeCanonicalJson(fixture.configuration), fixture.source, fixture.control);
+  BOOST_REQUIRE(loaded.cooperativeSplitter);
+  BOOST_CHECK_EQUAL(loaded.cooperativeSplitter->identity().name, "native-llama-adaptive-split");
+  BOOST_CHECK(loaded.adaptiveSplitter);
+  BOOST_CHECK(loaded.dynamicLayoutMaterializer);
+  BOOST_CHECK_EQUAL(loaded.jointLayerProfile.totalLayers, 4U);
+
+  const auto reqControl = requestControl();
+  const auto singleRes = loaded.dynamicLayoutMaterializer(
+    {jointLayout({{0, 4}}, {1}, {NativeJson::array()}), 2}, reqControl);
+  BOOST_REQUIRE(singleRes);
+  BOOST_CHECK_EQUAL(singleRes->roles.size(), 1U);
+  BOOST_CHECK(singleRes->candidate.splitter.name == "native-llama-adaptive-split");
+  BOOST_CHECK_EQUAL(singleRes->candidate.executionPlan.modelFamily, "llama");
+  BOOST_CHECK_NO_THROW(
+    NativeRequestPreparation::validateRoles(loaded.model, singleRes->candidate, singleRes->roles));
+
+  const auto pp13Res = loaded.dynamicLayoutMaterializer(
+    {jointLayout({{0, 1}, {1, 4}}, {1, 1}, {NativeJson::array(), NativeJson::array()}), 2},
+    reqControl);
+  BOOST_REQUIRE(pp13Res);
+  BOOST_CHECK_EQUAL(pp13Res->roles.size(), 2U);
+  BOOST_CHECK_EQUAL(pp13Res->roles[0].layerBegin, 0U);
+  BOOST_CHECK_EQUAL(pp13Res->roles[0].layerEnd, 1U);
+  BOOST_CHECK_EQUAL(pp13Res->roles[1].layerBegin, 1U);
+  BOOST_CHECK_EQUAL(pp13Res->roles[1].layerEnd, 4U);
+  BOOST_CHECK_EQUAL(pp13Res->candidate.executionPlan.modelFamily, "llama");
+  BOOST_CHECK_NO_THROW(
+    NativeRequestPreparation::validateRoles(loaded.model, pp13Res->candidate, pp13Res->roles));
+
+  const auto pp22Res = loaded.dynamicLayoutMaterializer(
+    {jointLayout({{0, 2}, {2, 4}}, {1, 1}, {NativeJson::array(), NativeJson::array()}), 2},
+    reqControl);
+  BOOST_REQUIRE(pp22Res);
+  BOOST_CHECK_EQUAL(pp22Res->roles.size(), 2U);
+  BOOST_CHECK_NO_THROW(
+    NativeRequestPreparation::validateRoles(loaded.model, pp22Res->candidate, pp22Res->roles));
+
+  const auto tp2Res = loaded.dynamicLayoutMaterializer(
+    {jointLayout({{0, 4}}, {2}, {NativeJson::array({1, 1})}), 2}, reqControl);
+  BOOST_REQUIRE(tp2Res);
+  BOOST_CHECK_EQUAL(tp2Res->roles.size(), 2U);
+  BOOST_CHECK_EQUAL(tp2Res->candidate.executionPlan.modelFamily, "llama");
+  BOOST_CHECK_NO_THROW(
+    NativeRequestPreparation::validateRoles(loaded.model, tp2Res->candidate, tp2Res->roles));
+
+  const auto hybridRes = loaded.dynamicLayoutMaterializer(
+    {jointLayout({{0, 2}, {2, 4}}, {2, 1}, {NativeJson::array({1, 1}), NativeJson::array()}), 2},
+    reqControl);
+  BOOST_REQUIRE(hybridRes);
+  BOOST_CHECK_EQUAL(hybridRes->roles.size(), 3U);
+  BOOST_CHECK_EQUAL(hybridRes->candidate.executionPlan.modelFamily, "llama");
+  BOOST_CHECK_NO_THROW(
+    NativeRequestPreparation::validateRoles(loaded.model, hybridRes->candidate, hybridRes->roles));
+
+  // Verify coordinator selects regime-appropriate skeletons for Llama.
+  NativeJointSplitPlacementCoordinator coordinator(4, 4);
+  constexpr std::uint64_t GiB = 1ULL << 30;
+  NativeJointSplitPlacementRequest req;
+  req.layerProfile = loaded.jointLayerProfile;
+  req.layerProfile.weightBytesPerLayer = 1ULL << 30;
+  req.layerProfile.hiddenBytes = 4096 * sizeof(float);
+  req.layerProfile.sourceLimitBytes = 0;
+  req.layerProfile.assemblyLimitBytes = 0;
+  req.layerProfile.runtimePeakBytes = 0;
+  req.inputTokens = 16;
+  req.generatedTokens = 16;
+  req.expectedTurns = 2;
+  NativeJointProviderProfile p0;
+  p0.provider = "/llama/p0";
+  p0.cpuMillicores = 4000;
+  p0.roleCpuMillicores = 4000;
+  p0.hostMemoryBytes = 16 * GiB;
+  p0.stagingBytes = 16 * GiB;
+  p0.prefillMsPerLayer = 50.0;
+  p0.decodeMsPerLayer = 100.0;
+  p0.coldMs = 1000.0;
+  p0.timingByDegree[2] = {26.0, 52.0, 1000.0, 500.0, 10.0, 2.0};
+  auto p1 = p0;
+  p1.provider = "/llama/p1";
+  req.providers = {p0, p1};
+  // Uncalibrated slow WAN (10 Mbps / 20 ms) -> coordinator prices TP from edges, SINGLE wins.
+  auto wanReq = req;
+  wanReq.providers[0].timingByDegree.clear();
+  wanReq.providers[1].timingByDegree.clear();
+  wanReq.edges[{"/llama/p0", "/llama/p1"}] = {10.0, 20.0, 0.0, 1.0, 0, true};
+  wanReq.edges[{"/llama/p1", "/llama/p0"}] = {10.0, 20.0, 0.0, 1.0, 0, true};
+  const auto wanRun = coordinator.run(wanReq);
+  BOOST_REQUIRE(!wanRun.candidates.empty());
+  BOOST_CHECK(wanRun.candidates.front().mode == NativeJointSkeletonMode::SINGLE);
+
+  // Tight memory (hostBytes(2)~=4.4GiB fits 5GiB, hostBytes(4)~=8.4GiB does not) -> PP-2.
+  auto memReq = req;
+  memReq.skeletons = {
+    {NativeJointSkeletonMode::SINGLE, 1, {1}, {}},
+    {NativeJointSkeletonMode::PIPELINE, 2, {1, 1}, {}}};
+  memReq.providers[0].timingByDegree.clear();
+  memReq.providers[1].timingByDegree.clear();
+  memReq.providers[0].hostMemoryBytes = 5 * GiB;
+  memReq.providers[1].hostMemoryBytes = 5 * GiB;
+  memReq.edges[{"/llama/p0", "/llama/p1"}] = {10000.0, 0.05, 0.0, 1.0, 0, true};
+  memReq.edges[{"/llama/p1", "/llama/p0"}] = {10000.0, 0.05, 0.0, 1.0, 0, true};
+  const auto memRun = coordinator.run(memReq);
+  BOOST_REQUIRE(!memRun.candidates.empty());
+  BOOST_CHECK(memRun.candidates.front().mode == NativeJointSkeletonMode::PIPELINE);
+
+  // Fast network + ample memory + TP-2 calibration -> TP-2.
+  auto fastReq = req;
+  fastReq.edges[{"/llama/p0", "/llama/p1"}] = {10000.0, 0.05, 0.0, 1.0, 0, true};
+  fastReq.edges[{"/llama/p1", "/llama/p0"}] = {10000.0, 0.05, 0.0, 1.0, 0, true};
+  const auto fastRun = coordinator.run(fastReq);
+  BOOST_REQUIRE(!fastRun.candidates.empty());
+  BOOST_CHECK(fastRun.candidates.front().mode == NativeJointSkeletonMode::TENSOR_PARALLEL);
+}
+
+BOOST_AUTO_TEST_CASE(AdaptiveGgufFolderDynamicSingleAndPp2AndCoordinator)
+{
+  ScopedTempDir temp("gguf-adaptive");
+  const auto source = temp.root / "source";
+  std::filesystem::create_directories(source);
+  const std::string shardName = "model-00001-of-00001.gguf";
+  const auto shardBytes = makeMinimalGgufQwen4ExpShard(8);
+  {
+    std::ofstream out(source / shardName, std::ios::binary);
+    out.write(reinterpret_cast<const char*>(shardBytes.data()),
+              static_cast<std::streamsize>(shardBytes.size()));
+  }
+  const auto shardDigest = nativePlanningDigest(shardBytes.data(), shardBytes.size());
+  NativeJson manifest{
+    {"schema", GGUF_FOLDER_SCHEMA},
+    {"architecture", "qwen4exp"},
+    {"tokenizerDigest", nativePlanningDigest("adaptive-gguf-tokenizer")},
+    {"shards", NativeJson::array({
+      {{"file", shardName}, {"bytes", shardBytes.size()}, {"digest", shardDigest}}})}};
+  const auto manifestPath = temp.root / "manifest.json";
+  {
+    std::ofstream out(manifestPath);
+    out << manifest;
+  }
+  const auto handle = prepareNativeGgufFolder(manifestPath, source, temp.root / "cache");
+  const auto pin = handle.at("entryId").get<std::string>();
+  const auto entryDir = std::filesystem::path(handle.at("directory").get<std::string>());
+  const auto graphDigest = nativePlanningDigest(nativeCanonicalJson(NativeJson{
+    {"schema", "ndnsf-di-gguf-folder-graph-v1"}, {"manifest", pin}}));
+
+  NativeModelDescriptor model;
+  model.modelName = "llama-gguf-adaptive";
+  model.sourceRevision = "v1";
+  model.modelFormat = "gguf";
+  model.precision = "float32";
+  model.quantizationSubtype = "none";
+  model.adapterId = GGUF_FOLDER_ADAPTER;
+  model.adapterVersion = "1";
+  model.contentDigest = pin;
+  model.semanticsDigest = nativePlanningDigest("llama-gguf-identity");
+  model.graphDigest = graphDigest;
+  model.adapter.name = GGUF_FOLDER_ADAPTER;
+  model.adapter.version = "1";
+  model.adapter.abi = GGUF_FOLDER_WHOLE_ABI;
+  model.adapter.modelFormats = {"gguf"};
+  model.adapter.tasks = {"text-generation"};
+  model.adapter.backends = {GGUF_FOLDER_CPU_BACKEND};
+  model.adapter.precisions = {"float32"};
+  model.adapter.stateDigest = model.adapter.inputSchemaDigest = model.semanticsDigest;
+  model.adapter.optionsSchemaDigest = model.adapter.resultSchemaDigest = model.semanticsDigest;
+  model.adapter.graphSchemaDigest = model.adapter.splitSchemaDigest = model.semanticsDigest;
+  model.adapter.stateSchemaDigest = model.semanticsDigest;
+
+  const NativeRoleResourceRequirement resource{{GGUF_FOLDER_CPU_BACKEND}, 8, 0, 0, 0, 0, 1.0};
+  const std::string baseRole = "/LLM/GGUF/Stage/0";
+  const NativeJson catalogJson{
+    {"schema", "ndnsf-di-native-request-catalog-v1"},
+    {"input_format", "OPAQUE"},
+    {"max_payload_bytes", 4096},
+    {"model", nativeParseJson(model.canonicalJson())},
+    {"splitter", {
+      {"kind", GGUF_FOLDER_SPLITTER},
+      {"roles", {baseRole}},
+      {"resources_by_role", {{baseRole, nativeParseJson(resource.canonicalJson())}}},
+      {"adaptive", true},
+      {"layer_resource_profile", {
+        {"layers", 8}, {"hidden", 64}, {"vocab", 4}, {"weight_bytes", 8U << 20},
+        {"embedding_bytes", 0}, {"kv_bytes_per_token", 4096},
+        {"activation_bytes", 0}, {"workspace_bytes", 0}, {"transient_bytes", 0}}}}},
+    {"source", {
+      {"data_name", "/requester/model/gguf/v=1"},
+      {"digest", pin},
+      {"model_manifest_digest", pin},
+      {"canonical_graph_digest", graphDigest},
+      {"gguf_folder", entryDir.string()}}},
+    {"recipe", {
+      {"artifact_profile_digest", nativePlanningDigest("gguf-adaptive-profile")},
+      {"backend_abi", GGUF_FOLDER_WHOLE_ABI},
+      {"quantization", "none"},
+      {"protection_epoch", "protected-v1"},
+      {"context_tokens", std::uint64_t{64}}}}};
+
+  const NativeAssemblyControl control{
+    std::chrono::steady_clock::now() + std::chrono::seconds(30), [] {}, 64U << 20, 64U << 20};
+  const auto loaded = NativeRequestCatalog::load(
+    nativeCanonicalJson(catalogJson), {}, control);
+  BOOST_REQUIRE(loaded.cooperativeSplitter);
+  BOOST_CHECK_EQUAL(loaded.cooperativeSplitter->identity().name,
+                    "native-gguf-folder-adaptive-split");
+  BOOST_CHECK(loaded.adaptiveSplitter);
+  BOOST_CHECK(loaded.dynamicLayoutMaterializer);
+  BOOST_CHECK_EQUAL(loaded.jointLayerProfile.totalLayers, 8U);
+  BOOST_REQUIRE(loaded.planningCache);
+  const auto tmpl = loaded.planningCache->validatedTemplate(
+    *loaded.preparation->modelRefFor(loaded.model.descriptor), loaded.cooperativeSplitter.get());
+  BOOST_REQUIRE(tmpl);
+  BOOST_CHECK(tmpl->ggufGeneration() != nullptr);
+
+  const auto reqControl = requestControl();
+  const auto singleRes = loaded.dynamicLayoutMaterializer(
+    {jointLayout({{0, 8}}, {1}, {NativeJson::array()}), 2}, reqControl);
+  BOOST_REQUIRE(singleRes);
+  BOOST_CHECK_EQUAL(singleRes->roles.size(), 1U);
+  BOOST_CHECK_EQUAL(singleRes->roles[0].layerBegin, 0U);
+  BOOST_CHECK_EQUAL(singleRes->roles[0].layerEnd, 8U);
+  BOOST_CHECK_NO_THROW(
+    NativeRequestPreparation::validateRoles(loaded.model, singleRes->candidate, singleRes->roles));
+
+  const auto pp35Res = loaded.dynamicLayoutMaterializer(
+    {jointLayout({{0, 3}, {3, 8}}, {1, 1}, {NativeJson::array(), NativeJson::array()}), 2},
+    reqControl);
+  BOOST_REQUIRE(pp35Res);
+  BOOST_CHECK_EQUAL(pp35Res->roles.size(), 2U);
+  BOOST_CHECK_EQUAL(pp35Res->roles[0].layerBegin, 0U);
+  BOOST_CHECK_EQUAL(pp35Res->roles[0].layerEnd, 3U);
+  BOOST_CHECK_EQUAL(pp35Res->roles[1].layerBegin, 3U);
+  BOOST_CHECK_EQUAL(pp35Res->roles[1].layerEnd, 8U);
+  BOOST_CHECK_NE(pp35Res->roles[0].artifactDigest, pp35Res->roles[1].artifactDigest);
+  BOOST_CHECK_EQUAL(pp35Res->candidate.executionPlan.dependencies.size(), 1U);
+  BOOST_CHECK_NO_THROW(
+    NativeRequestPreparation::validateRoles(loaded.model, pp35Res->candidate, pp35Res->roles));
+
+  const auto pp53Res = loaded.dynamicLayoutMaterializer(
+    {jointLayout({{0, 5}, {5, 8}}, {1, 1}, {NativeJson::array(), NativeJson::array()}), 2},
+    reqControl);
+  BOOST_REQUIRE(pp53Res);
+  BOOST_CHECK_EQUAL(pp53Res->roles.size(), 2U);
+  BOOST_CHECK_NE(pp53Res->roles[0].artifactDigest, pp35Res->roles[0].artifactDigest);
+  BOOST_CHECK_NO_THROW(
+    NativeRequestPreparation::validateRoles(loaded.model, pp53Res->candidate, pp53Res->roles));
+
+  // Unsupported PP-3 and TP-2 return nullopt cleanly.
+  BOOST_CHECK(!loaded.dynamicLayoutMaterializer(
+    {jointLayout({{0, 2}, {2, 5}, {5, 8}}, {1, 1, 1},
+                 {NativeJson::array(), NativeJson::array(), NativeJson::array()}), 2}, reqControl));
+  BOOST_CHECK(!loaded.dynamicLayoutMaterializer(
+    {jointLayout({{0, 8}}, {2}, {NativeJson::array({1, 1})}), 2}, reqControl));
+
+  // Coordinator decisions restricted to SINGLE + PP-2 skeletons (matching GGUF_FOLDER).
+  NativeJointSplitPlacementCoordinator coordinator(2, 2);
+  constexpr std::uint64_t GiB = 1ULL << 30;
+  NativeJointSplitPlacementRequest req;
+  req.layerProfile = loaded.jointLayerProfile;
+  req.layerProfile.weightBytesPerLayer = 1ULL << 30;
+  req.layerProfile.hiddenBytes = 4096 * sizeof(float);
+  req.layerProfile.sourceLimitBytes = 0;
+  req.layerProfile.assemblyLimitBytes = 0;
+  req.layerProfile.runtimePeakBytes = 0;
+  req.inputTokens = 16;
+  req.generatedTokens = 16;
+  req.expectedTurns = 2;
+  req.skeletons = {
+    {NativeJointSkeletonMode::SINGLE, 1, {1}, {}},
+    {NativeJointSkeletonMode::PIPELINE, 2, {1, 1}, {}}};
+  NativeJointProviderProfile p0;
+  p0.provider = "/gguf/p0";
+  p0.cpuMillicores = 4000;
+  p0.roleCpuMillicores = 4000;
+  p0.hostMemoryBytes = 24 * GiB;
+  p0.stagingBytes = 24 * GiB;
+  p0.prefillMsPerLayer = 50.0;
+  p0.decodeMsPerLayer = 100.0;
+  p0.coldMs = 1000.0;
+  auto p1 = p0;
+  p1.provider = "/gguf/p1";
+  req.providers = {p0, p1};
+  // (a) Slow WAN, ample memory -> SINGLE.
+  req.edges[{"/gguf/p0", "/gguf/p1"}] = {10.0, 20.0, 0.0, 1.0, 0, true};
+  req.edges[{"/gguf/p1", "/gguf/p0"}] = {10.0, 20.0, 0.0, 1.0, 0, true};
+  const auto wanRun = coordinator.run(req);
+  BOOST_REQUIRE(!wanRun.candidates.empty());
+  BOOST_CHECK(wanRun.candidates.front().mode == NativeJointSkeletonMode::SINGLE);
+
+  // (b) Tight memory (single node cannot hold 8 layers, each holds 4) -> PP-2.
+  auto memReq = req;
+  memReq.providers[0].hostMemoryBytes = 10 * GiB;
+  memReq.providers[1].hostMemoryBytes = 10 * GiB;
+  memReq.edges[{"/gguf/p0", "/gguf/p1"}] = {10000.0, 0.05, 0.0, 1.0, 0, true};
+  memReq.edges[{"/gguf/p1", "/gguf/p0"}] = {10000.0, 0.05, 0.0, 1.0, 0, true};
+  const auto memRun = coordinator.run(memReq);
+  BOOST_REQUIRE(!memRun.candidates.empty());
+  BOOST_CHECK(memRun.candidates.front().mode == NativeJointSkeletonMode::PIPELINE);
+
+  // (c) Heterogeneous compute (p0 is 2x faster than p1) under per-node memory cap -> asymmetric PP-2.
+  auto hetReq = req;
+  hetReq.providers[0].hostMemoryBytes = 12 * GiB;
+  hetReq.providers[1].hostMemoryBytes = 12 * GiB;
+  hetReq.providers[0].prefillMsPerLayer = 25.0;
+  hetReq.providers[0].decodeMsPerLayer = 50.0;
+  hetReq.providers[1].prefillMsPerLayer = 50.0;
+  hetReq.providers[1].decodeMsPerLayer = 100.0;
+  hetReq.edges[{"/gguf/p0", "/gguf/p1"}] = {10000.0, 0.05, 0.0, 1.0, 0, true};
+  hetReq.edges[{"/gguf/p1", "/gguf/p0"}] = {10000.0, 0.05, 0.0, 1.0, 0, true};
+  const auto hetRun = coordinator.run(hetReq);
+  BOOST_REQUIRE(!hetRun.candidates.empty());
+  BOOST_CHECK(hetRun.candidates.front().mode == NativeJointSkeletonMode::PIPELINE);
+  const auto& best = hetRun.candidates.front();
+  const auto p0Span = best.stageProviders[0] == "/gguf/p0"
+    ? best.stageLayers[0].second - best.stageLayers[0].first
+    : best.stageLayers[1].second - best.stageLayers[1].first;
+  BOOST_CHECK_GT(p0Span, 4U);
+}
+
+BOOST_AUTO_TEST_CASE(JointCoordinatorWithMeasuredTpCalibrationSwitchesToSingleOnSlowWan)
+{
+  constexpr std::uint64_t GiB = 1ULL << 30;
+  NativeJointSplitPlacementRequest req;
+  req.layerProfile.totalLayers = 64;
+  req.layerProfile.weightBytesPerLayer = 12946796416ULL / 64ULL;
+  req.layerProfile.embeddingBytes = 5828163340ULL;
+  req.layerProfile.kvBytesPerTokenFullModel = 131072ULL;
+  req.layerProfile.activationBytesPerLayer = 536870912ULL / 64ULL;
+  req.layerProfile.workspaceBytesPerLayer = 1073741824ULL / 64ULL;
+  req.layerProfile.transientBytesPerLayer = 536870912ULL / 64ULL;
+  req.layerProfile.hiddenBytes = 5120ULL * sizeof(float);
+  req.inputTokens = 4;
+  req.generatedTokens = 24;
+  req.expectedTurns = 10;
+  req.maxCandidates = 3;
+  req.maxPolicyMs = 1000.0;
+  // Real cal27-tp.json timings (tpSyncMs = 0.0).
+  for (const auto* id : {"/p/0", "/p/1", "/p/2", "/p/3"}) {
+    NativeJointProviderProfile p;
+    p.provider = id;
+    p.cpuMillicores = 1000;
+    p.roleCpuMillicores = 1000;
+    p.hostMemoryBytes = 64ULL * GiB;
+    p.stagingBytes = 90ULL * GiB;
+    p.prefillMsPerLayer = 167.253767;
+    p.decodeMsPerLayer = 57.896012;
+    p.coldMs = 285561.564;
+    p.assembledMs = 285561.564;
+    p.warmMs = 126.891;
+    p.estimatedWaitMs = 0.0;
+    p.timingByDegree[2] = {81.831049, 30.972512, 308845.725, 308845.725, 211.536, 0.0};
+    p.timingByDegree[4] = {48.980970, 19.741000, 298592.736, 298592.736, 568.764, 0.0};
+    req.providers.push_back(std::move(p));
+  }
+  // Match NativeRequestPlanner.cpp skeleton filter (cal27-tp.json supplies degrees 1, 2, 4).
+  for (const auto& sk : NativeJointSplitPlacementCoordinator::defaultSkeletons(64)) {
+    const bool unsupportedDegree = std::any_of(
+      sk.stageTensorDegrees.begin(), sk.stageTensorDegrees.end(),
+      [] (std::uint64_t d) { return d == 3; });
+    if (!unsupportedDegree)
+      req.skeletons.push_back(sk);
+  }
+  NativeJointSplitPlacementCoordinator coordinator(4, 16);
+
+  // Fast LAN (10 Gbps / 0.05 ms) -> TP-4(1:1:1:1) wins, and Top-3 retains a non-TP fallback.
+  auto fastReq = req;
+  for (const auto& a : fastReq.providers) {
+    for (const auto& b : fastReq.providers) {
+      if (a.provider == b.provider) continue;
+      fastReq.edges[{a.provider, b.provider}] = {10000.0, 0.05, 0.0, 1.25, 4096, true};
+    }
+  }
+  const auto fastRes = coordinator.run(fastReq);
+  BOOST_REQUIRE_EQUAL(fastRes.candidates.size(), 3U);
+  BOOST_CHECK_EQUAL(fastRes.candidates.front().skeletonLabel, "TP-4(1:1:1:1)");
+  const bool fastHasNonTp = std::any_of(fastRes.candidates.begin(), fastRes.candidates.end(),
+    [] (const auto& c) {
+      return c.mode == NativeJointSkeletonMode::SINGLE ||
+             c.mode == NativeJointSkeletonMode::PIPELINE;
+    });
+  BOOST_CHECK(fastHasNonTp);
+
+  // Slow WAN matching live probe (8.1 Mbps / 85.4 ms RTT, wire overhead 1.25) -> Single wins.
+  auto wanReq = req;
+  for (const auto& a : wanReq.providers) {
+    for (const auto& b : wanReq.providers) {
+      if (a.provider == b.provider) continue;
+      wanReq.edges[{a.provider, b.provider}] = {8.1, 85.4, 0.0, 1.25, 7000, true};
+    }
+  }
+  const auto wanRes = coordinator.run(wanReq);
+  BOOST_REQUIRE(!wanRes.candidates.empty());
+  BOOST_CHECK(wanRes.candidates.front().mode == NativeJointSkeletonMode::SINGLE);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

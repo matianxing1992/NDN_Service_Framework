@@ -94,7 +94,8 @@ NativeQwenLayerSplit::NativeQwenLayerSplit(
   if (m_layerRanges.front().first != 0) {
     throw std::invalid_argument("native transformer splitter must start at layer zero");
   }
-  const bool supportsSourceUnits = m_modelFamily == "qwen" && m_roles.size() > 1 &&
+  const bool supportsSourceUnits =
+    (m_modelFamily == "qwen" || m_modelFamily == "llama") && m_roles.size() > 1 &&
     std::any_of(m_tensorDegrees.begin(), m_tensorDegrees.end(), [] (auto degree) {
       return degree > 1;
     });
@@ -145,8 +146,8 @@ NativeQwenLayerSplit::lowerSourceHybrid(const NativeModelDescriptor& model,
   const std::map<std::string, std::vector<std::uint64_t>>& rankWeights,
   QwenTpProjection projection) const
 {
-  if (m_modelFamily != "qwen" || m_roles.empty() || !region)
-    throw std::invalid_argument("Qwen SOURCE tensor plan requires stages and a source region");
+  if ((m_modelFamily != "qwen" && m_modelFamily != "llama") || m_roles.empty() || !region)
+    throw std::invalid_argument("transformer SOURCE tensor plan requires stages and a source region");
   const bool fullK = projection != QwenTpProjection::PARTIAL_SUM;
   if (fullK && !shape.linear.layers.empty())
     throw std::invalid_argument("full-K projection requires uniform attention groups");
@@ -232,6 +233,7 @@ NativeQwenLayerSplit::lowerSourceHybrid(const NativeModelDescriptor& model,
   const auto unitState = detail::remapNativeStateRoles(stateMapping, sourceRoleByUnit);
   auto candidate = buildQwenHybridCandidate(graph, shape, windows, stageUnits, "entry", egress,
     model, artifacts, requirements, source, region, unitState);
+  candidate.executionPlan.modelFamily = m_modelFamily;
   candidate.tensorEqualAlignment = m_tensorEqualAlignment;
   candidate.inputIngressRole = ingress;
   candidate.splitter = identity();
@@ -756,31 +758,38 @@ QwenLayerResourceProfile::toJointProfile() const
 
 NativeStrategyIdentity
 nativeAdaptiveQwenSplitIdentity(const QwenLayerResourceProfile& profile,
-                                const std::string& sourceDigest)
+                                const std::string& sourceDigest,
+                                const std::string& modelFamily = "qwen")
 {
-  const NativeJson configuration{
+  NativeJson configuration{
     {"profile", profile.canonicalJson()}, {"source_digest", sourceDigest}};
-  return {"native-qwen-adaptive-split", "1",
+  if (modelFamily != "qwen") {
+    configuration["model_family"] = modelFamily;
+  }
+  return {"native-" + modelFamily + "-adaptive-split", "1",
           nativePlanningDigest(nativeCanonicalJson(configuration))};
 }
 
 NativeAdaptiveQwenSplitStrategy::NativeAdaptiveQwenSplitStrategy(
   QwenLayerResourceProfile profile, std::string sourceDigest,
   std::shared_ptr<const CooperativeModelSplitStrategy> wholeModelFallback,
-  Materializer materializer)
+  Materializer materializer, std::string modelFamily)
   : m_profile(std::move(profile)), m_sourceDigest(std::move(sourceDigest)),
+    m_modelFamily(std::move(modelFamily)),
     m_fallback(std::move(wholeModelFallback)), m_materializer(std::move(materializer))
 {
+  if (m_modelFamily != "qwen" && m_modelFamily != "llama")
+    throw std::invalid_argument("adaptive transformer splitter model family is unsupported");
   if (m_profile.layers == 0 || m_profile.hidden == 0 || m_profile.weightBytes == 0 ||
       m_sourceDigest.empty() || !m_fallback || !m_materializer)
-    throw std::invalid_argument("adaptive Qwen splitter is incomplete");
+    throw std::invalid_argument("adaptive transformer splitter is incomplete");
   m_profile.toJointProfile();
 }
 
 NativeStrategyIdentity
 NativeAdaptiveQwenSplitStrategy::identity() const
 {
-  return nativeAdaptiveQwenSplitIdentity(m_profile, m_sourceDigest);
+  return nativeAdaptiveQwenSplitIdentity(m_profile, m_sourceDigest, m_modelFamily);
 }
 
 std::vector<NativeSplitCandidate>

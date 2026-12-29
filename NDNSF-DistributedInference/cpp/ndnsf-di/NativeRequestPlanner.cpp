@@ -1932,6 +1932,11 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
     request.generatedTokens = 1;
     request.inputTokens = 1;
   }
+  const bool isGgufFolder = model.modelFormat == "gguf" &&
+    model.adapterId == GGUF_FOLDER_ADAPTER;
+  const std::string preferredBackend = isGgufFolder && !model.adapter.backends.empty()
+    ? model.adapter.backends.front()
+    : std::string("onnxruntime-cpu");
   std::map<std::string, std::uint32_t> threadsByProvider;
   for (const auto& offer : offers)
     threadsByProvider.emplace(offer.observation().provider,
@@ -1949,11 +1954,19 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
     profile.provider = row.at("provider").get<std::string>();
     const auto& values = row.at("values");
     const auto admitted = threadsByProvider.find(profile.provider);
-    if (admitted == threadsByProvider.end() || !admitted->second)
+    if (admitted == threadsByProvider.end())
       continue;
-    const auto threads = admitted->second;
-    profile.roleCpuMillicores = detail::roleCpuMillicores("onnxruntime-cpu", threads);
     profile.cpuMillicores = detail::advertisedCpuMillicores(row).value_or(0);
+    std::uint32_t threads = admitted->second;
+    if (!threads) {
+      if (!isGgufFolder || !profile.cpuMillicores)
+        continue;
+      threads = std::max<std::uint32_t>(
+        1, static_cast<std::uint32_t>(profile.cpuMillicores / 1000));
+    }
+    profile.roleCpuMillicores = isGgufFolder
+      ? 1000ULL * threads
+      : detail::roleCpuMillicores(preferredBackend, threads);
     profile.hostMemoryBytes = detail::advertisedHostMemoryBytes(row).value_or(0);
     profile.stagingBytes = detail::advertisedDiskBytes(row).value_or(0);
     if (values.contains("resources") && values.at("resources").is_object()) {
@@ -2037,7 +2050,8 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
             !entry.at("device_set").empty())
           continue;
         const auto backend = entry.value("backend", std::string{});
-        if (backend != "onnxruntime" && backend != "onnxruntime-cpu")
+        if (backend != "onnxruntime" && backend != "onnxruntime-cpu" &&
+            backend != preferredBackend)
           continue;
         const auto artifact = entry.value("artifact_digest", std::string{});
         const auto roleName = entry.value("role", std::string{});
@@ -2069,6 +2083,12 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
   {
     using Coordinator = NativeJointSplitPlacementCoordinator;
     for (const auto& skeleton : Coordinator::defaultSkeletons(request.layerProfile.totalLayers)) {
+      if (isGgufFolder && (skeleton.stageCount > 2 ||
+          std::any_of(skeleton.stageTensorDegrees.begin(),
+                      skeleton.stageTensorDegrees.end(),
+                      [] (std::uint64_t d) { return d != 1; }))) {
+        continue;
+      }
       bool supported = true;
       for (const auto d : skeleton.stageTensorDegrees) {
         if (d > 1) {

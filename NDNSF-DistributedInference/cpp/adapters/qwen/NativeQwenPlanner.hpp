@@ -64,7 +64,7 @@ public:
   NativeAdaptiveQwenSplitStrategy(
     QwenLayerResourceProfile profile, std::string sourceDigest,
     std::shared_ptr<const CooperativeModelSplitStrategy> wholeModelFallback,
-    Materializer materializer);
+    Materializer materializer, std::string modelFamily = "qwen");
 
   NativeStrategyIdentity identity() const override;
   std::vector<NativeSplitCandidate> enumerate(
@@ -77,6 +77,7 @@ public:
 private:
   QwenLayerResourceProfile m_profile;
   std::string m_sourceDigest;
+  std::string m_modelFamily;
   std::shared_ptr<const CooperativeModelSplitStrategy> m_fallback;
   Materializer m_materializer;
   mutable std::mutex m_cacheMutex;
