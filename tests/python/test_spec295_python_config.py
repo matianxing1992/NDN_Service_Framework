@@ -587,3 +587,69 @@ def test_capacity_comparison_checks_model_and_each_provider(tmp_path):
     assert not matched(dict(b, catalog_digest="different"))
     providers.reverse()
     assert not matched(b)
+
+
+def test_provider_pilot_uses_qualified_backend_epochs(tmp_path):
+    import calibrate_qwen06b_cpu as calibration
+
+    path = ROOT / "Experiments/fixtures/spec295-dataset/calibration-qwen36-27b-v2.json"
+    doc = calibration.load_and_validate(path)
+    name = "/test/worker"
+    actor = dict(kind="provider", id="provider-0", identity=name, parameters={
+        "onnx-cpu-threads": 4, "offer-backend": "onnxruntime-cpu", "limit-cpu-millicores": 4000})
+    model = dict(content_digest=doc["source_digest"], precision=doc["precision"],
+                 quantization_subtype=doc["quantization"])
+    raw = json.dumps(dict(actors=[actor], requester=dict(catalog=dict(model=model)))).encode()
+    (tmp_path / "deployment.json").write_bytes(raw)
+    records, turns, lines = [], [], []
+    for n in (1, 2):
+        epochs = [dict(inferenceEpoch=i, phases={"onnx-run-envelope": dict(
+            kind="backend", calls=1, exclusiveWallNs=ms * 64000000)})
+                  for i, ms in enumerate([10, 1, 2, 3])]
+        records.append(dict(type="request", requestId=str(n), role="r", provider=name,
+                            attemptEpoch=1, admittedModelDigest="manifest", epochsExecuted=4,
+                            completionAdmitted=True, admittedArtifactDigest="artifact",
+                            planDigest="plan", providerBootId="boot",
+                            workStatistics=dict(phaseComplete=True, complete=True,
+                                                epochProfiling=True, epochs=epochs)))
+        turns.append(dict(requestId=str(n), planDigest="plan", completed=True))
+        lines.append(f"NDNSF_DI_NATIVE_SELECTION_ACCEPTED requestId={n} role=r epochMs={n} "
+                     "attemptEpoch=1 manifestDigest=manifest tensorRank=0 "
+                     f"provider={name} providerBootId=boot planDigest=plan layerBegin=0 "
+                     "layerEnd=64 artifactDigest=artifact tensorDegree=1")
+    (tmp_path / "provider-0.log").write_text("\n".join(lines))
+    result = dict(configuration_sha256=hashlib.sha256(raw).hexdigest(), status="COMPLETE",
+                  assertions_ok=True, cleanup_ok=True, oracle_pass=True, turns=turns,
+                  workload=dict(input_tokens=4, generated_tokens=4),
+                  provider_statistics={"provider-0": records}, catalog_digest=doc["source_digest"],
+                  physical_layouts=[[["provider-0", "r", 0, 64, 0]]] * 2)
+    output = tmp_path / "result.json"
+    output.write_text(json.dumps(result))
+    calibration.add_provider_pilot(doc, tmp_path)
+    row, = doc["rows"]
+    sample, = row["provider_compute"]
+    assert sample["provider"] == name and sample["observed_at_ms"] == 2
+    assert (sample["prefill_ms_per_layer"], sample["decode_ms_per_layer"]) == (10, 2)
+    for bad in (dict(provider=""), dict(expires_at_ms=2), dict(generated_tokens=5),
+                dict(input_tokens=0), dict(decode_ms_per_layer=float("nan"))):
+        row["provider_compute"] = [dict(sample, **bad)]
+        with pytest.raises(calibration.CalibrationError):
+            calibration.validate_calibration(doc)
+    row.pop("provider_compute")
+    for field, value in [("catalog_digest", "other"), ("oracle_pass", False),
+                         ("cleanup_ok", False), ("configuration_sha256", "bad")]:
+        output.write_text(json.dumps(dict(result, **{field: value})))
+        with pytest.raises(calibration.CalibrationError):
+            calibration.add_provider_pilot(doc, tmp_path)
+    for field, value in [("attemptEpoch", 2), ("providerBootId", "restart"),
+                         ("admittedModelDigest", "other"), ("epochsExecuted", 3)]:
+        original = records[1][field]
+        records[1][field] = value
+        output.write_text(json.dumps(result))
+        with pytest.raises(calibration.CalibrationError, match="identity"):
+            calibration.add_provider_pilot(doc, tmp_path)
+        records[1][field] = original
+    records[1]["workStatistics"]["epochs"].pop()
+    output.write_text(json.dumps(result))
+    with pytest.raises(calibration.CalibrationError, match="incomplete"):
+        calibration.add_provider_pilot(doc, tmp_path)

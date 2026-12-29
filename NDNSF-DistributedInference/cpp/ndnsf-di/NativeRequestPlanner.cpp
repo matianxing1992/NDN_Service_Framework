@@ -1896,6 +1896,7 @@ jointNumber(const NativeJson& value)
  * the corresponding capacity or edge unmeasured. */
 NativeJointSplitPlacementRequest
 buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
+                                const NativeModelDescriptor& model,
                                 const NativeOfferBindingContext& context,
                                 const NativeEncodedRequest& encoded,
                                 const NativeRequestOptions& options,
@@ -1970,8 +1971,20 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
         const auto scale = detail::effectiveCpuQuotaScale(
           threads, profile.cpuMillicores, profile.cpuThrottledRatio);
         const auto multiplier = static_cast<double>(timing->threads) / scale;
-        profile.prefillMsPerLayer = timing->prefillMsPerLayer * multiplier;
-        profile.decodeMsPerLayer = timing->decodeMsPerLayer * multiplier;
+        const bool matched = calibration->sourceDigest == model.contentDigest &&
+          calibration->precision == model.precision &&
+          calibration->quantization == model.quantizationSubtype;
+        const auto compute = timing->computeFor(
+          profile.provider, threads, request.inputTokens, request.generatedTokens,
+          matched ? snapshot.value("captured_at_ms", 0ULL) : 0);
+        profile.prefillMsPerLayer = compute.prefillMsPerLayer * multiplier;
+        profile.decodeMsPerLayer = compute.decodeMsPerLayer * multiplier;
+        if (compute.observedAtMs && isRuntimeEvidenceEnabled()) {
+          logRuntimeEvidence("NDNSF_DI_PROVIDER_COMPUTE provider=" + profile.provider +
+            " measured_at_ms=" + std::to_string(compute.observedAtMs) +
+            " prefill_ms_per_layer=" + std::to_string(profile.prefillMsPerLayer) +
+            " decode_ms_per_layer=" + std::to_string(profile.decodeMsPerLayer));
+        }
         if (calibration->timingFor(2, threads))
           ++tensorPeers;
         profile.coldMs = timing->coldMs;
@@ -2407,7 +2420,7 @@ NativePlannedRequest planNativeRequestImpl(
     if (remainingPolicyMs <= 0.0)
       throw std::runtime_error("DI_NATIVE_POLICY_BUDGET_EXCEEDED");
     auto jointRequest = buildJointSplitPlacementRequest(
-      runtime, context, encoded, options, offers, remainingPolicyMs);
+      runtime, model.descriptor, context, encoded, options, offers, remainingPolicyMs);
     auto missing = bindJointPlacementLinks(jointRequest, context, snapshotCheckedAtMs);
     if (!missing.observers.empty()) {
       requireFreshObservation();

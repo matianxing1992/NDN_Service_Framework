@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeOfferAdmission.hpp"
@@ -45,6 +46,14 @@ bindJointPlacementLinks(NativeJointSplitPlacementRequest& request,
  */
 struct NativePlacementCalibration
 {
+  struct Compute
+  {
+    double prefillMsPerLayer = 0;
+    double decodeMsPerLayer = 0;
+    std::uint64_t observedAtMs = 0;
+    std::uint64_t expiresAtMs = 0;
+  };
+
   struct Timing
   {
     double coldMs;
@@ -64,6 +73,13 @@ struct NativePlacementCalibration
     double tpSyncMs = 0.0;
     /** Optional v2 pipeline_cold_ms rows [layer begin, layer end, milliseconds]. */
     std::map<std::pair<std::uint64_t, std::uint64_t>, double> pipelineColdMs;
+    /** Local observations indexed by exact ACK name and generation shape. */
+    std::map<std::tuple<std::string, std::uint64_t, std::uint64_t>, Compute> providerCompute;
+
+    Compute
+    computeFor(const std::string& provider, std::uint64_t providerThreads,
+               std::uint64_t inputTokens, std::uint64_t generatedTokens,
+               std::uint64_t atMs) const;
   };
 
   std::string schema;

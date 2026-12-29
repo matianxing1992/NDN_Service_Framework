@@ -1996,6 +1996,7 @@ struct V4RoleEdge
 struct V4V2RoleCost
 {
   const NativePlacementCalibration::Timing* timing = nullptr;
+  NativePlacementCalibration::Compute compute;
   /** Calibrated preparation time of the observed residency tier. */
   double prepareMs = 0.0;
   /** Queue wait of this role, never amortized by expected turns. */
@@ -2150,8 +2151,8 @@ estimateRequestCost(const NativePlacementCostInput& input, const V4BeamState& st
       // roles have no barrier. Fixed embedding/head terms are added below.
       const double steps = static_cast<double>(std::max<std::size_t>(1, operations[role]));
       const double tpSync = degree > 1 ? timing.tpSyncMs * multiplier : 0.0;
-      compute[role] = {timing.prefillMsPerLayer * (layers / steps) * multiplier + tpSync,
-                       timing.decodeMsPerLayer * (layers / steps) * multiplier + tpSync};
+      compute[role] = {v2Role->second.compute.prefillMsPerLayer * (layers / steps) * multiplier + tpSync,
+                       v2Role->second.compute.decodeMsPerLayer * (layers / steps) * multiplier + tpSync};
       continue;
     }
 
@@ -2429,7 +2430,8 @@ NativeJson assignmentRows(const V4BeamState& state,
         for (const auto* field : {"prepare_ms", "wait_ms", "wait_source", "residency_tier",
                                   "effective_cpu_scale", "cpu_time_multiplier",
                                   "calibrated_threads", "threads", "charged_host_bytes",
-                                  "charged_staging_bytes"}) {
+                                  "charged_staging_bytes", "compute_observed_at_ms",
+                                  "prefill_ms_per_layer", "decode_ms_per_layer"}) {
           if (cost->contains(field))
             row[field] = cost->at(field);
         }
@@ -2732,6 +2734,22 @@ predictPlacementValue(const NativePlacementWeights& weights, const std::vector<d
   return score;
 }
 
+NativePlacementCalibration::Compute
+NativePlacementCalibration::Timing::computeFor(const std::string& provider,
+                                               std::uint64_t providerThreads,
+                                               std::uint64_t inputTokens,
+                                               std::uint64_t generatedTokens,
+                                               std::uint64_t atMs) const
+{
+  if (threads == providerThreads && !providerCompute.empty()) {
+    const auto it = providerCompute.find({provider, inputTokens, generatedTokens});
+    if (it != providerCompute.end() && it->second.observedAtMs <= atMs &&
+        atMs < it->second.expiresAtMs)
+      return it->second;
+  }
+  return {prefillMsPerLayer, decodeMsPerLayer};
+}
+
 const NativePlacementCalibration::Timing*
 NativePlacementCalibration::timingFor(std::uint64_t degree, std::uint64_t threads) const
 {
@@ -2810,6 +2828,7 @@ NativePlacementCalibration::parse(const NativeJson& value)
       profile.maxInputTokens >= profile.maxContextTokens ||
       (v2 && (profile.totalLayers > 4096 || profile.resultMs > 3600000)))
     throw std::invalid_argument("invalid placement calibration domain");
+  std::size_t measuredCount = 0;
   for (const auto& row : value.at("rows")) {
     if (!row.is_object())
       throw std::invalid_argument("invalid or duplicate placement calibration row");
@@ -2837,7 +2856,7 @@ NativePlacementCalibration::parse(const NativeJson& value)
     static const std::set<std::string> required{"degree", "threads", "samples", "cold_ms",
       "assembled_ms", "warm_ms", "prefill_ms_per_layer", "decode_ms_per_layer"};
     static const std::set<std::string> optional{
-      "embedding_ms", "head_ms", "tp_sync_ms", "pipeline_cold_ms"};
+      "embedding_ms", "head_ms", "tp_sync_ms", "pipeline_cold_ms", "provider_compute"};
     if (row.size() < required.size() || row.size() > required.size() + optional.size())
       throw std::invalid_argument("invalid or duplicate placement calibration row");
     for (auto it = row.begin(); it != row.end(); ++it)
@@ -2858,6 +2877,36 @@ NativePlacementCalibration::parse(const NativeJson& value)
     timing.prefillMsPerLayer = time(row.at("prefill_ms_per_layer"));
     timing.decodeMsPerLayer = time(row.at("decode_ms_per_layer"));
     timing.threads = threads;
+    if (row.contains("provider_compute")) {
+      const auto& samples = row.at("provider_compute");
+      if (degree != 1 || profile.backend != "onnxruntime-cpu" || !samples.is_array() ||
+          samples.empty() || samples.size() > 256 - measuredCount)
+        throw std::invalid_argument("invalid provider compute measurements");
+      measuredCount += samples.size();
+      for (const auto& sample : samples) {
+        if (!sample.is_object() || sample.size() != 7 ||
+            !sample.contains("provider") || !sample.at("provider").is_string() ||
+            !sample.contains("input_tokens") || !sample.contains("generated_tokens") ||
+            !sample.contains("observed_at_ms") || !sample.contains("expires_at_ms") ||
+            !sample.contains("prefill_ms_per_layer") || !sample.contains("decode_ms_per_layer"))
+          throw std::invalid_argument("invalid provider compute sample");
+        const auto provider = sample.at("provider").get<std::string>();
+        const auto input = positive(sample.at("input_tokens"));
+        const auto generated = positive(sample.at("generated_tokens"));
+        Compute compute{time(sample.at("prefill_ms_per_layer")),
+                        time(sample.at("decode_ms_per_layer")),
+                        positive(sample.at("observed_at_ms")), positive(sample.at("expires_at_ms"))};
+        if (provider.size() < 2 || provider.size() > 1024 || provider.front() != '/' ||
+            input > profile.maxInputTokens || generated < 2 ||
+            generated > profile.maxContextTokens - input ||
+            compute.prefillMsPerLayer <= 0 || compute.decodeMsPerLayer <= 0 ||
+            compute.expiresAtMs <= compute.observedAtMs ||
+            compute.expiresAtMs - compute.observedAtMs > 86400000 ||
+            !timing.providerCompute.emplace(std::make_tuple(provider, input, generated),
+                                            compute).second)
+          throw std::invalid_argument("invalid or duplicate provider compute sample");
+      }
+    }
     if (row.contains("pipeline_cold_ms")) {
       const auto& samples = row.at("pipeline_cold_ms");
       if (degree != 1 || !samples.is_array() || samples.empty() || samples.size() > 64)
@@ -3362,6 +3411,9 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
                   tierPrepare = fit->second;
               }
               v2Role.timing = v2Timing;
+              v2Role.compute = v2Timing->computeFor(
+                choice.provider, providerThreads, control->costInput->inputTokens,
+                control->costInput->generatedTokens, snapshot.value("captured_at_ms", 0ULL));
               v2Role.prepareMs = tierPrepare;
               v2Role.cpuMultiplier = static_cast<double>(v2Timing->threads) / quotaScale;
               v2Role.embeddingMs = v2Timing->embeddingMs;
@@ -3379,7 +3431,7 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
                   role.layerEnd > role.layerBegin && control->costInput->generatedTokens > 0) {
                 const double scaled = (role.layerEnd - role.layerBegin) * v2Role.cpuMultiplier;
                 const double bound = detail::calibratedQueueWait(
-                  scaled * v2Timing->prefillMsPerLayer, scaled * v2Timing->decodeMsPerLayer,
+                  scaled * v2Role.compute.prefillMsPerLayer, scaled * v2Role.compute.decodeMsPerLayer,
                   control->costInput->generatedTokens, *observedQueueDepth, workerCount);
                 if (std::isfinite(bound)) {
                   waitMs = bound;
@@ -3441,6 +3493,11 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         costRow["effective_cpu_scale"] = v2Role.providerThreads != 0 ?
           NativeJson(v2Role.quotaScale) : NativeJson(nullptr);
         costRow["cpu_time_multiplier"] = NativeJson(v2Role.cpuMultiplier);
+        if (v2Role.compute.observedAtMs) {
+          costRow["compute_observed_at_ms"] = v2Role.compute.observedAtMs;
+          costRow["prefill_ms_per_layer"] = v2Role.compute.prefillMsPerLayer;
+          costRow["decode_ms_per_layer"] = v2Role.compute.decodeMsPerLayer;
+        }
         costRow["calibrated_threads"] = v2Timing ? NativeJson(v2Timing->threads)
                                                  : NativeJson(nullptr);
         costRow["threads"] = threadCount == threadsByProvider.end() ?
@@ -3696,8 +3753,8 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
           const double steps = static_cast<double>(std::max<std::size_t>(1, operations[key]));
           const double tpSync = costPlan.degreeForRole(key) > 1 ?
             timing.tpSyncMs * steps * multiplier : 0.0;
-          prefill += timing.prefillMsPerLayer * layers * multiplier + tpSync;
-          decode += timing.decodeMsPerLayer * layers * multiplier + tpSync;
+          prefill += v2Role->second.compute.prefillMsPerLayer * layers * multiplier + tpSync;
+          decode += v2Role->second.compute.decodeMsPerLayer * layers * multiplier + tpSync;
           continue;
         }
         const auto timing = profile.byDegree.find(costPlan.degreeForRole(key));

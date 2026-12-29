@@ -626,6 +626,21 @@ main(int argc, char** argv)
       req.inputTokens = inputTokens;
       req.generatedTokens = generatedTokens;
       req.expectedTurns = expectedTurns;
+      // Only the planner sees the supplied pilot. The independent reference
+      // keeps its original base buckets and hidden execution factors.
+      for (std::size_t i = 0; i < req.providers.size(); ++i) {
+        auto& p = req.providers[i];
+        const auto threads = row.at("resources").at(i).at("cpu_threads").get<std::uint64_t>();
+        const auto* bucket = calibration.timingFor(1, threads);
+        if (!bucket || bucket->providerCompute.empty())
+          continue;
+        const auto compute = bucket->computeFor(p.provider, threads, inputTokens,
+                                                generatedTokens, row.value("captured_at_ms", 0ULL));
+        if (compute.observedAtMs) {
+          p.prefillMsPerLayer *= compute.prefillMsPerLayer / bucket->prefillMsPerLayer;
+          p.decodeMsPerLayer *= compute.decodeMsPerLayer / bucket->decodeMsPerLayer;
+        }
+      }
       req.maxCandidates = 8;
       req.maxPolicyMs = 2000;
       if (!opts.simulateRanks) {
@@ -648,6 +663,7 @@ main(int argc, char** argv)
       // The reference sees all directions, including lost probes. Apply the
       // hidden per-machine slowdown only after the native decision is frozen.
       auto truth = req;
+      truth.providers = providers;
       truth.edges = buildEdges(providers, topology, bwMbps, delayMs, jitterMs,
                                lossRatio, asymRatio, "complete");
       for (size_t i = 0; i < providers.size(); ++i) {

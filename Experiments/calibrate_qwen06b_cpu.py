@@ -24,6 +24,11 @@ validation failure here predicts a native rejection).  Schema summary:
 
 Measurement modes:
 
+``--base FILE --provider-pilot DIR [--provider-pilot DIR ...] --output FILE``
+    Add one-day CPU observations for the exact provider names, thread
+    buckets and generation shapes in successful Single or PP attempts.
+    Use unthrottled pilots. The planner applies current quota scaling.
+
 ``--pilot DIR [--pipeline-pilot DIR] --output FILE``
     Use two independent requests per installed MiniNDN attempt. The
     single-Provider pilot supplies the base bucket. An optional PP pilot
@@ -135,7 +140,7 @@ ROW_REQUIRED_KEYS = {
     "prefill_ms_per_layer",
     "decode_ms_per_layer",
 }
-ROW_OPTIONAL_KEYS = {"embedding_ms", "head_ms", "tp_sync_ms", "pipeline_cold_ms"}
+ROW_OPTIONAL_KEYS = {"embedding_ms", "head_ms", "tp_sync_ms", "pipeline_cold_ms", "provider_compute"}
 ALLOWED_BACKENDS = {"onnxruntime-cpu", "onnxruntime"}
 MAX_TIME_MS = 3_600_000.0
 TOTAL_LAYERS = 28
@@ -242,6 +247,7 @@ def validate_calibration(value: object) -> list[str]:
     if result_ms > MAX_TIME_MS:
         raise CalibrationError("invalid placement calibration domain: result_ms > 3600000")
 
+    measured_count = 0
     seen_pairs = set()
     for index, row in enumerate(value["rows"]):
         label = f"rows[{index}]"
@@ -281,7 +287,33 @@ def validate_calibration(value: object) -> list[str]:
                     raise CalibrationError("invalid or duplicate pipeline cold range")
                 seen.add((begin, end))
                 _time_ms(ms, "pipeline_cold_ms", strictly_positive=True)
-        for key in sorted((ROW_OPTIONAL_KEYS & keys) - {"pipeline_cold_ms"}):
+        if "provider_compute" in row:
+            samples = row["provider_compute"]
+            if (row["degree"] != 1 or value["backend"] != "onnxruntime-cpu"
+                    or not isinstance(samples, list) or not samples):
+                raise CalibrationError("invalid provider compute measurements")
+            measured_count += len(samples)
+            if measured_count > 256:
+                raise CalibrationError("too many provider compute measurements")
+            identities = set()
+            for sample in samples:
+                numbers = ("input_tokens", "generated_tokens", "observed_at_ms", "expires_at_ms")
+                if (not isinstance(sample, dict) or set(sample) != {
+                        "provider", *numbers, "prefill_ms_per_layer", "decode_ms_per_layer"}
+                        or any(not _is_positive_int(sample[k]) or sample[k] >= 2**64 for k in numbers)):
+                    raise CalibrationError("invalid provider compute sample")
+                provider = sample["provider"]
+                identity = provider, sample["input_tokens"], sample["generated_tokens"]
+                if (not isinstance(provider, str) or not provider.startswith("/")
+                        or not 2 <= len(provider.encode()) <= 1024 or identity in identities
+                        or identity[1] > value["max_input_tokens"] or identity[2] < 2
+                        or sum(identity[1:]) > value["max_context_tokens"]
+                        or not 0 < sample["expires_at_ms"] - sample["observed_at_ms"] <= 86400000):
+                    raise CalibrationError("invalid or duplicate provider compute sample")
+                identities.add(identity)
+                for key in ("prefill_ms_per_layer", "decode_ms_per_layer"):
+                    _time_ms(sample[key], key, strictly_positive=True)
+        for key in sorted((ROW_OPTIONAL_KEYS & keys) - {"pipeline_cold_ms", "provider_compute"}):
             _time_ms(row[key], f"{label}.{key}")
         pair = (row["degree"], row["threads"])
         if pair in seen_pairs:
@@ -708,6 +740,103 @@ def calibration_from_pilot(attempt: Path) -> dict:
     return calibration
 
 
+def add_provider_pilot(calibration, attempt):
+    """Fit ONNX execution time only. Keep preparation and transfer costs separate."""
+    from statistics import median
+
+    result = json.loads((attempt / "result.json").read_text())
+    raw = (attempt / "deployment.json").read_bytes()
+    if (hashlib.sha256(raw).hexdigest() != result["configuration_sha256"]
+            or result["status"] != "COMPLETE" or not result["oracle_pass"]
+            or not result["cleanup_ok"] or not result["assertions_ok"]):
+        raise CalibrationError("requires a qualified provider pilot")
+    config = json.loads(raw)
+    model = config["requester"]["catalog"]["model"]
+    if (result["catalog_digest"] != calibration["source_digest"]
+            or model["content_digest"] != calibration["source_digest"]
+            or model["precision"] != calibration["precision"]
+            or model["quantization_subtype"] != calibration["quantization"]):
+        raise CalibrationError("provider pilot model mismatch")
+    actors = {a["id"]: a for a in config["actors"] if a["kind"] == "provider"}
+    layouts = result["physical_layouts"]
+    turns = result["turns"]
+    workload = result["workload"]
+    tokens = workload["generated_tokens"]
+    if (len(layouts) != 2 or layouts[0] != layouts[1] or len(turns) != 2
+            or len({t["requestId"] for t in turns}) != 2 or tokens < 2
+            or not all(t["completed"] for t in turns)):
+        raise CalibrationError("need two completed, independent runs of the same layout")
+    cursor = 0
+    for pid, role, begin, end, rank in sorted(layouts[0], key=lambda item: item[2]):
+        if (not re.fullmatch(r"provider-[0-9]+", pid) or rank or begin != cursor or end <= begin):
+            raise CalibrationError("expected unsharded contiguous pipeline roles")
+        cursor = end
+        provider = actors[pid]["identity"]
+        params = actors[pid]["parameters"]
+        threads = params["onnx-cpu-threads"]
+        bucket = next((r for r in calibration["rows"]
+                       if r["degree"] == 1 and r["threads"] == threads), None)
+        if (not bucket or params["offer-backend"] != "onnxruntime-cpu"
+                or params["limit-cpu-millicores"] < 1000 * threads):
+            raise CalibrationError("need an exact, fully provisioned CPU bucket")
+        log = (attempt / (pid + ".log")).read_text().splitlines()
+        prefill, decode, stamps = [], [], []
+        boot = None
+        for turn in turns:
+            rid = turn["requestId"]
+            records = [x for x in result["provider_statistics"][pid]
+                       if x.get("type") == "request" and x["requestId"] == rid and x["role"] == role]
+            selections = [line for line in log if "NDNSF_DI_NATIVE_SELECTION_ACCEPTED " in line
+                          and f"requestId={rid} " in line and f"role={role} " in line]
+            if len(records) != 1 or len(selections) != 1:
+                raise CalibrationError("need one admitted selection and work record per pilot role")
+            record = records[0]
+            selected = dict(re.findall(r"([a-zA-Z]+)=(\S+)", selections[0]))
+            work = record["workStatistics"]
+            if boot is None:
+                boot = record["providerBootId"]
+            if (not record["completionAdmitted"] or record.get("failureReason")
+                    or record["provider"] != provider or selected["provider"] != provider
+                    or record["providerBootId"] != boot or selected["providerBootId"] != boot
+                    or record["attemptEpoch"] != int(selected["attemptEpoch"])
+                    or record["admittedModelDigest"] != selected["manifestDigest"]
+                    or record["planDigest"] != turn["planDigest"]
+                    or selected["planDigest"] != turn["planDigest"]
+                    or record["admittedArtifactDigest"] != selected["artifactDigest"]
+                    or (int(selected["layerBegin"]), int(selected["layerEnd"])) != (begin, end)
+                    or int(selected["tensorRank"]) != rank or int(selected["tensorDegree"]) not in (0, 1)
+                    or record["epochsExecuted"] != tokens or not work["phaseComplete"]
+                    or not work["complete"] or not work["epochProfiling"]):
+                raise CalibrationError("provider pilot execution identity or statistics mismatch")
+            stamps.append(int(selected["epochMs"]))
+            epochs = work["epochs"]
+            # An upstream PP role can receive one final stop without an ONNX call.
+            if (end < calibration["total_layers"] and len(epochs) == tokens + 1
+                    and record["stoppedByUpstream"] and epochs[-1]["inferenceEpoch"] == tokens
+                    and "onnx-run-envelope" not in epochs[-1]["phases"]):
+                epochs = epochs[:-1]
+            if [e["inferenceEpoch"] for e in epochs] != list(range(tokens)):
+                raise CalibrationError("incomplete provider inference epochs")
+            for epoch in epochs:
+                phase = epoch["phases"].get("onnx-run-envelope", {})
+                if phase.get("kind") != "backend" or phase.get("calls") != 1:
+                    raise CalibrationError("need one measured backend execution per epoch")
+                ms = phase["exclusiveWallNs"] / 1e6
+                if end == calibration["total_layers"]:
+                    ms -= bucket.get("head_ms", 0)
+                if not begin and not epoch["inferenceEpoch"]:
+                    ms -= bucket.get("embedding_ms", 0)
+                _time_ms(ms, "provider epoch", strictly_positive=True)
+                (decode if epoch["inferenceEpoch"] else prefill).append(ms / (end - begin))
+        bucket.setdefault("provider_compute", []).append(dict(
+            provider=provider, input_tokens=workload["input_tokens"], generated_tokens=tokens,
+            observed_at_ms=max(stamps), expires_at_ms=min(stamps) + 86400000,
+            prefill_ms_per_layer=median(prefill), decode_ms_per_layer=median(decode)))
+    if cursor != calibration["total_layers"]:
+        raise CalibrationError("incomplete provider layer coverage")
+    validate_calibration(calibration)
+
+
 def add_pipeline_pilot(calibration, attempt):
     """Collect cold stage intervals, never the overall cost or winning label."""
     result = json.loads((attempt / "result.json").read_text())
@@ -934,6 +1063,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="explicit acknowledgement required with --synthetic-dry-run")
     parser.add_argument("--cpu", default="placeholder-cpu",
                         help="CPU label for --synthetic-dry-run (default placeholder-cpu)")
+    parser.add_argument("--base", type=Path, help="existing v2 calibration for provider pilots")
+    parser.add_argument("--provider-pilot", type=Path, action="append",
+                        help="qualified CPU Single or PP attempt directory (repeatable)")
     parser.add_argument("--pipeline-pilot", type=Path,
                         help="also derive exact stage cold times from a qualified pipeline attempt")
     parser.add_argument("--pilot", type=Path, help="verified Spec 295 single attempt directory")
@@ -946,6 +1078,18 @@ def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    if args.base or args.provider_pilot:
+        if (not args.base or not args.provider_pilot or args.pilot or args.pipeline_pilot
+                or args.output == DEFAULT_OUTPUT or args.output.resolve() == args.base.resolve()):
+            parser.error("--base and --provider-pilot need a distinct --output")
+        try:
+            document = load_and_validate(args.base)
+            for attempt in args.provider_pilot:
+                add_provider_pilot(document, attempt)
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            parser.error(f"invalid provider calibration input: {error}")
+        args.output.write_text(json.dumps(document, indent=2) + "\n")
+        return 0
     if args.pipeline_pilot and not args.pilot:
         parser.error("--pipeline-pilot requires --pilot")
     if args.pilot is not None:

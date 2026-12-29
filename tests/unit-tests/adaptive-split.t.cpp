@@ -672,6 +672,30 @@ BOOST_AUTO_TEST_CASE(CalibrationV2ThreeStateAndV1BackwardCompatibility)
   BOOST_CHECK_CLOSE(t2->prefillMsPerLayer, 1.2, 1e-6);
   BOOST_CHECK_CLOSE(t2->embeddingMs, 1.0, 1e-6);
   BOOST_CHECK_CLOSE(t2->headMs, 2.0, 1e-6);
+  auto named = v2;
+  auto& samples = named["rows"][1]["provider_compute"];
+  samples = NativeJson::array({{{"provider", "/test/a"}, {"input_tokens", 4U},
+    {"generated_tokens", 4U}, {"observed_at_ms", 100U}, {"expires_at_ms", 200U},
+    {"prefill_ms_per_layer", 0.9}, {"decode_ms_per_layer", 0.3}}});
+  const auto table = NativePlacementCalibration::parse(named);
+  const auto* bucket = table.timingFor(1, 4);
+  BOOST_REQUIRE(bucket);
+  BOOST_CHECK_EQUAL(bucket->computeFor("/test/a", 4, 4, 4, 100).prefillMsPerLayer, 0.9);
+  BOOST_CHECK_EQUAL(bucket->computeFor("/test/a", 4, 4, 4, 199).decodeMsPerLayer, 0.3);
+  BOOST_CHECK_EQUAL(bucket->computeFor("/test/b", 4, 4, 4, 101).prefillMsPerLayer, 1.2);
+  BOOST_CHECK_EQUAL(bucket->computeFor("/test/a", 2, 4, 4, 101).observedAtMs, 0U);
+  BOOST_CHECK_EQUAL(bucket->computeFor("/test/a", 4, 8, 4, 101).observedAtMs, 0U);
+  BOOST_CHECK_EQUAL(bucket->computeFor("/test/a", 4, 4, 8, 101).observedAtMs, 0U);
+  BOOST_CHECK_EQUAL(bucket->computeFor("/test/a", 4, 4, 4, 99).observedAtMs, 0U);
+  BOOST_CHECK_EQUAL(bucket->computeFor("/test/a", 4, 4, 4, 200).observedAtMs, 0U);
+  samples.push_back(samples.front());
+  BOOST_CHECK_THROW(NativePlacementCalibration::parse(named), std::invalid_argument);
+  samples.erase(1);
+  samples[0]["expires_at_ms"] = 100U;
+  BOOST_CHECK_THROW(NativePlacementCalibration::parse(named), std::invalid_argument);
+  samples[0]["expires_at_ms"] = 200U;
+  named["rows"][1]["degree"] = 2U;
+  BOOST_CHECK_THROW(NativePlacementCalibration::parse(named), std::invalid_argument);
   auto scoped = v2;
   auto& ranges = scoped["rows"][1]["pipeline_cold_ms"];
   ranges = NativeJson::array({NativeJson::array({0U, 14U, 22.5})});
