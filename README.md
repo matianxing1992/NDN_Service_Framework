@@ -955,7 +955,63 @@ Do not export/import a safebag in this flow; the node private key never leaves
 the node. Use safebags only when a deployment intentionally generates keys on
 one machine and transfers private keys to another machine.
 
-Automatic ServiceController certificate bootstrap:
+### First contact with a device secret
+
+The Core SDK installs `ndn-service-framework/device-pairing.hpp` and
+`ndnsf-pair`. Use them before ordinary certificate enrollment when a new
+device knows the Controller name but has no authenticated Controller
+certificate. Existing pinned deployments can keep their current workflow.
+
+Each endpoint needs its own persistent `NDN_CLIENT_PIB` and `NDN_CLIENT_TPM`,
+an NFD route to the Controller, and an RSA identity. Generate an identity
+once on its owner with `ndnsec key-gen -t r NAME`. Keep private files in a
+directory with mode 0700 and use `umask 077`. Provision one fresh random
+256-bit secret per pending device over a trusted channel. The Controller's
+owner-only roster has one line per device with the device name, secret
+(64 lowercase hex characters), and role separated by whitespace. The role
+is a label and does not grant service access.
+
+On the Controller, run the following command and wait for `PAIR_READY`.
+Use new output paths. The round accepts up to 64 devices within 45 seconds.
+
+```sh
+ndnsf-pair offer /fleet/controller roster issuer.tokens
+```
+
+At each device, supply only that device's secret on stdin. The helper checks
+the reply against the request, fresh challenges, public key digest and
+Controller identity. Keep the authenticated certificate as a local pin.
+Never replace an existing pin automatically.
+
+```sh
+ndnsf-pair discover /fleet/uav1 /fleet/controller device.token <device.secret >controller.new &&
+  ln controller.new controller.cert
+```
+
+After a successful round, start the normal `App_ServiceController` with
+the same identity, the deployment's policy and trust configuration, and
+`--bootstrap-token-file issuer.tokens`. Wait for `NDNSF_CONTROLLER_READY`.
+Then run on each device with the original local key store.
+
+```sh
+export NDNSF_CONTROLLER_CERT_FILE="$PWD/controller.cert"
+ndnsf-pair enroll /fleet/uav1 /fleet/controller <device.token >issued.cert
+```
+
+Enrollment uses the existing encrypted CERTBOOTSTRAP request, signature
+and proof of key possession. The default certificate is updated on success.
+On a restart use the same pin and key store with stdin from `/dev/null`
+to reuse a valid certificate. No pairing round is needed. Remove temporary
+secrets and tokens after use and stop the provisioning issuer. Its tokens
+remain usable while loaded. On a failed round discard the temporary outputs
+and use fresh secrets. Preserve retained identity keys and verified pins.
+
+C++ clients can call `servePairingChallenges` and `discoverPairingController`
+directly. Both block on a dedicated Face. Persist the returned anchor only
+after checking local pin policy, then use `ensureControllerSignedCertificate`.
+The PAIR exchange does not replace service authorization.
+
+### Automatic ServiceController certificate bootstrap
 
 For experiments and managed deployments, the `ServiceController` can also act
 as a built-in certificate signer. This keeps the same security intent as the
