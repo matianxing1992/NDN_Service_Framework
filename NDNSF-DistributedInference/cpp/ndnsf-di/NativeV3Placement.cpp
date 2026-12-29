@@ -2795,10 +2795,18 @@ bindJointPlacementLinks(NativeJointSplitPlacementRequest& request,
           auto& link = request.edges[edge];
           link.measured = true;
           link.bandwidthMbps = rate->mbps;
+          const auto reciprocalRtt = rate->rttJitterP90Ms
+            ? findV4MeasuredRtt(snapshot, to, from, nowMs)
+            : std::nullopt;
+          const double baseRttMs = reciprocalRtt
+            ? std::min(rtt->milliseconds, reciprocalRtt->milliseconds)
+            : rtt->milliseconds;
           const double effectiveRttP90 = rate->rttJitterP90Ms
-            ? (rtt->milliseconds + *rate->rttJitterP90Ms)
+            ? (baseRttMs + *rate->rttJitterP90Ms)
             : rate->rttP90Ms.value_or(0.0);
-          link.rttMs = std::max(rtt->milliseconds, effectiveRttP90);
+          link.rttMs = rate->rttJitterP90Ms
+            ? effectiveRttP90
+            : std::max(rtt->milliseconds, effectiveRttP90);
           link.lossRatio = rate->lossRatio;
           link.wireOverheadRatio = rate->wireOverheadRatio;
         }
@@ -3769,8 +3777,14 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
             link.index = result.edgeCosts.size();
             link.wireOverheadRatio = rate->wireOverheadRatio;
             link.lossRatio = rate->lossRatio;
+            const auto reciprocalRtt = (v2Cost && rate->rttJitterP90Ms)
+              ? findV4MeasuredRtt(snapshot, to, from, nowMs)
+              : std::nullopt;
+            const double baseRtt = reciprocalRtt
+              ? std::min(link.rtt, reciprocalRtt->milliseconds)
+              : link.rtt;
             const std::optional<double> effectiveRttP90 = rate->rttJitterP90Ms
-              ? std::optional<double>(link.rtt + *rate->rttJitterP90Ms)
+              ? std::optional<double>(baseRtt + *rate->rttJitterP90Ms)
               : rate->rttP90Ms;
             link.rttTilde = effectiveRttP90.value_or(link.rtt);
             const auto segPayloadBytes = segmentPayloadFor(to);

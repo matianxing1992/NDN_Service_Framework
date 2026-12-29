@@ -9434,6 +9434,66 @@ BOOST_AUTO_TEST_CASE(MergeProbeRoundRebuildsConservativeBoundAndAdjustsBarrierRt
   biasedJitterRtts[14] += 5.0;
   checkBarrierStats(biasedJitterRtts, 5.7, "jitter");
 
+  // Confirm one-sided OS scheduling spike on forward RTT uses reciprocal signed RTT
+  // lower bound while symmetric WAN RTT preserves full path latency plus jitter.
+  const auto checkReciprocalRtt = [&](double forwardRtt, double reverseRtt,
+                                      double expectedEffectiveRtt, const char* tag) {
+    auto spikeRound = round;
+    auto& fwdRtt = spikeRound.responseByObserver.at(requested.observerProvider)["observations"][0];
+    fwdRtt["value"] = forwardRtt;
+    fwdRtt["data_name"] = std::string("/provider/a/NDNSF-DI/probe/v10-rtt-fwd-") + tag;
+    auto& obsRow = spikeRound.responseByObserver.at(requested.observerProvider)["observations"][1];
+    std::vector<double> rtts = biasedFlatRtts;
+    rtts[13] += 0.5;
+    rtts[14] += 0.5;
+    obsRow["probe_rtt_ms"] = rtts;
+    obsRow["data_name"] = std::string("/provider/a/NDNSF-DI/probe/v10-gp-recip-") + tag;
+    const auto mergedSpike = mergeNativePlacementProbeRoundV1(
+      typedSnapshot, spikeRound, input.context, 200);
+    auto ctx = input.context;
+    ctx.placementProbeRoundCompleted = true;
+    ctx.placementObservationSnapshot = mergedSpike.value;
+    ctx.placementObservationSnapshot["eligible_link_observations"].push_back(NativeJson{
+      {"reported_by", edge.sourceProvider},
+      {"row", NativeJson{
+        {"kind", "ACTIVE_PROBE_RTT"},
+        {"direction_semantics", "REQUESTER_RESPONDER_ROUND_TRIP"},
+        {"observer_peer", edge.sourceProvider},
+        {"observer_boot_epoch", bootFor(edge.sourceProvider)},
+        {"src_peer", edge.sourceProvider},
+        {"src_boot_epoch", bootFor(edge.sourceProvider)},
+        {"dst_peer", edge.destinationProvider},
+        {"dst_boot_epoch", bootFor(edge.destinationProvider)},
+        {"captured_at_ms", std::uint64_t{200}},
+        {"expires_at_ms", std::uint64_t{900}},
+        {"rtt_ms", reverseRtt},
+        {"source_digest", nativePlanningDigest(std::string("recip-rtt-") + tag)}}}});
+    ctx.placementObservationSnapshotDigest =
+      nativePlanningDigest(nativeCanonicalJson(ctx.placementObservationSnapshot));
+    NativeJointSplitPlacementRequest req;
+    for (const auto& name : {edge.sourceProvider, edge.destinationProvider}) {
+      NativeJointProviderProfile peer;
+      peer.provider = name;
+      peer.hostMemoryBytes = peer.stagingBytes = 1ULL << 30;
+      peer.cpuMillicores = peer.roleCpuMillicores = 1000;
+      peer.prefillMsPerLayer = peer.decodeMsPerLayer = 1;
+      req.providers.push_back(peer);
+    }
+    bindJointPlacementLinks(req, ctx, 200);
+    BOOST_REQUIRE_EQUAL(req.edges.size(), 1U);
+    BOOST_CHECK_CLOSE(req.edges.at({edge.sourceProvider, edge.destinationProvider}).rttMs,
+                      expectedEffectiveRtt, 1e-6);
+    const auto plan = v2Strategy.proposeRoles(ctx, input.ackDigest, input.roles, input.offers, 200, ext);
+    BOOST_REQUIRE(plan.placementDecisionV4);
+    if (plan.placementDecisionV4->at("status") == "SCORED") {
+      BOOST_REQUIRE_EQUAL(plan.placementDecisionV4->at("edge_costs").size(), 1U);
+      BOOST_CHECK_CLOSE(plan.placementDecisionV4->at("edge_costs")[0].at("rtt_p90_ms").get<double>(),
+                        expectedEffectiveRtt, 1e-6);
+    }
+  };
+  checkReciprocalRtt(12.0, 2.0, 2.5, "spike");
+  checkReciprocalRtt(20.0, 20.0, 20.5, "wan");
+
   // Confirm ARRIVAL_DISPERSION_UNSTABLE remains UNKNOWN with null probe_train_goodput_mbps.
   auto unstable = round;
   auto& unstableRow = unstable.responseByObserver.at(requested.observerProvider)["observations"][1];

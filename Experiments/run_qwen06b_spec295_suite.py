@@ -1427,21 +1427,30 @@ def parse_planning_evidence(requester_log: Path) -> dict:
     }
 
 
-def count_assertions(directory: Path) -> dict:
-    """Count assertion tokens across copied logs and state.json."""
+def count_assertions(directory: Path, extra_dirs=()) -> dict:
+    """Count assertion tokens across copied logs and any uncopied evidence logs."""
     counts = {token: 0 for token in ASSERTION_TOKENS}
     counts["DANGLING_RESERVATION"] = 0
-    if not directory.is_dir():
-        return counts
-    for path in sorted(directory.glob("*")):
-        if not path.is_file() or path.suffix not in (".log", ".json", ".jsonl"):
+    seen = set()
+    for base in (directory, *extra_dirs):
+        if base is None:
             continue
-        try:
-            text = path.read_text(errors="replace")
-        except OSError:
+        base_path = Path(base)
+        if not base_path.is_dir():
             continue
-        for token in counts:
-            counts[token] += text.count(token)
+        for path in sorted(base_path.glob("*")):
+            if (not path.is_file() or path.name in seen
+                    or path.suffix not in (".log", ".json", ".jsonl")):
+                continue
+            seen.add(path.name)
+            try:
+                with path.open("r", encoding="utf-8", errors="replace") as fh:
+                    for line in fh:
+                        for token in counts:
+                            if token in line:
+                                counts[token] += line.count(token)
+            except OSError:
+                continue
     return counts
 
 
@@ -1548,19 +1557,27 @@ def finalize_result(result: dict, attempt_dir: Path, state: dict, state_path: Pa
                      and len({t["requestId"] for t in turns if t["requestId"]}) == 2
                      and all(math.isfinite(v) and v > 0 for v in wall_values))
     result["cost_ms"] = round(sum(wall_values), 4) if complete_pair else None
-    # The solver's proposal may differ from the actual Selection.
+    # The solver's proposal may differ from the actual Selection. Stream logs
+    # from evidence_root as a fallback for provider-*.log files skipped by the
+    # 64 MiB copy limit in copy_attempt_evidence.
+    evidence_root = Path(str(state.get("evidence_root", ""))) if state.get("evidence_root") else None
+    provider_logs = {log.name: log for log in sorted(attempt_dir.glob("provider-*.log"))}
+    if evidence_root is not None and evidence_root.is_dir():
+        for log in sorted(evidence_root.glob("provider-*.log")):
+            provider_logs.setdefault(log.name, log)
     assignments = {}
-    for log in attempt_dir.glob("provider-*.log"):
-        for line in log.read_text(errors="replace").splitlines():
-            marker = "NDNSF_DI_NATIVE_SELECTION_ACCEPTED "
-            if marker not in line:
-                continue
-            fields = _marker_fields(line, marker)
-            if not fields.get("planDigest") or "layerBegin" not in fields:
-                continue
-            assignments.setdefault((fields.get("requestId"), fields["planDigest"]), []).append([
-                log.stem, fields["role"], int(fields["layerBegin"]),
-                int(fields["layerEnd"]), int(fields["tensorRank"])])
+    for _, log in sorted(provider_logs.items()):
+        with log.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                marker = "NDNSF_DI_NATIVE_SELECTION_ACCEPTED "
+                if marker not in line:
+                    continue
+                fields = _marker_fields(line, marker)
+                if not fields.get("planDigest") or "layerBegin" not in fields:
+                    continue
+                assignments.setdefault((fields.get("requestId"), fields["planDigest"]), []).append([
+                    log.stem, fields["role"], int(fields["layerBegin"]),
+                    int(fields["layerEnd"]), int(fields["tensorRank"])])
     result["physical_layouts"] = [
         sorted(assignments.get((t["requestId"], t["planDigest"]), [])) for t in turns]
     planning = parse_planning_evidence(attempt_dir / "requester.log")
@@ -1589,7 +1606,8 @@ def finalize_result(result: dict, attempt_dir: Path, state: dict, state_path: Pa
 
     cleanup_ok = _cleanup_ok(state)
     result["cleanup_ok"] = cleanup_ok
-    assertions = count_assertions(attempt_dir)
+    extra_dirs = (evidence_root,) if evidence_root is not None and evidence_root.is_dir() else ()
+    assertions = count_assertions(attempt_dir, extra_dirs=extra_dirs)
     result["assertions"] = assertions
     assertions_ok = all(assertions[token] == 0 for token in ASSERTION_TOKENS) and (
         assertions["DANGLING_RESERVATION"] == 0

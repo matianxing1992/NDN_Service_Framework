@@ -653,3 +653,86 @@ def test_provider_pilot_uses_qualified_backend_epochs(tmp_path):
     output.write_text(json.dumps(result))
     with pytest.raises(calibration.CalibrationError, match="incomplete"):
         calibration.add_provider_pilot(doc, tmp_path)
+
+
+def test_suite_finalize_scans_uncopied_large_provider_logs(tmp_path):
+    suite = _load("spec295_suite", "Experiments/run_qwen06b_spec295_suite.py")
+    attempt_dir = tmp_path / "attempt-1"
+    evidence_root = tmp_path / "evidence"
+    work_root = tmp_path / "work"
+    attempt_dir.mkdir()
+    evidence_root.mkdir()
+    work_root.mkdir()
+
+    # Duplicate file present in both dirs must only be counted once.
+    (attempt_dir / "controller.log").write_text("BASELINE_FALLBACK\n")
+    (evidence_root / "controller.log").write_text("BASELINE_FALLBACK\n")
+    # Uncopied provider-0.log in evidence_root carrying an assertion token.
+    (evidence_root / "provider-0.log").write_text("DANGLING_RESERVATION\n")
+    counts = suite.count_assertions(attempt_dir, extra_dirs=(evidence_root,))
+    assert counts["BASELINE_FALLBACK"] == 1
+    assert counts["DANGLING_RESERVATION"] == 1
+
+    # Now test finalize_result with clean uncopied provider-0.log in evidence_root.
+    (attempt_dir / "controller.log").write_text("ok\n")
+    (evidence_root / "controller.log").write_text("ok\n")
+    plan_digest = "sha256:" + "a" * 64
+    provider_lines = []
+    stats_lines = []
+    req_lines = []
+    for idx in (1, 2):
+        rid = f"/NDNSF/DI/REQUEST/test-{idx}"
+        provider_lines.append(
+            f"NDNSF_DI_NATIVE_SELECTION_ACCEPTED requestId={rid} "
+            f"role=/LLM/Pipeline/Stage/0/Tensor/Rank/0 planDigest={plan_digest} "
+            "layerBegin=0 layerEnd=64 tensorRank=0"
+        )
+        decision = {
+            "score_mode": "request-cost-v2",
+            "status": "SCORED",
+            "fallback_reason": "",
+            "score_ms": 100.0,
+            "edge_costs": [],
+            "role_costs": [],
+        }
+        req_lines.append(
+            f"NDNSF_DI_NATIVE_PLACEMENT_DECISION requestId={rid} "
+            f"strategy=native-observation-aware-v4 "
+            f"decisionJson={json.dumps(decision, separators=(',', ':'))}"
+        )
+        stats_lines.append(json.dumps({
+            "type": "workload-request",
+            "requestIndex": idx,
+            "requestId": rid,
+            "planDigest": plan_digest,
+            "responseStatus": True,
+            "elapsedMs": 1234.5,
+        }))
+    (evidence_root / "provider-0.log").write_text("\n".join(provider_lines) + "\n")
+    (attempt_dir / "requester.log").write_text("\n".join(req_lines) + "\n")
+    (attempt_dir / "requester-statistics.jsonl").write_text("\n".join(stats_lines) + "\n")
+    state = {
+        "status": "STOPPED",
+        "execution": "COMPLETE",
+        "evidence_root": str(evidence_root),
+        "cleanup": [{"forced": False, "status": "ZERO", "id": "provider-0"}],
+        "facility": {"cleanup": []},
+    }
+    state_path = work_root / "state.json"
+    state_path.write_text(json.dumps(state))
+    result = {"providers": 1, "cluster_up_exit": 0, "score_mode": "request-cost-v2"}
+    fake_proc = type("Proc", (), {"returncode": 0})()
+    with patch.object(suite, "copy_attempt_evidence",
+                      return_value={"directory": str(attempt_dir), "files": []}), \
+         patch.object(suite, "_command", return_value=fake_proc):
+        out = suite.finalize_result(
+            result, attempt_dir, state, state_path, Path("/nonexistent"),
+            oracle_log=attempt_dir / "oracle.log", work_root=work_root)
+    assert out["status"] == "COMPLETE", out.get("failure")
+    assert out.get("failure") is None
+    assert out["assertions_ok"] is True
+    assert out["oracle_pass"] is True
+    assert out["physical_layouts"] == [
+        [["provider-0", "/LLM/Pipeline/Stage/0/Tensor/Rank/0", 0, 64, 0]],
+        [["provider-0", "/LLM/Pipeline/Stage/0/Tensor/Rank/0", 0, 64, 0]],
+    ]
