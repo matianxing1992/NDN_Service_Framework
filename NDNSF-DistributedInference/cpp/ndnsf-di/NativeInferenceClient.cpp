@@ -3396,7 +3396,8 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
                    << " attemptEpoch=" << sourceAttempt
                    << " epochMs=" << std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::system_clock::now().time_since_epoch()).count()
-                   << " ackDigest=" << closure.digest;
+                   << " ackDigest=" << closure.digest
+                   << " coreRequestId=" << coreRequestId;
             logRuntimeEvidence(record.str());
           }
           NativeRequestControl control{coreRequestId, sourceAttempt, operation->deadline,
@@ -3576,7 +3577,9 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
                        << " attemptEpoch=" << sourceAttempt
                        << " epochMs=" << std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::system_clock::now().time_since_epoch()).count()
-                       << " planDigest=" << sealedPlanDigest;
+                       << " planDigest=" << sealedPlanDigest
+                       << " ackDigest=" << digest
+                       << " coreRequestId=" << coreRequestId;
                 if (!selectedRoles.empty())
                   record << " selectedRolesJson=" << selectedRoles;
                 if (!manifestJson.empty())

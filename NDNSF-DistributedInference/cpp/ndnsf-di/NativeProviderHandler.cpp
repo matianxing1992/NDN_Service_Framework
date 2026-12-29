@@ -4365,7 +4365,8 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
                << " artifactDigest="
                << selectionProjection->selectedRoleContract().artifactDigest
                << " layerBegin=" << selectionProjection->selectedRoleContract().layerBegin
-               << " layerEnd=" << selectionProjection->selectedRoleContract().layerEnd;
+               << " layerEnd=" << selectionProjection->selectedRoleContract().layerEnd
+               << " ackDigest=" << selectionProjection->ackClosedDigest;
         logRuntimeEvidence(record.str());
       }
       const NativeExecutionPlan& executionPlan = selectionProjection

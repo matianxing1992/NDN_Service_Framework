@@ -125,10 +125,10 @@ struct GroundStationTrackingTestAccess
 
   static void
   deliverIncident(UavIncidentCoordinator& coordinator, const UavIncidentRecord& incident,
-                  const Fields& fields)
+                  const Fields& fields, bool success)
   {
     ndn_service_framework::ResponseMessage response;
-    response.setStatus(true);
+    response.setStatus(success);
     response.setPayload(bufferFromString(encodeFields(fields)));
     GroundStationServiceContainer::handleIncidentResponse(
       coordinator, incident, incident.evidence.front(), response);
@@ -152,6 +152,25 @@ struct GroundStationTrackingTestAccess
     runtime.requestTelemetryStatusForDrone(droneId);
     io.poll();
     BOOST_CHECK_EQUAL(runtime.m_telemetryInFlightDrones.count(droneId), 0U);
+  }
+
+  static bool
+  uploaded(GroundStationServiceContainer& runtime, const Fields& fields, const MissionPart& part)
+  {
+    return runtime.confirmsDirectUpload(fields, MissionState::fromFields(fields),
+                                        droneProvider(runtime, part.assignedDrone), "patrol",
+                                        part.id, std::to_string(part.attempt), part.waypoints.size());
+  }
+
+  static Fields
+  singleUpload(const SyncRequestPublication& publication, const std::string& detail)
+  {
+    std::lock_guard<std::mutex> guard(publication.mutex);
+    const auto request = decodeFields(publication.payload);
+    return {{"drone_id", "UAV1"}, {"mission_phase", "uploaded"}, {"accepted", "true"},
+            {"mission_id", request.at("mission_id")}, {"part_id", "single"}, {"attempt_id", "1"},
+            {"mission_transport", "mavlink-command-long-waypoints"}, {"mission_detail", detail},
+            {"waypoints_forwarded", "4"}, {"waypoint_acks_accepted", "4"}};
   }
 
   static bool
@@ -647,7 +666,9 @@ BOOST_AUTO_TEST_CASE(IncidentResponseMustIdentifyAssignedEvidence)
     const std::string modelDigest = owner == drone ? "sha256:uav-detector-hq" :
                                                      "sha256:detector-cpu-fallback";
     for (const std::string fault : {"name", "digest", "missing-name", "missing-digest",
-                                    "attempt", "report", "model", "result", "substitution"}) {
+                                    "attempt", "report", "model", "result", "substitution",
+                                    "declined", "missing-accepted", "invalid-accepted",
+                                    "service-failure"}) {
       BOOST_TEST_CONTEXT(owner << " " << fault) {
         auto mission = UavMissionSession::create("mission", station, 60000, 16);
         BOOST_REQUIRE(mission.start());
@@ -709,8 +730,12 @@ BOOST_AUTO_TEST_CASE(IncidentResponseMustIdentifyAssignedEvidence)
             if (fault == "report") fields["report_name"] = reportName("older");
             if (fault == "model") fields.erase("model_id");
             if (fault == "result") fields["result_digest"] = other->contentDigest;
+            if (fault == "declined") fields["accepted"] = "false";
+            if (fault == "missing-accepted") fields.erase("accepted");
+            if (fault == "invalid-accepted") fields["accepted"] = "unknown";
           }
-          GroundStationTrackingTestAccess::deliverIncident(coordinator, incident, fields);
+          GroundStationTrackingTestAccess::deliverIncident(
+            coordinator, incident, fields, retry || fault != "service-failure");
           const auto& record = mission.record();
           const auto expected = retry ? UavCollaborationJobState::Succeeded :
                                         UavCollaborationJobState::Failed;
@@ -1313,9 +1338,7 @@ BOOST_FIXTURE_TEST_CASE(SingleMissionUploadSelectsIdleDroneAndAppliesMatchingRes
   BOOST_REQUIRE_GE(publication->publishedSelectionCount(), 1U);
 
   BOOST_CHECK(Access::deliverResponse(*runtime, requestId, provider,
-    {{"drone_id", "UAV1"}, {"mission_phase", "uploaded"},
-     {"mission_detail", "single-drone-upload"}, {"accepted", "true"},
-     {"mission_ack", "accepted"}, {"mission_transport", "mock"}}));
+    Access::singleUpload(*publication, "single-drone-upload")));
   caller.join();
 
   BOOST_CHECK(uploadResult);
@@ -1476,8 +1499,7 @@ BOOST_FIXTURE_TEST_CASE(LateUploadResponseCannotApplyDuringNextUpload,
 
   select(secondRequest, 2);
   BOOST_CHECK(Access::deliverResponse(*runtime, secondRequest, provider,
-    {{"drone_id", "UAV1"}, {"mission_phase", "uploaded"},
-     {"mission_detail", "second-upload"}, {"accepted", "true"}}));
+    Access::singleUpload(*publication, "second-upload")));
   BOOST_CHECK(second.get());
   auto mission = runtime->missionForDrone("UAV1");
   BOOST_REQUIRE(mission);
@@ -2123,6 +2145,37 @@ BOOST_FIXTURE_TEST_CASE(ReconcileOnlyTheOriginalUpload, MainAppTrackingFixture)
   mission.waypointsForwarded = "2";
   mission.waypointAcksAccepted = "2";
   const auto valid = mission.toFields();
+  auto direct = valid;
+  direct.emplace("accepted", "true");
+  direct.emplace("attempt_id", "1");
+  BOOST_REQUIRE(Access::uploaded(*runtime, direct, part));
+  BOOST_CHECK(!Access::uploaded(*runtime, valid, part));
+  for (const auto& [key, value] : Fields{
+         {"accepted", "false"}, {"mission_ack", "denied"}, {"mission_transport", "unknown"},
+         {"waypoints_forwarded", "1"}, {"waypoint_acks_accepted", "1"},
+         {"mission_id", "other"}, {"drone_id", "UAV2"}, {"part_id", "p2"},
+         {"mission_phase", "uploading"}, {"attempt_id", "2"}, {"mission_attempt_id", "2"}}) {
+    auto fields = direct;
+    fields[key] = value;
+    BOOST_CHECK_MESSAGE(!Access::uploaded(*runtime, fields, part), key);
+    if (key != "mission_attempt_id" && key != "attempt_id") {
+      fields.erase(key);
+      BOOST_CHECK_MESSAGE(!Access::uploaded(*runtime, fields, part), key);
+    }
+  }
+  auto commands = direct;
+  commands["mission_transport"] = "mavlink-command-long-waypoints";
+  commands.erase("mission_ack");
+  BOOST_CHECK(Access::uploaded(*runtime, commands, part));
+  BOOST_CHECK(!Access::recovered(*runtime, commands, part));
+  commands["waypoint_acks_accepted"] = "1";
+  BOOST_CHECK(!Access::uploaded(*runtime, commands, part));
+  auto second = part;
+  second.attempt = 2;
+  BOOST_CHECK(!Access::uploaded(*runtime, direct, second));
+  direct["attempt_id"] = direct["mission_attempt_id"] = "2";
+  BOOST_CHECK(Access::uploaded(*runtime, direct, second));
+  BOOST_CHECK(!Access::recovered(*runtime, direct, second));
   BOOST_REQUIRE(Access::recovered(*runtime, valid, part));
   BOOST_CHECK(!Access::preUploadRefusal(valid, part));
   for (const auto& [key, value] : Fields{

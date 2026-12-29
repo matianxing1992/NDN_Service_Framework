@@ -2479,16 +2479,11 @@ public:
       state->cv.notify_all();
     };
 
-    auto makeWaypoints = [] {
-      std::ostringstream os;
-      os << std::fixed << std::setprecision(5)
-         << "single-drone:"
-         << 35.11860 << "," << -89.93750 << ">"
-         << 35.11920 << "," << -89.93750 << ">"
-         << 35.11920 << "," << -89.93680 << ">"
-         << 35.11860 << "," << -89.93680;
-      return os.str();
-    };
+    MissionPart route;
+    route.role = "single-drone";
+    route.waypoints = {{35.11860, -89.93750}, {35.11920, -89.93750},
+                       {35.11920, -89.93680}, {35.11860, -89.93680}};
+
     const std::string payload = encodeFields({
       {"type", "patrol-task"},
       {"patrol_task_id", taskId},
@@ -2497,7 +2492,7 @@ public:
       {"part_id", "single"},
       {"role", "single-drone-survey"},
       {"area", "single-drone-demo-area"},
-      {"waypoints", makeWaypoints()},
+      {"waypoints", route.waypointText()},
       {"altitude_m", "12"},
       {"capture_required", "true"},
     });
@@ -2508,7 +2503,7 @@ public:
     std::vector<ndn::Name> providerNames{droneIdentity(m_config, droneId)};
     boost::asio::post(m_face.getIoContext(), [this, requestMessage = std::move(requestMessage),
                                 providerNames, taskId, droneId, deadline, state,
-                                completeUploadFailure] () mutable {
+                                count = route.waypoints.size(), completeUploadFailure] () mutable {
       if (!m_containerReady.load() || !m_user) {
         completeUploadFailure("runtime-not-ready");
         return;
@@ -2570,36 +2565,41 @@ public:
           NDN_LOG_INFO("SINGLE_MISSION_TIMEOUT task=" << taskId);
           state->cv.notify_all();
         },
-        [this, state, taskId, deadline, completeUploadFailure](
+        [this, state, taskId, droneId, count, deadline, completeUploadFailure](
           const ndn_service_framework::ResponseMessage& response) {
           try {
             const auto fields = decodeFields(responsePayload(response));
             const auto mission = MissionState::fromFields(fields);
-          const bool responseOk = response.getStatus() &&
-                                  fieldOr(fields, "accepted", "false") == "true";
-          {
-            std::lock_guard<std::mutex> guard(state->mutex);
-            if (state->done) {
-              NDN_LOG_INFO("SINGLE_MISSION_LATE task=" << taskId
-                           << " ignored=local-completion");
-              return;
+            const bool responseOk = response.getStatus() &&
+              confirmsDirectUpload(fields, mission, droneIdentity(m_config, droneId),
+                                   taskId, "single", "1", count);
+            {
+              std::lock_guard<std::mutex> guard(state->mutex);
+              if (state->done) {
+                NDN_LOG_INFO("SINGLE_MISSION_LATE task=" << taskId
+                             << " ignored=local-completion");
+                return;
+              }
+              if (std::chrono::steady_clock::now() < deadline) {
+                state->done = true;
+                state->ok = responseOk;
+                // A failed reply may describe a refusal, never a startable assignment.
+                if (responseOk || (mission.droneId == droneId &&
+                                   (mission.phase == "rejected" || mission.phase == "failed"))) {
+                  updateMissionState(mission);
+                }
+                NDN_LOG_INFO("SINGLE_MISSION_DONE task=" << taskId
+                             << " ok=" << (responseOk ? "true" : "false")
+                             << " provider=" << mission.droneId
+                             << " phase=" << mission.phase
+                             << " detail=" << mission.detail
+                             << " mission_transport=" << mission.transport
+                             << " mission_ack=" << mission.ack
+                             << " waypoints_forwarded=" << mission.waypointsForwarded);
+                state->cv.notify_all();
+                return;
+              }
             }
-            if (std::chrono::steady_clock::now() < deadline) {
-              state->done = true;
-              state->ok = responseOk;
-              updateMissionState(mission);
-              NDN_LOG_INFO("SINGLE_MISSION_DONE task=" << taskId
-                           << " ok=" << (responseOk ? "true" : "false")
-                           << " provider=" << mission.droneId
-                           << " phase=" << mission.phase
-                           << " detail=" << mission.detail
-                           << " mission_transport=" << mission.transport
-                           << " mission_ack=" << mission.ack
-                           << " waypoints_forwarded=" << mission.waypointsForwarded);
-              state->cv.notify_all();
-              return;
-            }
-          }
             completeUploadFailure("response-after-deadline");
           }
           catch (const std::exception& error) {
@@ -4106,16 +4106,18 @@ public:
             const auto fields = decodeFields(responsePayload(response));
             auto mission = MissionState::fromFields(fields);
             const auto& responder = mission.droneId;
-            const bool confirmed = response.getStatus() &&
-              matchesAssignment(mission, *selected, taskId, partId, attemptId);
+            bool confirmed = false;
             {
               std::lock_guard<std::mutex> guard(state->mutex);
               if (isCancelled()) {
                 return;
               }
+              auto& part = state->parts.at(partId);
+              confirmed = response.getStatus() &&
+                confirmsDirectUpload(fields, mission, *selected, taskId, partId, attemptId,
+                                     part.waypoints.size());
               if (confirmed) {
                 updateMissionState(mission);
-                auto& part = state->parts.at(partId);
                 if (!part.done) {
                   part.done = true;
                   part.completedBy = responder;
@@ -5550,8 +5552,9 @@ public:
                 state->cv.notify_all();
                 return;
               }
-              if (response.getStatus() && matchesAssignment(
-                    mission, *selected, taskId, partId, std::to_string(attempt))) {
+              if (response.getStatus() &&
+                  confirmsDirectUpload(fields, mission, *selected, taskId, partId,
+                                       std::to_string(attempt), part.waypoints.size())) {
                 updateMissionState(mission);
                 part.done = true;
                 part.completedBy = responder;
@@ -5882,7 +5885,15 @@ private:
       coordinator.fail("report", callbackReason);
       return;
     }
+    if (!response.getStatus()) {
+      coordinator.fail("delivery", "detector service failed");
+      return;
+    }
     const auto fields = decodeFields(responsePayload(response));
+    if (fieldOr(fields, "accepted", "") != "true") {
+      coordinator.fail("delivery", "detector did not confirm the report");
+      return;
+    }
     const auto responseAttemptId = fieldOr(fields, "attempt_id", "");
     if (responseAttemptId != incident.currentAttemptId) {
       NDN_LOG_INFO("RESPONSE_ATTEMPT_REJECTED request=" << coordinator.job().requestId
@@ -5931,7 +5942,7 @@ private:
       coordinator.fail("delivery", "inconsistent detector result");
       return;
     }
-    report.status = response.getStatus() ? "success" : "failure";
+    report.status = "success";
     if (!coordinator.acceptReport(report, nowMilliseconds(), &callbackReason)) {
       coordinator.fail("delivery", callbackReason);
     }
@@ -6000,24 +6011,36 @@ private:
   confirmsOriginalUpload(const MissionState& mission, const std::string& task,
                          const MissionPart& part) const
   {
-    const auto count = std::to_string(part.waypoints.size());
-    return part.attempt == 1 && !part.waypoints.empty() && !part.assignedDrone.empty() &&
-           mission.droneId == part.assignedDrone &&
+    return part.attempt == 1 && !part.assignedDrone.empty() &&
+           mission.droneId == part.assignedDrone && mission.transport == "mavlink-mission-upload" &&
            matchesAssignment(mission, droneIdentity(m_config, part.assignedDrone),
-                             task, part.id, "1") &&
-           mission.phase == "uploaded" && mission.transport == "mavlink-mission-upload" &&
-           mission.ack == "accepted" && mission.waypointsForwarded == count &&
-           mission.waypointAcksAccepted == count;
+                             task, part.id, "1", part.waypoints.size());
+  }
+
+  bool
+  confirmsDirectUpload(const Fields& fields, const MissionState& mission, const ndn::Name& selected,
+                       const std::string& task, const std::string& part,
+                       const std::string& attempt, size_t waypointCount) const
+  {
+    // Direct replies carry an explicit acceptance and may repeat the attempt in the state.
+    return fieldOr(fields, "accepted", "") == "true" &&
+           fieldOr(fields, "attempt_id", mission.attemptId) == attempt &&
+           matchesAssignment(mission, selected, task, part, attempt, waypointCount);
   }
 
   bool
   matchesAssignment(const MissionState& mission, const ndn::Name& selected,
                     const std::string& task, const std::string& part,
-                    const std::string& attempt) const
+                    const std::string& attempt, size_t waypointCount) const
   {
-    return mission.isStartable() && mission.missionId == task && mission.partId == part &&
-           mission.attemptId == attempt && !selected.empty() &&
-           droneIdentity(m_config, mission.droneId) == selected;
+    const auto count = std::to_string(waypointCount);
+    // Per-command acknowledgments do not constitute a MAVLink mission acknowledgment.
+    const bool acknowledged = mission.transport == "mavlink-command-long-waypoints" ||
+      (mission.transport == "mavlink-mission-upload" && mission.ack == "accepted");
+    return acknowledged && waypointCount > 0 && mission.waypointsForwarded == count &&
+           mission.waypointAcksAccepted == count && mission.isStartable() &&
+           mission.missionId == task && mission.partId == part && mission.attemptId == attempt &&
+           !selected.empty() && droneIdentity(m_config, mission.droneId) == selected;
   }
 
   /** Publish only the confirmed holders of a complete task, including any reassignment. */

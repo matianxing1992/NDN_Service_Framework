@@ -52,7 +52,8 @@ public:
       ++forwardedWaypoints;
     }
     return {
-      {"accepted", forwardedWaypoints == 0 || acceptedWaypointAcks > 0 ? "true" : "false"},
+      {"accepted", forwardedWaypoints > 0 && acceptedWaypointAcks == forwardedWaypoints
+                     ? "true" : "false"},
       {"mission_transport", forwardedWaypoints > 0 ? "mavlink-command-long-waypoints" : "mock"},
       {"waypoints_forwarded", std::to_string(forwardedWaypoints)},
       {"waypoint_acks_accepted", std::to_string(acceptedWaypointAcks)},

@@ -1037,6 +1037,45 @@ BOOST_AUTO_TEST_SUITE_END()
 
 BOOST_AUTO_TEST_SUITE(MissionUploadSequences)
 
+BOOST_AUTO_TEST_CASE(EveryWaypointNeedsAnAcknowledgment)
+{
+  class Backend final : public MockFlightControllerBackend
+  {
+  public:
+    Backend()
+      : MockFlightControllerBackend("test")
+    {
+    }
+
+    Fields
+    sendMavlink(const std::vector<uint8_t>&, const std::string&) override
+    {
+      const bool ok = sent++ < accepted;
+      return {{"accepted", ok ? "true" : "false"}, {"ack_result", ok ? "accepted" : "denied"}};
+    }
+
+    size_t sent = 0;
+    size_t accepted = 0;
+  };
+
+  Backend empty;
+  const auto noRoute = empty.executeMissionWaypoints({}, {});
+  BOOST_CHECK_EQUAL(noRoute.at("accepted"), "false");
+  BOOST_CHECK_EQUAL(empty.sent, 0U);
+  for (size_t count : {0U, 1U, 2U}) {
+    BOOST_TEST_CONTEXT("acknowledged=" << count) {
+      Backend backend;
+      backend.accepted = count;
+      const auto result = backend.executeMissionWaypoints(
+        {{"35.0", "-90.0"}, {"35.1", "-90.1"}}, {});
+      BOOST_CHECK_EQUAL(backend.sent, 2U);
+      BOOST_CHECK_EQUAL(result.at("waypoints_forwarded"), "2");
+      BOOST_CHECK_EQUAL(result.at("waypoint_acks_accepted"), std::to_string(count));
+      BOOST_CHECK_EQUAL(result.at("accepted"), count == 2 ? "true" : "false");
+    }
+  }
+}
+
 BOOST_AUTO_TEST_CASE(DuplicateSeqZeroAndPrematureSuccessCannotComplete)
 {
   MissionUploadProgress progress(2);
