@@ -57,6 +57,20 @@ the result. If planning is abandoned, call `CancelCollaboration` on the
 Face thread to release the request. An asynchronous planner can return
 from the closure callback and submit later within the original deadline.
 
+Declare each dependency's producers and consumers in `plan.roles`. A
+required dependency needs a selected provider for each endpoint. Leave
+`keyScope` empty for a role check alone. When several edges name the
+same scope, Core includes the roles on all of them. An explicit
+`plan.keyScopes` entry must cover those roles and may grant additional
+roles access. Use separate scopes when the recipients differ. With a
+preplanned V3 request, supply an external `scopeKeyData.<scope>` reference
+for every member or let Core generate the key.
+
+In a V3 handler, `assignment.selectedRoleProviders` lists all providers
+per role. Use `assignment.roleProviders` only for roles with one provider.
+The roster tells a consumer whose output to expect. The consumer still
+has to admit the actual input for this operation before computing.
+
 For installed NDNSF-DI experiments, start with the
 [Tiger and SIF guide](Experiments/TigerCluster/README.md) or
 [MiniNDN experiment launcher](Experiments/NDNSF_DI_Qwen06B_Native_Minindn.py).

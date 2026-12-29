@@ -47,6 +47,16 @@ Selection。同一提供者可承担不同角色，每个角色只能算它一�
 结果。异步规划可以在闭窗回调返回后、原请求到期前提交。若放弃规划，在 Face
 线程调用 `CancelCollaboration` 释放请求。
 
+把依赖两端的生产者和消费者都列入 `plan.roles`。必需依赖的每个角色都要选到人。
+若只要求角色到场，可将 `keyScope` 留空。多条依赖共用同一范围时，Core 汇总所有
+端点角色。若在 `plan.keyScopes` 中显式列出成员，名单须覆盖全部端点，也可以另授
+其他角色访问权。接收者不同时请分设范围。预设分工的 V3 请求可以为每名成员
+提供 `scopeKeyData.<scope>` 外置引用，也可以让 Core 生成密钥。
+
+V3 处理器从 `assignment.selectedRoleProviders` 读取每个角色的完整名单。
+`assignment.roleProviders` 只列出由单人承担的角色。名单说明应当接收谁的输出，
+消费者仍要在计算前核验收到的数据是否属于本次操作。
+
 当前 NDNSF-DI 本机部署结论是有证据支持的 **BLOCK**，不是生产 PASS：evidence
 integrity 与 correctness 通过，但固定 1 RPS 性能、live recovery、operations 和 soak
 未通过或未执行。真机工作只归 Spec 106。架构、CLI、构建测试、实验和 release 细节见

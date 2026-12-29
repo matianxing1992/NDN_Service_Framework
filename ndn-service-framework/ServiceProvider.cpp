@@ -1140,6 +1140,10 @@ namespace ndn_service_framework
         {
           if (selection.hasCollaborationDataflowMetadata()) {
             const auto& metadata = selection.getCollaborationDataflowMetadata();
+            // The authenticated roster supersedes legacy roleProvider.*
+            // hints. A scalar lookup is unambiguous only for singletons.
+            assignment.roleProviders.clear();
+            assignment.selectedRoleProviders = metadata.roleBindings;
             for (const auto& [role, providers] : metadata.roleBindings) {
               if (providers.size() == 1)
                 assignment.roleProviders.emplace(role, providers.front());
@@ -1147,10 +1151,10 @@ namespace ndn_service_framework
             if (metadata.profile == "role-bindings-v1")
               return;
             assignment.inputAdmissionProfile = metadata.profile;
-            assignment.selectedRoleProviders = metadata.roleBindings;
             assignment.dependencyTransport.redundancy =
               metadata.dependencyRecoveryProfile == "xor-packet-set-v1"
                 ? DependencyRedundancy::Xor : DependencyRedundancy::None;
+            return;
           }
           for (const auto& entry : selection.getProviderEntries()) {
             for (const auto& role : rolesFromAssignmentPayload(entry.assignmentPayload))
@@ -20453,11 +20457,11 @@ namespace ndn_service_framework
             assignment.role = serviceName.toUri();
         }
         const auto artifact = readField("artifact");
-        if (!artifact.empty()) {
+        if (assignment.assignedArtifact.empty() && !artifact.empty()) {
             assignment.assignedArtifact = ndn::Name(artifact);
         }
         const auto artifactDataName = readField("artifactDataName");
-        if (!artifactDataName.empty()) {
+        if (assignment.artifactDataName.empty() && !artifactDataName.empty()) {
             assignment.artifactDataName = ndn::Name(artifactDataName);
         }
         if (fields.find("requiresProvisioning") != fields.end()) {
@@ -20478,14 +20482,13 @@ namespace ndn_service_framework
             if (field.first.rfind(prefix, 0) == 0) {
                 auto key = hexDecode(field.second);
                 if (key.size() == HybridMessageCrypto::MESSAGE_KEY_SIZE) {
-                    assignment.scopeKeys[field.first.substr(prefix.size())] =
-                        std::move(key);
+                    assignment.scopeKeys.emplace(field.first.substr(prefix.size()), std::move(key));
                 }
             }
             static const std::string keyDataPrefix = "scopeKeyData.";
             if (field.first.rfind(keyDataPrefix, 0) == 0 && !field.second.empty()) {
-                assignment.scopeKeyDataNames[field.first.substr(keyDataPrefix.size())] =
-                    ndn::Name(field.second);
+                assignment.scopeKeyDataNames.try_emplace(
+                    field.first.substr(keyDataPrefix.size()), field.second);
             }
             static const std::string roleProviderPrefix = "roleProvider.";
             if (field.first.rfind(roleProviderPrefix, 0) == 0 && !field.second.empty()) {

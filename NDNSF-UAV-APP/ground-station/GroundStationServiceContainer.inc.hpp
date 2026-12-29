@@ -4834,6 +4834,10 @@ public:
     detectorRole.maxProviders = 1;
     detectorRole.terminalResponseOwner = true;
     plan.roles.push_back(detectorRole);
+    // The signed evidence already exists. Require its source in the
+    // roster without creating a new scope key for the retained object.
+    plan.dependencies.push_back({{sourceRole.role}, {detectorRole.role}, {},
+                                 evidence.exactDataName, true});
     UavDetectorRequirement detectorRequirement;
     detectorRequirement.modelId = "detector-hq";
     detectorRequirement.qualityProfile = "high";

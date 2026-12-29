@@ -4,6 +4,8 @@
 #include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/security/verification-helpers.hpp>
 
+#include <boost/asio/post.hpp>
+
 #include <functional>
 #include <optional>
 #include <stdexcept>
@@ -29,6 +31,12 @@ public:
       throw std::logic_error("missing Spec190 pending collaboration");
     }
     pending->second.ackDecryptsInFlight = 1;
+  }
+
+  bool
+  hasDeferredAckSelection(const ndn::Name& requestId) const
+  {
+    return m_pendingCalls.at(requestId).ackSelectionDeferrals != 0;
   }
 
   bool
@@ -296,6 +304,68 @@ struct Spec301DeferredFixture : AckWindowFixture
   RequestMessage published;
   ndn::Name id;
   std::optional<CollaborationAckClosure> closure;
+};
+
+struct Spec301ReplacementFixture : AckWindowFixture
+{
+  void
+  start(CollaborationAckCoverageHandler coverage)
+  {
+    user.setRequestPublisher(
+      [this] (const auto&, const auto&, const auto&, const auto&,
+              const RequestMessage& request, size_t) { published = request; });
+    id = user.BeginCollaborationWithProviders(service, ndn::Buffer{1}, 1000, 5000,
+      [this] (const CollaborationAckClosure&) { ++originalClosures; },
+      [] (const ResponseMessage&) {}, [] (const ndn::Name&) {}, {}, std::move(coverage),
+      {}, std::nullopt, {}, {}, {}, {providerA});
+    BOOST_REQUIRE(!id.empty());
+  }
+
+  void
+  replace()
+  {
+    // Keep the same service, request ID, creation time and publication time.
+    if (!user.CancelCollaboration(id)) {
+      return;
+    }
+    replacement = user.BeginCollaborationWithProviders(service, ndn::Buffer{2}, 1000, 5000,
+      [this] (const CollaborationAckClosure& value) { closures.push_back(value); },
+      [] (const ResponseMessage&) {}, [] (const ndn::Name&) {}, id,
+      [this] (const auto& candidates) {
+        ++replacementCoverage;
+        return !candidates.empty();
+      },
+      {}, std::nullopt, {}, {}, {}, {providerB});
+  }
+
+  void
+  checkReplacement()
+  {
+    BOOST_REQUIRE_EQUAL(replacement, id);
+    BOOST_REQUIRE_EQUAL(user.getPendingCallCount(), 1U);
+    BOOST_CHECK_EQUAL(originalClosures, 0U);
+    BOOST_CHECK_EQUAL(replacementCoverage, 0U);
+    BOOST_CHECK_EQUAL(user.getPendingRequestAckCount(id), 0U);
+    BOOST_CHECK(user.closedAckDigest(id).empty());
+    BOOST_REQUIRE(closures.empty());
+
+    spec231DeliverAck(*this, published, id, providerB);
+    pumpFace(face, ndn::time::milliseconds(30));
+    BOOST_CHECK_EQUAL(originalClosures, 0U);
+    BOOST_CHECK_EQUAL(replacementCoverage, 1U);
+    BOOST_REQUIRE_EQUAL(closures.size(), 1U);
+    BOOST_REQUIRE_EQUAL(closures.front().candidates.size(), 1U);
+    BOOST_CHECK_EQUAL(closures.front().candidates.front().providerName, providerB);
+    BOOST_CHECK(user.CancelCollaboration(id));
+  }
+
+  ControlledClock clock{10'000'000};
+  RequestMessage published;
+  ndn::Name id;
+  ndn::Name replacement;
+  size_t originalClosures = 0;
+  size_t replacementCoverage = 0;
+  std::vector<CollaborationAckClosure> closures;
 };
 
 /** Seed the per-service recent-ACK count through the production offer path. */
@@ -629,6 +699,74 @@ BOOST_FIXTURE_TEST_CASE(Spec301CancellationKeepsReplacementCall, Spec301Deferred
     BOOST_CHECK(!user.planCommitted(id));
     BOOST_CHECK(user.CancelCollaboration(id));
   }
+}
+
+BOOST_FIXTURE_TEST_CASE(Spec301DependencyScopeAdmission, Spec301DeferredFixture)
+{
+  std::map<ndn::Name, CollaborationAssignmentEnvelope> received;
+  size_t publications = 0;
+  user.setLocalPublicationHandler([&] (const auto&, const ndn::Buffer& wire) {
+    ++publications;
+    ServiceSelectionMessage selection;
+    BOOST_REQUIRE(selection.WireDecode(ndn::Block(wire)));
+    BOOST_REQUIRE_EQUAL(selection.getProviderEntries().size(), 1U);
+    const auto& entry = selection.getProviderEntries().front();
+    BOOST_REQUIRE(decodeCollaborationAssignmentEnvelope(
+      entry.assignmentPayload, received[entry.providerName]));
+  });
+  collectAcks({providerA, providerB});
+  auto plan = spec231Plan(service);
+  auto reader = plan.roles.front();
+  reader.role = "reader";
+  reader.minProviders = 0;
+  plan.roles.push_back(reader);
+  auto producer = Spec231PlanSelection().select(closure->candidates, plan.roles).at(0);
+  auto consumer = producer;
+  consumer.role = reader.role;
+  consumer.ack = closure->candidates.back();
+  consumer.provider = consumer.ack.providerName;
+  BOOST_REQUIRE_NE(producer.provider, consumer.provider);
+  plan.dependencies.push_back({{"worker"}, {"reader"}, "frame", ndn::Name("/frame"), true});
+  plan.setSelectedParticipants({producer, consumer});
+  const auto reject = [&] (const CollaborationPlan& proposed) {
+    BOOST_CHECK_THROW(user.CommitCollaborationPlan(id, closure->digest, proposed),
+                      std::invalid_argument);
+    BOOST_REQUIRE(!user.planCommitted(id));
+    BOOST_REQUIRE_EQUAL(publications, 0U);
+  };
+  auto missing = plan;
+  missing.setSelectedParticipants({producer});
+  reject(missing); // Optional role, but the dependency requires it.
+  auto partial = plan;
+  partial.keyScopes.push_back({"frame", {"worker"}});
+  reject(partial); // Do not silently add the excluded consumer.
+  auto unknown = plan;
+  unknown.keyScopes.push_back({"control", {"typo"}});
+  reject(unknown);
+  auto duplicate = plan;
+  duplicate.keyScopes = {{"frame", {"worker", "reader"}}, {"frame", {"worker"}}};
+  reject(duplicate);
+
+  // A required role-only dependency adds no second scope. A feedback
+  // edge is legal and may use the same material in the other direction.
+  plan.dependencies.push_back({{"reader"}, {"worker"}, "frame", ndn::Name("/ack"), true});
+  plan.dependencies.push_back({{"worker"}, {"reader"}, {}, ndn::Name("/manifest"), true});
+  plan.keyScopes.push_back({"control", {"reader"}});
+  const std::string ref = "scopeKeyData.frame=/user/frame-key;";
+  plan.sharedAssignmentMetadata = ndn::Buffer(ref.begin(), ref.end());
+  BOOST_REQUIRE(user.CommitCollaborationPlan(id, closure->digest, plan));
+  BOOST_REQUIRE_EQUAL(received.size(), 2U);
+  const auto& a = received.at(producer.provider);
+  const auto& b = received.at(consumer.provider);
+  BOOST_CHECK_EQUAL(a.scopeKeys.size(), 1U);
+  BOOST_CHECK_EQUAL(b.scopeKeys.size(), 2U);
+  BOOST_CHECK(b.scopeKeys.count("control"));
+  BOOST_CHECK(a.scopeKeys.at("frame") == b.scopeKeys.at("frame"));
+  BOOST_CHECK_EQUAL(a.scopeKeyDataNames.at("frame"), ndn::Name("/user/frame-key"));
+  BOOST_CHECK_EQUAL(b.scopeKeyDataNames.at("frame"), ndn::Name("/user/frame-key"));
+  BOOST_CHECK(user.CommitCollaborationPlan(id, closure->digest, plan));
+  BOOST_CHECK_EQUAL(publications, 2U);
+  BOOST_CHECK(user.CancelCollaboration(id));
 }
 
 BOOST_FIXTURE_TEST_CASE(Spec301StreamRequiresOneSelectedTerminal, Spec301DeferredFixture)
@@ -1201,6 +1339,92 @@ BOOST_FIXTURE_TEST_CASE(CollaborationCoverageCancelStopsAckProcessing, AckWindow
   BOOST_CHECK(!closure.has_value());
   BOOST_CHECK_EQUAL(selections, 0U);
   BOOST_CHECK_EQUAL(user.getPendingCallCount(), 0U);
+}
+
+BOOST_FIXTURE_TEST_CASE(Spec301AckMatchedKeepsReplacementWindow, Spec301ReplacementFixture)
+{
+  start([] (const auto&) { return true; });
+  user.setRequestLifecycleCallback([this] (const auto& event) {
+    if (event.state == ServiceUser::RequestLifecycleState::ACK_MATCHED && event.requestId == id) {
+      replace();
+    }
+  });
+  spec231DeliverAck(*this, published, id, providerA);
+  pumpFace(face, ndn::time::milliseconds(30));
+  user.setRequestLifecycleCallback({});
+  checkReplacement();
+}
+
+BOOST_FIXTURE_TEST_CASE(Spec301CoverageKeepsReplacementWindow, Spec301ReplacementFixture)
+{
+  start([this] (const auto&) {
+    replace();
+    return true;
+  });
+  spec231DeliverAck(*this, published, id, providerA);
+  pumpFace(face, ndn::time::milliseconds(30));
+  checkReplacement();
+}
+
+BOOST_FIXTURE_TEST_CASE(Spec301DeferredTimerKeepsReplacementWindow, Spec301ReplacementFixture)
+{
+  start([] (const auto&) { return true; });
+  // One other decrypt keeps early coverage waiting on the 20 ms retry.
+  user.markAckDecryptInFlight(id);
+  spec231DeliverAck(*this, published, id, providerA);
+  pumpFace(face, ndn::time::milliseconds(30));
+  BOOST_REQUIRE_EQUAL(user.ackDecryptsInFlight(id), 1U);
+  BOOST_REQUIRE(user.hasDeferredAckSelection(id));
+  replace();
+  pumpFace(face, ndn::time::milliseconds(50));
+  checkReplacement();
+}
+
+BOOST_FIXTURE_TEST_CASE(Spec301QueuedAckKeepsSameProviderWindow, Spec301ReplacementFixture)
+{
+  for (bool corrupt : {false, true}) {
+    BOOST_TEST_CONTEXT("old ACK authentication failure " << corrupt) {
+      closures.clear();
+      start({});
+      spec231DeliverAck(*this, published, id, providerA, corrupt);
+      BOOST_REQUIRE_EQUAL(user.ackDecryptsInFlight(id), 1U);
+      BOOST_REQUIRE(user.CancelCollaboration(id));
+      replacement = user.BeginCollaborationWithProviders(service, ndn::Buffer{2}, 1000, 5000,
+        [this] (const CollaborationAckClosure& value) { closures.push_back(value); },
+        [] (const ResponseMessage&) {}, [] (const ndn::Name&) {}, id, {},
+        {}, std::nullopt, {}, {}, {}, {providerA});
+      BOOST_REQUIRE_EQUAL(replacement, id);
+
+      // Both requests name A. Its new ACK must keep the replacement
+      // window open until its own authenticated completion reaches the Face.
+      const auto deliverNew = [this] {
+        const auto ack = makeSuccessAckForRequest(published, "replacement-offer");
+        user.deliverEncryptedAckPublicationForTest(providerA, service, id, ack,
+                                                   keyChain, providerACert);
+        BOOST_REQUIRE_EQUAL(user.ackDecryptsInFlight(id), 1U);
+        clock.nowUs = user.ackWindowBounds(id).second;
+        BOOST_CHECK(!user.expireAckWindowForTest(id));
+        BOOST_REQUIRE(closures.empty());
+      };
+      // Authentication failures take an extra trip through the Face queue.
+      // In either order the old completion runs before the new one.
+      if (corrupt) {
+        boost::asio::post(face.getIoContext(), deliverNew);
+      }
+      else {
+        deliverNew();
+      }
+      pumpFace(face, ndn::time::milliseconds(50));
+      BOOST_CHECK_EQUAL(originalClosures, 0U);
+      BOOST_CHECK_EQUAL(user.ackDecryptsInFlight(id), 0U);
+      BOOST_REQUIRE_EQUAL(closures.size(), 1U);
+      BOOST_REQUIRE_EQUAL(closures.front().candidates.size(), 1U);
+      const auto& only = closures.front().candidates.front();
+      BOOST_CHECK_EQUAL(only.providerName, providerA);
+      BOOST_CHECK_EQUAL(only.ack.getProviderToken(), "replacement-offer");
+      BOOST_REQUIRE(user.CancelCollaboration(id));
+    }
+  }
 }
 
 BOOST_FIXTURE_TEST_CASE(CustomEmptyDecisionReleasesAdmission, AckWindowFixture)

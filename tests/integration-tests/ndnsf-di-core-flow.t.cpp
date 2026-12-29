@@ -13921,6 +13921,321 @@ BOOST_AUTO_TEST_CASE(PreconfiguredEnvironmentRunsFourProviderRoleSplitCollaborat
   environment.resetRequest(scope);
 }
 
+static void
+runSharedScopeProjection(bool deferred, bool partialReference = false)
+{
+  class IdentitySelection final : public ParticipantSelectionPolicy
+  {
+  public:
+    std::vector<SelectedParticipant>
+    select(const std::vector<AckCandidate>& candidates,
+           const std::vector<CollaborationRoleSpec>& roles) const override
+    {
+      if (roles.size() != 3)
+        return {};
+      std::vector<SelectedParticipant> selected;
+      for (size_t i = 0; i < names.size(); ++i) {
+        const auto& role = roles[i < 2 ? 0 : i - 1];
+        const auto ack = std::find_if(candidates.begin(), candidates.end(),
+          [&](const auto& candidate) {
+            return candidate.providerName == names[i] && candidate.serviceName == role.service &&
+                   candidate.ack.getStatus();
+          });
+        if (ack == candidates.end())
+          return {};
+        selected.push_back({role.role, role.service, names[i], role.requiredArtifact,
+                            false, 0, role.assignmentPayload, *ack, {}});
+      }
+      complete = true;
+      return selected;
+    }
+
+    mutable std::atomic<bool> complete{false};
+    std::array<ndn::Name, 4> names;
+  };
+
+  const ndn::Name requestId(deferred ? "/deferred-shared-scope" : "/preplanned-shared-scope");
+  const auto selector = std::make_shared<IdentitySelection>();
+  CollaborationPlan plan;
+  plan.ackCollectionTimeMs = 500;
+  plan.timeoutMs = 3000;
+  test::BootstrapProfile profile;
+  profile.serviceName = ndn::Name("/Inference/NativeTracer");
+  profile.providerCount = selector->names.size();
+  for (const std::string label : {"Source", "Relay", "Sink"}) {
+    CollaborationRoleSpec role;
+    role.role = label;
+    role.service = profile.serviceName;
+    role.requiredArtifact = ndn::Name("/artifact").append(label);
+    role.minProviders = role.maxProviders = label == "Source" ? 2 : 1;
+    const auto text = "roleProvider.Sink=/wrong;artifact=/wrong;label=" + label + ";";
+    role.assignmentPayload = ndn::Buffer(text.begin(), text.end());
+    plan.roles.push_back(std::move(role));
+  }
+  // Both edges contribute members to the implicit scope. Only Sink has a second grant.
+  plan.dependencies = {{{"Source"}, {"Relay"}, "shared", ndn::Name("/features"), true},
+                       {{"Relay"}, {"Sink"}, "shared", ndn::Name("/result"), true}};
+  plan.keyScopes = {{"sink-only", {"Sink"}}};
+
+  if (partialReference) {
+    const std::string ref = "scopeKeyData.shared=/user/shared-key;";
+    auto& bytes = plan.roles.back().assignmentPayload;
+    bytes.insert(bytes.end(), ref.begin(), ref.end());
+  }
+
+  struct Observation
+  {
+    size_t calls = 0;
+    bool v3 = false;
+    bool matchedAssignment = false;
+    bool completeBindings = false;
+    bool singletonsOnly = false;
+    bool emptyProfile = false;
+    std::map<KeyScope, ndn::Buffer> keys;
+  };
+  std::array<Observation, 4> observations;
+  std::mutex mutex;
+  std::atomic<bool> selected{false};
+  std::atomic<bool> committed{false};
+  std::atomic<bool> validReply{false};
+  std::atomic<bool> timedOut{false};
+  test::RequestScope scope;
+  test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  scope = environment.beginRequest(deferred ? "deferred-shared-scope" : "preplanned-shared-scope");
+  auto& names = selector->names;
+  for (size_t i = 0; i < names.size(); ++i)
+    names[i] = environment.provider(i).getName();
+  std::map<CollaborationRole, std::vector<ndn::Name>> bindings{
+    {"Source", {names[0], names[1]}}, {"Relay", {names[2]}}, {"Sink", {names[3]}}};
+  std::sort(bindings["Source"].begin(), bindings["Source"].end());
+  const std::map<CollaborationRole, ndn::Name> singles{{"Relay", names[2]}, {"Sink", names[3]}};
+  for (size_t i = 0; i < names.size(); ++i) {
+    const auto& expected = plan.roles[i < 2 ? 0 : i - 1];
+    environment.provider(i).addCollaborationHandler(profile.serviceName,
+      [&, i, expected, bindings, singles](ServiceProvider::CollaborationContext& context,
+                                         const RequestMessage& request) {
+        const auto& assignment = context.assignment();
+        context.publishFinalResponse(ndn::Buffer{static_cast<uint8_t>(i + 1)});
+        std::lock_guard<std::mutex> lock(mutex);
+        auto& seen = observations[i];
+        ++seen.calls;
+        seen.v3 = request.isInvocationV3();
+        seen.matchedAssignment = assignment.role == expected.role &&
+                                 assignment.assignedArtifact == expected.requiredArtifact &&
+                                 assignment.assignmentPayload == expected.assignmentPayload;
+        seen.completeBindings = assignment.selectedRoleProviders == bindings;
+        seen.singletonsOnly = assignment.roleProviders == singles;
+        seen.emptyProfile = assignment.inputAdmissionProfile.empty();
+        seen.keys = assignment.scopeKeys;
+      });
+  }
+
+  auto& user = environment.user();
+  if (!user.getControllerVersion(profile.serviceName))
+    installSignedFixtureStatus(environment);
+  environment.enableProductionIngressForTest();
+  BOOST_REQUIRE(user.usesInvocationV3());
+  user.setRequestLifecycleCallback([&](const auto& status) {
+    if (status.requestId == requestId &&
+        status.state == ServiceUser::RequestLifecycleState::PROVIDER_SELECTED)
+      selected = true;
+    if (status.state == ServiceUser::RequestLifecycleState::REQUEST_PUBLISHED &&
+        status.requestId == requestId)
+      environment.markRequestPublished(scope);
+  });
+  const auto onResponse = [&](const ResponseMessage& response) {
+    const ndn::Name sender(response.getProviderIdentity());
+    const auto source = std::find(names.begin(), names.end(), sender);
+    if (response.getStatus() && source != names.end() &&
+        response.getPayload() == ndn::Buffer{static_cast<uint8_t>(source - names.begin() + 1)})
+      validReply = true;
+  };
+  const auto onTimeout = [&](const ndn::Name&) { timedOut = true; };
+  ndn::Name returned;
+  if (deferred) {
+    returned = user.BeginCollaboration(
+      profile.serviceName, ndn::Buffer{1}, plan.ackCollectionTimeMs, plan.timeoutMs,
+      [&](const CollaborationAckClosure& closure) {
+        if (!closure.invocationV3 || closure.requestId != requestId)
+          return;
+        plan.setSelectedParticipants(selector->select(closure.candidates, plan.roles));
+        committed = user.CommitCollaborationPlan(requestId, closure.digest, std::move(plan));
+      }, onResponse, onTimeout, requestId);
+  }
+  else {
+    plan.participantSelector = selector;
+    returned = user.RequestCollaboration(profile.serviceName, ndn::Buffer{1}, std::move(plan),
+                                         onResponse, onTimeout, requestId);
+  }
+  BOOST_REQUIRE_EQUAL(returned, requestId);
+  environment.pumpUntilWithAttributeAuthority([&] {
+    std::lock_guard<std::mutex> lock(mutex);
+    return timedOut || (validReply && std::all_of(observations.begin(), observations.end(),
+                                                  [](const auto& seen) { return seen.calls > 0; }));
+  });
+  user.setRequestLifecycleCallback({});
+  user.CancelCollaboration(requestId);
+  user.clearVerifiedCollaborationData(requestId, "shared");
+  user.clearVerifiedCollaborationData(requestId, "sink-only");
+  BOOST_CHECK_EQUAL(user.getPendingCallCount(), 0U);
+  BOOST_CHECK(scope.requestPublished);
+  if (scope.requestPublished) {
+    environment.updateRequestResidue(scope, {});
+    environment.resetRequest(scope);
+  }
+  BOOST_REQUIRE(selector->complete.load());
+  if (partialReference) {
+    BOOST_CHECK(timedOut);
+    BOOST_CHECK(!selected);
+    BOOST_CHECK(!validReply);
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const auto& seen : observations)
+      BOOST_CHECK_EQUAL(seen.calls, 0U);
+    return;
+  }
+  BOOST_CHECK(selected);
+  if (deferred)
+    BOOST_CHECK(committed);
+  BOOST_CHECK(!timedOut);
+  BOOST_CHECK(validReply);
+  std::lock_guard<std::mutex> lock(mutex);
+  ndn::Buffer shared;
+  for (size_t i = 0; i < observations.size(); ++i) {
+    BOOST_TEST_CONTEXT("provider " << names[i]) {
+      const auto& seen = observations[i];
+      BOOST_CHECK_EQUAL(seen.calls, 1U);
+      BOOST_CHECK(seen.v3);
+      BOOST_CHECK(seen.matchedAssignment);
+      BOOST_CHECK(seen.completeBindings);
+      BOOST_CHECK(seen.singletonsOnly);
+      BOOST_CHECK(seen.emptyProfile);
+      BOOST_CHECK_EQUAL(seen.keys.size(), i == 3 ? 2U : 1U);
+      const auto key = seen.keys.find("shared");
+      BOOST_CHECK(key != seen.keys.end());
+      if (key != seen.keys.end()) {
+        BOOST_CHECK(!key->second.empty());
+        if (i == 0)
+          shared = key->second;
+        BOOST_CHECK(key->second == shared);
+      }
+      const auto sink = seen.keys.find("sink-only");
+      BOOST_CHECK_EQUAL(sink != seen.keys.end(), i == 3);
+      if (sink != seen.keys.end())
+        BOOST_CHECK(!sink->second.empty() && sink->second != shared);
+    }
+  }
+}
+
+BOOST_AUTO_TEST_CASE(PreplannedV3ProjectsSharedScopeAcrossRoles)
+{
+  runSharedScopeProjection(false);
+}
+
+BOOST_AUTO_TEST_CASE(DeferredV3ProjectsSharedScopeAcrossRoles)
+{
+  runSharedScopeProjection(true);
+}
+
+BOOST_AUTO_TEST_CASE(PreplannedV3RejectsPartialScopeReferences)
+{
+  runSharedScopeProjection(false, true);
+}
+
+BOOST_AUTO_TEST_CASE(PreplannedV3FetchesReferencedScopeWithLargeAssignment)
+{
+  const ndn::Name requestId("/preplanned-external-scope");
+  std::atomic<bool> replied{false}, timedOut{false};
+  std::mutex mutex;
+  size_t calls = 0;
+  bool v3 = false, noInlineKey = false;
+  ndn::Buffer restored;
+  std::map<KeyScope, ndn::Name> references;
+  std::optional<ServiceProvider::CollaborationPreparationFetchReceipt> receipt;
+  test::BootstrapProfile profile;
+  profile.serviceName = ndn::Name("/Inference/NativeTracer");
+  profile.providerCount = 1;
+  test::RequestScope scope;
+  test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  scope = environment.beginRequest("preplanned-external-scope");
+  environment.provider().addCollaborationHandler(profile.serviceName,
+    [&](ServiceProvider::CollaborationContext& context, const RequestMessage& request) {
+      const auto& assignment = context.assignment();
+      {
+        std::lock_guard<std::mutex> lock(mutex);
+        ++calls;
+        v3 = request.isInvocationV3();
+        noInlineKey = assignment.scopeKeys.empty();
+        restored = assignment.assignmentPayload;
+        references = assignment.scopeKeyDataNames;
+        receipt = assignment.preparationFetchReceipt;
+      }
+      context.publishFinalResponse(ndn::Buffer{0x42});
+    });
+  auto& user = environment.user();
+  if (!user.getControllerVersion(profile.serviceName))
+    installSignedFixtureStatus(environment);
+  environment.enableProductionIngressForTest();
+  BOOST_REQUIRE(user.usesInvocationV3());
+  const auto publication = user.prepareServiceRequest(profile.serviceName.toUri());
+  const std::vector<uint8_t> key(HybridMessageCrypto::MESSAGE_KEY_SIZE, 0x35);
+  const auto published = user.publishEncryptedLargeData(
+    publication, key, "scope-key-X", ndn::time::seconds(60));
+  BOOST_REQUIRE_MESSAGE(published.success, published.errorMessage);
+  BOOST_REQUIRE(!published.encryptedDataName.empty());
+
+  // Put the legacy per-member reference beyond the inline assignment limit.
+  const auto text = "padding=" + std::string(4096, 'x') +
+                    ";scopeKeyData.X=" + published.encryptedDataName.toUri() + ";";
+  const ndn::Buffer expected(text.begin(), text.end());
+  CollaborationPlan plan;
+  plan.ackCollectionTimeMs = 500;
+  plan.timeoutMs = 3000;
+  CollaborationRoleSpec role;
+  role.role = "Sink";
+  role.service = profile.serviceName;
+  plan.roles = {role};
+  plan.keyScopes = {{"X", {role.role}}};
+  plan.participantSelector = std::make_shared<StreamedNativeD2bSelection>(
+    std::map<std::string, ndn::Name>{{role.role, environment.provider().getName()}},
+    std::map<std::string, ndn::Buffer>{{role.role, expected}});
+  user.setRequestLifecycleCallback([&](const auto& status) {
+    if (status.requestId == requestId &&
+        status.state == ServiceUser::RequestLifecycleState::REQUEST_PUBLISHED)
+      environment.markRequestPublished(scope);
+  });
+  const auto returned = user.RequestCollaboration(
+    profile.serviceName, ndn::Buffer{1}, std::move(plan),
+    [&](const ResponseMessage& response) {
+      replied = response.getStatus() && response.getPayload() == ndn::Buffer{0x42};
+    }, [&](const ndn::Name&) { timedOut = true; }, requestId);
+  BOOST_REQUIRE_EQUAL(returned, requestId);
+  environment.pumpUntilWithAttributeAuthority([&] { return replied || timedOut; });
+  user.setRequestLifecycleCallback({});
+  user.CancelCollaboration(requestId);
+  user.clearVerifiedCollaborationData(requestId, "X");
+  BOOST_CHECK_EQUAL(user.getPendingCallCount(), 0U);
+  BOOST_REQUIRE(scope.requestPublished);
+  environment.updateRequestResidue(scope, {});
+  environment.resetRequest(scope);
+  BOOST_CHECK(!timedOut);
+  BOOST_CHECK(replied);
+  std::lock_guard<std::mutex> lock(mutex);
+  BOOST_CHECK_EQUAL(calls, 1U);
+  BOOST_CHECK(v3);
+  BOOST_CHECK(noInlineKey);
+  BOOST_CHECK(restored == expected);
+  const std::map<KeyScope, ndn::Name> expectedRefs{{"X", published.encryptedDataName}};
+  BOOST_CHECK(references == expectedRefs);
+  BOOST_REQUIRE(receipt);
+  BOOST_CHECK(receipt->complete);
+  BOOST_CHECK_EQUAL(receipt->assignmentObjects, 1U);
+  BOOST_CHECK_EQUAL(receipt->assignmentBytes, expected.size());
+  BOOST_CHECK_EQUAL(receipt->scopeKeyObjects, 1U);
+  BOOST_CHECK_EQUAL(receipt->scopeKeyBytes, key.size());
+}
+
 BOOST_AUTO_TEST_CASE(PreconfiguredEnvironmentRunsSameProviderMultiRoleCollaboration)
 {
   ndn_service_framework::test::BootstrapProfile profile;
