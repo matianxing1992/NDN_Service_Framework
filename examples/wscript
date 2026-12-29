@@ -18,6 +18,14 @@ def build(bld):
                 use='ndn-service-framework NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD DL',
                 linkflags=['-Wl,-rpath,$ORIGIN/..'],
                 install_path='${BINDIR}')
+    bld.program(name='ndnsf-pair',
+                target='ndnsf-pair',
+                source=['ndnsf-pair.cpp'],
+                rpath=[runtime_libdir],
+                includes=['..'],
+                use='ndn-service-framework NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD DL',
+                linkflags=['-Wl,-rpath,$ORIGIN/..'],
+                install_path='${BINDIR}')
 
     if 'uav' in bld.env.NDNSF_COMPONENTS:
         bld.program(name='App_Provider',
