@@ -1,5 +1,6 @@
 #include "ndnsf-di/api.hpp"
 #include "interruptible-preparation.hpp"
+#include "stream-event-poll.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/wan/wan-generation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
@@ -2382,33 +2383,9 @@ run(int argc, char** argv, bool& drainFailed)
                     << " request=" << handle.id() << std::endl;
           livePendingReported = true;
         }
-        std::optional<Event> event;
-        try {
-          event = reader.next(wait);
-        }
-        catch (const DiError& error) {
-          // EventReader::next reports a bounded local read timeout as
-          // WAIT_TIMEOUT.  A streamed request may legitimately remain quiet
-          // while ACK/Selection completes authenticated material fetch and
-          // runner assembly; only the absolute request deadline is terminal.
-          if (error.code() != "WAIT_TIMEOUT")
-            throw;
-          if (handle.status() == RequestStatus::Pending)
-            continue;
-          result = handle.result(std::chrono::milliseconds(0));
-          throw std::runtime_error(
-            "NATIVE_STREAM_ORACLE_FAILED: terminal event missing");
-        }
-        if (!event) {
-          // A local read timeout is not EOF.  Continue until the business
-          // deadline; a failed handle is surfaced by result() below.
-          if (handle.status() != RequestStatus::Pending) {
-            result = handle.result(std::chrono::milliseconds(0));
-            throw std::runtime_error(
-              "NATIVE_STREAM_ORACLE_FAILED: terminal event missing");
-          }
+        auto event = ndnsf::examples::pollStreamEvent([&] { return reader.next(wait); });
+        if (!event)
           continue;
-        }
         if (event->terminal) {
           terminalSeen = true;
           if (diagnosticOutputEnabled())

@@ -3030,6 +3030,9 @@ namespace ndn_service_framework
         opts.publicationFetchRetries =
             std::max(0, intEnvOrDefault("NDNSF_SVS_PUBLICATION_FETCH_RETRIES",
                                         opts.publicationFetchRetries));
+        // A departed publisher can no longer answer mapping queries. Bound
+        // retries for those queries just as we do for the publications.
+        opts.mappingRetries = opts.publicationFetchRetries;
         opts.publicationFetchInnerRetries =
             std::max(0, intEnvOrDefault("NDNSF_SVS_PUBLICATION_FETCH_INNER_RETRIES",
                                         opts.publicationFetchInnerRetries));
@@ -3185,7 +3188,12 @@ namespace ndn_service_framework
 
     void ServiceUser::init()
     {
-        registerNDNSFMessages();
+        // A restarted user may immediately receive many old Sync Interests.
+        // Learn their vectors during bootstrap without filling the SVS update
+        // queue with lookups for replies to calls from the previous process.
+        if (m_replySubscriptions == ReplySubscriptions::DISABLED) {
+            m_replySubscriptions = ReplySubscriptions::PENDING;
+        }
     }
 
     void
@@ -5073,6 +5081,12 @@ namespace ndn_service_framework
             return;
         }
 
+        // Install all reply handlers on the Face thread before a publisher
+        // (including a synchronous one) can trigger the first reply.
+        if (m_replySubscriptions == ReplySubscriptions::PENDING && m_svsps) {
+            registerNDNSFMessages();
+            m_replySubscriptions = ReplySubscriptions::ACTIVE;
+        }
         pendingCall->second.admissionPublished = true;
         if (m_adaptiveAdmissionOptions.enabled) {
             ++m_adaptiveAdmissionInflight;

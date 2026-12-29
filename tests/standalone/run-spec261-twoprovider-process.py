@@ -24,8 +24,11 @@ parser.add_argument('--run-root', type=Path, default=None,
                     help='retain the raw run under this directory')
 parser.add_argument('--restart-provider2', action='store_true',
                     help='stop and restart the second Provider before a second request')
-parser.add_argument('--repeat', action='store_true',
-                    help='repeat the standard two-cut request with both Providers still running')
+repeat_mode = parser.add_mutually_exclusive_group()
+repeat_mode.add_argument('--repeat', action='store_true',
+                         help='issue two independent requests from the same Requester process')
+repeat_mode.add_argument('--restart-requester', action='store_true',
+                         help='start a new Requester for the second request with both Providers live')
 parser.add_argument('--no-local-nfd', action='store_true',
                     help='use external per-actor transports instead of a private NFD')
 parser.add_argument('--revoke', action='store_true',
@@ -73,9 +76,10 @@ if args.int8_weights and (args.memory_cut_pair or args.cross_candidate_links or
 if args.cross_candidate_links or args.int8_weights:
  args.compare_cuts = True
 wide_conv = args.memory_cut_pair or args.cross_candidate_links
-if args.repeat and (not args.compare_cuts or args.restart_provider2 or args.revoke or
-                    wide_conv or args.int8_weights or args.source_model):
- parser.error('--repeat requires stored --compare-cuts without restart or revocation')
+if (args.repeat or args.restart_requester) and (
+    not args.compare_cuts or args.restart_provider2 or args.revoke or
+    wide_conv or args.int8_weights or args.source_model):
+ parser.error('repeating requires stored --compare-cuts without Provider restart or revocation')
 if args.source_model and (not args.compare_cuts or wide_conv or args.int8_weights):
  parser.error('--source-model requires the standard --compare-cuts model')
 compare_placements = args.compare_cuts or args.whole_model_tp
@@ -640,6 +644,17 @@ try:
   if process.returncode != 0:
    raise SystemExit(process.returncode)
  request_once('requester', 'output.bin')
+ if args.restart_requester:
+  request_once('requester-warm', 'output-warm.bin')
+  ids = set()
+  for tag in ('requester', 'requester-warm'):
+   text = (run_root / (tag + '.log')).read_text()
+   request_id, = regex.findall(r'^NATIVE_REQUEST_SUCCEEDED request=(\S+) ', text, regex.M)
+   ids.add(request_id)
+   if text.count(f'NATIVE_NUMERICAL_ORACLE_PASS tensor=predictions values={len(oracle["float32"])}') != 1:
+    raise RuntimeError(f'{tag} did not verify the entire output exactly once')
+  if len(ids) != 2:
+   raise RuntimeError('the restarted Requester reused the previous request ID')
  if args.repeat:
   text = (run_root/'requester.log').read_text()
   if (text.count(f'NATIVE_NUMERICAL_ORACLE_PASS tensor=predictions values={len(oracle["float32"])}') != 2

@@ -465,6 +465,29 @@ BOOST_AUTO_TEST_CASE(ReaderWakesWithEventGapOnOverflow)
   BOOST_CHECK(runtime->drain(std::chrono::seconds(1)));
 }
 
+BOOST_AUTO_TEST_CASE(ReaderDrainsQueuedEventsAfterTimeoutAndCompletion)
+{
+  auto runtime = OperationRuntime::create();
+  OperationState<int, std::string> state(runtime);
+  auto reader = state.openReader();
+  const auto poll = std::chrono::milliseconds(0);
+  BOOST_CHECK_EXCEPTION(reader.next(poll), OperationError, [] (const OperationError& e) {
+    return e.code() == OperationErrorCode::Timeout;
+  });
+
+  // The request finishes after the local timeout and before the next poll.
+  BOOST_REQUIRE(state.publish("token", 5));
+  BOOST_REQUIRE(state.publish("terminal", 8));
+  BOOST_REQUIRE(state.complete(3));
+  BOOST_REQUIRE_EQUAL(state.result(poll), 3);
+  BOOST_CHECK(reader.next(poll) == "token");
+  BOOST_CHECK(reader.next(poll) == "terminal");
+  BOOST_CHECK(!reader.next(poll));
+  reader.close();
+  runtime->close();
+  BOOST_CHECK(runtime->drain(std::chrono::seconds(1)));
+}
+
 BOOST_AUTO_TEST_CASE(TerminalStateDoesNotTurnLatePublishIntoEventGap)
 {
   auto runtime = OperationRuntime::create();

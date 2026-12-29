@@ -563,6 +563,7 @@ namespace ndn_service_framework{
                         std::string trustSchemaPath);
 
             virtual ~ServiceUser();
+            /** Enable reply subscriptions. They become active before the first request is sent. */
             void init();
 
             /**
@@ -2327,6 +2328,8 @@ namespace ndn_service_framework{
             // bootstrap lifecycle.  Keep their refresh path fail-closed until
             // the fixture explicitly completes its bootstrap.
             bool m_isLocalMock = false;
+            enum class ReplySubscriptions : uint8_t { DISABLED, PENDING, ACTIVE };
+            ReplySubscriptions m_replySubscriptions = ReplySubscriptions::DISABLED;
             //ndn::nacabe::Producer nacProducer;
             ndn::nacabe::CacheProducer nacProducer;
             std::unique_ptr<ndn::nacabe::CacheProducer> m_testNacProducer;

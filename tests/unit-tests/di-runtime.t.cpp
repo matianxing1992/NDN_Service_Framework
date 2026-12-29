@@ -1,5 +1,6 @@
 #include "tests/fixtures/test-resource-paths.hpp"
 #include "examples/interruptible-preparation.hpp"
+#include "examples/stream-event-poll.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Runtime.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/api.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
@@ -500,6 +501,30 @@ publishMultipartPreparedFixture(ndn::KeyChain& keys,
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(DiRuntime)
+
+BOOST_AUTO_TEST_CASE(StreamPollDistinguishesLocalTimeoutFromEof)
+{
+  using ndnsf::di::DiError;
+  using ndnsf::di::Event;
+  using ndnsf::examples::pollStreamEvent;
+  std::optional<Event> queued;
+  const auto timedOut = pollStreamEvent([&] () -> std::optional<Event> {
+    // Completion queues a frame as the expired wait unwinds.
+    queued.emplace().terminal = true;
+    throw DiError("WAIT_TIMEOUT", "local", "wait", "poll expired");
+  });
+  BOOST_CHECK(!timedOut);
+  const auto next = pollStreamEvent([&] { return queued; });
+  BOOST_REQUIRE(next);
+  BOOST_CHECK(next->terminal);
+  BOOST_CHECK_EXCEPTION(pollStreamEvent([] { return std::optional<Event>{}; }),
+                        std::runtime_error, [] (const auto& error) {
+    return std::string(error.what()) == "NATIVE_STREAM_ORACLE_FAILED: terminal event missing";
+  });
+  BOOST_CHECK_EXCEPTION(pollStreamEvent([] () -> std::optional<Event> {
+    throw DiError("STREAM_GAP", "local", "events", "overflow");
+  }), DiError, [] (const auto& error) { return error.code() == "STREAM_GAP"; });
+}
 
 BOOST_AUTO_TEST_CASE(InterruptiblePreparationReturnsOrPropagatesWorkerFailure)
 {

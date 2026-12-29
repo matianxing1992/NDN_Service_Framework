@@ -6985,6 +6985,12 @@ LiveStreamConsumerHandle::schedule()
       uint64_t admittedGroups = 0;
       uint64_t futureLeadGroups = 0;
       const auto frontiers = m_resolver.frontiers();
+      const auto& definition = m_descriptor.definition;
+      const bool oneSamplePerBlock =
+        definition.contractVersion == STREAM_NAME_MAP_CONTRACT_VERSION_V2 &&
+        definition.mappingBlockCapacity == 1 && !definition.fec.enabled() &&
+        std::all_of(definition.sampleClasses.begin(), definition.sampleClasses.end(),
+                    [] (const auto& profile) { return profile.hardMaxSourceItems == 1; });
       const auto scheduleMappingWindow = [&] (uint64_t firstBlock) {
         const auto ahead = effectiveMappingAhead;
         // Keep the Mapping window anchored to authenticated payload progress,
@@ -7024,13 +7030,12 @@ LiveStreamConsumerHandle::schedule()
           const auto maximumLeadOffset =
             std::max<size_t>(1, m_descriptor.definition.mappingAheadBlocks) - 1;
           const auto boundedLeadOffset = std::min(offset, maximumLeadOffset);
-          // A nonzero offset is speculative control prefetch. Its position in
-          // the local scan is not a provider production timestamp, especially
-          // when a variable-size group spans Mapping blocks. Give every such
-          // block the complete declared Mapping-ahead horizon. Offset zero is
-          // the current gap and remains RTT-driven for fast loss recovery.
-          const auto leadPeriods = boundedLeadOffset == 0 ? size_t{0} :
-            m_descriptor.definition.mappingAheadBlocks;
+          // With one sample per block, each step ahead adds one production
+          // period. Waiting the full window for a nearby lost mapping stalls
+          // delivery of later samples whose mappings have already arrived.
+          // Grouped samples still need the full speculative horizon.
+          const auto leadPeriods = oneSamplePerBlock || boundedLeadOffset == 0
+            ? boundedLeadOffset : definition.mappingAheadBlocks;
           const auto blockLeadMs = static_cast<uint64_t>(std::ceil(
             static_cast<double>(leadPeriods) *
             m_descriptor.measuredSamplePeriodMs));

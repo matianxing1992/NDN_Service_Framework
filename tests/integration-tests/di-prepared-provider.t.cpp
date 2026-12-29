@@ -3,14 +3,18 @@
 #include "tests/fixtures/native-worker-location.hpp"
 #include "tests/boost-test.hpp"
 #include "tests/fixtures/test-resource-paths.hpp"
+#include "tests/fixtures/spec182/native-model-fixture.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Provider.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Runtime.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/RuntimeTestAccess.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionEvidence.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeGroupKeyAdmission.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-entry-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV3.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeRequestOptionsTransport.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeArtifactPolicyAuthority.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalOnnxAssembler.hpp"
@@ -23,8 +27,9 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ProtectedRuntime.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-capability.hpp"
+#include "fixture-controller-status.hpp"
 #include "ndnsf-integration-fixture.hpp"
-#include "ndn-service-framework/HybridMessageCrypto.hpp"
+#include "ndn-service-framework/common.hpp"
 #include "ndn-service-framework/NDNSFMessages.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
 
@@ -32,6 +37,7 @@
 
 #include <openssl/crypto.h>
 #include <openssl/evp.h>
+#include <openssl/pem.h>
 #include <ndn-cxx/security/signing-helpers.hpp>
 #include <ndn-cxx/security/verification-helpers.hpp>
 #include <ndn-cxx/util/segmenter.hpp>
@@ -39,6 +45,7 @@
 #include <ndn-cxx/util/scope.hpp>
 #include <ndn-cxx/util/io.hpp>
 
+#include <array>
 #include <chrono>
 #include <cctype>
 #include <condition_variable>
@@ -53,6 +60,8 @@
 #include <mutex>
 #include <atomic>
 #include <map>
+#include <memory>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
@@ -240,8 +249,40 @@ providerAssemblySourceIdentity(const std::vector<std::uint8_t>& source)
   return canonicalOnnxSourceIdentity(canonicalSource, control);
 }
 
+std::string
+signProviderOffer(const EvpKey& key, const std::string& digest)
+{
+  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> context(
+    EVP_MD_CTX_new(), EVP_MD_CTX_free);
+  std::array<unsigned char, 64> signature{};
+  std::array<unsigned char, 89> encoded{};
+  auto size = signature.size();
+  if (!context || EVP_DigestSignInit(context.get(), nullptr, nullptr, nullptr, key.get()) != 1 ||
+      EVP_DigestSign(context.get(), signature.data(), &size,
+                     reinterpret_cast<const unsigned char*>(digest.data()), digest.size()) != 1 ||
+      size != signature.size() || EVP_EncodeBlock(encoded.data(), signature.data(), 64) != 88)
+    throw std::runtime_error("provider fixture could not sign the offer");
+  return std::string(reinterpret_cast<const char*>(encoded.data()), 88);
+}
+
+std::string
+providerOfferPublicKey(const EvpKey& key)
+{
+  std::unique_ptr<BIO, decltype(&BIO_free)> bio(BIO_new(BIO_s_mem()), BIO_free);
+  if (!bio || PEM_write_bio_PUBKEY(bio.get(), key.get()) != 1)
+    throw std::runtime_error("provider fixture could not encode the offer public key");
+  char* data = nullptr;
+  const auto size = BIO_get_mem_data(bio.get(), &data);
+  if (size <= 0)
+    throw std::runtime_error("empty provider offer public key");
+  return std::string(data, static_cast<std::size_t>(size));
+}
+
 struct ProviderRequestProbeState
 {
+  std::optional<CollaborationAckClosure> closure;
+  NativeRecipientKeyMaterialV1 recipient;
+  std::shared_ptr<void> tableLease;
   std::mutex mutex;
   bool requestPublished = false;
   bool selectionSeen = false;
@@ -451,41 +492,208 @@ providerProjection(const ndn::Name& provider,
   return nativeSelectionProjectionV3ToJson(projection);
 }
 
-struct ProviderHybridPublication
+std::uint64_t
+providerEpochMs()
 {
-  HybridMessageKey key;
-  ndn::Buffer wire;
+  return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+struct ProviderAssignmentFixture
+{
+  static constexpr int ACK_MS = 200;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment& environment;
+  ServiceProvider::AckStrategyHandler ackHandler;
+  NativeOfferAdmission admission;
+  ndn::Name recipientCertificate;
+  NativeModelDescriptor model;
+  NativeRequestContract contract;
+  NativeApplicationInput input;
+
+  // Close the V3 ACK window before publishing any capsule. The table
+  // authenticates both digests, so they cannot be patched after publication.
+  std::string
+  begin(const std::shared_ptr<ProviderRequestProbeState>& probe, const ndn::Name& requestId,
+        const std::string& assignmentProjection, std::uint64_t deadline, int timeoutMs) const
+  {
+    auto& user = environment.user();
+    const auto serviceName = environment.profile().serviceName;
+    const auto providerName = environment.provider().getName();
+    user.setRequestLifecycleCallback([probe, requestId] (const auto& status) {
+      if (status.requestId != requestId)
+        return;
+      std::lock_guard<std::mutex> lock(probe->mutex);
+      if (status.state == ServiceUser::RequestLifecycleState::REQUEST_PUBLISHED)
+        probe->requestPublished = true;
+      if (status.state == ServiceUser::RequestLifecycleState::SELECTION_PUBLISHED)
+        probe->selectionSeen = true;
+    });
+
+    const auto encoded = ndnsf::di::detail::encodeNativeRequestEnvelopeForRuntime(
+      model, input, contract, requestId.toUri(), 1, deadline, std::nullopt, {},
+      std::nullopt, std::nullopt, {}, "INLINE");
+    BOOST_REQUIRE(encoded.discoveryPayload);
+    RequestCapabilities capabilities;
+    capabilities.setField(NATIVE_TENSOR_RECIPIENT_V1, "optional");
+    const auto returned = user.BeginCollaborationWithProviders(
+      serviceName, ndn::Buffer(encoded.wire.begin(), encoded.wire.end()), ACK_MS, timeoutMs,
+      [probe] (const CollaborationAckClosure& closure) {
+        std::lock_guard<std::mutex> lock(probe->mutex);
+        probe->closure = closure;
+      },
+      [probe] (const ResponseMessage& response) {
+        std::lock_guard<std::mutex> lock(probe->mutex);
+        if (!response.getStatus()) {
+          probe->responseFailure = response.getErrorInfo();
+          probe->failure = probe->responseFailure;
+        }
+        probe->responseSeen = response.getStatus();
+        probe->terminal = true;
+      },
+      [probe] (const ndn::Name&) {
+        std::lock_guard<std::mutex> lock(probe->mutex);
+        probe->failure = "request timed out";
+        probe->terminal = true;
+      }, requestId, {}, capabilities, std::nullopt, {}, {}, {}, {providerName}, {},
+      ndn::Buffer(encoded.discoveryPayload->begin(), encoded.discoveryPayload->end()));
+    BOOST_REQUIRE_EQUAL(returned, requestId);
+    environment.pumpUntilWithAttributeAuthority([&] {
+      std::lock_guard<std::mutex> lock(probe->mutex);
+      return probe->closure.has_value() || probe->terminal;
+    });
+    {
+      std::lock_guard<std::mutex> lock(probe->mutex);
+      BOOST_REQUIRE(probe->requestPublished);
+      BOOST_REQUIRE(probe->closure);
+    }
+    const auto& closed = *probe->closure;
+    BOOST_REQUIRE(closed.invocationV3);
+    BOOST_REQUIRE_EQUAL(closed.requestId, requestId);
+    BOOST_REQUIRE_EQUAL(closed.candidates.size(), 1U);
+    BOOST_REQUIRE_EQUAL(closed.candidates.front().providerName, providerName);
+    NativeOfferBindingContext context;
+    context.requestId = requestId.toUri();
+    context.attempt = 1;
+    context.serviceName = serviceName.toUri();
+    context.modelDigest = encoded.modelIntentDigest;
+    context.graphDigest = model.graphDigest;
+    context.deadlineMs = deadline;
+    context.requireTensorRecipient = true;
+    const NativeGroupKeyAdmission admitted(admission, closed.candidates, context, providerEpochMs());
+    const auto& offer = admitted.offer(providerName.toUri()).observation();
+    BOOST_REQUIRE_EQUAL(offer.bootEpoch, environment.provider().getProviderBootEpoch());
+    probe->recipient = admitted.recipient(providerName.toUri());
+    BOOST_REQUIRE_EQUAL(probe->recipient.certificateName, recipientCertificate);
+
+    auto wire = nativeParseJson(assignmentProjection);
+    wire["ack_closed_digest"] = closed.digest;
+    wire["offer_digest"] = offer.offerDigest;
+    wire.at("device_binding")["offer_digest"] = offer.offerDigest;
+    wire["request_contract_digest"] = encoded.requestContractDigest;
+    wire["deadline_ms"] = deadline;
+    return nativeCanonicalJson(wire);
+  }
+
+  void
+  commit(const std::shared_ptr<ProviderRequestProbeState>& probe,
+         const std::string& assignmentProjection, int timeoutMs, const ndn::Name& artifact,
+         const ndn::Name& artifactDataName, bool terminalOwner) const
+  {
+    const auto& closed = *probe->closure;
+    CollaborationRoleSpec role;
+    role.role = "/Backbone";
+    role.service = environment.profile().serviceName;
+    role.requiredArtifact = artifact;
+    role.terminalResponseOwner = terminalOwner;
+    CollaborationPlan plan;
+    plan.ackCollectionTimeMs = ACK_MS;
+    plan.timeoutMs = timeoutMs;
+    plan.roles = {role};
+    plan.setSelectedParticipants({{role.role, role.service,
+      closed.candidates.front().providerName, role.requiredArtifact,
+      false, 0, ndn::Buffer(assignmentProjection.begin(), assignmentProjection.end()),
+      closed.candidates.front(), artifactDataName}});
+    BOOST_REQUIRE(environment.user().CommitCollaborationPlan(
+      closed.requestId, closed.digest, std::move(plan)));
+    const auto done = [&] {
+      std::lock_guard<std::mutex> lock(probe->mutex);
+      return probe->terminal;
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+    while (!done() && std::chrono::steady_clock::now() < deadline)
+      environment.pumpUntilWithAttributeAuthority(done);
+    BOOST_REQUIRE_MESSAGE(done(), "provider request did not reach a terminal callback");
+    std::lock_guard<std::mutex> lock(probe->mutex);
+    BOOST_CHECK(probe->selectionSeen);
+  }
 };
 
-ProviderHybridPublication
-makeProviderPublication(const ndn::Name& messageName,
-                        const ndn::Name& serviceName,
-                        const ndn::Name& requestId,
-                        const ndn::Name& senderPrefix,
-                        const std::string& messageType,
-                        const ndn::Buffer& plaintext)
+ProviderAssignmentFixture
+makeProviderAssignment(ndn_service_framework::test::NdnsfIntegrationEnvironment& environment,
+                       const ndn::security::Certificate& providerCertificate,
+                       const std::string& modelName, const std::string& artifactDigest,
+                       const std::string& planDigest, const std::string& graphDigest,
+                       const std::string& requestPayload)
 {
-  HybridMessageCrypto crypto;
-  HybridCryptoCounters counters;
-  const auto key = crypto.getOrCreateSendKey(
-    serviceName, senderPrefix,
-    hybridAccessAttributeForName(messageName, serviceName),
-    messageType, counters);
-  const auto associatedData = hybridAssociatedData(
-    messageName, messageType, requestId, serviceName, senderPrefix,
-    key.keyId, key.epochId);
-  const auto encrypted = hybridAesGcmEncrypt(
-    key.key, ndn::span<const std::uint8_t>(plaintext.data(), plaintext.size()),
-    ndn::span<const std::uint8_t>(associatedData.data(), associatedData.size()));
-  HybridMessageEnvelope envelope;
-  envelope.setKeyId(key.keyId);
-  envelope.setEpochId(key.epochId);
-  envelope.setMessageType(messageType);
-  envelope.setNonce(encrypted.nonce);
-  envelope.setCipherText(encrypted.ciphertext);
-  envelope.setAuthTag(encrypted.tag);
-  const auto wire = envelope.WireEncode();
-  return {key, ndn::Buffer(wire.data(), wire.size())};
+  const auto serviceName = environment.profile().serviceName;
+  const auto providerName = environment.provider().getName();
+  const auto offerKey = makeEd25519Key('d');
+  NativeProviderOfferV3Config offerConfig;
+  offerConfig.provider = providerName.toUri();
+  offerConfig.service = serviceName.toUri();
+  offerConfig.bootEpoch = environment.provider().getProviderBootEpoch();
+  offerConfig.signerKeyId = nativePlanningDigest(publicKeyBytes(offerKey));
+  offerConfig.acceptedRoles = environment.profile().providerRoles;
+  offerConfig.backends = {"onnxruntime-cpu"};
+  offerConfig.hasModel = true;
+  offerConfig.signDigest = [offerKey] (const auto& digest) {
+    return signProviderOffer(offerKey, digest);
+  };
+  const auto recipientCert = getRsaEncryptionCertificateOrThrow(
+    environment.keyChain(), providerCertificate);
+  const auto& certWire = recipientCert.wireEncode();
+  const auto recipientWire = selectionGatedHex(
+    ndn::span<const std::uint8_t>(certWire.data(), certWire.size()));
+  const auto ackHandler = [offerConfig, recipientWire] (const RequestMessage& request) {
+    ServiceProvider::AckDecision decision;
+    if (!request.isInvocationV3() || request.getUserToken().empty() ||
+        !request.hasRequestCapabilities() ||
+        !request.getRequestCapabilities().hasField(NATIVE_TENSOR_RECIPIENT_V1))
+      return decision;
+    const auto payload = request.getPayload();
+    const auto issued = issueNativeProviderOfferV3(
+      {payload.begin(), payload.end()}, offerConfig, providerEpochMs(), recipientWire);
+    if (issued && issued->status) {
+      decision.status = true;
+      decision.message = issued->message;
+      decision.payload = ndn::Buffer(issued->payload.begin(), issued->payload.end());
+      decision.pendingStateTtlMs = issued->pendingStateTtlMs;
+    }
+    return decision;
+  };
+  const auto policyDigest = nativePlanningDigest("di-provider-oracle-policy");
+  const NativeJson trusted{{"provider", offerConfig.provider}, {"service", offerConfig.service},
+    {"keyLocatorPrefix", environment.provider().getSigningKeyName().toUri()},
+    {"certificateName", environment.provider().getSigningCertificateName().toUri()},
+    {"signerKeyId", offerConfig.signerKeyId}};
+  const auto policy = nativeCanonicalJson(NativeJson{
+    {"schema", "spec180-provider-offer-trust-v1"}, {"candidateId", "di-provider-oracle"},
+    {"candidateDigest", policyDigest}, {"trustSchema", environment.profile().trustSchemaPath},
+    {"entries", NativeJson::array({trusted})}});
+  const NativeOfferAdmission admission(policy,
+    {{offerConfig.signerKeyId, providerOfferPublicKey(offerKey)}}, policyDigest);
+  const auto model = ndnsf::di::fixture::completeModel({
+    modelName, artifactDigest, planDigest, graphDigest,
+    "onnx", "float32", "onnx", "1", {}, {}, std::nullopt});
+  const NativeRequestContract contract{serviceName.toUri(), "task", model.adapterId,
+    model.adapter.descriptorDigest(), planDigest, nativePlanningDigest("provider-task"),
+    "TOKEN_DIAGNOSTIC", {}};
+  NativeApplicationInput input;
+  input.taskName = contract.taskName;
+  input.inputSchemaDigest = model.adapter.inputSchemaDigest;
+  input.optionsSchemaDigest = model.adapter.optionsSchemaDigest;
+  input.payload.assign(requestPayload.begin(), requestPayload.end());
+  return {environment, ackHandler, admission, recipientCert.getName(), model, contract, input};
 }
 
 } // namespace
@@ -721,15 +929,13 @@ public:
 
 static std::weak_ptr<MessageValidator>
 runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
-                                                   bool restartHandler = false,
-                                                   bool includeStoredKeyTable = false,
-                                                   ProviderOracleMode mode = ProviderOracleMode::NORMAL,
-                                                   bool multipart = false)
+                                       bool restartHandler = false,
+                                       bool includeStoredKeyTable = false,
+                                       ProviderOracleMode mode = ProviderOracleMode::NORMAL,
+                                       bool multipart = false)
 {
-  // This C++ ingress fixture uses the production Provider::serve path.  The
-  // only test seam injects an already-bootstrapped Core owner and a
-  // deterministic runner factory; Selection, registration, preparation and
-  // Response still traverse the production CollaborationContext.
+  // Exercise Provider::serve with fixture credentials, a signed V3 offer and
+  // a deterministic runner. Selection and Response use Core's CollaborationContext.
   ndn_service_framework::test::BootstrapProfile profile;
   profile.serviceName = ndn::Name("/Inference/DiProviderOracle");
   profile.providerRoles = {"/Backbone"};
@@ -737,8 +943,9 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
   profile.providerFacesHaveDedicatedIoWorkers = true;
   ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
   environment.bootstrap();
-  environment.user().setUseTokens(false);
-  environment.provider().setUseTokens(false);
+  installSignedFixtureStatus(environment);
+  BOOST_REQUIRE(environment.user().getUseTokens());
+  BOOST_REQUIRE(environment.provider().getUseTokens());
   const auto validatorLifetime = ProviderOwnershipProbe::messageValidator(environment.provider());
 
   const auto serviceName = environment.profile().serviceName;
@@ -776,9 +983,7 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
   grantRequest.modelManifestDigest = planDigest;
   grantRequest.protectionEpoch = protectionEpoch;
   grantRequest.issuedAtMs = 1;
-  const auto nowMs = static_cast<std::uint64_t>(
-    std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count());
+  const auto nowMs = providerEpochMs();
   const auto issuedGrant = NativeArtifactGrantIssuer(issuerConfig).issue(
     grantRequest.sign(*requesterPrivate), nowMs, nowMs + 60'000);
   auto assignmentProjection = providerProjection(
@@ -1053,6 +1258,7 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
     }
     return storedFixtures.emplace(fault, std::move(fixture)).first->second;
   };
+  auto probe = std::make_shared<ProviderRequestProbeState>();
   const auto attachStoredKeyTable = [&] (const std::string& fullWire,
                                          bool useWrongRecipientKey,
                                          bool injectPublisherFailure = false,
@@ -1081,21 +1287,16 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
       storedReads->expectedByRequest[projection.requestId] = {fixture.payloadName, fixture.plaintext};
     }
 
-    const auto certificatePublicKey = useWrongRecipientKey
-      ? environment.keyChain().getPib().getIdentity(requesterName)
-          .getDefaultKey().getDefaultCertificate().getPublicKey()
-      : providerCertificate.getPublicKey();
-    const auto certificatePublicKeyDigest = nativePlanningDigest(
-      std::string(reinterpret_cast<const char*>(providerCertificate.getPublicKey().data()),
-                  providerCertificate.getPublicKey().size()));
-    NativeRecipientKeyMaterialV1 recipient;
-    recipient.certificateName = providerCertificate.getName();
-    recipient.publicKeyDigest = certificatePublicKeyDigest;
-    recipient.publicKey.assign(certificatePublicKey.begin(), certificatePublicKey.end());
-
-    const auto now = static_cast<std::uint64_t>(
-      std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::system_clock::now().time_since_epoch()).count());
+    auto recipient = probe->recipient;
+    if (useWrongRecipientKey) {
+      // Preserve the admitted identity and digest. Only encapsulate for a different key.
+      const auto other = environment.keyChain().getPib().getIdentity(requesterName)
+        .getDefaultKey().getDefaultCertificate();
+      const auto bytes = other.getPublicKey();
+      BOOST_REQUIRE_NE(nativePlanningDigest(bytes.data(), bytes.size()), recipient.publicKeyDigest);
+      recipient.publicKey.assign(bytes.begin(), bytes.end());
+    }
+    const auto now = providerEpochMs();
     const auto expiresAtMs = std::min(projection.deadlineMs, now + 30'000);
     const auto context = nativeModelObjectKeyContext(projection, requesterName, serviceName,
       bootId, recipient.certificateName, recipient.publicKeyDigest, expiresAtMs, now);
@@ -1236,6 +1437,8 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
       std::rethrow_exception(pumpFailure);
     const auto publication = publishResult.get();
     BOOST_REQUIRE(publication.success);
+    BOOST_REQUIRE(publication.servingLease);
+    probe->tableLease = publication.servingLease;
     auto reference = NativeJson{
       {"schema", "ndnsf-di-stored-model-object-keys-reference-v1"},
       {"dataName", publication.encryptedDataName.toUri(ndn::name::UriFormat::CANONICAL)},
@@ -1247,6 +1450,9 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
     wire["model_key_path"] = {"fixture-llm", "0.6b", "int4", "test-r1"};
     return nativeCanonicalJson(wire);
   };
+  const auto assignment = makeProviderAssignment(environment, providerCertificate,
+    fixtureModel.at("modelName").get<std::string>(), artifactDigest, planDigest,
+    planDigest, "provider-input");
   const auto makeFacade = [&] {
     return Provider::fromServiceProviderForTest(
     environment.providerFace(), environment.provider(), environment.keyChain(),
@@ -1294,7 +1500,7 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
         verifiedRoleOwners->push_back(projection.fixedRoleOwner);
       }
       return runtime;
-    });
+    }, assignment.ackHandler);
   };
   auto facade = makeFacade();
   environment.enableProductionIngressForTest();
@@ -1304,19 +1510,8 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
     facade.stop();
     (void)facade.drain(std::chrono::seconds(2));
   });
-  environment.provider().markHybridResponseKeyWrappedForTest(serviceName);
-  const auto ackKey = environment.provider().prepareHybridSendKeyForTest(
-    serviceName, "ACK");
-  const auto responseKey = environment.provider().prepareHybridSendKeyForTest(
-    serviceName, "RESPONSE");
-  environment.user().cacheHybridReceiveKeyForTest(
-    ackKey.keyId, ackKey.epochId, ackKey.key);
-  environment.user().cacheHybridReceiveKeyForTest(
-    responseKey.keyId, responseKey.epochId, responseKey.key);
-  const auto selectionKey = environment.user().prepareHybridSendKeyForTest(
-    serviceName, "SELECTION");
-  environment.provider().cacheHybridReceiveKeyForTest(
-    selectionKey.keyId, selectionKey.epochId, selectionKey.key);
+  BOOST_REQUIRE(environment.user().usesInvocationV3());
+  BOOST_REQUIRE(registration.valid());
 
   NativeFixedRoleAssignmentCache userFixedRoles;
   std::atomic<unsigned> fixedSourceInterests{0};
@@ -1384,7 +1579,41 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
     }
     return nativeSelectionInvocationV2ToJson(projection, *fixed, source.get());
   };
-  assignmentProjection = referenceAssignment(assignmentProjection);
+  // User timeout callbacks may omit the Provider's rejection reason. Observe
+  // the real status query and read the matching authoritative Core snapshot.
+  const ndn::signal::ScopedConnection statusObserver = environment.userFace().onSendInterest.connect(
+    [&] (const ndn::Interest& interest) {
+      const auto query = parseSelectionStatusQueryName(interest, providerName);
+      if (!query || query->providerName != providerName || query->serviceName != serviceName)
+        return;
+      const auto status = environment.provider().getSelectionExecutionStatus(query->selectionDigest);
+      if (!status || status->state != SelectionExecutionState::Failed)
+        return;
+      if (status->requestId == requestId) {
+        std::lock_guard<std::mutex> lock(probe->mutex);
+        probe->providerFailure = status->message;
+      }
+    });
+  const auto probeFailure = [] (const std::shared_ptr<ProviderRequestProbeState>& state) {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    return state->failure;
+  };
+  const auto probeResponseSeen = [] (const std::shared_ptr<ProviderRequestProbeState>& state) {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    return state->responseSeen;
+  };
+  const auto stopObserving = ndn::make_scope_exit([&] {
+    environment.user().setRequestLifecycleCallback({});
+  });
+  const auto beginAssignment = [&] (int timeoutMs) {
+    assignmentProjection = referenceAssignment(assignment.begin(
+      probe, requestId, assignmentProjection, nowMs + 60'000, timeoutMs));
+  };
+  const auto commitAssignment = [&] (int timeoutMs) {
+    assignment.commit(probe, assignmentProjection, timeoutMs,
+      ndn::Name("/spec185/provider/oracle"), {}, mode != ProviderOracleMode::NONTERMINAL);
+  };
+  beginAssignment(4000);
   if (includeStoredKeyTable) {
     BOOST_CHECK_EXCEPTION(attachStoredKeyTable(assignmentProjection, false, true),
       std::runtime_error, [] (const std::runtime_error& error) {
@@ -1398,160 +1627,7 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
     }
     assignmentProjection = attachStoredKeyTable(assignmentProjection, false);
   }
-
-  auto probe = std::make_shared<ProviderRequestProbeState>();
-  std::mutex probeRegistryMutex;
-  std::map<std::string, std::shared_ptr<ProviderRequestProbeState>> probeRegistry;
-  const auto registerProbe = [&] (const ndn::Name& id,
-                                  const std::shared_ptr<ProviderRequestProbeState>& state) {
-    std::lock_guard<std::mutex> lock(probeRegistryMutex);
-    probeRegistry[id.toUri()] = state;
-  };
-  const auto lookupProbe = [&] (const ndn::Name& id) {
-    std::lock_guard<std::mutex> lock(probeRegistryMutex);
-    const auto found = probeRegistry.find(id.toUri());
-    return found == probeRegistry.end() ?
-      std::shared_ptr<ProviderRequestProbeState>() : found->second;
-  };
-  // User timeout callbacks may omit the Provider's rejection reason. Observe
-  // the real status query and read the matching authoritative Core snapshot.
-  const ndn::signal::ScopedConnection statusObserver = environment.userFace().onSendInterest.connect(
-    [&, lookupProbe] (const ndn::Interest& interest) {
-      const auto query = parseSelectionStatusQueryName(interest, providerName);
-      if (!query || query->providerName != providerName || query->serviceName != serviceName)
-        return;
-      const auto status = environment.provider().getSelectionExecutionStatus(query->selectionDigest);
-      if (!status || status->state != SelectionExecutionState::Failed)
-        return;
-      if (const auto state = lookupProbe(status->requestId)) {
-        std::lock_guard<std::mutex> lock(state->mutex);
-        state->providerFailure = status->message;
-      }
-    });
-  const auto probeDone = [] (const std::shared_ptr<ProviderRequestProbeState>& state) {
-    std::lock_guard<std::mutex> lock(state->mutex);
-    return state->terminal;
-  };
-  const auto probeFailure = [] (const std::shared_ptr<ProviderRequestProbeState>& state) {
-    std::lock_guard<std::mutex> lock(state->mutex);
-    return state->failure;
-  };
-  const auto probeRequestPublished = [] (const std::shared_ptr<ProviderRequestProbeState>& state) {
-    std::lock_guard<std::mutex> lock(state->mutex);
-    return state->requestPublished;
-  };
-  const auto probeSelectionSeen = [] (const std::shared_ptr<ProviderRequestProbeState>& state) {
-    std::lock_guard<std::mutex> lock(state->mutex);
-    return state->selectionSeen;
-  };
-  const auto probeResponseSeen = [] (const std::shared_ptr<ProviderRequestProbeState>& state) {
-    std::lock_guard<std::mutex> lock(state->mutex);
-    return state->responseSeen;
-  };
-  const auto pumpProbeTerminal = [&] (const std::shared_ptr<ProviderRequestProbeState>& state) {
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(6);
-    while (!probeDone(state) && std::chrono::steady_clock::now() < deadline)
-      environment.pumpUntil([&] { return probeDone(state); });
-    BOOST_REQUIRE_MESSAGE(probeDone(state), "provider request did not reach a terminal callback");
-  };
-  registerProbe(requestId, probe);
-  environment.user().setRequestPublisher(
-    [&, lookupProbe] (const ndn::Name& requestIdForPublish,
-         const ndn::Name& requestName,
-         const std::vector<ndn::Name>& providers,
-         const ndn::Name&, const ndn_service_framework::RequestMessage& request, std::size_t) {
-      const auto requestProbe = lookupProbe(requestIdForPublish);
-      if (!requestProbe)
-        return;
-      if (providers.size() != 1U) {
-        std::lock_guard<std::mutex> lock(requestProbe->mutex);
-        requestProbe->failure = "request publisher provider set mismatch";
-        return;
-      }
-      const auto requestBlock = request.WireEncode();
-      auto publication = makeProviderPublication(
-        requestName, serviceName, requestIdForPublish, requesterName, "REQUEST",
-        ndn::Buffer(requestBlock.data(), requestBlock.size()));
-      environment.provider().cacheHybridReceiveKeyForTest(
-        publication.key.keyId, publication.key.epochId, publication.key.key);
-      environment.userPubSub().publish(
-        requestName,
-        ndn::span<const std::uint8_t>(publication.wire.data(), publication.wire.size()));
-      {
-        std::lock_guard<std::mutex> lock(requestProbe->mutex);
-        requestProbe->requestPublished = true;
-      }
-    });
-  environment.userPubSub().subscribeToProducer(
-    environment.profile().providerNode,
-    [&, serviceName] (const ndn::svs::SVSPubSub::SubscriptionData& publication) {
-      if (const auto ack = ndn_service_framework::parseRequestAckNameV2(publication.name)) {
-        if (ack->serviceName == serviceName) {
-          ndn::Block ackBlock(publication.data);
-          environment.user().handleRequestAckByName(publication.name, ackBlock);
-        }
-        return;
-      }
-      // Response publications remain on ServiceUser's registered OnResponse
-      // subscription, which performs the production HybridMessageEnvelope
-      // decryption before dispatching the RequestService callback.
-    }, true);
-
-  ndn_service_framework::RequestMessage request;
-  const std::string requestPayload = "provider-input";
-  ndn::Buffer requestPayloadBuffer(
-    reinterpret_cast<const std::uint8_t*>(requestPayload.data()),
-    requestPayload.size());
-  request.setPayload(requestPayloadBuffer, requestPayloadBuffer.size());
-  request.setPolicyEpoch(environment.user().getCurrentPolicyEpoch());
-  const auto requestIdForCall = requestId;
-  const auto assignmentProjectionForCall = assignmentProjection;
-  environment.user().RequestService(
-    std::vector<ndn::Name>{providerName}, serviceName, request, 200,
-    ndn_service_framework::ServiceUser::AckCandidatesHandler(
-      [&, probe, requestIdForCall, assignmentProjectionForCall] (
-          const std::vector<ndn_service_framework::AckSelectionCandidate>& candidates) {
-        if (candidates.size() != 1U || candidates.front().providerName != providerName) {
-          std::lock_guard<std::mutex> lock(probe->mutex);
-          probe->failure = "authenticated ACK candidate set mismatch";
-          return std::vector<ndn_service_framework::AckSelectionCandidate>{};
-        }
-        {
-          std::lock_guard<std::mutex> lock(probe->mutex);
-          probe->selectionSeen = true;
-        }
-        ndn_service_framework::CollaborationAssignmentEnvelope assignmentEnvelope;
-        assignmentEnvelope.role = "/Backbone";
-        assignmentEnvelope.assignedArtifact = ndn::Name("/spec185/provider/oracle");
-        assignmentEnvelope.opaquePayload = ndn::Buffer(
-          reinterpret_cast<const std::uint8_t*>(assignmentProjectionForCall.data()),
-          assignmentProjectionForCall.size());
-        if (!environment.user().setSelectionAssignmentPayloadForRequest(
-              requestIdForCall, providerName,
-              ndn_service_framework::encodeCollaborationAssignmentEnvelope(assignmentEnvelope))) {
-          std::lock_guard<std::mutex> lock(probe->mutex);
-          probe->failure = "authenticated assignment payload rejected";
-          return std::vector<ndn_service_framework::AckSelectionCandidate>{};
-        }
-        return candidates;
-      }),
-    4000,
-    [probe] (const ndn::Name&) {
-      std::lock_guard<std::mutex> lock(probe->mutex);
-      if (probe->failure.empty()) probe->failure = "request timed out";
-      probe->terminal = true;
-    },
-    [probe] (const ndn_service_framework::ResponseMessage& response) {
-      std::lock_guard<std::mutex> lock(probe->mutex);
-      if (!response.getStatus() && probe->failure.empty())
-        probe->failure = response.getErrorInfo();
-      probe->responseSeen = response.getStatus();
-      probe->terminal = true;
-    }, ndn_service_framework::tlv::FirstResponding, requestIdForCall);
-
-  pumpProbeTerminal(probe);
-  BOOST_CHECK(probeRequestPublished(probe));
-  BOOST_CHECK(probeSelectionSeen(probe));
+  commitAssignment(4000);
   const auto positiveFailure = probeFailure(probe);
   if (mode != ProviderOracleMode::NORMAL) {
     const auto expectedFailure = mode == ProviderOracleMode::WRONG_READINESS_KIND ?
@@ -1618,9 +1694,7 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
       registration = facade.serve({serviceName.toUri(), {"/Backbone"}});
       BOOST_CHECK_EQUAL(facade.counters().runnersCreated, 0U);
     }
-    // Keep the request ID in one NDN name component.  RequestService uses
-    // the final component boundary when deriving the service name; an
-    // appended component would be interpreted as a service suffix.
+    // Keep the request ID in the final component of the service request name.
     requestId = ndn::Name("/di-provider-reject-" + std::to_string(mutation));
     const auto requestIdForCall = requestId;
     const auto releaseExpected = ndn::make_scope_exit([&] {
@@ -1648,20 +1722,18 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
       assignmentProjection = providerProjection(providerName, requestId, planDigest, artifactDigest,
         protectionEpoch, warmGrant.grantName, warmGrant.grantDigest);
     }
-    assignmentProjection = referenceAssignment(assignmentProjection);
+    probe = std::make_shared<ProviderRequestProbeState>();
+    const int timeoutMs = useFixedReferences ? 4000 : 500;
+    beginAssignment(timeoutMs);
     if (mutation >= 11 && mutation <= 14) {
       std::istringstream projectionInput(assignmentProjection);
       auto projection = nativeSelectionProjectionV3FromJson(projectionInput, "/Backbone");
-      const auto contextNowMs = static_cast<std::uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::system_clock::now().time_since_epoch()).count());
-      const auto recipientCertificate = providerCertificate.getName();
-      const auto recipientKeyDigest = std::string("sha256:") + std::string(64, 'c');
       auto keyTableName = requesterName;
       keyTableName.append("NDNSF").append("LARGE-DATA").append("di-key-table");
       auto context = nativeModelObjectKeyContext(
         projection, requesterName, serviceName, bootId,
-        recipientCertificate, recipientKeyDigest, projection.deadlineMs, contextNowMs);
+        probe->recipient.certificateName, probe->recipient.publicKeyDigest,
+        projection.deadlineMs, providerEpochMs());
       if (mutation == 11)
         context["providerBootId"] = bootId + "-wrong";
       if (mutation == 12)
@@ -1773,63 +1845,7 @@ runAuthenticatedProviderAssignmentCase(bool useFixedReferences,
       modelKeyTableInterests.load(std::memory_order_relaxed);
     const auto storedReadAttemptsBefore = storedReads->attempts.load(std::memory_order_relaxed);
     const auto storedSegmentsBefore = storedReads->servedSegments.load(std::memory_order_relaxed);
-    const auto assignmentProjectionForCall = assignmentProjection;
-    probe = std::make_shared<ProviderRequestProbeState>();
-    registerProbe(requestIdForCall, probe);
-    ndn_service_framework::RequestMessage rejectedRequest;
-    ndn::Buffer rejectedPayloadBuffer(
-      reinterpret_cast<const std::uint8_t*>(requestPayload.data()),
-      requestPayload.size());
-    rejectedRequest.setPayload(rejectedPayloadBuffer, rejectedPayloadBuffer.size());
-    rejectedRequest.setPolicyEpoch(environment.user().getCurrentPolicyEpoch());
-    environment.user().RequestService(
-      std::vector<ndn::Name>{providerName}, serviceName, rejectedRequest, 200,
-      ndn_service_framework::ServiceUser::AckCandidatesHandler(
-        [&, probe, requestIdForCall, assignmentProjectionForCall] (
-          const std::vector<ndn_service_framework::AckSelectionCandidate>& candidates) {
-          if (candidates.size() != 1U || candidates.front().providerName != providerName) {
-            std::lock_guard<std::mutex> lock(probe->mutex);
-            probe->failure = "rejection ACK candidate set mismatch";
-            return std::vector<ndn_service_framework::AckSelectionCandidate>{};
-          }
-          {
-            std::lock_guard<std::mutex> lock(probe->mutex);
-            probe->selectionSeen = true;
-          }
-          ndn_service_framework::CollaborationAssignmentEnvelope assignmentEnvelope;
-          assignmentEnvelope.role = "/Backbone";
-          assignmentEnvelope.assignedArtifact = ndn::Name("/spec185/provider/oracle");
-          assignmentEnvelope.opaquePayload = ndn::Buffer(
-            reinterpret_cast<const std::uint8_t*>(assignmentProjectionForCall.data()),
-            assignmentProjectionForCall.size());
-          if (!environment.user().setSelectionAssignmentPayloadForRequest(
-                requestIdForCall, providerName,
-                ndn_service_framework::encodeCollaborationAssignmentEnvelope(
-                  assignmentEnvelope))) {
-            std::lock_guard<std::mutex> lock(probe->mutex);
-            probe->failure = "rejection assignment payload rejected";
-            return std::vector<ndn_service_framework::AckSelectionCandidate>{};
-          }
-          return candidates;
-        }),
-      useFixedReferences ? 4000 : 500,
-      [probe] (const ndn::Name&) {
-        std::lock_guard<std::mutex> lock(probe->mutex);
-        if (probe->failure.empty()) probe->failure = "request timed out";
-        probe->terminal = true;
-      },
-      [probe] (const ndn_service_framework::ResponseMessage& response) {
-        std::lock_guard<std::mutex> lock(probe->mutex);
-        if (!response.getStatus()) {
-          probe->responseFailure = response.getErrorInfo();
-          if (probe->failure.empty()) probe->failure = probe->responseFailure;
-        }
-        probe->responseSeen = response.getStatus();
-        probe->terminal = true;
-      }, ndn_service_framework::tlv::FirstResponding, requestIdForCall);
-    pumpProbeTerminal(probe);
-    BOOST_CHECK(probeRequestPublished(probe));
-    BOOST_CHECK(probeSelectionSeen(probe));
+    commitAssignment(timeoutMs);
     const auto rejectionFailure = probeFailure(probe);
     if (includeStoredKeyTable && (mutation == -4 || mutation == -5)) {
       BOOST_CHECK_MESSAGE(rejectionFailure.empty(), rejectionFailure);
@@ -3890,8 +3906,9 @@ BOOST_AUTO_TEST_CASE(ProductionProtectedProviderCacheReusesStableCiphertextAcros
   profile.providerFacesHaveDedicatedIoWorkers = true;
   ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
   environment.bootstrap();
-  environment.user().setUseTokens(false);
-  environment.provider().setUseTokens(false);
+  installSignedFixtureStatus(environment);
+  BOOST_REQUIRE(environment.user().getUseTokens());
+  BOOST_REQUIRE(environment.provider().getUseTokens());
 
   const auto serviceName = environment.profile().serviceName;
   const auto providerName = environment.provider().getName();
@@ -4024,6 +4041,9 @@ BOOST_AUTO_TEST_CASE(ProductionProtectedProviderCacheReusesStableCiphertextAcros
 
   const auto providerIdentity = environment.keyChain().getPib().getIdentity(providerName);
   const auto providerCertificate = providerIdentity.getDefaultKey().getDefaultCertificate();
+  const auto assignment = makeProviderAssignment(environment, providerCertificate,
+    "spec175-tiny-causal-lm-v1", sourceDigest, rootDigest, sourceIdentity.graphDigest,
+    "provider-cache-input");
   auto protectedRuntimeFactory =
     [grantWires, authorityPublic = publicKeyBytes(authorityPrivate),
      recipientSeed = std::string(32, 'r'), protectionEpoch, providerBootId] (
@@ -4066,79 +4086,14 @@ BOOST_AUTO_TEST_CASE(ProductionProtectedProviderCacheReusesStableCiphertextAcros
     environment.providerFace(), environment.provider(), environment.keyChain(),
     providerCertificate, providerCertificate,
     makeConfig(providerName.toUri(), serviceName.toUri(), cacheDirectory.path.string()),
-    runnerFactory, {}, std::move(protectedRuntimeFactory));
+    runnerFactory, {}, std::move(protectedRuntimeFactory), assignment.ackHandler);
   environment.enableProductionIngressForTest();
   auto registration = facade.serve({serviceName.toUri(), {"/Backbone"}});
-  environment.provider().markHybridResponseKeyWrappedForTest(serviceName);
-  const auto ackKey = environment.provider().prepareHybridSendKeyForTest(serviceName, "ACK");
-  const auto responseKey = environment.provider().prepareHybridSendKeyForTest(serviceName, "RESPONSE");
-  environment.user().cacheHybridReceiveKeyForTest(ackKey.keyId, ackKey.epochId, ackKey.key);
-  environment.user().cacheHybridReceiveKeyForTest(responseKey.keyId, responseKey.epochId, responseKey.key);
-  const auto selectionKey = environment.user().prepareHybridSendKeyForTest(serviceName, "SELECTION");
-  environment.provider().cacheHybridReceiveKeyForTest(selectionKey.keyId, selectionKey.epochId, selectionKey.key);
-  struct Probe
-  {
-    std::mutex mutex;
-    bool published = false;
-    bool selected = false;
-    bool response = false;
-    bool terminal = false;
-    std::string failure;
-    std::string providerFailure;
-  };
-  std::mutex probeMutex;
-  std::map<std::string, std::shared_ptr<Probe>> probes;
-  const ndn::signal::ScopedConnection statusObserver = environment.userFace().onSendInterest.connect(
-    [&] (const ndn::Interest& interest) {
-      const auto query = parseSelectionStatusQueryName(interest, providerName);
-      if (!query || query->providerName != providerName || query->serviceName != serviceName) return;
-      const auto status = environment.provider().getSelectionExecutionStatus(query->selectionDigest);
-      if (!status || status->state != SelectionExecutionState::Failed) return;
-      std::lock_guard<std::mutex> registryLock(probeMutex);
-      const auto found = probes.find(status->requestId.toUri());
-      if (found == probes.end()) return;
-      std::lock_guard<std::mutex> stateLock(found->second->mutex);
-      found->second->providerFailure = status->message;
-    });
-  environment.user().setRequestPublisher(
-    [&] (const ndn::Name& requestId,
-         const ndn::Name& requestName,
-         const std::vector<ndn::Name>& providers,
-         const ndn::Name&, const ndn_service_framework::RequestMessage& request, std::size_t) {
-      std::shared_ptr<Probe> probe;
-      {
-        std::lock_guard<std::mutex> lock(probeMutex);
-        const auto it = probes.find(requestId.toUri());
-        if (it == probes.end()) return;
-        probe = it->second;
-      }
-      if (providers.size() != 1U) {
-        std::lock_guard<std::mutex> lock(probe->mutex);
-        probe->failure = "provider cache request provider set mismatch";
-        return;
-      }
-      const auto block = request.WireEncode();
-      const auto publication = makeProviderPublication(
-        requestName, serviceName, requestId, requesterName, "REQUEST",
-        ndn::Buffer(block.data(), block.size()));
-      environment.provider().cacheHybridReceiveKeyForTest(
-        publication.key.keyId, publication.key.epochId, publication.key.key);
-      environment.userPubSub().publish(
-        requestName,
-        ndn::span<const std::uint8_t>(publication.wire.data(), publication.wire.size()));
-      std::lock_guard<std::mutex> lock(probe->mutex);
-      probe->published = true;
-    });
-  environment.userPubSub().subscribeToProducer(
-    environment.profile().providerNode,
-    [&] (const ndn::svs::SVSPubSub::SubscriptionData& publication) {
-      if (const auto ack = parseRequestAckNameV2(publication.name)) {
-        if (ack->serviceName == serviceName) {
-          ndn::Block block(publication.data);
-          environment.user().handleRequestAckByName(publication.name, block);
-        }
-      }
-    }, true);
+  const auto stopObserving = ndn::make_scope_exit([&] {
+    environment.user().setRequestLifecycleCallback({});
+  });
+  BOOST_REQUIRE(environment.user().usesInvocationV3());
+  BOOST_REQUIRE(registration.valid());
 
   const auto makeProjection = [&] (const ndn::Name& requestId,
                                    const NativeKeyGrant& grant) {
@@ -4187,73 +4142,29 @@ BOOST_AUTO_TEST_CASE(ProductionProtectedProviderCacheReusesStableCiphertextAcros
                                unsigned expectedSourceFetches,
                                unsigned expectedTemplateHits,
                                unsigned expectedRunners) {
-    auto projection = makeProjection(requestId, issued.grant);
-    const auto projectionText = nativeSelectionProjectionV3ToJson(projection);
-    BOOST_TEST_MESSAGE("protected-cache assignment bytes=" << projectionText.size());
+    auto probe = std::make_shared<ProviderRequestProbeState>();
+    const ndn::signal::ScopedConnection statusObserver =
+      environment.userFace().onSendInterest.connect([&] (const ndn::Interest& interest) {
+        const auto query = parseSelectionStatusQueryName(interest, providerName);
+        if (!query || query->providerName != providerName || query->serviceName != serviceName)
+          return;
+        const auto status = environment.provider().getSelectionExecutionStatus(query->selectionDigest);
+        if (status && status->requestId == requestId &&
+            status->state == SelectionExecutionState::Failed) {
+          std::lock_guard<std::mutex> lock(probe->mutex);
+          probe->providerFailure = status->message;
+        }
+      });
     const auto rootDataName = publishLarge(
       "di-provider-cache-root-" + std::to_string(publications.size()), rootPayload);
-    auto probe = std::make_shared<Probe>();
-    {
-      std::lock_guard<std::mutex> lock(probeMutex);
-      probes[requestId.toUri()] = probe;
-    }
-    ndn_service_framework::RequestMessage request;
-    const std::string payload = "provider-cache-input";
-    ndn::Buffer payloadBuffer(reinterpret_cast<const std::uint8_t*>(payload.data()), payload.size());
-    request.setPayload(payloadBuffer, payloadBuffer.size());
-    request.setPolicyEpoch(environment.user().getCurrentPolicyEpoch());
-    environment.user().RequestService(
-      std::vector<ndn::Name>{providerName}, serviceName, request, 200,
-      ndn_service_framework::ServiceUser::AckCandidatesHandler(
-        [&, probe, requestId, projectionText, rootDataName] (
-          const std::vector<ndn_service_framework::AckSelectionCandidate>& candidates) {
-          if (candidates.size() != 1U || candidates.front().providerName != providerName) {
-            std::lock_guard<std::mutex> lock(probe->mutex);
-            probe->failure = "provider cache ACK candidate mismatch";
-            return std::vector<ndn_service_framework::AckSelectionCandidate>{};
-          }
-          ndn_service_framework::CollaborationAssignmentEnvelope envelope;
-          envelope.role = "/Backbone";
-          envelope.assignedArtifact = rootName;
-          envelope.artifactDataName = rootDataName;
-          envelope.opaquePayload = ndn::Buffer(
-            reinterpret_cast<const std::uint8_t*>(projectionText.data()), projectionText.size());
-          if (!environment.user().setSelectionAssignmentPayloadForRequest(
-                requestId, providerName,
-                ndn_service_framework::encodeCollaborationAssignmentEnvelope(envelope))) {
-            std::lock_guard<std::mutex> lock(probe->mutex);
-            probe->failure = "provider cache assignment rejected";
-            return std::vector<ndn_service_framework::AckSelectionCandidate>{};
-          }
-          std::lock_guard<std::mutex> lock(probe->mutex);
-          probe->selected = true;
-          return candidates;
-        }),
-      4000,
-      [probe] (const ndn::Name&) {
-        std::lock_guard<std::mutex> lock(probe->mutex);
-        if (probe->failure.empty()) probe->failure = "provider cache request timed out";
-        probe->terminal = true;
-      },
-      [probe] (const ndn_service_framework::ResponseMessage& response) {
-        std::lock_guard<std::mutex> lock(probe->mutex);
-        if (!response.getStatus() && probe->failure.empty())
-          probe->failure = response.getErrorInfo();
-        probe->response = response.getStatus();
-        probe->terminal = true;
-      }, ndn_service_framework::tlv::FirstResponding, requestId);
-    const auto isTerminal = [&] {
-      std::lock_guard<std::mutex> lock(probe->mutex);
-      return probe->terminal;
-    };
-    // Each pump is bounded to about one second; allow the actual four-second
-    // request budget to expire before removing this request's diagnostic state.
-    for (unsigned poll = 0; poll < 5 && !isTerminal(); ++poll)
-      environment.pumpUntil(isTerminal);
-    BOOST_REQUIRE_MESSAGE(isTerminal(), "provider cache request did not reach a terminal state");
+    const auto projection = makeProjection(requestId, issued.grant);
+    const auto projectionText = assignment.begin(probe, requestId,
+      nativeSelectionProjectionV3ToJson(projection), issued.verificationTimeMs + 60'000, 4000);
+    BOOST_TEST_MESSAGE("protected-cache assignment bytes=" << projectionText.size());
+    assignment.commit(probe, projectionText, 4000, rootName, rootDataName, true);
     environment.pumpUntil([&] {
       std::lock_guard<std::mutex> lock(probe->mutex);
-      if (!probe->response) return !probe->providerFailure.empty() || !probe->failure.empty();
+      if (!probe->responseSeen) return !probe->providerFailure.empty() || !probe->failure.empty();
       const auto counters = facade.counters();
       return counters.assemblies == expectedAssemblies &&
              counters.sourceFetches == expectedSourceFetches &&
@@ -4262,14 +4173,10 @@ BOOST_AUTO_TEST_CASE(ProductionProtectedProviderCacheReusesStableCiphertextAcros
     });
     {
       std::lock_guard<std::mutex> lock(probe->mutex);
-      BOOST_CHECK(probe->published);
-      BOOST_CHECK(probe->selected);
-      BOOST_CHECK_MESSAGE(probe->response, "Provider rejection: " << probe->providerFailure);
+      BOOST_CHECK(probe->requestPublished);
+      BOOST_CHECK(probe->selectionSeen);
+      BOOST_CHECK_MESSAGE(probe->responseSeen, "Provider rejection: " << probe->providerFailure);
       BOOST_CHECK_MESSAGE(probe->failure.empty(), probe->failure);
-    }
-    {
-      std::lock_guard<std::mutex> lock(probeMutex);
-      probes.erase(requestId.toUri());
     }
   };
 
