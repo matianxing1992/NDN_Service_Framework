@@ -1926,6 +1926,18 @@ BOOST_AUTO_TEST_CASE(OwnerServicesUseAuthenticatedRequesterAndPersistExactGrants
     "/provider/a/kv/checkpoint", now + 60000};
   auto response = invoke("USER_STORAGE_GRANT", "/owner/a", grant.toJson());
   BOOST_REQUIRE_MESSAGE(response.getStatus(), response.getErrorInfo());
+  // Attach the invocation context that the network provider adds after dispatch.
+  BOOST_CHECK(response.getErrorInfo().empty());
+  response.setUserToken(std::string(32, 'a'));
+  response.setControllerVersion({5, 9});
+  response.setAttempt(1);
+  ndn_service_framework::ResponseMessage decoded;
+  BOOST_REQUIRE(decoded.wireDecodeV3(response.wireEncodeV3()));
+  BOOST_CHECK(decoded.getStatus());
+  BOOST_CHECK_EQUAL(responseString(decoded), responseString(response));
+  decoded.setErrorInfo("No error");
+  BOOST_CHECK_THROW(decoded.wireEncodeV3(), std::invalid_argument);
+
   const auto accepted = RepoUserStorageGrantReply::fromJson(responseString(response));
   const auto admittedAt = accepted.grant.createdAtMs;
   BOOST_CHECK_EQUAL(accepted.grant.ownerIdentity, "/owner/a");

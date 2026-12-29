@@ -30,6 +30,8 @@ parser.add_argument('--revoke', action='store_true',
                     help='revoke the Provider identity from the real Controller before the request')
 parser.add_argument('--compare-cuts', action='store_true',
                     help='compare two component cuts of the same Conv model through V4 placement')
+parser.add_argument('--source-model', action='store_true',
+                    help='use the requester source for the two-cut Conv test instead of a stored handle')
 parser.add_argument('--memory-cut-pair', action='store_true',
                     help='repeat the two-cut request after reducing the Suffix Provider RAM cap')
 parser.add_argument('--cross-candidate-links', action='store_true',
@@ -69,7 +71,10 @@ if args.int8_weights and (args.memory_cut_pair or args.cross_candidate_links or
 if args.cross_candidate_links or args.int8_weights:
  args.compare_cuts = True
 wide_conv = args.memory_cut_pair or args.cross_candidate_links
-uses_repo = args.compare_cuts or args.whole_model_tp
+if args.source_model and (not args.compare_cuts or wide_conv or args.int8_weights):
+ parser.error('--source-model requires the standard --compare-cuts model')
+compare_placements = args.compare_cuts or args.whole_model_tp
+uses_repo = compare_placements and not args.source_model
 provider_tags = ['provider', *(f'provider{i}' for i in range(2, (args.hybrid_providers or 2) + 1))]
 provider_ids = {tag: '/example/hello/' + tag for tag in provider_tags}
 hybrid_placement = {}
@@ -167,7 +172,7 @@ if uses_repo:
                     'INSERT', 'STORE_MANIFEST', 'FETCH', 'FETCH_RANGE', 'MANIFEST', 'DATA_RECEIPT',
                     'DATA_LOCATION', 'INVENTORY', 'CAPABILITY', 'CACHE_STATUS', 'STATUS',
                     'CATALOG_STATUS', 'CATALOG_SNAPSHOT')
-if uses_repo:
+if compare_placements:
  if args.whole_model_tp:
   catalog['splitter'] = {
    'kind': 'ONNX_SOURCE', 'selection_mode': 'tensor_parallel', 'roles': ['Rank0', 'Rank1'],
@@ -303,7 +308,7 @@ actor_identities=['/example/hello/controller','/example/hello/authority',*provid
 if uses_repo:
  actor_identities.append(repo_identity)
 root_certificate=b.provision_actor_identities(run_root,bootenv,actor_identities)
-if uses_repo:
+if compare_placements:
  sys.path.insert(0, str(ROOT/'Experiments'))
  from native_probe_validation_links import render_anchored_probe_validation_schema
  root_anchor = run_root/'shared/root.cert'
@@ -407,13 +412,14 @@ for d in dims: hdr+=struct.pack('<q',d)
 hdr+=struct.pack('<Q',len(payload))
 (run_root/'requester/input.bin').write_bytes(hdr+payload)
 rc['oracle']={'tensor':'predictions','float32':oracle['float32'],'tolerance':1e-4}
-if uses_repo:
+if compare_placements:
  rc['request'].update(placement_strategy='native-observation-aware-v4',
                       placement_score_mode='network-only')
  if args.memory_cut_pair:
   rc['request']['placement_score_mode'] = 'preparation-and-network'
  if wide_conv:
   rc['limits'].update(max_source_bytes=8 << 20, max_assembled_bytes=8 << 20)
+if uses_repo:
  stored_input = {'mode': 'stored', 'repo_target': repo_target,
                  'private_handle_file': 'stored-handle.json'}
  prepare_config = dict(rc, model_input=dict(
@@ -490,7 +496,7 @@ try:
   controller_command += ['--revoke-after-ms',str(revoke_after_ms),'--revoke-kind','identity','--revoke-identity','/example/hello/provider']
  controller_command += ['--run-for-ms','120000']
  controller_started_at=time.monotonic()
- c=launch(controller_command,penv(run_root/'controller-store','controller'),'controller','controller');children.append(c); b.wait_marker(c,run_root/'controller.log','ServiceController started...',30)
+ c=launch(controller_command,penv(run_root/'controller-store','controller'),'controller','controller');children.append(c); b.wait_marker(c,run_root/'controller.log','NDNSF_CONTROLLER_READY',30)
  def start_authority(marker):
   process = launch([AUTHORITY, '--config', run_root/'authority/authority.json'],
                    penv(run_root/'authority-store', 'authority'), 'authority', 'authority')
@@ -686,11 +692,7 @@ try:
    if client.wait(timeout=8) or server.wait(timeout=4):
     raise RuntimeError('ndnping reference failed from ' + observer + ' to ' + target)
  print('ROOT',run_root)
- # This script owns process startup, scheduled revocation and cleanup only.
- # Business success/failure, grant identity and Provider execution are
- # asserted by the C++ parent selector from these retained logs.  Keeping the
- # Python layer free of those assertions prevents a Python marker check from
- # being mistaken for native qualification evidence.
+ # A clean exit checks process lifecycle. Retain the native oracle and role logs separately.
  if args.revoke:
   time.sleep(0.2)
   print('NATIVE_REQUEST_REVOKE_ORCHESTRATION_COMPLETE')
@@ -699,13 +701,16 @@ finally:
  for process in reversed(children):
   returncode = b.stop(process)
   exit_codes.append(returncode)
-  if args.cross_candidate_links or args.whole_model_tp or args.int8_weights or args.hybrid_providers:
+  if compare_placements or args.hybrid_providers:
    print('NDNSF_FIXTURE_PROCESS_EXIT', f'pid={process.pid}', f'returncode={returncode}')
  if central_verified:
   if any(code != 0 for code in exit_codes):
    raise RuntimeError('the central permit fixture did not drain cleanly')
   if not args.hybrid_providers:
    print('NDNSF_DI_NATIVE_TWO_PROVIDER_CENTRAL_PERMIT_OK')
+
+if args.compare_cuts and any(code != 0 for code in exit_codes):
+ raise RuntimeError('the cut comparison did not drain cleanly')
 
 if hybrid_placement:
  if any(code != 0 for code in exit_codes):
