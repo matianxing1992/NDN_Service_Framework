@@ -2820,6 +2820,26 @@ NativePlannedRequest planNativeRequestImpl(
     const auto placementStart = std::chrono::steady_clock::now();
     const PlanPhaseTiming placementTiming{placementStart, threadCpuTimeNs()};
     ++evaluatedCandidates;
+    const bool allowSecondProbeRound = !adaptiveDynamic && roles.size() >= 4 &&
+      offers.size() >= 4 && placementProbeRound != nullptr &&
+      placementProbeRound->roundCount < 2 && !observationFallback;
+    struct ScopedProbeRoundFlag
+    {
+      bool& flag;
+      bool saved;
+      ScopedProbeRoundFlag(bool& target, const bool enable)
+        : flag(target), saved(target)
+      {
+        if (enable)
+          flag = false;
+      }
+      ~ScopedProbeRoundFlag()
+      {
+        flag = saved;
+      }
+    };
+    ScopedProbeRoundFlag probeRoundGuard(
+      context.placementProbeRoundCompleted, allowSecondProbeRound);
     try {
       if (reusePinnedConversationPlacement) {
         // The Conversation owner already pinned this assignment. Current ACK
@@ -2920,7 +2940,8 @@ NativePlannedRequest planNativeRequestImpl(
     requireFreshObservation();
     logPlanPhase(control.requestId, "placement_and_role_validation", placementTiming);
     if (proposal.placementProbeIntent) {
-      if (placementProbeRound || context.placementProbeRoundCompleted)
+      if ((!allowSecondProbeRound && placementProbeRound) ||
+          context.placementProbeRoundCompleted)
         throw std::invalid_argument("placement strategy requested a second probe round");
       validatePlacementProbeIntent(*proposal.placementProbeIntent, context);
       probeIntents.push_back(std::move(*proposal.placementProbeIntent));

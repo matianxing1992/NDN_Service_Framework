@@ -4182,6 +4182,7 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
   std::map<DirectedEdge, double> optimisticScoreByMissingEdge;
   using Bundle = detail::PlacementProbeBundle;
   std::vector<std::pair<double, Bundle>> bundles;
+  std::vector<std::pair<double, Bundle>> oversizedBundles;
   std::set<DirectedEdge> missingRates;
   std::set<DirectedEdge> missingRtts;
   const bool mayProbe = !context.placementProbeRoundCompleted &&
@@ -4246,6 +4247,11 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
           {current.missingGoodputEdges.begin(), current.missingGoodputEdges.end()},
           {current.missingRttEdges.begin(), current.missingRttEdges.end()}});
       }
+      else if (count > Bundle::LIMIT) {
+        oversizedBundles.emplace_back(current.scoreMs, Bundle{
+          {current.missingGoodputEdges.begin(), current.missingGoodputEdges.end()},
+          {current.missingRttEdges.begin(), current.missingRttEdges.end()}});
+      }
     }
     else if (mayProbe) {
       const auto collect = [&](const auto& edges, auto& missing) {
@@ -4291,7 +4297,7 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
   // Measure competitive feasible assignments in one bounded round. An
   // optimistic score treats missing transfer time as zero. Probing only the
   // first such assignment would leave its alternatives unscorable.
-  if (!bundles.empty() || !optimisticScoreByMissingEdge.empty()) {
+  if (!bundles.empty() || !oversizedBundles.empty() || !optimisticScoreByMissingEdge.empty()) {
     std::set<DirectedEdge> allowedGoodputEdges;
     std::set<DirectedEdge> allowedRttPairs;
     for (const auto& edge : context.allowedGoodputEdges) {
@@ -4334,6 +4340,42 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
                         bundle.rates.begin(), bundle.rates.end()) &&
           std::all_of(bundle.rtts.begin(), bundle.rtts.end(), allowed))
         selected.include(bundle);
+    }
+    if (selected.rates.empty() && selected.rtts.empty() && !oversizedBundles.empty()) {
+      std::stable_sort(oversizedBundles.begin(), oversizedBundles.end(),
+        [](const auto& a, const auto& b) { return a.first < b.first; });
+      const auto allowedRtt = [&](const auto& edge) {
+        return allowedRttPairs.count({edge.second, edge.first}) != 0;
+      };
+      for (const auto& [score, bundle] : oversizedBundles) {
+        requireV4SearchActive(control);
+        if (bestEvaluation && bestEvaluation->scoreable && score > bestEvaluation->scoreMs)
+          break;
+        if (!std::includes(allowedGoodputEdges.begin(), allowedGoodputEdges.end(),
+                           bundle.rates.begin(), bundle.rates.end()) ||
+            !std::all_of(bundle.rtts.begin(), bundle.rtts.end(), allowedRtt))
+          continue;
+        for (const auto& edge : bundle.rates) {
+          requireV4SearchActive(control);
+          Bundle step;
+          step.rates.insert(edge);
+          if (bundle.rtts.count(edge))
+            step.rtts.insert(edge);
+          if (!selected.include(step)) {
+            if (step.rtts.empty() || !selected.include(Bundle{{edge}, {}}))
+              break;
+          }
+        }
+        for (const auto& edge : bundle.rtts) {
+          if (selected.rtts.count(edge))
+            continue;
+          requireV4SearchActive(control);
+          if (!selected.include(Bundle{{}, {edge}}))
+            break;
+        }
+        if (!selected.rates.empty() || !selected.rtts.empty())
+          break;
+      }
     }
     // The legacy policy can price individual links with rate alone.
     for (const bool rtt : {false, true}) {
