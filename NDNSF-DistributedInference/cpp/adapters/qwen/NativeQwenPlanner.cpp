@@ -805,7 +805,28 @@ NativeAdaptiveQwenSplitStrategy::materializeLayout(
   const NativeJson& layout, const NativeRequestControl& control) const
 {
   control.requireActive();
-  return m_materializer(layout, control);
+  std::string cacheKey;
+  if (layout.is_object() && layout.contains("stage_layers") &&
+      layout.contains("tensor_degrees") && layout.contains("rank_weights")) {
+    cacheKey = nativeCanonicalJson(NativeJson{
+      {"stage_layers", layout.at("stage_layers")},
+      {"tensor_degrees", layout.at("tensor_degrees")},
+      {"rank_weights", layout.at("rank_weights")}});
+  }
+  if (!cacheKey.empty()) {
+    std::lock_guard<std::mutex> lock(m_cacheMutex);
+    const auto found = m_layoutCache.find(cacheKey);
+    if (found != m_layoutCache.end())
+      return found->second;
+  }
+  auto result = m_materializer(layout, control);
+  if (result && !cacheKey.empty()) {
+    std::lock_guard<std::mutex> lock(m_cacheMutex);
+    if (m_layoutCache.size() >= 32)
+      m_layoutCache.clear();
+    m_layoutCache.emplace(cacheKey, *result);
+  }
+  return result;
 }
 
 } // namespace ndnsf::di::qwen

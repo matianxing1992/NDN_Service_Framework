@@ -325,11 +325,12 @@ struct TensorOriginalOracle
   fetchContent(ServiceProvider& consumer, const std::vector<ndn::Name>& names,
                const ndn::Name& producer,
                const CollaborationTransferMetrics& metrics, std::size_t limit,
-               std::size_t window = 1)
+               std::size_t window = 1,
+               CollaborationLocalWorkObserver observer = {})
   {
     return consumer.startCollaborationSignedExactDataBatch(
       ndn::Name("/spec216/publication-probe"), "publication-probe", names, producer,
-      2000, {}, {}, ServiceProvider::ExactDataFetchPhase::AwaitPublication, {}, {},
+      2000, {}, {}, ServiceProvider::ExactDataFetchPhase::AwaitPublication, {}, observer,
       window, false, limit, {}, {}, {}, {}, false, {}, {}, std::nullopt, &metrics);
   }
 
@@ -3661,6 +3662,260 @@ BOOST_AUTO_TEST_CASE(ExactBatchReadFacesPreserveOrderValidationAndCancellation)
     for (auto& reader : readers)
       BOOST_CHECK_EQUAL(reader->getNPendingInterests(), 0U);
   }
+}
+
+BOOST_AUTO_TEST_CASE(WholeBatchTailLossProbeRecoversDroppedSiblingFast)
+{
+  using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 2;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == ndn_service_framework::test::EnvironmentStatus::Ready);
+  environment.disconnectProviderPeerTransportForTest();
+  auto& producer = environment.provider(0);
+  auto& consumer = environment.provider(1);
+  auto& face = environment.providerFace(1);
+
+  CollaborationTransferMetrics auth;
+  auth.memberAuthMode = CollaborationMemberAuthMode::DirectionMac;
+  auth.sessionMacKey = std::make_shared<const std::vector<std::uint8_t>>(32, 0x42);
+  auth.prefetchWhole = true;
+
+  constexpr std::size_t BATCH = 12;
+  std::vector<ndn::Name> names;
+  std::vector<ndn::Buffer> expected;
+  std::vector<std::pair<ndn::Name, ndn::Buffer>> batch;
+  for (std::size_t i = 0; i < BATCH; ++i) {
+    names.push_back(ndn::Name(producer.getName()).append("tlp-drop").appendSegment(i));
+    expected.push_back(ndn::Buffer{static_cast<std::uint8_t>(i)});
+    batch.emplace_back(names.back(), expected.back());
+  }
+  std::vector<std::shared_ptr<const ndn::Data>> originals;
+  BOOST_REQUIRE(Oracle::publishBatch(producer, batch, originals, &auth));
+
+  struct Counters
+  {
+    std::atomic<std::uint64_t> tailProbes{0};
+    std::atomic<std::uint64_t> renewals{0};
+  };
+  auto counters = std::make_shared<Counters>();
+  const CollaborationLocalWorkObserver observer{counters, nullptr,
+    [] (const std::shared_ptr<void>& owner, std::string_view name, std::uint64_t count) {
+      auto ptr = std::static_pointer_cast<Counters>(owner);
+      if (name == "core.exact-data.tail-loss-probes") {
+        ptr->tailProbes.fetch_add(count);
+      }
+      else if (name == "core.exact-data.readiness-renewals") {
+        ptr->renewals.fetch_add(count);
+      }
+    }};
+
+  std::array<std::size_t, BATCH> attempts{};
+  ndn::signal::ScopedConnection onInterest = face.onSendInterest.connect(
+    [&] (const ndn::Interest& interest) {
+      for (std::size_t i = 0; i < BATCH; ++i) {
+        if (interest.getName() == names[i]) {
+          const auto seen = ++attempts[i];
+          // Drop the first Interest for the last sibling; answer every other
+          // Interest (and the TLP retry) immediately.
+          if (i == BATCH - 1 && seen == 1) {
+            return;
+          }
+          face.receive(*originals[i]);
+          return;
+        }
+      }
+    });
+
+  const auto pendingBefore = face.getNPendingInterests();
+  const auto started = std::chrono::steady_clock::now();
+  auto read = Oracle::fetchContent(
+    consumer, names, producer.getName(), auth,
+    BATCH * ndn::MAX_NDN_PACKET_SIZE, BATCH, observer);
+  environment.pumpUntil([&] { return read.wait_for(0ms) == std::future_status::ready; });
+  const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::steady_clock::now() - started).count();
+  BOOST_REQUIRE(read.wait_for(0ms) == std::future_status::ready);
+  const auto value = read.get();
+  BOOST_REQUIRE(value);
+  BOOST_CHECK(value->contents == expected);
+  BOOST_CHECK_LT(elapsedMs, 150);
+  BOOST_CHECK_GE(attempts[BATCH - 1], 2U);
+  BOOST_CHECK_GE(counters->tailProbes.load(), 1U);
+  BOOST_CHECK_GE(counters->renewals.load(), 1U);
+  face.processEvents(ndn::time::milliseconds(-1));
+  BOOST_CHECK_EQUAL(face.getNPendingInterests(), pendingBefore);
+}
+
+BOOST_AUTO_TEST_CASE(WholeBatchTailLossProbeDoesNotFireBeforeFirstArrival)
+{
+  using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 2;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == ndn_service_framework::test::EnvironmentStatus::Ready);
+  environment.disconnectProviderPeerTransportForTest();
+  auto& producer = environment.provider(0);
+  auto& consumer = environment.provider(1);
+  auto& face = environment.providerFace(1);
+
+  CollaborationTransferMetrics auth;
+  auth.memberAuthMode = CollaborationMemberAuthMode::DirectionMac;
+  auth.sessionMacKey = std::make_shared<const std::vector<std::uint8_t>>(32, 0x43);
+  auth.prefetchWhole = true;
+
+  constexpr std::size_t BATCH = 12;
+  std::vector<ndn::Name> names;
+  std::vector<ndn::Buffer> expected;
+  std::vector<std::pair<ndn::Name, ndn::Buffer>> batch;
+  for (std::size_t i = 0; i < BATCH; ++i) {
+    names.push_back(ndn::Name(producer.getName()).append("tlp-delayed").appendSegment(i));
+    expected.push_back(ndn::Buffer{static_cast<std::uint8_t>(i)});
+    batch.emplace_back(names.back(), expected.back());
+  }
+  std::vector<std::shared_ptr<const ndn::Data>> originals;
+  BOOST_REQUIRE(Oracle::publishBatch(producer, batch, originals, &auth));
+
+  auto tailProbes = std::make_shared<std::atomic<std::uint64_t>>(0);
+  const CollaborationLocalWorkObserver observer{tailProbes, nullptr,
+    [] (const std::shared_ptr<void>& owner, std::string_view name, std::uint64_t count) {
+      if (name == "core.exact-data.tail-loss-probes") {
+        std::static_pointer_cast<std::atomic<std::uint64_t>>(owner)->fetch_add(count);
+      }
+    }};
+
+  std::atomic<std::size_t> totalInterests{0};
+  ndn::signal::ScopedConnection onInterest = face.onSendInterest.connect(
+    [&] (const ndn::Interest&) {
+      totalInterests.fetch_add(1);
+    });
+
+  auto read = Oracle::fetchContent(
+    consumer, names, producer.getName(), auth,
+    BATCH * ndn::MAX_NDN_PACKET_SIZE, BATCH, observer);
+  environment.pumpUntil([&] { return totalInterests.load() == BATCH; });
+  const auto releaseAt = std::chrono::steady_clock::now() + 80ms;
+  environment.pumpUntil([&] { return std::chrono::steady_clock::now() >= releaseAt; });
+  BOOST_CHECK_EQUAL(totalInterests.load(), BATCH);
+  for (std::size_t i = 0; i < BATCH; ++i) {
+    face.receive(*originals[i]);
+  }
+  environment.pumpUntil([&] { return read.wait_for(0ms) == std::future_status::ready; });
+  const auto value = read.get();
+  BOOST_REQUIRE(value);
+  BOOST_CHECK(value->contents == expected);
+  BOOST_CHECK_EQUAL(tailProbes->load(), 0U);
+  BOOST_CHECK_EQUAL(totalInterests.load(), BATCH);
+}
+
+BOOST_AUTO_TEST_CASE(WholeBatchTailLossProbeRecoversAfterSixReadinessRenewals)
+{
+  struct EnvGuard
+  {
+    const char* name;
+    std::optional<std::string> previous;
+    explicit EnvGuard(const char* key, const char* value) : name(key)
+    {
+      if (const char* old = std::getenv(key)) previous.emplace(old);
+      ::setenv(key, value, 1);
+    }
+    ~EnvGuard()
+    {
+      if (previous) ::setenv(name, previous->c_str(), 1);
+      else ::unsetenv(name);
+    }
+  } guard("NDNSF_DI_EXACT_INTEREST_LIFETIME_MS", "50");
+
+  using Oracle = ndn_service_framework::test::TensorOriginalOracle;
+  ndn_service_framework::test::BootstrapProfile profile;
+  profile.providerCount = 2;
+  ndn_service_framework::test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  BOOST_REQUIRE(environment.status() == ndn_service_framework::test::EnvironmentStatus::Ready);
+  environment.disconnectProviderPeerTransportForTest();
+  auto& producer = environment.provider(0);
+  auto& consumer = environment.provider(1);
+  auto& face = environment.providerFace(1);
+
+  CollaborationTransferMetrics auth;
+  auth.memberAuthMode = CollaborationMemberAuthMode::DirectionMac;
+  auth.sessionMacKey = std::make_shared<const std::vector<std::uint8_t>>(32, 0x44);
+  auth.prefetchWhole = true;
+
+  constexpr std::size_t BATCH = 12;
+  std::vector<ndn::Name> names;
+  std::vector<ndn::Buffer> expected;
+  std::vector<std::pair<ndn::Name, ndn::Buffer>> batch;
+  for (std::size_t i = 0; i < BATCH; ++i) {
+    names.push_back(ndn::Name(producer.getName()).append("tlp-after-6").appendSegment(i));
+    expected.push_back(ndn::Buffer{static_cast<std::uint8_t>(i)});
+    batch.emplace_back(names.back(), expected.back());
+  }
+  std::vector<std::shared_ptr<const ndn::Data>> originals;
+  BOOST_REQUIRE(Oracle::publishBatch(producer, batch, originals, &auth));
+
+  struct Counters
+  {
+    std::atomic<std::uint64_t> tailProbes{0};
+    std::atomic<std::uint64_t> renewals{0};
+  };
+  auto counters = std::make_shared<Counters>();
+  const CollaborationLocalWorkObserver observer{counters, nullptr,
+    [] (const std::shared_ptr<void>& owner, std::string_view name, std::uint64_t count) {
+      auto ptr = std::static_pointer_cast<Counters>(owner);
+      if (name == "core.exact-data.tail-loss-probes") {
+        ptr->tailProbes.fetch_add(count);
+      }
+      else if (name == "core.exact-data.readiness-renewals") {
+        ptr->renewals.fetch_add(count);
+      }
+    }};
+
+  std::array<std::size_t, BATCH> attempts{};
+  std::atomic<bool> released{false};
+  std::atomic<bool> droppedLastOnRelease{false};
+  ndn::signal::ScopedConnection onInterest = face.onSendInterest.connect(
+    [&] (const ndn::Interest& interest) {
+      for (std::size_t i = 0; i < BATCH; ++i) {
+        if (interest.getName() == names[i]) {
+          ++attempts[i];
+          if (!released.load()) {
+            return;
+          }
+          if (i == BATCH - 1 && !droppedLastOnRelease.exchange(true)) {
+            return;
+          }
+          face.receive(*originals[i]);
+          return;
+        }
+      }
+    });
+
+  auto read = Oracle::fetchContent(
+    consumer, names, producer.getName(), auth,
+    BATCH * ndn::MAX_NDN_PACKET_SIZE, BATCH, observer);
+  environment.pumpUntil([&] {
+    return attempts[0] >= 6 || read.wait_for(0ms) == std::future_status::ready;
+  });
+  BOOST_REQUIRE_GE(attempts[0], 6U);
+  released.store(true);
+  const auto releaseAt = std::chrono::steady_clock::now();
+  for (std::size_t i = 0; i < BATCH - 1; ++i) {
+    face.receive(*originals[i]);
+  }
+  environment.pumpUntil([&] { return read.wait_for(0ms) == std::future_status::ready; });
+  const auto afterReleaseMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::steady_clock::now() - releaseAt).count();
+  BOOST_REQUIRE(read.wait_for(0ms) == std::future_status::ready);
+  const auto value = read.get();
+  BOOST_REQUIRE(value);
+  BOOST_CHECK(value->contents == expected);
+  BOOST_CHECK_LT(afterReleaseMs, 200);
+  BOOST_CHECK_GE(attempts[BATCH - 1], 7U);
+  BOOST_CHECK_GE(counters->tailProbes.load(), 1U);
+  BOOST_CHECK_GE(counters->renewals.load(), 1U);
 }
 
 BOOST_AUTO_TEST_CASE(ExactBatchNamesRemainOwnedAndOrdered)

@@ -898,4 +898,179 @@ BOOST_AUTO_TEST_CASE(JointCoordinatorPrefersTp4OverTp2OverSingleOnFastNetwork)
   BOOST_CHECK_EQUAL(isolated.candidates[0].skeletonLabel, "Single");
 }
 
+BOOST_AUTO_TEST_CASE(AdaptiveStrategyCachesMaterializedLayout)
+{
+  using ndnsf::di::qwen::NativeAdaptiveQwenSplitStrategy;
+  using ndnsf::di::qwen::QwenLayerResourceProfile;
+  QwenLayerResourceProfile profile;
+  profile.layers = 4;
+  profile.hidden = 128;
+  profile.vocab = 256;
+  profile.weightBytes = 1024;
+  profile.embeddingBytes = 256;
+  profile.kvBytesPerToken = 64;
+  profile.activationBytes = 128;
+  profile.workspaceBytes = 128;
+  profile.transientBytes = 64;
+  const std::string sourceDigest =
+    "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  std::size_t calls = 0;
+  struct DummySplitter final : public CooperativeModelSplitStrategy
+  {
+    NativeStrategyIdentity
+    identity() const override
+    {
+      return {"dummy", "1", "sha256:0000000000000000000000000000000000000000000000000000000000000000", true};
+    }
+    std::vector<NativeSplitCandidate>
+    enumerate(const NativeModelDescriptor&, const NativeGraphSnapshot&,
+              const NativeCandidateBudget&, const ExtensionControl&) const override
+    {
+      return {};
+    }
+  };
+  NativeAdaptiveQwenSplitStrategy strategy(
+    profile, sourceDigest, std::make_shared<DummySplitter>(),
+    [&calls](const NativeJson&, const NativeRequestControl&)
+      -> std::optional<NativeDynamicLayoutResult> {
+      ++calls;
+      NativeDynamicLayoutResult result;
+      result.candidate.candidateDigest =
+        "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+      return result;
+    });
+  NativeRequestControl control;
+  control.requestId = "/req/cache";
+  control.attempt = 1;
+  control.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+  control.cancelled = [] { return false; };
+  NativeJson layoutA{
+    {"stage_layers", NativeJson::array({NativeJson::array({0, 4})})},
+    {"tensor_degrees", NativeJson::array({4})},
+    {"rank_weights", NativeJson::array({NativeJson::array({1, 1, 1, 1})})},
+    {"stage_providers", NativeJson::array({NativeJson::array({"/a", "/b", "/c", "/d"})})},
+    {"expected_turns", 2}};
+  NativeJson layoutB = layoutA;
+  layoutB["stage_providers"] = NativeJson::array({NativeJson::array({"/d", "/c", "/b", "/a"})});
+  layoutB["expected_turns"] = 10;
+  const auto first = strategy.materializeLayout(layoutA, control);
+  const auto second = strategy.materializeLayout(layoutB, control);
+  BOOST_REQUIRE(first.has_value());
+  BOOST_REQUIRE(second.has_value());
+  BOOST_CHECK_EQUAL(calls, 1U);
+  BOOST_CHECK_EQUAL(first->candidate.candidateDigest, second->candidate.candidateDigest);
+}
+
+BOOST_AUTO_TEST_CASE(FourNodeBindJointPlacementLinksCoversAllEdgesInTwoRounds)
+{
+  constexpr std::uint64_t GiB = 1ULL << 30;
+  NativeJointSplitPlacementRequest req;
+  req.layerProfile.totalLayers = 64;
+  req.layerProfile.weightBytesPerLayer = 200ULL << 20;
+  req.layerProfile.kvBytesPerTokenFullModel = 128ULL << 10;
+  req.layerProfile.activationBytesPerLayer = 8ULL << 20;
+  req.layerProfile.workspaceBytesPerLayer = 16ULL << 20;
+  req.layerProfile.transientBytesPerLayer = 8ULL << 20;
+  req.layerProfile.fixedBytes = 100ULL << 20;
+  req.layerProfile.embeddingBytes = 100ULL << 20;
+  req.layerProfile.headBytes = 100ULL << 20;
+  req.layerProfile.perStageOverheadBytes = 16ULL << 20;
+  req.layerProfile.hiddenBytes = 5120;
+  req.inputTokens = 4;
+  req.generatedTokens = 24;
+  req.expectedTurns = 10;
+  for (const auto* id : {"/a", "/b", "/c", "/d"}) {
+    NativeJointProviderProfile p;
+    p.provider = id;
+    p.cpuMillicores = 1000;
+    p.roleCpuMillicores = 1000;
+    p.hostMemoryBytes = 64ULL * GiB;
+    p.stagingBytes = 90ULL * GiB;
+    p.runtimeMemoryBytes = 4ULL * GiB;
+    p.prefillMsPerLayer = 160.0;
+    p.decodeMsPerLayer = 55.0;
+    p.coldMs = 2000.0;
+    p.assembledMs = 1000.0;
+    p.warmMs = 5.0;
+    p.estimatedWaitMs = 0.0;
+    req.providers.push_back(std::move(p));
+  }
+  NativeOfferBindingContext context;
+  context.placementObservationSnapshot = NativeJson{
+    {"provider_offers", NativeJson::array({
+      NativeJson{{"provider", "/a"}, {"boot_epoch", "boot-a"}},
+      NativeJson{{"provider", "/b"}, {"boot_epoch", "boot-b"}},
+      NativeJson{{"provider", "/c"}, {"boot_epoch", "boot-c"}},
+      NativeJson{{"provider", "/d"}, {"boot_epoch", "boot-d"}}})},
+    {"eligible_link_observations", NativeJson::array()}};
+  for (const auto& from : req.providers) {
+    for (const auto& to : req.providers) {
+      if (from.provider != to.provider)
+        context.allowedGoodputEdges.push_back(
+          NativeJson{{"src_provider", from.provider}, {"dst_provider", to.provider}});
+    }
+  }
+  context.allowedRttPairs = context.allowedGoodputEdges;
+  const std::string sampleDigest =
+    "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+  auto mergeIntent = [&](const NativePlacementProbeIntentV1& intent) {
+    auto& obs = context.placementObservationSnapshot["eligible_link_observations"];
+    for (const auto& observer : intent.observers) {
+      for (const auto& edge : observer.goodputEdges) {
+        obs.push_back(NativeJson{
+          {"reported_by", observer.observerProvider},
+          {"source_kind", "TARGETED_RESPONSE"},
+          {"row", NativeJson{
+            {"kind", "DATA_FETCH"},
+            {"src_peer", edge.sourceProvider},
+            {"dst_peer", edge.destinationProvider},
+            {"direction_semantics", "PAYLOAD_SOURCE_TO_RECEIVER"},
+            {"captured_at_ms", 10},
+            {"expires_at_ms", 5000},
+            {"source_digest", sampleDigest},
+            {"payload_bytes", 1000000},
+            {"wire_bytes", 1000000},
+            {"elapsed_ms", 1.0},
+            {"goodput_mbps", 8000.0}}}});
+      }
+      for (const auto& pair : observer.rttPairs) {
+        const std::string bootSrc = "boot-" + pair.sourceProvider.substr(1);
+        const std::string bootDst = "boot-" + pair.destinationProvider.substr(1);
+        obs.push_back(NativeJson{
+          {"reported_by", pair.sourceProvider},
+          {"source_kind", "TARGETED_RESPONSE"},
+          {"row", NativeJson{
+            {"kind", "ACTIVE_PROBE_RTT"},
+            {"src_peer", pair.sourceProvider},
+            {"dst_peer", pair.destinationProvider},
+            {"observer_peer", pair.sourceProvider},
+            {"observer_boot_epoch", bootSrc},
+            {"src_boot_epoch", bootSrc},
+            {"dst_boot_epoch", bootDst},
+            {"direction_semantics", "REQUESTER_RESPONDER_ROUND_TRIP"},
+            {"captured_at_ms", 10},
+            {"expires_at_ms", 5000},
+            {"source_digest", sampleDigest},
+            {"rtt_ms", 0.5}}}});
+      }
+    }
+  };
+  auto countItems = [](const NativePlacementProbeIntentV1& intent) {
+    std::size_t n = 0;
+    for (const auto& o : intent.observers) n += o.rttPairs.size() + o.goodputEdges.size();
+    return n;
+  };
+  const auto round1 = bindJointPlacementLinks(req, context, 100);
+  BOOST_CHECK_EQUAL(countItems(round1), 16U);
+  mergeIntent(round1);
+  BOOST_CHECK_EQUAL(req.edges.size(), 0U);
+  const auto round2 = bindJointPlacementLinks(req, context, 100);
+  BOOST_CHECK_EQUAL(countItems(round2), 8U);
+  BOOST_CHECK_EQUAL(req.edges.size(), 8U);
+  mergeIntent(round2);
+  const auto round3 = bindJointPlacementLinks(req, context, 100);
+  BOOST_CHECK(round3.observers.empty());
+  BOOST_CHECK_EQUAL(req.edges.size(), 12U);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

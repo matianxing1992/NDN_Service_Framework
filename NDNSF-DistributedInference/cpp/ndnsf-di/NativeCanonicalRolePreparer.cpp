@@ -13,6 +13,7 @@
 #include <cctype>
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <regex>
 #include <set>
@@ -41,6 +42,56 @@ cachedGraphMetadata(const std::string& json)
 }
 
 } // namespace
+} // namespace
+
+struct NativeCanonicalRolePreparer::SourceBoundaryCache
+{
+  using Key = std::pair<std::vector<std::uint64_t>, std::vector<std::string>>;
+  std::mutex mutex;
+  std::map<Key, NativeSourceRegionBoundary> boundaries;
+  std::map<std::uint64_t, qwen::QwenTpShape> qwenShapes;
+
+  NativeSourceRegionBoundary
+  inspectBoundary(const NativeGraphSnapshot& graph, const NativeJson& metadata,
+                  const std::set<std::uint64_t>& owned,
+                  const std::vector<std::string>& additionalOutputs,
+                  const std::function<void()>& requireActive)
+  {
+    Key key{std::vector<std::uint64_t>(owned.begin(), owned.end()), additionalOutputs};
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      const auto found = boundaries.find(key);
+      if (found != boundaries.end())
+        return found->second;
+    }
+    auto computed = inspectNativeSourceBoundary(
+      graph, metadata, owned, additionalOutputs, requireActive);
+    std::lock_guard<std::mutex> lock(mutex);
+    if (boundaries.size() >= 32)
+      boundaries.clear();
+    boundaries.emplace(std::move(key), computed);
+    return computed;
+  }
+
+  qwen::QwenTpShape
+  qwenTpShape(const std::string& graphMetadataJson, std::uint64_t totalLayers,
+              const std::map<std::string, std::vector<std::uint64_t>>& initializerConsumers)
+  {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      const auto found = qwenShapes.find(totalLayers);
+      if (found != qwenShapes.end())
+        return found->second;
+    }
+    auto computed = qwen::deriveQwenTpShapeFromGraphMetadata(
+      graphMetadataJson, totalLayers, initializerConsumers);
+    std::lock_guard<std::mutex> lock(mutex);
+    qwenShapes.emplace(totalLayers, computed);
+    return computed;
+  }
+};
+
+namespace {
 
 bool digest(const std::string& s)
 {
@@ -248,6 +299,7 @@ NativeCanonicalRolePreparer::NativeCanonicalRolePreparer(NativeInspectedModel mo
   m_sourceGraph = inspectNativeOnnxSourceGraph(source, m_model.descriptor, bounded);
   if (!m_sourceGraph.graphMetadataJson.empty())
     m_graphMetadata = cachedGraphMetadata(m_sourceGraph.graphMetadataJson);
+  m_sourceCache = std::make_shared<SourceBoundaryCache>();
   checkOnnxAssemblerDescriptorBinding(p.assemblerDescriptorDigest, source, bounded);
   validateFrozen(control);
 }
@@ -262,6 +314,7 @@ NativeCanonicalRolePreparer::NativeCanonicalRolePreparer(NativeInspectedModel mo
   control.requireActive();
   if (!m_sourceGraph.graphMetadataJson.empty())
     m_graphMetadata = cachedGraphMetadata(m_sourceGraph.graphMetadataJson);
+  m_sourceCache = std::make_shared<SourceBoundaryCache>();
   validateFrozen(control);
 }
 
@@ -339,8 +392,11 @@ NativeCanonicalRolePreparer::sourceRegion(const std::vector<std::string>& nodeId
   const auto& metadata = *m_graphMetadata;
   if (additionalOutputs.size() > metadata.at("tensors").size())
     throw std::invalid_argument("native source region exceeds its output tensor bound");
-  auto result = inspectNativeSourceBoundary(m_sourceGraph.graph, metadata, owned, additionalOutputs,
-                                                   [&] { control.requireActive(); });
+  auto result = m_sourceCache
+    ? m_sourceCache->inspectBoundary(m_sourceGraph.graph, metadata, owned, additionalOutputs,
+                                     [&] { control.requireActive(); })
+    : inspectNativeSourceBoundary(m_sourceGraph.graph, metadata, owned, additionalOutputs,
+                                  [&] { control.requireActive(); });
   const auto ports = [&control] (const auto& contracts) {
     auto values = NativeJson::object();
     for (const auto& [name, contract] : contracts) {
@@ -622,8 +678,12 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
       const auto totalLayers = std::count_if(m_model.graph.topologicalOrder.begin(),
         m_model.graph.topologicalOrder.end(),
         [&](const auto& node) { return std::regex_match(node, layerPattern); });
-      qwenShape = qwen::deriveQwenTpShapeFromGraphMetadata(m_sourceGraph.graphMetadataJson,
-        static_cast<std::uint64_t>(totalLayers), m_sourceGraph.initializerConsumers);
+      qwenShape = m_sourceCache
+        ? m_sourceCache->qwenTpShape(m_sourceGraph.graphMetadataJson,
+                                     static_cast<std::uint64_t>(totalLayers),
+                                     m_sourceGraph.initializerConsumers)
+        : qwen::deriveQwenTpShapeFromGraphMetadata(m_sourceGraph.graphMetadataJson,
+            static_cast<std::uint64_t>(totalLayers), m_sourceGraph.initializerConsumers);
     }
     return *qwenShape;
   };
@@ -662,8 +722,11 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
     const auto stateOutputs = candidate.roleStateOutputsByRole.find(name);
     if (stateOutputs != candidate.roleStateOutputsByRole.end())
       for (const auto& item : stateOutputs->second) additionalOutputs.push_back(item.name);
-    const auto boundary = inspectNativeSourceBoundary(m_sourceGraph.graph, metadata, owned, additionalOutputs,
-                                                   [&] { control.requireActive(); });
+    const auto boundary = m_sourceCache
+      ? m_sourceCache->inspectBoundary(m_sourceGraph.graph, metadata, owned, additionalOutputs,
+                                       [&] { control.requireActive(); })
+      : inspectNativeSourceBoundary(m_sourceGraph.graph, metadata, owned, additionalOutputs,
+                                    [&] { control.requireActive(); });
     const auto& inputs = boundary.inputs;
     const auto& outputs = boundary.outputs;
     if (sourceProgram) {

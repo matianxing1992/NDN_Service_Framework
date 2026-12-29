@@ -23,9 +23,12 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <set>
 #include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -34,6 +37,23 @@
 namespace ndnsf::di::qwen {
 
 namespace {
+
+std::shared_ptr<const NativeJson>
+cachedQwenGraphMetadata(const std::string& json)
+{
+  static std::mutex mutex;
+  static std::map<std::string, std::shared_ptr<const NativeJson>> cache;
+  const auto key = nativePlanningDigest(json);
+  std::lock_guard<std::mutex> lock(mutex);
+  const auto found = cache.find(key);
+  if (found != cache.end())
+    return found->second;
+  if (cache.size() >= 16)
+    cache.clear();
+  auto parsed = std::make_shared<const NativeJson>(nativeParseJson(json));
+  cache.emplace(key, parsed);
+  return parsed;
+}
 
 bool
 isQwenFloatingType(int scalar)
@@ -2721,7 +2741,8 @@ deriveQwenTpShapeFromGraphMetadata(
   if (graphMetadataJson.empty() || layers == 0)
     throw std::invalid_argument(
       "tensor-parallel shape derivation needs graph metadata and layers");
-  const auto metadata = nativeParseJson(graphMetadataJson);
+  const auto metadataPtr = cachedQwenGraphMetadata(graphMetadataJson);
+  const auto& metadata = *metadataPtr;
   const auto& nodesJson = metadata.at("nodes");
   const auto& tensors = metadata.at("tensors");
 
@@ -3087,7 +3108,8 @@ bindHybridSourcePorts(std::vector<NativeExecutionPlan>& plans,
   std::map<std::string, NativeExecutionStepSpec*> steps;
   std::map<std::pair<std::string, std::string>, std::string> outputNames;
   std::map<std::string, std::map<std::string, std::string>> inputNames;
-  const auto metadata = nativeParseJson(source.graphMetadataJson);
+  const auto metadataPtr = cachedQwenGraphMetadata(source.graphMetadataJson);
+  const auto& metadata = *metadataPtr;
   const auto modelInputs = metadata.at("inputs").get<std::vector<std::string>>();
   for (std::size_t stage = 0; stage < plans.size(); ++stage) {
     for (auto& step : plans[stage].steps) {
@@ -3449,7 +3471,7 @@ buildQwenHybridCandidateImpl(const NativeGraphSnapshot& graph, const QwenTpShape
   if (regionPort != nullptr && (!*regionPort || source == nullptr || stateMapping == nullptr))
     throw std::invalid_argument("source hybrid lowering requires its source and state owner");
   const auto semanticNodes = stageSemanticNodes(graph, shape, windows);
-  NativeJson sourceMetadata;
+  std::shared_ptr<const NativeJson> sourceMetadata;
   std::vector<NativeSourceRegionBoundary> boundaries(windows.size());
   std::vector<std::vector<QwenTpEntryContract>> tables(windows.size());
   std::vector<ndnsf::di::NativeExecutionPlan> plans;
@@ -3501,9 +3523,9 @@ buildQwenHybridCandidateImpl(const NativeGraphSnapshot& graph, const QwenTpShape
     if (!window.rankRanges.empty()) {
       if (regionPort == nullptr || list.size() < 2 || window.rankRanges.size() != list.size())
         throw std::invalid_argument("explicit tensor ranges need a source-bound sharded stage");
-      if (sourceMetadata.is_null())
-        sourceMetadata = nativeParseJson(source->graphMetadataJson);
-      validateWeightedQwenRegion(*source, sourceMetadata, shape, window);
+      if (!sourceMetadata)
+        sourceMetadata = cachedQwenGraphMetadata(source->graphMetadataJson);
+      validateWeightedQwenRegion(*source, *sourceMetadata, shape, window);
       auto rankedAxes = NativeJson::array();
       for (std::size_t rank = 0; rank < list.size(); ++rank) {
         const auto& range = window.rankRanges[rank];
@@ -3569,8 +3591,8 @@ buildQwenHybridCandidateImpl(const NativeGraphSnapshot& graph, const QwenTpShape
       tables[index] = describeQwenTpEntryContracts(*source, shape.layers, list,
         window.layerBegin, window.layerEnd, stageEgress);
       if (regionPort != nullptr) {
-        if (sourceMetadata.is_null())
-          sourceMetadata = nativeParseJson(source->graphMetadataJson);
+        if (!sourceMetadata)
+          sourceMetadata = cachedQwenGraphMetadata(source->graphMetadataJson);
         QwenTpTemplate tp;
         if (window.rankRanges.empty()) {
           tp = buildQwenTpTemplate(shape, list.size(), "/verified", list,
@@ -3589,7 +3611,7 @@ buildQwenHybridCandidateImpl(const NativeGraphSnapshot& graph, const QwenTpShape
             throw std::invalid_argument("region entries must have unique identities");
         }
         projectTemplate(plan, shape, list.size(), "/verified", stageEgress, tp,
-                        &tp.entries, &window, true, &sourceMetadata);
+                        &tp.entries, &window, true, sourceMetadata.get());
       }
       else {
         projectQwenTpPlan(plan, shape, list.size(), stageEgress, list, tables[index], window);
@@ -3610,7 +3632,7 @@ buildQwenHybridCandidateImpl(const NativeGraphSnapshot& graph, const QwenTpShape
     if (windows.size() != 1 || regionPort == nullptr)
       throw std::invalid_argument("full-K projection requires one source-backed tensor stage");
     projectFullKSteps(plans.front(), shape, stageUnits.front(), windows.front().rankRanges,
-                      tables.front(), sourceMetadata,
+                      tables.front(), *sourceMetadata,
                       windows.front().projection == QwenTpProjection::FULL_K_LOCAL_OUTPUT);
   }
   if (regionPort != nullptr && stageUnits.front().size() > 1) {
@@ -3686,17 +3708,17 @@ buildQwenHybridCandidateImpl(const NativeGraphSnapshot& graph, const QwenTpShape
     {"stage_count", std::uint64_t(windows.size())},
     {"decoder_layers", std::uint64_t(shape.layers)},
   };
-  if (regionPort && !sourceMetadata.is_null()) {
+  if (regionPort && sourceMetadata && !sourceMetadata->is_null()) {
     // ONNX Reshape preserves cardinality. The output can have anonymous axes
     // even when the input has a known number of elements per token. Carry only
     // the estimate, keeping the original shape contract for execution.
-    const auto& producers = sourceMetadata.at("tensorProducers");
-    const auto& tensors = sourceMetadata.at("tensors");
+    const auto& producers = sourceMetadata->at("tensorProducers");
+    const auto& tensors = sourceMetadata->at("tensors");
     for (const auto& edge : candidate.executionPlan.dependencies) {
       if (edge.tensors.size() != 1 || !producers.contains(edge.tensors.front()))
         continue;
       const auto& name = edge.tensors.front();
-      const auto& node = sourceMetadata.at("nodes").at(producers.at(name).get<std::size_t>());
+      const auto& node = sourceMetadata->at("nodes").at(producers.at(name).get<std::size_t>());
       if (node.at("opType") != "Reshape" || node.at("inputs").size() != 2)
         continue;
       const auto& data = node.at("inputs").front().get_ref<const std::string&>();
@@ -5735,7 +5757,8 @@ namespace {
 onnx::ModelProto
 restoreQwenEntryGraph(const NativeOnnxGraphInspection& source)
 {
-  const auto metadata = nativeParseJson(source.graphMetadataJson);
+  const auto metadataPtr = cachedQwenGraphMetadata(source.graphMetadataJson);
+  const auto& metadata = *metadataPtr;
   const auto& nodes = metadata.at("nodes");
   if (nodes.size() != source.graph.nodes.size())
     throw std::invalid_argument("source entry metadata node cover differs from inspection");
@@ -5873,27 +5896,126 @@ describeQwenTpEntryContracts(const NativeOnnxGraphInspection& source, std::uint6
   if (units.empty() || layerBegin >= layerEnd || layerEnd > layers)
     throw std::invalid_argument("source entry description needs units and a valid region");
   const auto structure = restoreQwenEntryGraph(source);
+  const auto& graph = structure.graph();
+  const auto nodeCount = static_cast<std::uint64_t>(graph.node_size());
+
+  std::unordered_set<std::string> initializerNames;
+  initializerNames.reserve(static_cast<std::size_t>(graph.initializer_size()) * 2 + 1);
+  for (int i = 0; i < graph.initializer_size(); ++i)
+    initializerNames.insert(graph.initializer(i).name());
+
+  std::unordered_set<std::string> declaredOutputs;
+  std::unordered_map<std::string, const onnx::ValueInfoProto*> valueByName;
+  valueByName.reserve(static_cast<std::size_t>(
+    graph.input_size() + graph.output_size() + graph.value_info_size()) * 2 + 1);
+  for (const auto& input : graph.input())
+    valueByName.emplace(input.name(), &input);
+  for (const auto& output : graph.output()) {
+    declaredOutputs.insert(output.name());
+    valueByName.emplace(output.name(), &output);
+  }
+  for (const auto& value : graph.value_info())
+    valueByName.emplace(value.name(), &value);
+
+  std::unordered_map<std::string, std::size_t> totalInputCount;
+  totalInputCount.reserve(nodeCount * 4 + 1);
+  for (std::uint64_t index = 0; index < nodeCount; ++index) {
+    for (const auto& input : graph.node(static_cast<int>(index)).input()) {
+      if (!input.empty())
+        ++totalInputCount[input];
+    }
+  }
+
   const auto entries = classifyQwenRegionNodes(structure, layers, layerBegin, layerEnd);
+  std::vector<QwenTpEntryContract> templates;
+  templates.reserve(entries.size());
+  for (const auto& entry : entries) {
+    if (!ownsRegionEntry(entry, layers, layerBegin, layerEnd))
+      continue;
+    if (entry.nodeIndices.empty()) {
+      throw std::invalid_argument("tensor-parallel entry boundary needs nodes");
+    }
+    if (*std::max_element(entry.nodeIndices.begin(), entry.nodeIndices.end()) >= nodeCount) {
+      throw std::invalid_argument(
+        "tensor-parallel entry names a node outside the source graph");
+    }
+    std::set<std::uint64_t> owned(entry.nodeIndices.begin(), entry.nodeIndices.end());
+    std::set<std::string> referenced;
+    std::unordered_set<std::string> produced;
+    std::unordered_map<std::string, std::size_t> ownedInputCount;
+    for (const auto index : owned) {
+      const auto& node = graph.node(static_cast<int>(index));
+      for (const auto& input : node.input()) {
+        if (!input.empty()) {
+          referenced.insert(input);
+          ++ownedInputCount[input];
+        }
+      }
+      for (const auto& output : node.output()) {
+        if (!output.empty()) {
+          referenced.insert(output);
+          produced.insert(output);
+        }
+      }
+    }
+    std::vector<onnx::ValueInfoProto> inputs;
+    std::vector<onnx::ValueInfoProto> outputs;
+    for (const auto& name : referenced) {
+      if (produced.count(name) != 0)
+        continue;
+      if (initializerNames.count(name) != 0)
+        continue;
+      const auto found = valueByName.find(name);
+      if (found == valueByName.end()) {
+        throw std::invalid_argument(
+          "tensor-parallel entry input has no declared type in the source: " + name);
+      }
+      inputs.push_back(*found->second);
+    }
+    for (const auto& name : referenced) {
+      if (produced.count(name) == 0)
+        continue;
+      const auto totalIt = totalInputCount.find(name);
+      const std::size_t total = totalIt == totalInputCount.end() ? 0 : totalIt->second;
+      const auto ownedIt = ownedInputCount.find(name);
+      const std::size_t inside = ownedIt == ownedInputCount.end() ? 0 : ownedIt->second;
+      if (total <= inside && declaredOutputs.count(name) == 0)
+        continue;
+      const auto found = valueByName.find(name);
+      if (found == valueByName.end()) {
+        throw std::invalid_argument(
+          "tensor-parallel entry output has no declared type in the source: " + name);
+      }
+      outputs.push_back(*found->second);
+    }
+    if (inputs.empty() || outputs.empty()) {
+      throw std::invalid_argument(
+        "tensor-parallel entry has no boundary, so it cannot be a separate graph");
+    }
+    onnx::ModelProto ports;
+    for (const auto& input : inputs) *ports.mutable_graph()->add_input() = input;
+    for (const auto& output : outputs) *ports.mutable_graph()->add_output() = output;
+    QwenTpEntryContract tmpl;
+    tmpl.kind = entry.kind;
+    tmpl.layer = entry.layer;
+    for (const auto& input : inputs) tmpl.inputNames.push_back(input.name());
+    for (const auto& output : outputs) tmpl.outputNames.push_back(output.name());
+    bindQwenTpEntrySlots(ports, tmpl);
+    bindIdentitySlots(tmpl);
+    templates.push_back(std::move(tmpl));
+  }
+
   std::vector<QwenTpEntryContract> result;
+  result.reserve(units.size() * templates.size());
   for (const auto& unit : units) {
     if (unit.layerBegin != layerBegin || unit.layerEnd != layerEnd)
       throw std::invalid_argument("source entry unit differs from its region");
-    for (const auto& entry : entries) {
-      if (!ownsRegionEntry(entry, layers, layerBegin, layerEnd) ||
-          (entry.kind == "HEAD" && unit.roleId != egressRole)) continue;
-      const auto boundary = describeQwenTpEntryBoundary(structure, entry);
-      onnx::ModelProto ports;
-      for (const auto& input : boundary.first) *ports.mutable_graph()->add_input() = input;
-      for (const auto& output : boundary.second) *ports.mutable_graph()->add_output() = output;
-      QwenTpEntryContract contract;
-      contract.entryId = unit.roleId + "/" + entry.kind + "/" + std::to_string(entry.layer);
+    for (const auto& tmpl : templates) {
+      if (tmpl.kind == "HEAD" && unit.roleId != egressRole)
+        continue;
+      QwenTpEntryContract contract = tmpl;
+      contract.entryId = unit.roleId + "/" + tmpl.kind + "/" + std::to_string(tmpl.layer);
       contract.unitId = unit.roleId;
-      contract.kind = entry.kind;
-      contract.layer = entry.layer;
-      for (const auto& input : boundary.first) contract.inputNames.push_back(input.name());
-      for (const auto& output : boundary.second) contract.outputNames.push_back(output.name());
-      bindQwenTpEntrySlots(ports, contract);
-      bindIdentitySlots(contract);
       contract.validate();
       result.push_back(std::move(contract));
     }

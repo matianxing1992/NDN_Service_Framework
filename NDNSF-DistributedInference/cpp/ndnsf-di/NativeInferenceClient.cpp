@@ -3757,14 +3757,26 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           logRuntimePhase("di-cli", "planEnd", operation->requestId,
                           std::to_string(sourceAttempt), planPhaseFields);
           if (planned.placementProbeIntent) {
-            if (probeRound)
+            const std::uint32_t nextRound = probeRound ? probeRound->roundCount + 1 : 1;
+            if (nextRound > 2)
               throw NativeDiError("NATIVE_PLACEMENT_PROBE_REPEATED", "planning",
-                "targeted-probe", "placement requested a second probe round",
+                "targeted-probe", "placement requested more than two probe rounds",
                 operation->requestId, sourceAttempt);
+            const bool hasDeadline =
+              planned.placementDeadline != std::chrono::steady_clock::time_point{};
+            const auto now = std::chrono::steady_clock::now();
+            const auto remainingPolicy = (hasDeadline && planned.placementDeadline > now)
+              ? (planned.placementDeadline - now)
+              : std::chrono::steady_clock::duration::zero();
             dispatchPlacementProbeIntent(operation, *planned.placementProbeIntent,
               std::move(planned.placementProbeCacheContext),
-              [continuation, deadline = planned.placementDeadline](NativePlacementProbeRoundV1 round) {
-                round.placementDeadline = deadline;
+              [continuation, hasDeadline, remainingPolicy,
+               previous = probeRound, nextRound](NativePlacementProbeRoundV1 round) {
+                round.placementDeadline = hasDeadline
+                  ? (std::chrono::steady_clock::now() + remainingPolicy)
+                  : std::chrono::steady_clock::time_point{};
+                round.previousRound = previous;
+                round.roundCount = nextRound;
                 (*continuation)(std::make_shared<NativePlacementProbeRoundV1>(
                   std::move(round)));
               });

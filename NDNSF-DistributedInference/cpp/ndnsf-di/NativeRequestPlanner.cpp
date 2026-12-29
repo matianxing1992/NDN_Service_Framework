@@ -2435,17 +2435,26 @@ NativePlannedRequest planNativeRequestImpl(
     }
   }
   if (placementProbeRound && !observationFallback) {
-    validatePlacementProbeIntent(placementProbeRound->intent, context);
-    if (placementSnapshot && !context.placementObservationSnapshotDigest.empty()) {
-      mergeTargetedPlacementProbeRound(
-        *placementSnapshot, *placementProbeRound, context, snapshotCheckedAtMs);
-      context.placementObservationSnapshotDigest = placementSnapshot->digest;
-      if (placementSnapshot->expiresAtMs <= snapshotCheckedAtMs) {
-        context.placementObservationSnapshot = nullptr;
-        context.placementObservationSnapshotDigest.clear();
-        context.placementObservationFallbackReason = "TARGETED_PROBE_SNAPSHOT_STALE";
-        snapshotUnavailableReason = "TARGETED_PROBE_SNAPSHOT_STALE";
+    std::vector<const NativePlacementProbeRoundV1*> rounds;
+    for (const auto* cursor = placementProbeRound; cursor != nullptr && rounds.size() < 2;
+         cursor = cursor->previousRound.get()) {
+      rounds.push_back(cursor);
+    }
+    std::reverse(rounds.begin(), rounds.end());
+    for (const auto* round : rounds) {
+      validatePlacementProbeIntent(round->intent, context);
+      if (placementSnapshot && !context.placementObservationSnapshotDigest.empty()) {
+        mergeTargetedPlacementProbeRound(
+          *placementSnapshot, *round, context, snapshotCheckedAtMs);
+        context.placementObservationSnapshotDigest = placementSnapshot->digest;
       }
+    }
+    if (placementSnapshot && !context.placementObservationSnapshotDigest.empty() &&
+        placementSnapshot->expiresAtMs <= snapshotCheckedAtMs) {
+      context.placementObservationSnapshot = nullptr;
+      context.placementObservationSnapshotDigest.clear();
+      context.placementObservationFallbackReason = "TARGETED_PROBE_SNAPSHOT_STALE";
+      snapshotUnavailableReason = "TARGETED_PROBE_SNAPSHOT_STALE";
     }
   }
   if (placementSnapshot && !context.placementObservationSnapshotDigest.empty())
@@ -2486,7 +2495,11 @@ NativePlannedRequest planNativeRequestImpl(
       throw std::runtime_error("DI_NATIVE_POLICY_BUDGET_EXCEEDED");
     auto jointRequest = buildJointSplitPlacementRequest(
       runtime, model.descriptor, context, encoded, options, offers, remainingPolicyMs);
-    auto missing = bindJointPlacementLinks(jointRequest, context, snapshotCheckedAtMs);
+    auto linkContext = context;
+    if (jointRequest.providers.size() >= 4 && placementProbeRound &&
+        placementProbeRound->roundCount < 2 && !observationFallback)
+      linkContext.placementProbeRoundCompleted = false;
+    auto missing = bindJointPlacementLinks(jointRequest, linkContext, snapshotCheckedAtMs);
     if (!missing.observers.empty()) {
       requireFreshObservation();
       validatePlacementProbeIntent(missing, context);
@@ -2509,8 +2522,20 @@ NativePlannedRequest planNativeRequestImpl(
     extended.digest = context.placementObservationSnapshotDigest;
     extended.expiresAtMs = extended.value.value("expires_at_ms", std::uint64_t{0});
     extended.capturedAtMs = extended.value.value("captured_at_ms", std::uint64_t{0});
+    const double bestJointCostMs = jointResult.candidates.front().estimatedCostMs;
     for (const auto& joint : jointResult.candidates) {
       control.requireActive();
+      if (!candidates.empty()) {
+        if (candidates.size() >= 2 && std::isfinite(bestJointCostMs) &&
+            bestJointCostMs > 0.0 && joint.estimatedCostMs > bestJointCostMs * 1.15)
+          break;
+        if (strategyDeadline != std::chrono::steady_clock::time_point{}) {
+          const auto leftMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+            strategyDeadline - std::chrono::steady_clock::now()).count();
+          if (leftMs < 900)
+            break;
+        }
+      }
       NativeDynamicLayoutRequest materializeRequest;
       materializeRequest.layout = jointLayoutJson(joint, runtime.expectedTurns);
       materializeRequest.expectedTurns = runtime.expectedTurns;

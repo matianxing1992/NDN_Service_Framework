@@ -15969,6 +15969,8 @@ namespace ndn_service_framework
             std::atomic<std::size_t> sentInterests{0};
             bool retryQueued = false;
             std::size_t lastClaimedRetryAttempt = 0;
+            std::size_t tailProbes = 0;
+            std::weak_ptr<std::function<void(const char*, std::size_t)>> retry;
             // Face-thread only. Readiness renewal and the final repair RTO
             // are mutually exclusive for a given attempt.
             ndn::scheduler::EventId attemptEvent;
@@ -15993,11 +15995,19 @@ namespace ndn_service_framework
             std::atomic<std::size_t> wireBytes{0};
             std::atomic<std::size_t> issuedBarriers{0};
             std::atomic<std::uint64_t> readinessRenewals{0};
+            std::atomic<std::uint64_t> tailLossProbes{0};
             std::atomic<std::size_t> retainedWireBytes{0};
             std::atomic<std::size_t> peakRetainedWireBytes{0};
             std::size_t maxRetainedWireBytes = 0;
             bool strict = false;
             bool splitReads = false;
+            // Face-thread only: bounded tail-loss probe for atomic whole batches
+            // after at least one sibling Data packet proves publication.
+            ndn::scheduler::EventId tailProbeEvent;
+            ExactClock::time_point lastArrivalAt{};
+            std::int64_t maxInterArrivalMs = 0;
+            std::size_t arrivedSlots = 0;
+            std::size_t tailProbeRounds = 0;
             std::vector<ndn::Name> authorizedLocations;
             std::mutex mutex;
             std::promise<std::optional<ExactDataBatchResult>> result;
@@ -16089,7 +16099,7 @@ namespace ndn_service_framework
             (manifestRead ? manifestRead->prefetchMembers && manifestRead->deferSourceAdmission &&
                             manifestRead->limits.expectedSourceSegments.has_value()
                           : memberAuth->usesMac() &&
-                            batchSize <= SegmentManifestVerifier::MAX_SOURCE_PACKETS);
+                            batchSize <= 48);
         const auto capacity = whole ? batchSize : std::min({batchSize, std::size_t{256},
             maxOutstanding == 0 ? std::size_t{128} : maxOutstanding});
         const auto initialRtoMs = std::min(timeoutMs, interestLifetimeMs);
@@ -16100,10 +16110,13 @@ namespace ndn_service_framework
             (memberAuth && !manifestRead && maxRetainedWireBytes != 0);
         const bool canConfirmPublication = phase == ExactDataFetchPhase::AwaitPublication &&
             !strict && !manifestRead;
-        const bool backsOffReadiness = canConfirmPublication && batchSize > 1;
+        const bool backsOffAwaitPublication = phase == ExactDataFetchPhase::AwaitPublication &&
+            !manifestRead && !recoverMissing;
+        const bool backsOffReadiness = (canConfirmPublication || backsOffAwaitPublication) &&
+            batchSize > 1;
         // Bound both speculative readiness probes and confirmed transport recovery.
         // The exact operation still owns its original cancellation and deadlines.
-        const auto maximumRtoMs = canConfirmPublication
+        const auto maximumRtoMs = (canConfirmPublication || backsOffAwaitPublication)
             ? std::min<std::int64_t>(timeoutMs, 4LL * initialRtoMs) : initialRtoMs;
         auto state = std::make_shared<ExactFetchState>(batchSize, capacity,
             ndn::time::milliseconds(initialRtoMs), ndn::time::milliseconds(maximumRtoMs));
@@ -16177,6 +16190,78 @@ namespace ndn_service_framework
         if (canConfirmPublication) {
             operation->confirmBatchPublication = [state] {
                 state->publicationConfirmed.store(true, std::memory_order_release);
+            };
+        }
+        const bool enableTailProbe = !state->manifest && !recoverMissing &&
+            batchSize > 1 && phase == ExactDataFetchPhase::AwaitPublication;
+        auto scheduleTailProbe = std::make_shared<std::function<void(std::int64_t)>>();
+        if (enableTailProbe) {
+            std::weak_ptr<ExactFetchState> weakStateForProbe = state;
+            std::weak_ptr<std::function<void(std::int64_t)>> weakScheduleTailProbe =
+                scheduleTailProbe;
+            *scheduleTailProbe = [this, weakStateForProbe, weakScheduleTailProbe, ownedRequest,
+                                  interestLifetimeMs](std::int64_t delayMs) {
+                auto st = weakStateForProbe.lock();
+                if (!st || st->completed.load()) return;
+                st->tailProbeEvent.cancel();
+                st->tailProbeEvent = m_scheduler.schedule(
+                    ndn::time::milliseconds(delayMs),
+                    [weakStateForProbe, weakScheduleTailProbe, ownedRequest,
+                     interestLifetimeMs, delayMs] {
+                        constexpr std::size_t MAX_TLP_SLOTS_PER_ROUND = 16;
+                        constexpr std::size_t MAX_TAIL_PROBES_PER_SLOT = 6;
+                        auto st = weakStateForProbe.lock();
+                        if (!st || st->completed.load()) return;
+                        if (ExactClock::now() >= st->deadline ||
+                            (ownedRequest->shouldCancel && ownedRequest->shouldCancel())) {
+                            return;
+                        }
+                        std::vector<std::pair<
+                            std::shared_ptr<std::function<void(const char*, std::size_t)>>,
+                            std::size_t>> toProbe;
+                        bool hasRemaining = false;
+                        bool hasMoreEligible = false;
+                        std::int64_t nextDelayMs = 0;
+                        {
+                            std::lock_guard<std::mutex> lock(st->mutex);
+                            if (st->completed.load()) return;
+                            for (auto& s : st->slots) {
+                                if (s.optional || s.completed.load() || s.receivedAt) continue;
+                                hasRemaining = true;
+                                if (!s.inFlight || s.tailProbes >= MAX_TAIL_PROBES_PER_SLOT) {
+                                    continue;
+                                }
+                                if (toProbe.size() >= MAX_TLP_SLOTS_PER_ROUND) {
+                                    hasMoreEligible = true;
+                                    continue;
+                                }
+                                const auto expectedAttempt =
+                                    s.attempts.load(std::memory_order_relaxed);
+                                if (auto fn = s.retry.lock()) {
+                                    ++s.tailProbes;
+                                    toProbe.emplace_back(std::move(fn), expectedAttempt);
+                                }
+                            }
+                            if (hasMoreEligible) {
+                                nextDelayMs = 25;
+                            }
+                            else if (hasRemaining && st->tailProbeRounds < MAX_TAIL_PROBES_PER_SLOT) {
+                                ++st->tailProbeRounds;
+                                nextDelayMs = std::min<std::int64_t>(
+                                    interestLifetimeMs,
+                                    delayMs << std::min<std::size_t>(2, st->tailProbeRounds));
+                            }
+                        }
+                        for (auto& [fn, expectedAttempt] : toProbe) {
+                            st->tailLossProbes.fetch_add(1, std::memory_order_relaxed);
+                            (*fn)("publication-refresh", expectedAttempt);
+                        }
+                        if (nextDelayMs > 0 && !st->completed.load()) {
+                            if (auto sched = weakScheduleTailProbe.lock()) {
+                                (*sched)(nextDelayMs);
+                            }
+                        }
+                    });
             };
         }
 
@@ -16675,6 +16760,7 @@ namespace ndn_service_framework
                     }
                     boost::asio::dispatch(m_face.getIoContext(), [owner, state] {
                         // A scheduled callback retains the batch and its read keys.
+                        state->tailProbeEvent.cancel();
                         for (auto& member : state->slots) {
                             member.attemptEvent.cancel();
                         }
@@ -16746,6 +16832,10 @@ namespace ndn_service_framework
                             state->congestion.decreases()},
                            {"core.exact-data.rtt.samples", state->congestion.rttSamples()}}}) {
                         localWorkObserver.addCount(localWorkObserver.owner, name, value);
+                    }
+                    if (const auto probes = state->tailLossProbes.load(std::memory_order_relaxed)) {
+                        localWorkObserver.addCount(localWorkObserver.owner,
+                                                   "core.exact-data.tail-loss-probes", probes);
                     }
                 }
                 catch (...) {
@@ -17237,6 +17327,7 @@ namespace ndn_service_framework
             auto retry = std::make_shared<std::function<void(const char*, std::size_t)>>();
             std::weak_ptr<std::function<void()>> weakExpress = express;
             std::weak_ptr<std::function<void(const char*, std::size_t)>> weakRetry = retry;
+            slot->retry = weakRetry;
             const bool recoveryEnabled = static_cast<bool>(recoverMissing) && !slot->optional;
             *retry = [this, state, slot, finish, finishSlot, weakExpress, ownedRequest,
                       recoveryEnabled, inBandRecovery, index, refill, slotPhase](
@@ -17360,7 +17451,8 @@ namespace ndn_service_framework
                         reportFirstRead, observeFirstRead = static_cast<bool>(onFirstReadStarted),
                         cancelPending, slotPhase, weakRetry,
                         localWorkObserver, retainOriginalWire, signatureRejected,
-                        recoverMissing, hybridKeyBootstrap, inBandRecovery, index] {
+                        recoverMissing, hybridKeyBootstrap, inBandRecovery,
+                        enableTailProbe, batchSize, scheduleTailProbe, index] {
                 const auto& dataName = ownedRequest->dataNames[index];
                 if (state->completed.load() || slot->completed.load()) {
                     return;
@@ -17486,7 +17578,8 @@ namespace ndn_service_framework
                 auto dataHandler =
                     [this, state, slot, finish, ownedRequest, index, attempt, weakOperation,
                      localWorkObserver, retainOriginalWire, signatureRejected,
-                     hybridKeyBootstrap, inBandRecovery]
+                     hybridKeyBootstrap, inBandRecovery,
+                     enableTailProbe, batchSize, interestLifetimeMs, scheduleTailProbe]
                     (const ndn::Interest& interest, const ndn::Data& data) {
                         const auto& dataName = ownedRequest->dataNames[index];
                         const auto& requestId = ownedRequest->requestId;
@@ -17514,6 +17607,9 @@ namespace ndn_service_framework
                                        dataName.toUri());
                             return;
                         }
+                        bool updateTailProbe = false;
+                        bool cancelTailProbe = false;
+                        std::int64_t tailIdleMs = 0;
                         {
                             std::lock_guard<std::mutex> lock(state->mutex);
                             if (state->completed.load() || slot->completed.load() || slot->receivedAt)
@@ -17526,6 +17622,34 @@ namespace ndn_service_framework
                                 slot->pendingAttempt = 0;
                             }
                             slot->congestionMark = data.getCongestionMark();
+                            if (enableTailProbe) {
+                                ++state->arrivedSlots;
+                                if (state->arrivedSlots > 1) {
+                                    const auto gapMs = std::chrono::duration_cast<
+                                        std::chrono::milliseconds>(
+                                            receivedAt - state->lastArrivalAt).count();
+                                    if (gapMs > state->maxInterArrivalMs) {
+                                        state->maxInterArrivalMs = gapMs;
+                                    }
+                                }
+                                state->lastArrivalAt = receivedAt;
+                                state->tailProbeRounds = 0;
+                                if (state->arrivedSlots < batchSize && !state->completed.load()) {
+                                    tailIdleMs = std::clamp<std::int64_t>(
+                                        std::max<std::int64_t>(25, 3 * state->maxInterArrivalMs),
+                                        25, std::min<std::int64_t>(interestLifetimeMs, 100));
+                                    updateTailProbe = true;
+                                }
+                                else {
+                                    cancelTailProbe = true;
+                                }
+                            }
+                        }
+                        if (updateTailProbe) {
+                            (*scheduleTailProbe)(tailIdleMs);
+                        }
+                        else if (cancelTailProbe) {
+                            state->tailProbeEvent.cancel();
                         }
                         state->wireBytes.fetch_add(data.wireEncode().size(),
                                                    std::memory_order_relaxed);
@@ -18019,7 +18143,8 @@ namespace ndn_service_framework
                         slot->attemptEvent.cancel();
                     }
                     if (awaitsPublication &&
-                        issuedLifetimeMs > readinessIntervalMs && (!state->strict || attempt < 6)) {
+                        issuedLifetimeMs > readinessIntervalMs &&
+                        (!state->strict || !recoverMissing || attempt < 6)) {
                         // Renew a long-lived readiness Interest before it expires.
                         // Back off bulk probes while the same names remain pending.
                         // After publication, the replacement uses the published RTO.

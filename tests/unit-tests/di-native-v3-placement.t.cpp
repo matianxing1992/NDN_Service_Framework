@@ -9032,4 +9032,171 @@ BOOST_AUTO_TEST_CASE(TensorObjectNameUsesTheN5SchemaWhenCoordinatesAreSet)
   BOOST_CHECK_THROW(tensorObjectNamePrefix(badPort), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(RequestCostV2StepScheduleScoresTp4DagFast)
+{
+  auto f = oracle();
+  const auto& samples = f.at("seal_cases");
+  const auto cpu = std::find_if(samples.begin(), samples.end(),
+    [](const auto& value) { return value.at("name") == "cpu"; });
+  BOOST_REQUIRE(cpu != samples.end());
+  auto sample = *cpu;
+  const std::vector<std::string> pool{"/provider/a", "/provider/b", "/provider/c", "/provider/d"};
+  const std::vector<std::string> ranks{
+    "/LLM/Pipeline/Stage/0/Tensor/Rank/0",
+    "/LLM/Pipeline/Stage/0/Tensor/Rank/1",
+    "/LLM/Pipeline/Stage/0/Tensor/Rank/2",
+    "/LLM/Pipeline/Stage/0/Tensor/Rank/3"};
+  for (const auto* extraName : {"/provider/c", "/provider/d"}) {
+    auto entry = f["policy"]["entries"].back();
+    entry["provider"] = extraName;
+    entry["keyLocatorPrefix"] = std::string(extraName) + "/KEY/fixture";
+    entry["certificateName"] = std::string(extraName) + "/KEY/fixture/issuer/v=1";
+    f["policy"]["entries"].push_back(entry);
+    auto offer = nativeParseJson(sample["offers"].back().get<std::string>());
+    offer["provider"] = offer["topology"]["provider"] = extraName;
+    sample["offers"].push_back(nativeCanonicalJson(offer));
+  }
+  for (auto& wire : sample["offers"]) {
+    auto updated = wire.get<std::string>();
+    for (const auto& r : ranks)
+      updated = resignOfferAcceptingRole(updated, r);
+    wire = std::move(updated);
+  }
+  Input input(f, sample);
+  const auto baseRole = input.roles.front();
+  input.roles.clear();
+  for (std::size_t r = 0; r < ranks.size(); ++r) {
+    auto role = baseRole;
+    role.role = role.selectedRole = ranks[r];
+    role.roleKind = "TENSOR_RANK";
+    role.layerBegin = 0;
+    role.layerEnd = 64;
+    role.artifactDigest = nativePlanningDigest("tp4-rank-" + std::to_string(r));
+    input.roles.push_back(std::move(role));
+  }
+  auto& plan = input.split.executionPlan;
+  plan.roles = ranks;
+  plan.tensorDegree = 4;
+  plan.stepPlanVersion = NATIVE_STEP_PLAN_VERSION_V2;
+  plan.stageLayout.clear();
+  NativeStageLayout stage;
+  stage.stageId = "stage-0";
+  stage.unitRoleIds = ranks;
+  plan.stageLayout.push_back(std::move(stage));
+  plan.dependencies.clear();
+  plan.steps.clear();
+  NativePlacementCostInput cost;
+  cost.elementsPerToken.clear();
+  // Build a 64-layer TP-4-shaped multi-wave DAG: INIT + 64 * (ATTN + MLP) * 4 + HEAD = 514 steps.
+  const auto addStep = [&](const std::string& id, const std::string& unit,
+                           const std::vector<std::pair<std::string, std::string>>& deps) {
+    NativeExecutionStepSpec step;
+    step.stepId = id;
+    step.unitId = unit;
+    step.iterations = 1;
+    for (const auto& [prodStep, prodSlot] : deps) {
+      NativeStepSlotSpec slot;
+      slot.producerStepId = prodStep;
+      slot.producerSlotId = prodSlot;
+      slot.dtype = "float32";
+      slot.shape = {std::string("sequence_length"), std::int64_t{5120}};
+      cost.elementsPerToken[{prodStep, prodSlot}] = 5120;
+      step.inputSlots.push_back(std::move(slot));
+    }
+    plan.steps.push_back(std::move(step));
+  };
+  addStep("INIT", ranks[0], {});
+  std::vector<std::pair<std::string, std::string>> prevWave{{"INIT", "out"}};
+  for (int layer = 0; layer < 64; ++layer) {
+    std::vector<std::pair<std::string, std::string>> attnWave;
+    for (std::size_t r = 0; r < ranks.size(); ++r) {
+      const std::string id = "ATTN/" + std::to_string(layer) + "/r" + std::to_string(r);
+      addStep(id, ranks[r], prevWave);
+      attnWave.emplace_back(id, "partial");
+    }
+    std::vector<std::pair<std::string, std::string>> mlpWave;
+    for (std::size_t r = 0; r < ranks.size(); ++r) {
+      const std::string id = "MLP/" + std::to_string(layer) + "/r" + std::to_string(r);
+      addStep(id, ranks[r], attnWave);
+      mlpWave.emplace_back(id, "partial");
+    }
+    prevWave = std::move(mlpWave);
+  }
+  addStep("HEAD", ranks.back(), prevWave);
+  BOOST_REQUIRE_EQUAL(plan.steps.size(), 514U);
+  input.context.distinctProviderPairs = {
+    {ranks[0], ranks[1]}, {ranks[0], ranks[2]}, {ranks[0], ranks[3]},
+    {ranks[1], ranks[2]}, {ranks[1], ranks[3]}, {ranks[2], ranks[3]}};
+  input.context.placementProbeRoundCompleted = true;
+  const auto calibration = NativePlacementCalibration::parse(NativeJson{
+    {"schema", "ndnsf-di-cpu-calibration-v2"}, {"unit", "ms"},
+    {"source_digest", nativePlanningDigest("source")}, {"precision", "fp32"},
+    {"quantization", "int4"}, {"backend", "onnxruntime-cpu"}, {"cpu", "fixture"},
+    {"max_input_tokens", 8U}, {"max_context_tokens", 64U}, {"result_ms", 1.0},
+    {"total_layers", 64U},
+    {"rows", NativeJson::array({
+      NativeJson{{"degree", 4U}, {"threads", 1U}, {"samples", 3U},
+        {"cold_ms", 100.0}, {"assembled_ms", 50.0}, {"warm_ms", 2.0},
+        {"prefill_ms_per_layer", 49.0}, {"decode_ms_per_layer", 19.7}}})}});
+  auto view = makeV4PlacementSnapshot(input, input.roles, 1000000, true);
+  auto& links = view["eligible_link_observations"];
+  auto train = links[0];
+  links.clear();
+  for (std::size_t src = 0; src < pool.size(); ++src) {
+    for (std::size_t dst = 0; dst < pool.size(); ++dst) {
+      if (src == dst) continue;
+      const auto& from = view["provider_offers"][src];
+      const auto& to = view["provider_offers"][dst];
+      train["row"]["src_peer"] = train["src_peer"] = pool[src];
+      train["row"]["observer_peer"] = train["row"]["dst_peer"] = train["dst_peer"] = pool[dst];
+      train["row"]["probe_train_goodput_mbps"] = 8.0;
+      train["row"]["probe_data_arrival_gaps_ms"] = std::vector<double>(15, 4.096);
+      train["row"]["wire_bytes"] = 1310720U;
+      links.push_back(train);
+      links.push_back(NativeJson{{"reported_by", pool[dst]}, {"row", {
+        {"kind", "ACTIVE_PROBE_RTT"}, {"direction_semantics", "REQUESTER_RESPONDER_ROUND_TRIP"},
+        {"observer_peer", pool[dst]}, {"observer_boot_epoch", to.at("boot_epoch")},
+        {"src_peer", pool[dst]}, {"src_boot_epoch", to.at("boot_epoch")},
+        {"dst_peer", pool[src]}, {"dst_boot_epoch", from.at("boot_epoch")},
+        {"captured_at_ms", 190U}, {"expires_at_ms", 300U}, {"rtt_ms", 0.5},
+        {"source_digest", nativePlanningDigest(pool[dst] + pool[src])}}}});
+    }
+  }
+  input.context.placementObservationSnapshotDigest =
+    nativePlanningDigest(nativeCanonicalJson(view));
+  input.context.placementObservationSnapshot = std::move(view);
+  cost.plan = &plan;
+  cost.sourceDigest = calibration.sourceDigest;
+  cost.precision = "fp32";
+  cost.quantization = "int4";
+  cost.inputTokens = 4;
+  cost.generatedTokens = 24;
+  cost.expectedTurns = 10;
+  cost.tokenName = "input_ids";
+  cost.outputRole = ranks.back();
+  cost.tokenConsumers = ranks;
+  cost.calibration = &calibration;
+  ExtensionControl control{};
+  control.costInput = &cost;
+  control.allowPlacementBudgetFallback = false;
+  const NativeObservationAwarePlacementV4 strategy(32, 4096, "request-cost-v2");
+  const auto started = std::chrono::steady_clock::now();
+  const auto proposal = strategy.proposeRoles(
+    input.context, input.ackDigest, input.roles, input.offers, 200, control);
+  const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+    std::chrono::steady_clock::now() - started).count();
+  BOOST_REQUIRE(proposal.placementDecisionV4);
+  BOOST_CHECK_EQUAL(proposal.placementDecisionV4->at("score_mode"), "request-cost-v2");
+  BOOST_REQUIRE_EQUAL(proposal.placementDecisionV4->at("status"), "SCORED");
+  BOOST_CHECK_EQUAL(proposal.placementDecisionV4->value("fallback_reason", std::string{}), "");
+  BOOST_CHECK_GT(proposal.placementDecisionV4->at("score_ms").get<double>(), 0.0);
+  BOOST_CHECK_LT(elapsedMs, 200);
+  const auto& edgeCosts = proposal.placementDecisionV4->at("edge_costs");
+  BOOST_REQUIRE(!edgeCosts.empty());
+  for (const auto& edge : edgeCosts) {
+    BOOST_CHECK_GT(edge.at("estimated_bytes").get<std::uint64_t>(), 0U);
+    BOOST_CHECK_GT(edge.at("transfer_ms").get<double>(), 0.0);
+  }
+}
+
 BOOST_AUTO_TEST_SUITE_END()

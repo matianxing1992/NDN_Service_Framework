@@ -672,28 +672,33 @@ def _topology_and_egress(providers: list, link: dict) -> tuple[str, list]:
     loss_text = str(int(loss)) if float(loss).is_integer() else repr(float(loss))
     jitter_us = int(link["jitter_us"])
 
+    unshaped = bandwidth > 1000 and float(loss) == 0 and jitter_us == 0
     nodes = ["requester", "router"] + [f"provider{index}" for index in range(len(providers))]
     lines = ["[nodes]"] + [f"{name}: _" for name in nodes]
     lines.append("")
     lines.append("[links]")
     for leaf in leaves:
-        lines.append(f"{leaf}:router delay={delay_text} bw={bandwidth} loss={loss_text}")
+        if unshaped:
+            lines.append(f"{leaf}:router delay={delay_text}")
+        else:
+            lines.append(f"{leaf}:router delay={delay_text} bw={bandwidth} loss={loss_text}")
     topology = "\n".join(lines) + "\n"
 
     egress = []
-    for leaf in leaves:
-        for source, target in ((leaf, "router"), ("router", leaf)):
-            egress.append(
-                {
-                    "from": source,
-                    "to": target,
-                    "mbps": bandwidth,
-                    "delay_us": delay_us,
-                    "queue_packets": 4096,
-                    "jitter_us": jitter_us,
-                    "loss_percent": loss,
-                }
-            )
+    if not unshaped:
+        for leaf in leaves:
+            for source, target in ((leaf, "router"), ("router", leaf)):
+                egress.append(
+                    {
+                        "from": source,
+                        "to": target,
+                        "mbps": bandwidth,
+                        "delay_us": delay_us,
+                        "queue_packets": 4096,
+                        "jitter_us": jitter_us,
+                        "loss_percent": loss,
+                    }
+                )
     return topology, egress
 
 
@@ -723,7 +728,7 @@ def _provider_resources(provider: dict, index: int, link: dict) -> dict:
     onnx_threads = max(0, onnx_threads)
     host_mib = max(128, int(round(float(provider["host_memory_gib"]) * 1024)))
     disk_mib = max(128, int(round(float(provider["staging_gib"]) * 1024)))
-    nic_mbps = max(1, min(1000, int(link["bandwidth_mbps"])))
+    nic_mbps = max(1, int(link["bandwidth_mbps"]))
     resources = {
         "cpus": cpus,
         "limit-cpu-millicores": millicores,
@@ -1001,20 +1006,19 @@ def build_profile(
                 "requester": "requester",
                 "repo": "requester",
             },
-            "egress": egress,
         },
         "providers": providers,
         "nodes": nodes,
     }
+    if egress:
+        profile["platform"]["egress"] = egress
+    if "forwarder" in scenario["topology"]:
+        profile["platform"]["forwarder"] = scenario["topology"]["forwarder"]
+    if "mtu" in scenario["topology"]:
+        profile["platform"]["mtu"] = int(scenario["topology"]["mtu"])
     if score_mode == "network-only":
         del profile["placementCalibration"]
         del artifacts["calibration.json"]
-    if scenario.get("calibration_probe") and layout == "tp-4-sym":
-        profile["placementMode"] = "fixed"
-        for key in ("placementScoreMode", "maxPolicyMs", "maxCandidates", "expectedTurns"):
-            profile.pop(key, None)
-        for index, provider_entry in enumerate(profile["providers"]):
-            provider_entry["roles"] = [f"/LLM/Pipeline/Stage/0/Tensor/Rank/{index}"]
     if adaptive:
         profile["adaptive"] = True
     if tensor_rank_weights is not None:
@@ -1074,28 +1078,33 @@ def validate_profile_structure(profile: dict, artifacts: dict) -> None:
     topology_name = topology_row.get("path") if isinstance(topology_row, dict) else None
     if topology_name not in artifacts or artifact(topology_name, artifacts[topology_name]) != topology_row:
         errors.append("platform.topology")
-    egress = platform.get("egress", [])
-    if not isinstance(egress, list) or not 1 <= len(egress) <= 12:
-        errors.append("platform.egress")
-    else:
-        seen = set()
-        for row in egress:
-            pair = (row.get("from"), row.get("to"))
-            if pair in seen or pair[0] == pair[1]:
-                errors.append("platform.egress.duplicate")
-            seen.add(pair)
-            for key in ("mbps", "delay_us", "queue_packets"):
-                if type(row.get(key)) is not int or row[key] < 1:
-                    errors.append("platform.egress." + key)
-            if row.get("queue_packets", 0) > 4096 or row.get("mbps", 0) > 1000:
-                errors.append("platform.egress.bound")
-            if row.get("delay_us", 0) > 100000:
-                errors.append("platform.egress.delay_us")
-            if type(row.get("jitter_us")) is not int or row["jitter_us"] > 100000:
-                errors.append("platform.egress.jitter_us")
-            loss = row.get("loss_percent")
-            if isinstance(loss, bool) or not isinstance(loss, (int, float)) or not 0 <= loss <= 100:
-                errors.append("platform.egress.loss_percent")
+    if "forwarder" in platform and platform["forwarder"] != "fast":
+        errors.append("platform.forwarder")
+    if "mtu" in platform and (type(platform["mtu"]) is not int or not 68 <= platform["mtu"] <= 65535):
+        errors.append("platform.mtu")
+    if "egress" in platform:
+        egress = platform["egress"]
+        if not isinstance(egress, list) or not 1 <= len(egress) <= 12:
+            errors.append("platform.egress")
+        else:
+            seen = set()
+            for row in egress:
+                pair = (row.get("from"), row.get("to"))
+                if pair in seen or pair[0] == pair[1]:
+                    errors.append("platform.egress.duplicate")
+                seen.add(pair)
+                for key in ("mbps", "delay_us", "queue_packets"):
+                    if type(row.get(key)) is not int or row[key] < 1:
+                        errors.append("platform.egress." + key)
+                if row.get("queue_packets", 0) > 4096 or row.get("mbps", 0) > 1000:
+                    errors.append("platform.egress.bound")
+                if row.get("delay_us", 0) > 100000:
+                    errors.append("platform.egress.delay_us")
+                if type(row.get("jitter_us")) is not int or row["jitter_us"] > 100000:
+                    errors.append("platform.egress.jitter_us")
+                loss = row.get("loss_percent")
+                if isinstance(loss, bool) or not isinstance(loss, (int, float)) or not 0 <= loss <= 100:
+                    errors.append("platform.egress.loss_percent")
     nodes = profile.get("nodes", [])
     node_ids = [row.get("id") for row in nodes]
     if len(set(node_ids)) != len(node_ids):

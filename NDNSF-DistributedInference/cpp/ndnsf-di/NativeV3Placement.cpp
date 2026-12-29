@@ -27,6 +27,7 @@
 #include <set>
 #include <sstream>
 #include <tuple>
+#include <unordered_map>
 
 namespace ndnsf::di {
 namespace {
@@ -2092,6 +2093,91 @@ stepBundleBytes(const NativeStepSlotSpec& slot, std::uint64_t sequence,
   }
 }
 
+struct V4StepInputRef
+{
+  std::size_t producerIndex = 0;
+  std::string producerUnitId;
+  std::optional<std::uint64_t> prefillBytes;
+  std::optional<std::uint64_t> decodeBytes;
+  const NativeStepSlotSpec* slot = nullptr;
+};
+
+struct V4ScheduledStep
+{
+  std::size_t stepIndex = 0;
+  std::string unitId;
+  std::vector<V4StepInputRef> inputs;
+};
+
+struct V4StepSchedule
+{
+  bool unresolved = false;
+  std::size_t stepCount = 0;
+  std::vector<V4ScheduledStep> steps;
+};
+
+V4StepSchedule
+buildV4StepSchedule(const NativeExecutionPlan& plan, const NativePlacementCostInput& input)
+{
+  V4StepSchedule schedule;
+  schedule.stepCount = plan.steps.size();
+  if (schedule.stepCount == 0)
+    return schedule;
+  std::unordered_map<std::string, std::size_t> indexById;
+  indexById.reserve(schedule.stepCount);
+  for (std::size_t i = 0; i < schedule.stepCount; ++i)
+    indexById.emplace(plan.steps[i].stepId, i);
+  std::vector<std::vector<V4StepInputRef>> resolvedInputs(schedule.stepCount);
+  std::vector<std::uint8_t> missingProducer(schedule.stepCount, 0);
+  for (std::size_t i = 0; i < schedule.stepCount; ++i) {
+    const auto& step = plan.steps[i];
+    resolvedInputs[i].reserve(step.inputSlots.size());
+    for (const auto& slot : step.inputSlots) {
+      if (slot.producerStepId.empty())
+        continue;
+      const auto found = indexById.find(slot.producerStepId);
+      if (found == indexById.end()) {
+        missingProducer[i] = 1;
+        continue;
+      }
+      const auto producerIndex = found->second;
+      const auto& producerUnitId = plan.steps[producerIndex].unitId;
+      V4StepInputRef ref;
+      ref.producerIndex = producerIndex;
+      ref.producerUnitId = producerUnitId;
+      ref.slot = &slot;
+      if (producerUnitId != step.unitId) {
+        ref.prefillBytes = stepBundleBytes(slot, input.inputTokens, input);
+        ref.decodeBytes = stepBundleBytes(slot, 1, input);
+      }
+      resolvedInputs[i].push_back(std::move(ref));
+    }
+  }
+  std::vector<std::uint8_t> done(schedule.stepCount, 0);
+  schedule.steps.reserve(schedule.stepCount);
+  std::size_t scheduled = 0;
+  while (scheduled < schedule.stepCount) {
+    const auto before = scheduled;
+    for (std::size_t i = 0; i < schedule.stepCount; ++i) {
+      if (done[i] || missingProducer[i])
+        continue;
+      const bool ready = std::all_of(resolvedInputs[i].begin(), resolvedInputs[i].end(),
+        [&](const V4StepInputRef& ref) { return done[ref.producerIndex] != 0; });
+      if (!ready)
+        continue;
+      done[i] = 1;
+      ++scheduled;
+      schedule.steps.push_back(V4ScheduledStep{
+        i, plan.steps[i].unitId, std::move(resolvedInputs[i])});
+    }
+    if (scheduled == before) {
+      schedule.unresolved = true;
+      break;
+    }
+  }
+  return schedule;
+}
+
 /** Schedule one prefill and one representative decode over the actual step
  * dependencies. A generation has a barrier at the sampled token, so subsequent
  * equal-shape decode epochs can be charged arithmetically. */
@@ -2102,7 +2188,8 @@ estimateRequestCost(const NativePlacementCostInput& input, const V4BeamState& st
                     const std::vector<std::string>& order, const std::vector<V4RoleEdge>& edges,
                     const std::map<std::string, double>& preparation, Transfer transfer,
                     V4AssignmentEvaluation& result, const ExtensionControl* control,
-                    const V4CostModel* costModel = nullptr)
+                    const V4CostModel* costModel = nullptr,
+                    const V4StepSchedule* stepSchedule = nullptr)
 {
   const bool v2Cost = costModel && costModel->enabled &&
     costModel->roles.size() == order.size();
@@ -2258,6 +2345,34 @@ estimateRequestCost(const NativePlacementCostInput& input, const V4BeamState& st
           after = std::max(after, deliver(edge.producerRole, key, upstream->second, bytes));
         }
         finish(key, key, after);
+      }
+      return end;
+    }
+    if (!plan.steps.empty() && stepSchedule != nullptr) {
+      if (stepSchedule->unresolved) {
+        makeUnscoreable(result, "STEP_DEPENDENCY_UNRESOLVED");
+        return 0.0;
+      }
+      std::vector<double> readyByIdx(stepSchedule->stepCount, 0.0);
+      for (const auto& step : stepSchedule->steps) {
+        requireV4SearchActive(control);
+        double after = 0.0;
+        for (const auto& ref : step.inputs) {
+          std::optional<std::uint64_t> bytes;
+          if (ref.producerUnitId != step.unitId) {
+            bytes = decode ? ref.decodeBytes : ref.prefillBytes;
+            if (!bytes && !result.unpricedSlot)
+              result.unpricedSlot = ref.slot;
+          }
+          after = std::max(after, deliver(ref.producerUnitId, step.unitId,
+                                          readyByIdx[ref.producerIndex], bytes));
+        }
+        const auto& provider = state.assignments.at(step.unitId).provider;
+        auto& available = busy[provider];
+        available = std::max(available, after) +
+                    (decode ? compute[step.unitId].second : compute[step.unitId].first);
+        readyByIdx[step.stepIndex] = available;
+        end = std::max(end, available);
       }
       return end;
     }
@@ -3231,6 +3346,11 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
                                 admitted.observation().onnxCpuThreads);
   }
   const bool requestCost = m_weights || m_scoreMode == "request-cost" || v2Cost;
+  std::optional<V4StepSchedule> stepSchedule;
+  if (requestCost && control && control->costInput && control->costInput->plan &&
+      !control->costInput->plan->steps.empty()) {
+    stepSchedule = buildV4StepSchedule(*control->costInput->plan, *control->costInput);
+  }
   const auto evaluate = [&](const V4BeamState& state, bool complete) {
     V4AssignmentEvaluation result;
     const auto assigned = [&state] (const std::string& key) {
@@ -3521,6 +3641,12 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         double rate = 0;
         double rtt = 0;
         std::size_t index = 0;
+        double wireOverheadRatio = V4_DEFAULT_WIRE_OVERHEAD_RATIO;
+        double lossRatio = 0.0;
+        double rttTilde = 0.0;
+        double segmentPayload = static_cast<double>(V4_DEFAULT_TENSOR_SEGMENT_PAYLOAD_BYTES);
+        std::uint64_t totalBytes = 0;
+        double totalTransferMs = 0.0;
       };
       std::map<std::pair<std::string, std::string>, Link> links;
       // Segment payload of the destination Provider, when its admitted offer
@@ -3562,6 +3688,11 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
             }
             link.rtt = rtt->milliseconds;
             link.index = result.edgeCosts.size();
+            link.wireOverheadRatio = rate->wireOverheadRatio;
+            link.lossRatio = rate->lossRatio;
+            link.rttTilde = rate->rttP90Ms.value_or(link.rtt);
+            const auto segPayloadBytes = segmentPayloadFor(to);
+            link.segmentPayload = static_cast<double>(segPayloadBytes);
             NativeJson edgeRow{
               {"src_peer", from}, {"dst_peer", to}, {"producer_role", source},
               {"consumer_role", target}, {"sample_digest", rate->sampleDigest},
@@ -3575,7 +3706,7 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
               edgeRow["loss_ratio"] = rate->lossRatio;
               edgeRow["rtt_p90_ms"] = rate->rttP90Ms
                 ? NativeJson(*rate->rttP90Ms) : NativeJson(nullptr);
-              edgeRow["retransmit_segment_payload_bytes"] = segmentPayloadFor(to);
+              edgeRow["retransmit_segment_payload_bytes"] = segPayloadBytes;
             }
             result.edgeCosts.push_back(std::move(edgeRow));
           }
@@ -3588,36 +3719,33 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
           // Additive transfer model (contract §5.3):
           // T_tx = RTT~ + 8*B*eta/(1000*R)
           //      + N_seg(B*eta) * p/(1-min(p,0.5)) * beta_retx * max(RTT~, tau_min)
-          const auto& row = result.edgeCosts.at(link.index);
-          const double eta = row.value("wire_overhead_ratio", V4_DEFAULT_WIRE_OVERHEAD_RATIO);
-          const double loss = row.value("loss_ratio", 0.0);
-          const auto rttP90 = row.contains("rtt_p90_ms") && row.at("rtt_p90_ms").is_number() ?
-            std::optional<double>(row.at("rtt_p90_ms").get<double>()) : std::nullopt;
-          const double rttTilde = rttP90.value_or(link.rtt);
-          const double tauMin = std::max(rttTilde, V4_MIN_RETRANSMIT_RTT_MS);
-          const double wireBytes = static_cast<double>(*bytes) * eta;
-          const double segmentPayload = static_cast<double>(
-            row.value("retransmit_segment_payload_bytes",
-                      V4_DEFAULT_TENSOR_SEGMENT_PAYLOAD_BYTES));
-          const double segments = std::ceil(wireBytes / std::max(1.0, segmentPayload));
-          const double boundedLoss = std::min(std::max(0.0, loss), 0.5);
+          const double tauMin = std::max(link.rttTilde, V4_MIN_RETRANSMIT_RTT_MS);
+          const double wireBytes = static_cast<double>(*bytes) * link.wireOverheadRatio;
+          const double segments = std::ceil(wireBytes / std::max(1.0, link.segmentPayload));
+          const double boundedLoss = std::min(std::max(0.0, link.lossRatio), 0.5);
           const double retransmit = segments * boundedLoss / (1.0 - boundedLoss) *
             V4_RETRANSMIT_COST_FACTOR * tauMin;
-          ms = rttTilde + 8.0 * wireBytes / (1000.0 * link.rate) + retransmit;
+          ms = link.rttTilde + 8.0 * wireBytes / (1000.0 * link.rate) + retransmit;
         }
-        auto& row = result.edgeCosts.at(link.index);
-        const auto total = row.at("estimated_bytes").get<std::uint64_t>();
-        const auto cumulative = row.at("transfer_ms").get<double>() + ms * repetitions;
-        if (repetitions > (UINT64_MAX - total) / *bytes || !std::isfinite(cumulative)) {
+        const auto cumulative = link.totalTransferMs + ms * repetitions;
+        if (repetitions > (UINT64_MAX - link.totalBytes) / *bytes || !std::isfinite(cumulative)) {
           makeUnscoreable(result, "TRANSFER_COST_OVERFLOW");
           return 0.0;
         }
-        row["estimated_bytes"] = total + *bytes * repetitions;
-        row["transfer_ms"] = cumulative;
+        link.totalBytes += *bytes * repetitions;
+        link.totalTransferMs = cumulative;
         return ms;
       };
       estimateRequestCost(input, state, roleByKey, orderedRoleKeys, edges, nodeCostMs,
-                          transfer, result, control, &costModel);
+                          transfer, result, control, &costModel,
+                          stepSchedule ? &*stepSchedule : nullptr);
+      for (const auto& [key, link] : links) {
+        if (link.rate <= 0)
+          continue;
+        auto& row = result.edgeCosts.at(link.index);
+        row["estimated_bytes"] = link.totalBytes;
+        row["transfer_ms"] = link.totalTransferMs;
+      }
       if (!result.missingRttEdges.empty())
         result.peerRttMaxMs.reset();
       return result;
@@ -3634,9 +3762,12 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         const auto& src = state.assignments.at(edge.producerRole).provider;
         const auto& dst = state.assignments.at(edge.consumerRole).provider;
         double transferMs = 0.0;
-        NativeJson edgeCost{{"producer_role", edge.producerRole},
-          {"consumer_role", edge.consumerRole}, {"src_peer", src}, {"dst_peer", dst},
-          {"estimated_bytes", edge.bytesKnown ? NativeJson(edge.bytes) : NativeJson(nullptr)}};
+        NativeJson edgeCost;
+        if (complete) {
+          edgeCost = NativeJson{{"producer_role", edge.producerRole},
+            {"consumer_role", edge.consumerRole}, {"src_peer", src}, {"dst_peer", dst},
+            {"estimated_bytes", edge.bytesKnown ? NativeJson(edge.bytes) : NativeJson(nullptr)}};
+        }
         if (src != dst) {
           const auto measuredRate = findV4MeasuredRate(snapshot, src, dst, nowMs);
           const auto measuredRtt = !edge.bytesKnown || edge.bytes != 0 ?
@@ -3672,16 +3803,18 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
             transferMs = static_cast<double>(transfer);
             if (measuredRate->method == "ACTIVE_PROBE_GOODPUT" && measuredRtt)
               transferMs = std::max(transferMs, measuredRtt->milliseconds);
-            edgeCost["rate_method"] = measuredRate->method;
-            edgeCost["goodput_mbps"] = measuredRate->mbps;
-            edgeCost["estimated_transfer_rate_mbps"] = rateMbps;
-            edgeCost["sample_digest"] = measuredRate->sampleDigest;
-            edgeCost["round_trip_ms"] = measuredRtt
-              ? NativeJson(measuredRtt->milliseconds) : NativeJson(nullptr);
-            edgeCost["round_trip_digest"] = measuredRtt
-              ? NativeJson(measuredRtt->sampleDigest) : NativeJson(nullptr);
+            if (complete) {
+              edgeCost["rate_method"] = measuredRate->method;
+              edgeCost["goodput_mbps"] = measuredRate->mbps;
+              edgeCost["estimated_transfer_rate_mbps"] = rateMbps;
+              edgeCost["sample_digest"] = measuredRate->sampleDigest;
+              edgeCost["round_trip_ms"] = measuredRtt
+                ? NativeJson(measuredRtt->milliseconds) : NativeJson(nullptr);
+              edgeCost["round_trip_digest"] = measuredRtt
+                ? NativeJson(measuredRtt->sampleDigest) : NativeJson(nullptr);
+            }
           }
-          else {
+          else if (complete) {
             edgeCost["rate_method"] = "KNOWN_ZERO_BYTES";
             edgeCost["goodput_mbps"] = nullptr;
             edgeCost["sample_digest"] = nullptr;
@@ -3689,13 +3822,15 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
             edgeCost["round_trip_digest"] = nullptr;
           }
         }
-        else {
+        else if (complete) {
           edgeCost["rate_method"] = "LOCAL";
           edgeCost["goodput_mbps"] = nullptr;
           edgeCost["sample_digest"] = nullptr;
         }
-        edgeCost["transfer_ms"] = transferMs;
-        result.edgeCosts.push_back(std::move(edgeCost));
+        if (complete) {
+          edgeCost["transfer_ms"] = transferMs;
+          result.edgeCosts.push_back(std::move(edgeCost));
+        }
         const auto upstream = finishAt.find(edge.producerRole);
         if (upstream != finishAt.end())
           predecessorFinish = std::max(predecessorFinish, upstream->second + transferMs);
@@ -3792,19 +3927,6 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
       result.push_back(item.first + "|" + item.second.provider + "|" +
                        item.second.device + "|" + item.second.backend);
     return result;
-  };
-  const auto betterPartial = [&](const V4BeamState& left, const V4BeamState& right) {
-    const auto leftEval = evaluate(left, false);
-    const auto rightEval = evaluate(right, false);
-    const auto leftKey = std::make_tuple(!leftEval.scoreable, leftEval.scoreMs,
-      !leftEval.peerRttMaxMs, leftEval.peerRttMaxMs,
-      leftEval.unknownWaitCount, leftEval.queueDepthComplete ? 0 : 1,
-      leftEval.queueDepthSum, stateLexical(left));
-    const auto rightKey = std::make_tuple(!rightEval.scoreable, rightEval.scoreMs,
-      !rightEval.peerRttMaxMs, rightEval.peerRttMaxMs,
-      rightEval.unknownWaitCount, rightEval.queueDepthComplete ? 0 : 1,
-      rightEval.queueDepthSum, stateLexical(right));
-    return leftKey < rightKey;
   };
 
   const auto* costInput = control ? control->costInput : nullptr;
@@ -3903,8 +4025,30 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
     const auto beforeRank = !ranking ? next.end() : std::stable_partition(next.begin(), next.end(),
       [](const auto& state) { return !state.rankOnly; });
     const auto baselineCount = static_cast<size_t>(beforeRank - next.begin());
-    if (!enumerateAll && (!requestCost || baselineCount > m_beamWidth))
-      std::stable_sort(next.begin(), beforeRank, betterPartial);
+    if (!enumerateAll && (!requestCost || baselineCount > m_beamWidth)) {
+      using PartialKey = std::tuple<
+        bool, double, bool, std::optional<double>, std::size_t, int, double,
+        std::vector<std::string>>;
+      std::vector<std::pair<PartialKey, std::size_t>> keyed;
+      keyed.reserve(baselineCount);
+      for (std::size_t i = 0; i < baselineCount; ++i) {
+        requireV4SearchActive(control);
+        const auto eval = evaluate(next[i], false);
+        keyed.emplace_back(
+          PartialKey(!eval.scoreable, eval.scoreMs, !eval.peerRttMaxMs, eval.peerRttMaxMs,
+                     eval.unknownWaitCount, eval.queueDepthComplete ? 0 : 1,
+                     eval.queueDepthSum, stateLexical(next[i])),
+          i);
+      }
+      std::stable_sort(keyed.begin(), keyed.end(),
+        [](const auto& left, const auto& right) { return left.first < right.first; });
+      std::vector<V4BeamState> reordered;
+      reordered.reserve(baselineCount);
+      for (const auto& entry : keyed)
+        reordered.push_back(std::move(next[entry.second]));
+      for (std::size_t i = 0; i < baselineCount; ++i)
+        next[i] = std::move(reordered[i]);
+    }
     if (!enumerateAll && (baselineCount > m_beamWidth || beforeRank != next.end())) {
       truncated = true;
       const auto retained = std::min(baselineCount, m_beamWidth);

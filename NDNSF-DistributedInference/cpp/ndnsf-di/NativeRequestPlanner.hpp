@@ -158,6 +158,8 @@ struct NativePlacementProbeRoundV1
   std::map<std::string, std::string> intentNonceByObserver;
   std::map<std::string, NativeJson> responseByObserver;
   std::chrono::steady_clock::time_point placementDeadline{};
+  std::shared_ptr<const NativePlacementProbeRoundV1> previousRound;
+  std::uint32_t roundCount = 1;
 };
 
 /** Select only fully admitted observers with estimator-confirmed unstable trains.

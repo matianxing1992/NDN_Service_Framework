@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -78,6 +79,8 @@ private:
   std::string m_sourceDigest;
   std::shared_ptr<const CooperativeModelSplitStrategy> m_fallback;
   Materializer m_materializer;
+  mutable std::mutex m_cacheMutex;
+  mutable std::map<std::string, NativeDynamicLayoutResult> m_layoutCache;
 };
 
 /** Expand bounded stage/rank specifications from a full, single-stage catalog.

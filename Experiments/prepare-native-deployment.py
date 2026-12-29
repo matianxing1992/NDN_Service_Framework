@@ -618,12 +618,18 @@ def load_local_profile(path):
     if isinstance(platform, str):
         platform = {"kind": platform}
     platform = _local_object(platform, "platform", ("kind",),
-                             ("topology", "default_node", "actor_nodes", "egress"))
+                             ("topology", "default_node", "actor_nodes", "egress",
+                              "forwarder", "mtu"))
     kind = platform["kind"]
     if kind not in LOCAL_PLATFORMS:
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID")
     if "egress" in platform and kind != "minindn":
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID: egress requires minindn")
+    if "forwarder" in platform and (kind != "minindn" or platform["forwarder"] != "fast"):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID: forwarder must be 'fast' on minindn")
+    if "mtu" in platform and (kind != "minindn" or type(platform["mtu"]) is not int or
+                              not 68 <= platform["mtu"] <= 65535):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID: mtu must be 68..65535 on minindn")
     topology_source = None
     topology_hosts = None
     if kind == "minindn":
@@ -986,6 +992,8 @@ def load_local_profile(path):
     projection = dict(
         platform=kind, topology_source=topology_source, placement_mode=placement_mode,
         egress=platform.get("egress"),
+        forwarder=platform.get("forwarder"),
+        mtu=platform.get("mtu"),
         placement_options=placement_options,
         providerCapture=provider_capture,
         node_order=list(node_rows),
@@ -1862,6 +1870,13 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
                  any(d > 1 for d in candidate.get("tensor_degrees", [])))):
             layers = sum(end - begin for begin, end in candidate.get("layer_ranges", []))
             tensor_layers = max(tensor_layers, layers)
+    adaptive_layers = 0
+    if profile.get("adaptive") or splitter.get("adaptive") is True:
+        layer_profile = splitter.get("layer_resource_profile")
+        candidate_layers = layer_profile.get("layers", 0) if isinstance(layer_profile, dict) else 0
+        if type(candidate_layers) is int and candidate_layers > 0:
+            adaptive_layers = candidate_layers
+    session_layers = max(tensor_layers, adaptive_layers)
     if splitter.get("kind") == "DEEPSEEK_V41":
         # The native DeepSeek adapter verifies the ONNX source and derives the
         # layout from that graph and its versioned facts.
@@ -2051,10 +2066,10 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
               profile["budgets"]["queueWaitBoundMsPerItem"]
         if model_cache is not None:
             parameters[actor]["cache-compatibility-source-dir"] = model_cache["source_directory"]
-        if tensor_layers:
-            parameters[actor]["runner-cache-entries"] = 4 * tensor_layers + 2
-            if profile.get("tensorProjection") and provider_cpus == 3:
-                parameters[actor].update({"handler-threads": 1, "ack-threads": 0})
+        if session_layers:
+            parameters[actor]["runner-cache-entries"] = 4 * session_layers + 2
+        if tensor_layers and profile.get("tensorProjection") and provider_cpus == 3:
+            parameters[actor].update({"handler-threads": 1, "ack-threads": 0})
         if wired:
             parameters[actor]["capture-complete-kv-state"] = False
     declared_cpu_ops = catalog["recipe"].get("declared_cpu_ops")
@@ -2088,6 +2103,10 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
                             topology_sha256="sha256:" + file_digest(topology))
             if local_projection.get("egress") is not None:
                 platform["egress"] = local_projection["egress"]
+            if local_projection.get("forwarder") is not None:
+                platform["forwarder"] = local_projection["forwarder"]
+            if local_projection.get("mtu") is not None:
+                platform["mtu"] = local_projection["mtu"]
         else:
             platform = dict(kind="host")
     else:
