@@ -4700,7 +4700,7 @@ public:
               detectorCandidates.push_back(*parsed);
             }
             auto decision = selectUavDetector(
-              m_detectorRequirement, detectorCandidates, nowMilliseconds(),
+              m_detectorRequirement, detectorCandidates, m_selectionTimeMs,
               {}, std::nullopt);
             // An explicit Ground Station fallback is allowed to advertise a
             // degraded model/quality profile.  It is still checked for
@@ -4713,7 +4713,7 @@ public:
               fallbackRequirement.qualityProfile = fallbackCandidate->capability.qualityProfile;
               fallbackRequirement.preferredDeviceClass.clear();
               decision = selectUavDetector(
-                fallbackRequirement, detectorCandidates, nowMilliseconds(),
+                fallbackRequirement, detectorCandidates, m_selectionTimeMs,
                 m_fallbackProvider, fallbackCandidate);
             }
             if (decision.selected) {
@@ -4762,6 +4762,8 @@ public:
       bool m_fallbackEnabled = false;
       ndn::Name m_fallbackProvider;
       std::optional<ndn::Name> m_pinnedDetector;
+      // Planning and Core validation evaluate the same offer snapshot.
+      const uint64_t m_selectionTimeMs = nowMilliseconds();
     };
 
     const auto evidence = incident.evidence.front();
@@ -4822,9 +4824,6 @@ public:
     const char* failureCaseEnv = std::getenv("NDNSF_SPEC176_FAILURE_CASE");
     const bool fallbackEnabled = failureCaseEnv != nullptr &&
       std::string(failureCaseEnv) == "fallback-enabled";
-    plan.participantSelector = std::make_shared<CapabilityParticipant>(
-      evidence.producerIdentity, detectorRequirement, fallbackEnabled,
-      m_config.groundStationIdentity, pinnedDetector);
 
     const auto requestPayload = bufferFromString(encodeFields({
       {"mission_id", incident.missionId}, {"incident_id", incident.incidentId},
@@ -4848,13 +4847,16 @@ public:
       m_user->BeginCollaboration(
       m_config.serviceIncidentAnalyze, requestPayload, std::max(1, m_ackTimeoutMs),
       std::max(m_timeoutMs, m_ackTimeoutMs + 1),
-      [this, coordinator, incident, evidence, plan](
+      [this, coordinator, evidence, plan, detectorRequirement, fallbackEnabled, pinnedDetector](
         const ndn_service_framework::CollaborationAckClosure& closure) mutable {
         std::string callbackReason;
         if (!coordinator->closeAcks(closure.closedAtUs / 1000, &callbackReason)) {
           coordinator->fail("ack-closure", callbackReason);
           return;
         }
+        plan.participantSelector = std::make_shared<CapabilityParticipant>(
+          evidence.producerIdentity, detectorRequirement, fallbackEnabled,
+          m_config.groundStationIdentity, pinnedDetector);
         const auto selectedParticipants = plan.participantSelector->select(
           closure.candidates, plan.roles);
         const auto sourceSelected = std::find_if(
@@ -4878,8 +4880,16 @@ public:
         detectorAssignment.providerIdentity = detectorSelected->provider;
         detectorAssignment.terminalResponseOwner = true;
         detectorAssignment.evidence.push_back(evidence);
-        if (!coordinator->commitPlan({sourceAssignment, detectorAssignment}, detectorSelected->provider,
-                                        "sha256:ndnsf-plan", &callbackReason) ||
+        const auto offer = CapabilityParticipant::parseDetectorCandidate(detectorSelected->ack);
+        if (!offer || offer->capability.modelId.empty() || offer->capability.modelDigest.empty()) {
+          coordinator->fail("plan", "detector did not identify its model");
+          return;
+        }
+        const auto digest = incidentPlanDigest(coordinator->job(), detectorSelected->provider,
+                                               evidence, offer->capability.modelId,
+                                               offer->capability.modelDigest);
+        if (!coordinator->commitPlan({sourceAssignment, detectorAssignment},
+                                     detectorSelected->provider, digest, &callbackReason) ||
             !coordinator->selectProvider(detectorSelected->provider, &callbackReason) ||
             !coordinator->markEvidenceReady(&callbackReason)) {
           coordinator->fail("plan", callbackReason);
@@ -4895,38 +4905,7 @@ public:
       },
       [coordinator, incident, evidence](
         const ndn_service_framework::ResponseMessage& response) {
-        std::string callbackReason;
-        if (!coordinator->markExecuting(&callbackReason) ||
-            !coordinator->markReporting(&callbackReason)) {
-          coordinator->fail("report", callbackReason);
-          return;
-        }
-        const auto fields = decodeFields(responsePayload(response));
-        const auto responseAttemptId = fieldOr(fields, "attempt_id", "");
-        if (responseAttemptId != incident.currentAttemptId) {
-          NDN_LOG_INFO("RESPONSE_ATTEMPT_REJECTED request=" << coordinator->job().requestId
-                       << " expected=" << incident.currentAttemptId
-                       << " received=" << responseAttemptId);
-          coordinator->fail("delivery", "response belongs to an older or different attempt");
-          return;
-        }
-        UavTerminalReport report;
-        report.missionId = incident.missionId;
-        report.incidentId = incident.incidentId;
-        report.attemptId = incident.currentAttemptId;
-        report.requestId = coordinator->job().requestId;
-        report.planDigest = coordinator->job().planDigest;
-        report.terminalOwner = coordinator->selectedProvider();
-        report.selectedProvider = coordinator->selectedProvider();
-        report.modelId = fieldOr(fields, "model_id", "unknown");
-        report.modelDigest = fieldOr(fields, "model_digest", "sha256:unknown");
-        report.evidence.push_back(evidence);
-        report.reportName = ndn::Name(fieldOr(fields, "report_name", ""));
-        report.resultDigest = fieldOr(fields, "result_digest", "sha256:unknown");
-        report.status = response.getStatus() ? "success" : "failure";
-        if (!coordinator->acceptReport(report, nowMilliseconds(), &callbackReason)) {
-          coordinator->fail("delivery", callbackReason);
-        }
+        handleIncidentResponse(*coordinator, incident, evidence, response);
       },
       [coordinator](const ndn::Name&) {
         coordinator->fail("delivery", "collaboration response timeout", true);
@@ -5811,6 +5790,88 @@ public:
   }
 
 private:
+  // Local incident assignments have a separate identity from the Core plan commitment.
+  static std::string
+  incidentPlanDigest(const UavCollaborationJobRecord& job, const ndn::Name& detector,
+                     const UavEvidenceReference& evidence, const std::string& modelId,
+                     const std::string& modelDigest)
+  {
+    ndn::util::Sha256 digest;
+    digest << encodeFields({{"request", job.requestId.toUri()}, {"mission", job.missionId},
+                            {"incident", job.incidentId}, {"attempt", job.attemptId},
+                            {"source", evidence.producerIdentity.toUri()},
+                            {"evidence", evidence.exactDataName.toUri()},
+                            {"digest", evidence.contentDigest}, {"detector", detector.toUri()},
+                            {"model", modelId}, {"model_digest", modelDigest}});
+    return "sha256:" + digest.toString();
+  }
+
+  static void
+  handleIncidentResponse(UavIncidentCoordinator& coordinator, const UavIncidentRecord& incident,
+                         const UavEvidenceReference& evidence,
+                         const ndn_service_framework::ResponseMessage& response)
+  {
+    std::string callbackReason;
+    if (!coordinator.markExecuting(&callbackReason) ||
+        !coordinator.markReporting(&callbackReason)) {
+      coordinator.fail("report", callbackReason);
+      return;
+    }
+    const auto fields = decodeFields(responsePayload(response));
+    const auto responseAttemptId = fieldOr(fields, "attempt_id", "");
+    if (responseAttemptId != incident.currentAttemptId) {
+      NDN_LOG_INFO("RESPONSE_ATTEMPT_REJECTED request=" << coordinator.job().requestId
+                   << " expected=" << incident.currentAttemptId
+                   << " received=" << responseAttemptId);
+      coordinator.fail("delivery", "response belongs to an older or different attempt");
+      return;
+    }
+    // The remaining stream metadata comes from the assignment only after the reply
+    // identifies that exact object. Neither missing field can inherit a local default.
+    if (fieldOr(fields, "evidence_name", "") != evidence.exactDataName.toUri() ||
+        fieldOr(fields, "evidence_digest", "") != evidence.contentDigest) {
+      coordinator.fail("delivery", "response evidence differs from the assigned input");
+      return;
+    }
+    UavTerminalReport report;
+    report.missionId = incident.missionId;
+    report.incidentId = incident.incidentId;
+    report.attemptId = incident.currentAttemptId;
+    report.requestId = coordinator.job().requestId;
+    report.terminalOwner = coordinator.selectedProvider();
+    report.selectedProvider = coordinator.selectedProvider();
+    report.modelId = fieldOr(fields, "model_id", "");
+    report.modelDigest = fieldOr(fields, "model_digest", "");
+    report.evidence.push_back(evidence);
+    report.resultDigest = fieldOr(fields, "result_digest", "");
+    try {
+      report.reportName = ndn::Name(fieldOr(fields, "report_name", ""));
+      if (report.reportName.empty() || !report.reportName[-1].isVersion() ||
+          report.reportName != makeUavReportName(report.terminalOwner, incident.missionId,
+                                                 incident.incidentId, responseAttemptId,
+                                                 report.reportName[-1].toVersion())) {
+        coordinator.fail("delivery", "response report name does not identify this attempt");
+        return;
+      }
+    }
+    catch (const std::exception&) {
+      coordinator.fail("delivery", "invalid response report name");
+      return;
+    }
+    report.planDigest = incidentPlanDigest(coordinator.job(), report.terminalOwner, evidence,
+                                           report.modelId, report.modelDigest);
+    if (report.modelId.empty() || report.modelDigest.empty() ||
+        report.resultDigest != UavDetectorProvider::computeResultDigest(
+          evidence, report.modelId, report.modelDigest)) {
+      coordinator.fail("delivery", "inconsistent detector result");
+      return;
+    }
+    report.status = response.getStatus() ? "success" : "failure";
+    if (!coordinator.acceptReport(report, nowMilliseconds(), &callbackReason)) {
+      coordinator.fail("delivery", callbackReason);
+    }
+  }
+
   // A cancellation may not generate another network callback. Recheck it
   // even on a silent link, without extending the original deadline.
   template<typename Predicate>

@@ -77,6 +77,16 @@ UavDetectorProvider::capability(uint64_t nowMs, uint64_t queueDepth,
   return value;
 }
 
+std::string
+UavDetectorProvider::computeResultDigest(const UavEvidenceReference& evidence,
+                                        const std::string& modelId,
+                                        const std::string& modelDigest)
+{
+  ndn::util::Sha256 digest;
+  digest << evidence.exactDataName.toUri() << modelId << modelDigest << evidence.contentDigest;
+  return "sha256:" + digest.toString();
+}
+
 UavDetectorExecution
 UavDetectorProvider::execute(const UavVerifiedEvidence& evidence) const
 {
@@ -91,10 +101,8 @@ UavDetectorProvider::execute(const UavVerifiedEvidence& evidence) const
     return result;
   }
 
-  ndn::util::Sha256 outputDigest;
-  outputDigest << evidence.reference.exactDataName.toUri() << m_config.modelId
-               << m_config.modelDigest << evidence.reference.contentDigest;
-  result.resultDigest = "sha256:" + outputDigest.toString();
+  result.resultDigest = computeResultDigest(evidence.reference, m_config.modelId,
+                                            m_config.modelDigest);
   result.success = true;
   result.detail = "detector executed with verified named evidence";
   return result;

@@ -1,3 +1,4 @@
+#include "NDNSF-UAV-APP/drone/UavCollaborationParticipant.hpp"
 #include "NDNSF-UAV-APP/ground-station/uav-tracking-panel.hpp"
 #include "NDNSF-UAV-APP/shared/uav-gtk-runtime.hpp"
 #include "tests/fixtures/uav-tracking-core-flow.hpp"
@@ -113,6 +114,26 @@ pumpTrackingGtk()
 /** Test-only borrowing seam; public commands retain production admission and authority. */
 struct GroundStationTrackingTestAccess
 {
+  static std::string
+  incidentPlan(const UavIncidentCoordinator& coordinator, const ndn::Name& detector,
+               const UavEvidenceReference& input, const std::string& model,
+               const std::string& modelDigest)
+  {
+    return GroundStationServiceContainer::incidentPlanDigest(
+      coordinator.job(), detector, input, model, modelDigest);
+  }
+
+  static void
+  deliverIncident(UavIncidentCoordinator& coordinator, const UavIncidentRecord& incident,
+                  const Fields& fields)
+  {
+    ndn_service_framework::ResponseMessage response;
+    response.setStatus(true);
+    response.setPayload(bufferFromString(encodeFields(fields)));
+    GroundStationServiceContainer::handleIncidentResponse(
+      coordinator, incident, incident.evidence.front(), response);
+  }
+
   static void
   pollWithoutGrants(GroundStationServiceContainer& runtime, ndn::Face& face,
                     const std::string& droneId)
@@ -500,6 +521,96 @@ struct ShortCommandTimeoutFixture : MainAppTrackingFixture
 };
 
 BOOST_AUTO_TEST_SUITE(UavTrackingMainGroundStation)
+
+BOOST_AUTO_TEST_CASE(IncidentResponseMustIdentifyAssignedEvidence)
+{
+  using namespace ndnsf::examples::uav;
+  const ndn::Name station("/example/uav/gs");
+  const ndn::Name drone("/example/uav/drone/C");
+  UavCollaborationParticipant scout(ndn::Name("/example/uav/drone/A"), "EvidenceSource");
+  for (const auto& owner : {drone, station}) {
+    const std::string model = owner == drone ? "detector-hq" : "detector-cpu-fallback";
+    const std::string modelDigest = owner == drone ? "sha256:uav-detector-hq" :
+                                                     "sha256:detector-cpu-fallback";
+    for (const std::string fault : {"name", "digest", "missing-name", "missing-digest",
+                                    "attempt", "report", "model", "result", "substitution"}) {
+      BOOST_TEST_CONTEXT(owner << " " << fault) {
+        auto mission = UavMissionSession::create("mission", station, 60000, 16);
+        BOOST_REQUIRE(mission.start());
+        // Follow a rejected reply with an independent job in the same live mission.
+        for (const bool retry : {false, true}) {
+          UavIncidentRecord incident;
+          incident.missionId = "mission";
+          incident.incidentId = retry ? "second" : "first";
+          incident.currentAttemptId = "current";
+          incident.triggerKind = "operator";
+          incident.triggerTimeMs = 1000;
+          const auto freeze = [&] (const std::string& id, uint8_t value) {
+            return scout.freezeEvidence("mission", incident.incidentId, id, 1, "video", 1,
+                                        1, 1, 1000, 1100, ndn::Buffer{value}, 5000);
+          };
+          const auto input = freeze("current", 1);
+          const auto other = freeze("previous", 2);
+          BOOST_REQUIRE(input && other);
+          incident.evidence.push_back(*input);
+          BOOST_REQUIRE(mission.recordIncident(incident));
+          UavIncidentCoordinator coordinator(mission, incident, {1000, 5000, 4, 4, 1, {}});
+          const auto now = nowMilliseconds();
+          const auto request = ndn::Name("/job").append(incident.incidentId);
+          BOOST_REQUIRE(coordinator.begin(request, now - 1000));
+          BOOST_REQUIRE(coordinator.closeAcks(now));
+          UavRoleAssignment source;
+          source.role = "EvidenceSource";
+          source.providerIdentity = scout.providerIdentity();
+          source.evidence = incident.evidence;
+          UavRoleAssignment detector;
+          detector.role = "DetectorReporter";
+          detector.providerIdentity = owner;
+          detector.terminalResponseOwner = true;
+          detector.evidence = incident.evidence;
+          const auto plan = GroundStationTrackingTestAccess::incidentPlan(
+            coordinator, owner, *input, model, modelDigest);
+          BOOST_REQUIRE(coordinator.commitPlan({source, detector}, owner, plan));
+          BOOST_REQUIRE(coordinator.selectProvider(owner));
+          BOOST_REQUIRE(coordinator.markEvidenceReady());
+          const auto reportName = [&] (const std::string& attempt) {
+            return makeUavReportName(owner, "mission", incident.incidentId, attempt, 1).toUri();
+          };
+          ndn::util::Sha256 digest;
+          const auto reportedModel = !retry && fault == "substitution" ? "other" : model;
+          digest << input->exactDataName.toUri() << reportedModel << modelDigest
+                 << input->contentDigest;
+          const auto result = "sha256:" + digest.toString();
+          Fields fields{{"accepted", "true"}, {"attempt_id", "current"},
+                        {"model_id", reportedModel}, {"model_digest", modelDigest},
+                        {"report_name", reportName("current")}, {"result_digest", result},
+                        {"evidence_name", input->exactDataName.toUri()},
+                        {"evidence_digest", input->contentDigest}};
+          if (!retry) {
+            if (fault == "name") fields["evidence_name"] = other->exactDataName.toUri();
+            if (fault == "digest") fields["evidence_digest"] = other->contentDigest;
+            if (fault == "missing-name") fields.erase("evidence_name");
+            if (fault == "missing-digest") fields.erase("evidence_digest");
+            if (fault == "attempt") fields["attempt_id"] = "older";
+            if (fault == "report") fields["report_name"] = reportName("older");
+            if (fault == "model") fields.erase("model_id");
+            if (fault == "result") fields["result_digest"] = other->contentDigest;
+          }
+          GroundStationTrackingTestAccess::deliverIncident(coordinator, incident, fields);
+          const auto& record = mission.record();
+          const auto expected = retry ? UavCollaborationJobState::Succeeded :
+                                        UavCollaborationJobState::Failed;
+          BOOST_CHECK(coordinator.job().state == expected);
+          BOOST_CHECK(record.jobs.back().state == expected);
+          const auto accepted = retry ? result : "";
+          BOOST_CHECK_EQUAL(record.jobs.back().terminalReportDigest, accepted);
+          BOOST_CHECK_EQUAL(record.incidents.back().acceptedTerminalReportDigest, accepted);
+          BOOST_CHECK(record.state == UavMissionSessionState::Active);
+        }
+      }
+    }
+  }
+}
 
 BOOST_FIXTURE_TEST_CASE(LocalRefusalReleasesTelemetryPoll, MainAppTrackingFixture)
 {

@@ -433,8 +433,23 @@ BOOST_FIXTURE_TEST_CASE(DeferredCommitRejectsSubstitutedUnofferedProvider, AckWi
   BOOST_CHECK(user.committedDigest(invalidId).empty());
   BOOST_CHECK_EQUAL(selections, 0U);
 
+  const auto firstDigest = closure->digest;
   collectA();
   BOOST_REQUIRE(active != invalidId);
+  // Same service, payload and authenticated provider. Only this request's closure may commit.
+  BOOST_REQUIRE(!firstDigest.empty());
+  BOOST_REQUIRE(closure->digest != firstDigest);
+  BOOST_CHECK_EXCEPTION(
+    user.CommitCollaborationPlan(active, firstDigest, spec231Plan(service)),
+    std::invalid_argument, [] (const std::exception& error) {
+      return std::string(error.what()) == "collaboration ACK_CLOSED digest mismatch";
+    });
+  BOOST_CHECK(!user.planCommitted(active));
+  BOOST_CHECK(user.committedDigest(active).empty());
+  BOOST_CHECK(user.getSelectedProvider(active).empty());
+  BOOST_CHECK(user.getSelectionPublishedProviders(active).empty());
+  BOOST_CHECK_EQUAL(selections, 0U);
+
   BOOST_REQUIRE(user.CommitCollaborationPlan(active, closure->digest, spec231Plan(service)));
   BOOST_CHECK_EQUAL(selections, 1U);
   BOOST_CHECK(user.planCommitted(active));
