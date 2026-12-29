@@ -2260,34 +2260,97 @@ namespace ndn_service_framework
         }
         struct RttFirstPhase
         {
+            boost::asio::io_context* ioContext = nullptr;
+            std::chrono::steady_clock::time_point reverseReleaseAt;
+            std::chrono::steady_clock::time_point goodputReleaseAt;
             std::mutex mutex;
             size_t pendingRtt = 0;
             bool rttActive = false;
             bool goodputActive = false;
+            bool reverseWaveReleased = false;
+            bool reverseTimerArmed = false;
+            bool goodputWaveReleased = false;
+            bool goodputTimerArmed = false;
             std::deque<std::function<void(std::function<void()>)>> deferredRtts;
+            std::deque<std::function<void(std::function<void()>)>> deferredReverseRtts;
             std::deque<std::function<void(std::function<void()>)>> deferredGoodputs;
 
             static void launchNext(const std::shared_ptr<RttFirstPhase>& phase)
             {
                 std::function<void(std::function<void()>)> next;
                 bool isRtt = false;
+                boost::asio::io_context* armIo = nullptr;
+                std::chrono::steady_clock::time_point armAt;
+                bool armReverse = false;
                 {
                     std::lock_guard<std::mutex> lock(phase->mutex);
+                    const auto now = std::chrono::steady_clock::now();
                     if (!phase->rttActive && !phase->deferredRtts.empty()) {
                         phase->rttActive = true;
                         isRtt = true;
                         next = std::move(phase->deferredRtts.front());
                         phase->deferredRtts.pop_front();
                     }
+                    else if (!phase->rttActive && !phase->deferredReverseRtts.empty()) {
+                        if (phase->reverseWaveReleased || now >= phase->reverseReleaseAt) {
+                            phase->reverseWaveReleased = true;
+                            phase->rttActive = true;
+                            isRtt = true;
+                            next = std::move(phase->deferredReverseRtts.front());
+                            phase->deferredReverseRtts.pop_front();
+                        }
+                        else if (!phase->reverseTimerArmed && phase->ioContext != nullptr) {
+                            phase->reverseTimerArmed = true;
+                            armIo = phase->ioContext;
+                            armAt = phase->reverseReleaseAt;
+                            armReverse = true;
+                        }
+                        else {
+                            return;
+                        }
+                    }
                     else if (phase->pendingRtt == 0 && !phase->goodputActive &&
                              !phase->deferredGoodputs.empty()) {
-                        phase->goodputActive = true;
-                        next = std::move(phase->deferredGoodputs.front());
-                        phase->deferredGoodputs.pop_front();
+                        if (phase->goodputWaveReleased || now >= phase->goodputReleaseAt) {
+                            phase->goodputWaveReleased = true;
+                            phase->goodputActive = true;
+                            next = std::move(phase->deferredGoodputs.front());
+                            phase->deferredGoodputs.pop_front();
+                        }
+                        else if (!phase->goodputTimerArmed && phase->ioContext != nullptr) {
+                            phase->goodputTimerArmed = true;
+                            armIo = phase->ioContext;
+                            armAt = phase->goodputReleaseAt;
+                            armReverse = false;
+                        }
+                        else {
+                            return;
+                        }
                     }
                     else {
                         return;
                     }
+                }
+                if (armIo != nullptr) {
+                    auto timer = std::make_shared<boost::asio::steady_timer>(*armIo);
+                    timer->expires_at(armAt);
+                    timer->async_wait([timer, phase, armReverse](
+                        const boost::system::error_code& error) {
+                        if (error) {
+                            return;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(phase->mutex);
+                            if (armReverse) {
+                                phase->reverseWaveReleased = true;
+                            }
+                            else {
+                                phase->goodputWaveReleased = true;
+                            }
+                        }
+                        RttFirstPhase::launchNext(phase);
+                    });
+                    return;
                 }
                 next([phase, isRtt] {
                     {
@@ -2307,6 +2370,18 @@ namespace ndn_service_framework
             }
         };
         auto rttPhase = std::make_shared<RttFirstPhase>();
+        rttPhase->ioContext = &m_face.getIoContext();
+        {
+            const auto phaseNow = std::chrono::steady_clock::now();
+            if (deadline - phaseNow <= std::chrono::milliseconds(120)) {
+                rttPhase->reverseWaveReleased = true;
+                rttPhase->goodputWaveReleased = true;
+            }
+            else {
+                rttPhase->reverseReleaseAt = phaseNow + std::chrono::milliseconds(20);
+                rttPhase->goodputReleaseAt = phaseNow + std::chrono::milliseconds(40);
+            }
+        }
         for (const auto& item : readinessRequirements) {
             if (item.second.first) {
                 ++rttPhase->pendingRtt;
@@ -2552,7 +2627,12 @@ namespace ndn_service_framework
                             };
                             {
                                 std::lock_guard<std::mutex> lock(rttPhase->mutex);
-                                rttPhase->deferredRtts.push_back(std::move(startRtt));
+                                if (observerProvider < target) {
+                                    rttPhase->deferredRtts.push_back(std::move(startRtt));
+                                }
+                                else {
+                                    rttPhase->deferredReverseRtts.push_back(std::move(startRtt));
+                                }
                             }
                             RttFirstPhase::launchNext(rttPhase);
                         }
