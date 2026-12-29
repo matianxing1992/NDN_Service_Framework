@@ -8,6 +8,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/collaboration-work-observer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/member-poll-wakeup.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/pipeline-activation.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/pipeline-recovery.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/work-ready-notification.hpp"
 #include "ndn-service-framework/ProducerDataNaming.hpp"
 
@@ -656,6 +657,7 @@ struct AuthorizedTensorRead
   std::string producerRank;
   const GroupMemberV1* producer = nullptr;
   ReadClock::time_point deadline;
+  std::shared_ptr<detail::ActivationPublicationWait> publication;
   ndn::Name plannedName;
   ndn::Name manifestName;
   ndn::Name producerName;
@@ -1487,9 +1489,12 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         throw std::runtime_error(
           "V3 mustFetch endpoint is incomplete or targets the wrong producer");
       }
-      return {std::move(operation), std::string(producer->rank), &producer->member,
-              deadlineBase.value_or(ReadClock::now()) +
-                std::chrono::milliseconds(edge.hardDeadlineMs),
+      const auto start = deadlineBase.value_or(ReadClock::now());
+      const auto deadline = start + std::chrono::milliseconds(edge.hardDeadlineMs);
+      return {std::move(operation), std::string(producer->rank), &producer->member, deadline,
+              detail::activationPublicationWait(start, deadline, edge.operationKind,
+                                                inferenceEpochForEdge(edge), m_fetchTimeoutMs,
+                                                m_ctx.assignment().ownsStreamTerminal),
               std::move(validatedNames.plannedName),
               std::move(validatedNames.manifestName),
               producer->name};
@@ -1529,11 +1534,13 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         edge.transportScope.empty() ? edge.scope : edge.transportScope,
         tensorManifestScope(edge, authority.producerName, authority.plannedName),
         {geometry.sourceSegments, wireLimit, expectedSources}, authority.deadline,
-        [cancelled, batchCancelled, coordinator = m_groupCoordinator, progressDeadline] {
+        [cancelled, batchCancelled, coordinator = m_groupCoordinator, progressDeadline,
+         publication = authority.publication] {
           const auto ticks = progressDeadline->load(std::memory_order_acquire);
           return cancelled->load(std::memory_order_acquire) ||
             batchCancelled->load(std::memory_order_acquire) || coordinator->terminal() ||
-            (ticks != 0 && ReadClock::now().time_since_epoch().count() >= ticks);
+            (ticks == 0 ? publication && publication->stopIfExpired(ReadClock::now())
+                        : ReadClock::now().time_since_epoch().count() >= ticks);
         }, reportFirstRead,
         [coordinator = m_groupCoordinator, progressDeadline, hardDeadline = authority.deadline,
          noProgressMs = edge.noProgressDeadlineMs] {
@@ -1917,7 +1924,16 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
       if (edge.declaredByV3) {
         const auto hardDeadline = authority.deadline;
         const auto started = hardDeadline - std::chrono::milliseconds(edge.hardDeadlineMs);
-        auto fetchExact = [this, &edge, &producerName, &hardDeadline,
+        const auto checkPublicationTimeout = [&] {
+          if (authority.publication &&
+              authority.publication->expired.load(std::memory_order_acquire) &&
+              !cancelled->load(std::memory_order_acquire) && !m_groupCoordinator->terminal()) {
+            throw std::runtime_error(detail::pipelineInputTimeout(
+              edge.planDigest, edge.producerRole, edge.consumerRole));
+          }
+        };
+        auto fetchExact = [this, &edge, &producerName, &hardDeadline, &authority,
+                           &checkPublicationTimeout,
                            &transportMetrics, cancelled, reportFirstRead](
                             const ndn::Name& name,
                             bool initialProducerReadiness) {
@@ -1933,8 +1949,6 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           if (remaining == 0) {
             throw std::runtime_error("NDNSF_DATA_V1 hard deadline expired");
           }
-          // Give the producer until the hard deadline to publish its manifest.
-          // Once published, segment reads retain their own no-progress budget.
           const auto fetchBudget = initialProducerReadiness
             ? static_cast<std::uint64_t>(remaining)
             : std::min<std::uint64_t>(edge.noProgressDeadlineMs, m_fetchTimeoutMs);
@@ -1954,9 +1968,10 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
             name,
             producerName,
             std::max(1, bounded),
-            [coordinator = m_groupCoordinator, cancelled] {
-              return cancelled->load(std::memory_order_acquire) ||
-                     coordinator->terminal();
+            [coordinator = m_groupCoordinator, cancelled,
+             publication = initialProducerReadiness ? authority.publication : nullptr] {
+              return cancelled->load(std::memory_order_acquire) || coordinator->terminal() ||
+                     (publication && publication->stopIfExpired(ReadClock::now()));
             },
             &segmentMetrics,
             reportFirstRead,
@@ -1966,6 +1981,9 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           fetchWait.finish();
           mergeTransferMetrics(transportMetrics, segmentMetrics);
           if (!content) {
+            if (initialProducerReadiness) {
+              checkPublicationTimeout();
+            }
             if (cancelled->load(std::memory_order_acquire)) {
               throw std::runtime_error(
                 "NDNSF_DATA_V1 dependency fetch was cancelled");
@@ -2290,6 +2308,9 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
             NativeWorkScope wait(m_workStatistics, "tensor-manifest-readiness-wait",
                                  NativeWorkKind::WAIT);
             auto content = authenticatedBatch->getVerifiedManifest();
+            if (!content) {
+              checkPublicationTimeout();
+            }
             if (!content || !m_groupCoordinator->beginOperation(nowEpochMs())) {
               throw std::runtime_error("failed to admit signed tensor manifest root");
             }
@@ -2297,6 +2318,9 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
           }
           else if (ready) {
             auto root = ready->operation->get();
+            if (!root) {
+              checkPublicationTimeout();
+            }
             if (!root || root->contents.size() != 1 ||
                 !m_groupCoordinator->beginOperation(nowEpochMs())) {
               throw std::runtime_error("failed to admit signed tensor manifest root");
@@ -3050,8 +3074,9 @@ NdnsfCollaborationDependencyIo::startPrefetch(const std::string& sessionId,
         edge.transportScope.empty() ? edge.scope : edge.transportScope,
         {authority.manifestName}, authority.producerName,
         static_cast<int>(std::min<std::uint64_t>(remaining, std::numeric_limits<int>::max())),
-        [coordinator = m_groupCoordinator, cancelled] {
-          return cancelled->load(std::memory_order_acquire) || coordinator->terminal();
+        [coordinator = m_groupCoordinator, cancelled, publication = authority.publication] {
+          return cancelled->load(std::memory_order_acquire) || coordinator->terminal() ||
+                 (publication && publication->stopIfExpired(ReadClock::now()));
         }, reportFirstRead,
         ndn_service_framework::ServiceProvider::ExactDataFetchPhase::AwaitPublication,
         {}, 1, detail::makeCollaborationWorkObserver(

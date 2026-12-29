@@ -5,6 +5,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeGenerationLimits.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/pipeline-recovery.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCatalogModelAdapter.hpp"
 #include <openssl/evp.h>
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV3.hpp"
@@ -52,6 +53,56 @@ public:
 using namespace ndnsf::di;
 
 BOOST_AUTO_TEST_SUITE(Spec182NativeInferenceClient)
+
+BOOST_AUTO_TEST_CASE(ContinuationWaitKeepsColdStartAndHardLimit)
+{
+  using namespace std::chrono;
+  using ndnsf::di::detail::activationPublicationWait;
+  const auto start = steady_clock::time_point{};
+  const auto hard = start + seconds(30);
+  BOOST_CHECK(!activationPublicationWait(start, hard, "PIPELINE", 0, 6000, true));
+  BOOST_CHECK(!activationPublicationWait(start, hard, "TOKEN_FEEDBACK", 1, 6000, true));
+  BOOST_CHECK(!activationPublicationWait(start, hard, "PIPELINE", 1, 6000, false));
+  BOOST_CHECK(!activationPublicationWait(start, hard, "ACTIVATION", 4, 35000, true));
+  const auto wait = activationPublicationWait(start, hard, "PIPELINE", 1, 6000, true);
+  BOOST_REQUIRE(wait);
+  const auto limit = start + seconds(6);
+  BOOST_CHECK(!wait->stopIfExpired(limit - microseconds(541)));
+  BOOST_CHECK(!wait->expired.load());
+  BOOST_CHECK(wait->stopIfExpired(limit));
+  BOOST_CHECK(wait->expired.load());
+}
+
+BOOST_AUTO_TEST_CASE(OnlyAnAssignedConsumerCanReportItsMissingActivation)
+{
+  using ndnsf::di::detail::missingActivationProvider;
+  using ndnsf::di::detail::pipelineInputTimeout;
+  NativeSealedPlan plan;
+  plan.planDigest = "plan-a";
+  auto& edge = plan.core.executionPlan.dependencies.emplace_back();
+  edge.operationKind = "ACTIVATION";
+  edge.producers = {"/source"};
+  edge.consumers = {"/sink"};
+  plan.core.assignment.providerByRole = {{"/source", "/A"}, {"/sink", "/B"}};
+  plan.core.offerDigestByProvider = {{"/A", "a"}, {"/B", "b"}, {"/C", "c"}};
+  const auto report = pipelineInputTimeout(plan.planDigest, "/source", "/sink");
+  const auto source = missingActivationProvider(plan, "/B", report);
+  BOOST_REQUIRE(source);
+  BOOST_CHECK_EQUAL(*source, "/A");
+  BOOST_CHECK(!missingActivationProvider(plan, "/C", report));
+  BOOST_CHECK(!missingActivationProvider(plan, "/B", report + "extra"));
+  BOOST_CHECK(!missingActivationProvider(plan, "/B",
+    pipelineInputTimeout("plan-b", "/source", "/sink")));
+  BOOST_CHECK(!missingActivationProvider(plan, "/B",
+    pipelineInputTimeout(plan.planDigest, "/C", "/sink")));
+  edge.operationKind = "TOKEN_FEEDBACK";
+  BOOST_CHECK(!missingActivationProvider(plan, "/B", report));
+  edge.operationKind = "PIPELINE";
+  edge.useNdnsfDataV1 = true;
+  BOOST_CHECK(missingActivationProvider(plan, "/B", report));
+  plan.core.offerDigestByProvider.erase("/A");
+  BOOST_CHECK(!missingActivationProvider(plan, "/B", report));
+}
 
 BOOST_AUTO_TEST_CASE(EmptyHandleFailsClosedAndErrorKeepsStructuredIdentity)
 {
