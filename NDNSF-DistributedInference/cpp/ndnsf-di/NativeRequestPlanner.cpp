@@ -970,7 +970,21 @@ void mergeTargetedPlacementProbeRound(
             for (std::size_t i = 0; i < segments - 1; ++i)
               timing.probeDataArrivalGapsMs[i] =
                 observation.at("probe_data_arrival_gaps_ms")[i].get<double>();
-            const auto metadata = nativeProbeTrainRateMetadataV4(timing);
+            auto metadata = nativeProbeTrainRateMetadataV4(timing);
+            if (metadata.value("probe_rate_status", std::string{}) == "UNKNOWN") {
+              const auto reason = metadata.value("probe_rate_reason", std::string{});
+              if (reason == "CLOCK_RESOLUTION" || reason == "ARRIVAL_GAP_DOMINATED") {
+                const auto bound =
+                  ndn_service_framework::conservativeWarmedNetworkProbeTrainRateBound(
+                    timing.probeDataArrivalGapsMs, timing.probeSourceSendGapsMs,
+                    ndn_service_framework::NETWORK_PROBE_WARMED_PAYLOAD_BYTES,
+                    timing.probeSourceTimingValidated);
+                if (bound > 0.0) {
+                  metadata["probe_rate_status"] = "CONSERVATIVE_BOUND";
+                  metadata["probe_train_goodput_mbps"] = bound;
+                }
+              }
+            }
             const bool rebuiltBound =
               metadata.value("probe_rate_status", std::string{}) == "CONSERVATIVE_BOUND";
             const auto rowStatus = observation.value("probe_rate_status", std::string{});

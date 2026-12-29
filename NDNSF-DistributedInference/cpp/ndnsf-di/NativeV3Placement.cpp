@@ -1534,17 +1534,26 @@ struct V4MeasuredRate
   double wireOverheadRatio = V4_DEFAULT_WIRE_OVERHEAD_RATIO;
   double lossRatio = 0.0;
   std::optional<double> rttP90Ms;
+  std::optional<double> rttJitterP90Ms;
   std::uint64_t wireBytes = 0;
   std::uint64_t payloadBytes = 0;
   std::uint64_t segmentCount = 0;
 };
 
-/** Nearest-rank P90 of the signed probe RTT samples. Returns nullopt when the
- * row carries no valid sample, so the caller falls back to the observed RTT. */
-std::optional<double> v4ProbeRttP90(const NativeJson& row)
+struct V4ProbeRttStats
 {
+  std::optional<double> p90Ms;
+  std::optional<double> burstJitterP90Ms;
+};
+
+/** Nearest-rank P90 of the signed probe RTT samples, plus the burst-only P90
+ * jitter spread when barrier-wait subtraction applies. Returns empty optionals
+ * when the row carries no valid sample, so the caller falls back to observed RTT. */
+V4ProbeRttStats v4ProbeRttStats(const NativeJson& row)
+{
+  V4ProbeRttStats stats;
   if (!row.contains("probe_rtt_ms") || !row.at("probe_rtt_ms").is_array())
-    return std::nullopt;
+    return stats;
   std::vector<double> values;
   for (const auto& item : row.at("probe_rtt_ms")) {
     const auto value = jsonPositiveNumber(item);
@@ -1552,11 +1561,63 @@ std::optional<double> v4ProbeRttP90(const NativeJson& row)
       values.push_back(*value);
   }
   if (values.empty())
-    return std::nullopt;
+    return stats;
+  // In a barrier-released warmed train, raw probe_rtt_ms[i] for burst segments
+  // includes waiting for the trigger Interest (last segment) to be sent. When
+  // matching interest gaps are present and every burst RTT strictly exceeds its
+  // trigger wait, subtract that wait and exclude the report segment's extra
+  // signing work. Every remaining burst segment still shares the source's fixed
+  // barrier validation latency, so burstJitterP90Ms = P90(adjusted) - min(adjusted)
+  // cancels that bias while preserving real network jitter. Leave unrelated
+  // synthetic fixtures untouched.
+  bool barrierAdjusted = false;
+  if (values.size() >= 2 && row.contains("probe_interest_gaps_ms") &&
+      row.at("probe_interest_gaps_ms").is_array() &&
+      row.at("probe_interest_gaps_ms").size() == values.size() - 1) {
+    std::vector<double> gaps;
+    gaps.reserve(values.size() - 1);
+    bool gapsValid = true;
+    for (const auto& item : row.at("probe_interest_gaps_ms")) {
+      const auto value = jsonPositiveNumber(item);
+      if (!value) {
+        gapsValid = false;
+        break;
+      }
+      gaps.push_back(*value);
+    }
+    if (gapsValid) {
+      const std::size_t burstCount = values.size() - 1;
+      std::vector<double> waitForTrigger(burstCount, 0.0);
+      double suffix = 0.0;
+      for (std::size_t i = burstCount; i-- > 0;) {
+        suffix += gaps[i];
+        waitForTrigger[i] = suffix;
+      }
+      bool allExceedWait = true;
+      for (std::size_t i = 0; i < burstCount; ++i) {
+        if (values[i] <= waitForTrigger[i]) {
+          allExceedWait = false;
+          break;
+        }
+      }
+      if (allExceedWait) {
+        std::vector<double> adjusted;
+        adjusted.reserve(burstCount);
+        for (std::size_t i = 0; i < burstCount; ++i)
+          adjusted.push_back(values[i] - waitForTrigger[i]);
+        values.swap(adjusted);
+        barrierAdjusted = true;
+      }
+    }
+  }
   std::sort(values.begin(), values.end());
   const auto rank = static_cast<std::size_t>(
     std::ceil(0.9 * static_cast<double>(values.size())));
-  return values[std::min(rank == 0 ? 0 : rank - 1, values.size() - 1)];
+  const double p90 = values[std::min(rank == 0 ? 0 : rank - 1, values.size() - 1)];
+  stats.p90Ms = p90;
+  if (barrierAdjusted)
+    stats.burstJitterP90Ms = std::max(0.0, p90 - values.front());
+  return stats;
 }
 
 /** Wire/payload expansion of one signed observation row. `wire_bytes` wins;
@@ -1676,7 +1737,9 @@ std::optional<V4MeasuredRate> findV4MeasuredRateV2(
         continue;
       tier1->wireOverheadRatio = v4WireOverheadRatio(row);
       tier1->lossRatio = v4LossRatio(row);
-      tier1->rttP90Ms = v4ProbeRttP90(row);
+      const auto rttStats = v4ProbeRttStats(row);
+      tier1->rttP90Ms = rttStats.p90Ms;
+      tier1->rttJitterP90Ms = rttStats.burstJitterP90Ms;
       break;
     }
     return tier1;
@@ -1713,7 +1776,9 @@ std::optional<V4MeasuredRate> findV4MeasuredRateV2(
     candidate.sampleDigest = digestValue;
     candidate.wireOverheadRatio = v4WireOverheadRatio(row);
     candidate.lossRatio = v4LossRatio(row);
-    candidate.rttP90Ms = v4ProbeRttP90(row);
+    const auto rttStats = v4ProbeRttStats(row);
+    candidate.rttP90Ms = rttStats.p90Ms;
+    candidate.rttJitterP90Ms = rttStats.burstJitterP90Ms;
     if (kind == "ACTIVE_PROBE_GOODPUT") {
       // Tier 2: complete and signature-valid, but the train estimator returned
       // UNKNOWN; the verified span goodput is still a usable observation.
@@ -2178,6 +2243,12 @@ buildV4StepSchedule(const NativeExecutionPlan& plan, const NativePlacementCostIn
   return schedule;
 }
 
+struct V4TransferTiming
+{
+  double totalMs = 0.0;
+  double serializationMs = 0.0;
+};
+
 /** Schedule one prefill and one representative decode over the actual step
  * dependencies. A generation has a barrier at the sampled token, so subsequent
  * equal-shape decode epochs can be charged arithmetically. */
@@ -2295,16 +2366,21 @@ estimateRequestCost(const NativePlacementCostInput& input, const V4BeamState& st
     std::map<std::string, double> ready, busy, sending, receiving;
     double end = 0.0;
     // A link observation measures the consumer pulling Data from the source.
-    // Bound both directions of each NIC independently across simultaneous sends.
+    // Full-duplex NICs serialize wire transmission (T_ser) while overlapping
+    // propagation/round-trip latency across concurrent peer transfers.
     const auto deliver = [&](const std::string& source, const std::string& target,
                              double produced, std::optional<std::uint64_t> bytes) {
       const auto& from = state.assignments.at(source).provider;
       const auto& to = state.assignments.at(target).provider;
       if (from == to) return produced;
-      const auto start = std::max({produced, sending[from], receiving[to]});
       const auto repetitions = decode ? input.generatedTokens - 1 : 1;
-      const double arrival = start + transfer(source, target, bytes, repetitions);
-      sending[from] = receiving[to] = arrival;
+      const auto timing = transfer(source, target, bytes, repetitions);
+      const double ser = std::min(timing.totalMs, std::max(0.0, timing.serializationMs));
+      const double latency = timing.totalMs - ser;
+      const double txStart = std::max(produced, sending[from]);
+      sending[from] = txStart + ser;
+      const double arrival = std::max(txStart + latency, receiving[to]) + ser;
+      receiving[to] = arrival;
       return arrival;
     };
     if (decode) {
@@ -2719,7 +2795,10 @@ bindJointPlacementLinks(NativeJointSplitPlacementRequest& request,
           auto& link = request.edges[edge];
           link.measured = true;
           link.bandwidthMbps = rate->mbps;
-          link.rttMs = std::max(rtt->milliseconds, rate->rttP90Ms.value_or(0.0));
+          const double effectiveRttP90 = rate->rttJitterP90Ms
+            ? (rtt->milliseconds + *rate->rttJitterP90Ms)
+            : rate->rttP90Ms.value_or(0.0);
+          link.rttMs = std::max(rtt->milliseconds, effectiveRttP90);
           link.lossRatio = rate->lossRatio;
           link.wireOverheadRatio = rate->wireOverheadRatio;
         }
@@ -3690,7 +3769,10 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
             link.index = result.edgeCosts.size();
             link.wireOverheadRatio = rate->wireOverheadRatio;
             link.lossRatio = rate->lossRatio;
-            link.rttTilde = rate->rttP90Ms.value_or(link.rtt);
+            const std::optional<double> effectiveRttP90 = rate->rttJitterP90Ms
+              ? std::optional<double>(link.rtt + *rate->rttJitterP90Ms)
+              : rate->rttP90Ms;
+            link.rttTilde = effectiveRttP90.value_or(link.rtt);
             const auto segPayloadBytes = segmentPayloadFor(to);
             link.segmentPayload = static_cast<double>(segPayloadBytes);
             NativeJson edgeRow{
@@ -3704,8 +3786,8 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
               edgeRow["rate_source"] = rate->method;
               edgeRow["wire_overhead_ratio"] = rate->wireOverheadRatio;
               edgeRow["loss_ratio"] = rate->lossRatio;
-              edgeRow["rtt_p90_ms"] = rate->rttP90Ms
-                ? NativeJson(*rate->rttP90Ms) : NativeJson(nullptr);
+              edgeRow["rtt_p90_ms"] = effectiveRttP90
+                ? NativeJson(*effectiveRttP90) : NativeJson(nullptr);
               edgeRow["retransmit_segment_payload_bytes"] = segPayloadBytes;
             }
             result.edgeCosts.push_back(std::move(edgeRow));
@@ -3713,28 +3795,30 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         }
         if (!bytes || !*bytes)
           makeUnscoreable(result, "TRANSFER_BYTES_UNKNOWN");
-        if (!bytes || !*bytes || link.rate <= 0) return 0.0;
-        double ms = std::max(link.rtt, 8.0 * *bytes / (1000.0 * link.rate));
+        if (!bytes || !*bytes || link.rate <= 0) return V4TransferTiming{0.0, 0.0};
+        double serMs = 8.0 * *bytes / (1000.0 * link.rate);
+        double ms = std::max(link.rtt, serMs);
         if (v2Cost) {
           // Additive transfer model (contract §5.3):
           // T_tx = RTT~ + 8*B*eta/(1000*R)
           //      + N_seg(B*eta) * p/(1-min(p,0.5)) * beta_retx * max(RTT~, tau_min)
           const double tauMin = std::max(link.rttTilde, V4_MIN_RETRANSMIT_RTT_MS);
           const double wireBytes = static_cast<double>(*bytes) * link.wireOverheadRatio;
+          serMs = 8.0 * wireBytes / (1000.0 * link.rate);
           const double segments = std::ceil(wireBytes / std::max(1.0, link.segmentPayload));
           const double boundedLoss = std::min(std::max(0.0, link.lossRatio), 0.5);
           const double retransmit = segments * boundedLoss / (1.0 - boundedLoss) *
             V4_RETRANSMIT_COST_FACTOR * tauMin;
-          ms = link.rttTilde + 8.0 * wireBytes / (1000.0 * link.rate) + retransmit;
+          ms = link.rttTilde + serMs + retransmit;
         }
         const auto cumulative = link.totalTransferMs + ms * repetitions;
         if (repetitions > (UINT64_MAX - link.totalBytes) / *bytes || !std::isfinite(cumulative)) {
           makeUnscoreable(result, "TRANSFER_COST_OVERFLOW");
-          return 0.0;
+          return V4TransferTiming{0.0, 0.0};
         }
         link.totalBytes += *bytes * repetitions;
         link.totalTransferMs = cumulative;
-        return ms;
+        return V4TransferTiming{ms, std::min(ms, serMs)};
       };
       estimateRequestCost(input, state, roleByKey, orderedRoleKeys, edges, nodeCostMs,
                           transfer, result, control, &costModel,

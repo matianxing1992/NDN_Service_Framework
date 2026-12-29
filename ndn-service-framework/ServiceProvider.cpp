@@ -254,6 +254,7 @@ namespace ndn_service_framework
     struct ServiceProvider::SourceGoodputTrain
     {
         std::array<std::optional<ndn::Interest>, NETWORK_PROBE_WARMED_SEGMENTS> interests;
+        std::array<std::optional<ndn::Data>, NETWORK_PROBE_WARMED_SEGMENTS - 1> preparedData;
         std::shared_ptr<boost::asio::steady_timer> timer;
         std::chrono::steady_clock::time_point deadline;
     };
@@ -2257,6 +2258,74 @@ namespace ndn_service_framework
         for (const auto& source : goodputSources) {
             readinessRequirements[source].second = true;
         }
+        struct RttFirstPhase
+        {
+            std::mutex mutex;
+            size_t pendingRtt = 0;
+            bool rttActive = false;
+            bool goodputActive = false;
+            std::deque<std::function<void(std::function<void()>)>> deferredRtts;
+            std::deque<std::function<void(std::function<void()>)>> deferredGoodputs;
+
+            static void launchNext(const std::shared_ptr<RttFirstPhase>& phase)
+            {
+                std::function<void(std::function<void()>)> next;
+                bool isRtt = false;
+                {
+                    std::lock_guard<std::mutex> lock(phase->mutex);
+                    if (!phase->rttActive && !phase->deferredRtts.empty()) {
+                        phase->rttActive = true;
+                        isRtt = true;
+                        next = std::move(phase->deferredRtts.front());
+                        phase->deferredRtts.pop_front();
+                    }
+                    else if (phase->pendingRtt == 0 && !phase->goodputActive &&
+                             !phase->deferredGoodputs.empty()) {
+                        phase->goodputActive = true;
+                        next = std::move(phase->deferredGoodputs.front());
+                        phase->deferredGoodputs.pop_front();
+                    }
+                    else {
+                        return;
+                    }
+                }
+                next([phase, isRtt] {
+                    {
+                        std::lock_guard<std::mutex> lock(phase->mutex);
+                        if (isRtt) {
+                            phase->rttActive = false;
+                            if (phase->pendingRtt > 0) {
+                                --phase->pendingRtt;
+                            }
+                        }
+                        else {
+                            phase->goodputActive = false;
+                        }
+                    }
+                    RttFirstPhase::launchNext(phase);
+                });
+            }
+        };
+        auto rttPhase = std::make_shared<RttFirstPhase>();
+        for (const auto& item : readinessRequirements) {
+            if (item.second.first) {
+                ++rttPhase->pendingRtt;
+            }
+        }
+        const auto completeRttPhase = [rttPhase] {
+            bool drained = false;
+            {
+                std::lock_guard<std::mutex> lock(rttPhase->mutex);
+                if (rttPhase->pendingRtt == 0) {
+                    return;
+                }
+                --rttPhase->pendingRtt;
+                drained = (rttPhase->pendingRtt == 0);
+            }
+            if (drained) {
+                RttFirstPhase::launchNext(rttPhase);
+            }
+        };
         const auto callbackState =
             std::weak_ptr<PeerProbeCallbackState>(m_peerProbeCallbackState);
         const auto observerProvider = identity;
@@ -2266,7 +2335,7 @@ namespace ndn_service_framework
             const bool requireGoodput = item.second.second;
             const auto runMeasurements =
                 [callbackState, observerProvider, target, requestScopeDigest, deadline,
-                 cancelled, requireRtt, requireGoodput, finishOne]
+                 cancelled, requireRtt, requireGoodput, finishOne, rttPhase, completeRttPhase]
                 (bool ready, std::string confirmedBootEpoch) {
                     NDN_LOG_WARN("NDNSF_DI_PROVIDER_PEER_PROBE_READINESS"
                                  << " observerProvider=" << observerProvider.toUri()
@@ -2290,11 +2359,17 @@ namespace ndn_service_framework
                     };
                     if (!ready) {
                         finishUnavailable();
+                        if (requireRtt) {
+                            completeRttPhase();
+                        }
                         return;
                     }
                     PeerProbeCallbackLease lease(callbackState);
                     if (!lease) {
                         finishUnavailable();
+                        if (requireRtt) {
+                            completeRttPhase();
+                        }
                         return;
                     }
                     auto* const provider = lease.get();
@@ -2325,54 +2400,161 @@ namespace ndn_service_framework
                         }
                         return sample;
                     };
+                    if (requireGoodput) {
+                        auto startGoodput = [callbackState, observerProvider, target,
+                                             requestScopeDigest, deadline, cancelled,
+                                             confirmedBootEpoch, finishOne]
+                                            (std::function<void()> onDone) {
+                            PeerProbeCallbackLease goodputLease(callbackState);
+                            if (!goodputLease) {
+                                (*finishOne)(
+                                  ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeGoodput,
+                                  std::nullopt);
+                                onDone();
+                                return;
+                            }
+                            auto* const goodputProvider = goodputLease.get();
+                            const auto active = [&] {
+                                return !confirmedBootEpoch.empty() &&
+                                  std::chrono::steady_clock::now() < deadline &&
+                                  !(cancelled && cancelled->load(std::memory_order_relaxed)) &&
+                                  goodputProvider->m_networkTelemetry.isActiveProbeCollectionOpen(
+                                      requestScopeDigest) &&
+                                  goodputProvider->m_networkTelemetry.isActiveProbeGoodputAuthorized(
+                                      requestScopeDigest, target, observerProvider);
+                            };
+                            std::optional<NetworkTelemetrySnapshot> sample;
+                            if (active()) {
+                                sample = goodputProvider->m_networkTelemetry.getReusableActiveProbe(
+                                    observerProvider, target,
+                                    ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeGoodput,
+                                    confirmedBootEpoch);
+                                if (!active()) {
+                                    sample.reset();
+                                }
+                            }
+                            if (sample) {
+                                NDN_LOG_WARN("NDNSF_DI_PROVIDER_PEER_PROBE_CACHE"
+                                             << " observerProvider=" << observerProvider.toUri()
+                                             << " targetProvider=" << target.toUri()
+                                             << " requestScope=" << requestScopeDigest
+                                             << " kind="
+                                             << ndn_service_framework::toString(
+                                                  ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeGoodput)
+                                             << " observedAtMs=" << sample->lastUpdatedMs
+                                             << " status=hit");
+                                (*finishOne)(
+                                  ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeGoodput,
+                                  std::move(sample));
+                                onDone();
+                            }
+                            else {
+                                goodputProvider->probePeerGoodput(
+                                    target, requestScopeDigest, deadline, cancelled,
+                                    [finishOne, observerProvider, target, requestScopeDigest,
+                                     onDone = std::move(onDone)]
+                                    (std::optional<NetworkTelemetrySnapshot> result) {
+                                        NDN_LOG_WARN("NDNSF_DI_PROVIDER_PEER_PROBE_RESULT"
+                                                     << " observerProvider="
+                                                     << observerProvider.toUri()
+                                                     << " targetProvider=" << target.toUri()
+                                                     << " requestScope=" << requestScopeDigest
+                                                     << " kind=goodput status="
+                                                     << (result ? "sampled" : "unavailable"));
+                                        (*finishOne)(
+                                          ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeGoodput,
+                                          std::move(result));
+                                        onDone();
+                                    });
+                            }
+                        };
+                        {
+                            std::lock_guard<std::mutex> lock(rttPhase->mutex);
+                            rttPhase->deferredGoodputs.push_back(std::move(startGoodput));
+                        }
+                        RttFirstPhase::launchNext(rttPhase);
+                    }
                     if (requireRtt) {
                         auto sample = reusable(
                             ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt);
                         if (sample) {
                             (*finishOne)(ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt,
                                          std::move(sample));
+                            completeRttPhase();
                         }
                         else {
-                            provider->probePeerRtt(
-                                target, requestScopeDigest, deadline, cancelled,
-                                [finishOne, observerProvider, target, requestScopeDigest]
-                                (std::optional<NetworkTelemetrySnapshot> sample) {
-                                    NDN_LOG_WARN("NDNSF_DI_PROVIDER_PEER_PROBE_RESULT"
-                                                 << " observerProvider="
-                                                 << observerProvider.toUri()
-                                                 << " targetProvider=" << target.toUri()
-                                                 << " requestScope=" << requestScopeDigest
-                                                 << " kind=rtt status="
-                                                 << (sample ? "sampled" : "unavailable"));
+                            auto startRtt = [callbackState, observerProvider, target,
+                                             requestScopeDigest, deadline, cancelled,
+                                             confirmedBootEpoch, finishOne]
+                                            (std::function<void()> onDone) {
+                                PeerProbeCallbackLease rttLease(callbackState);
+                                if (!rttLease) {
                                     (*finishOne)(
                                       ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt,
-                                      std::move(sample));
-                                });
-                        }
-                    }
-                    if (requireGoodput) {
-                        auto sample = reusable(
-                            ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeGoodput);
-                        if (sample) {
-                            (*finishOne)(ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeGoodput,
-                                         std::move(sample));
-                        }
-                        else {
-                            provider->probePeerGoodput(
-                                target, requestScopeDigest, deadline, cancelled,
-                                [finishOne, observerProvider, target, requestScopeDigest]
-                                (std::optional<NetworkTelemetrySnapshot> sample) {
-                                    NDN_LOG_WARN("NDNSF_DI_PROVIDER_PEER_PROBE_RESULT"
-                                                 << " observerProvider="
-                                                 << observerProvider.toUri()
+                                      std::nullopt);
+                                    onDone();
+                                    return;
+                                }
+                                auto* const rttProvider = rttLease.get();
+                                const auto active = [&] {
+                                    return !confirmedBootEpoch.empty() &&
+                                      std::chrono::steady_clock::now() < deadline &&
+                                      !(cancelled && cancelled->load(std::memory_order_relaxed)) &&
+                                      rttProvider->m_networkTelemetry.isActiveProbeCollectionOpen(
+                                          requestScopeDigest) &&
+                                      rttProvider->m_networkTelemetry.isActiveProbeAuthorized(
+                                          requestScopeDigest, observerProvider, target);
+                                };
+                                std::optional<NetworkTelemetrySnapshot> cached;
+                                if (active()) {
+                                    cached = rttProvider->m_networkTelemetry.getReusableActiveProbe(
+                                        observerProvider, target,
+                                        ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt,
+                                        confirmedBootEpoch);
+                                    if (!active()) {
+                                        cached.reset();
+                                    }
+                                }
+                                if (cached) {
+                                    NDN_LOG_WARN("NDNSF_DI_PROVIDER_PEER_PROBE_CACHE"
+                                                 << " observerProvider=" << observerProvider.toUri()
                                                  << " targetProvider=" << target.toUri()
                                                  << " requestScope=" << requestScopeDigest
-                                                 << " kind=goodput status="
-                                                 << (sample ? "sampled" : "unavailable"));
+                                                 << " kind="
+                                                 << ndn_service_framework::toString(
+                                                      ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt)
+                                                 << " observedAtMs=" << cached->lastUpdatedMs
+                                                 << " status=hit");
                                     (*finishOne)(
-                                      ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeGoodput,
-                                      std::move(sample));
-                                });
+                                      ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt,
+                                      std::move(cached));
+                                    onDone();
+                                }
+                                else {
+                                    rttProvider->probePeerRtt(
+                                        target, requestScopeDigest, deadline, cancelled,
+                                        [finishOne, observerProvider, target, requestScopeDigest,
+                                         onDone = std::move(onDone)]
+                                        (std::optional<NetworkTelemetrySnapshot> result) {
+                                            NDN_LOG_WARN("NDNSF_DI_PROVIDER_PEER_PROBE_RESULT"
+                                                         << " observerProvider="
+                                                         << observerProvider.toUri()
+                                                         << " targetProvider=" << target.toUri()
+                                                         << " requestScope=" << requestScopeDigest
+                                                         << " kind=rtt status="
+                                                         << (result ? "sampled" : "unavailable"));
+                                            (*finishOne)(
+                                              ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt,
+                                              std::move(result));
+                                            onDone();
+                                        });
+                                }
+                            };
+                            {
+                                std::lock_guard<std::mutex> lock(rttPhase->mutex);
+                                rttPhase->deferredRtts.push_back(std::move(startRtt));
+                            }
+                            RttFirstPhase::launchNext(rttPhase);
                         }
                     }
                 };
@@ -2944,19 +3126,10 @@ namespace ndn_service_framework
             m_sourceGoodputTrains.erase(found);
             return;
         }
-        if (train->interests[segment])
-            return;
-        train->interests[segment] = interest;
-        if (std::any_of(train->interests.begin(), train->interests.end(),
-                        [] (const auto& entry) { return !entry.has_value(); }))
-            return;
-
-        // Only the local variable now owns this completed train. Cancelling
-        // its weak timer and erasing the map cannot form a self-reference.
-        cancelTimerQuietly(*train->timer);
-        m_sourceGoodputTrains.erase(found);
-        std::array<std::chrono::steady_clock::time_point, ACTIVE_GOODPUT_SEGMENT_COUNT - 1> sentAt;
-        const auto buildData = [&] (size_t index) {
+        const auto buildData = [&] (
+            size_t index,
+            const std::array<std::chrono::steady_clock::time_point,
+                             ACTIVE_GOODPUT_SEGMENT_COUNT - 1>* sentAt) {
             PeerNetworkGoodputProbeResponse response;
             response.setField("observerProvider", observer.toUri());
             response.setField("targetProvider", identity.toUri());
@@ -2970,7 +3143,7 @@ namespace ndn_service_framework
             if (index == ACTIVE_GOODPUT_SEGMENT_COUNT - 1) {
                 for (size_t gap = 0; gap < ACTIVE_GOODPUT_SEGMENT_COUNT - 2; ++gap) {
                     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        sentAt[gap + 1] - sentAt[gap]).count();
+                        (*sentAt)[gap + 1] - (*sentAt)[gap]).count();
                     if (ns < 0 || ns > 500000000)
                         throw std::runtime_error("source probe timing exceeds profile");
                     response.setField("sourceSendGap" + std::to_string(gap) + "Ns",
@@ -2989,21 +3162,36 @@ namespace ndn_service_framework
                 throw std::runtime_error("source probe Data exceeds budget");
             return data;
         };
-        std::array<ndn::Data, ACTIVE_GOODPUT_SEGMENT_COUNT - 1> burst;
-        for (size_t index = 0; index < burst.size(); ++index) {
-            if (!stillAuthorized())
+        if (train->interests[segment])
+            return;
+        train->interests[segment] = interest;
+        if (segment < ACTIVE_GOODPUT_SEGMENT_COUNT - 1) {
+            if (!stillAuthorized()) {
+                m_sourceGoodputTrains.erase(found);
                 return;
-            burst[index] = buildData(index);
+            }
+            // Pre-sign burst segments as Interests arrive so releasing the
+            // completed train does not stall behind 15 synchronous signatures.
+            train->preparedData[segment] = buildData(segment, nullptr);
         }
-        for (size_t index = 0; index < burst.size(); ++index) {
-            if (!stillAuthorized())
+        if (std::any_of(train->interests.begin(), train->interests.end(),
+                        [] (const auto& entry) { return !entry.has_value(); }))
+            return;
+
+        // Only the local variable now owns this completed train. Cancelling
+        // its weak timer and erasing the map cannot form a self-reference.
+        cancelTimerQuietly(*train->timer);
+        m_sourceGoodputTrains.erase(found);
+        std::array<std::chrono::steady_clock::time_point, ACTIVE_GOODPUT_SEGMENT_COUNT - 1> sentAt;
+        for (size_t index = 0; index < ACTIVE_GOODPUT_SEGMENT_COUNT - 1; ++index) {
+            if (!stillAuthorized() || !train->preparedData[index])
                 return;
             sentAt[index] = std::chrono::steady_clock::now();
-            m_face.put(burst[index]);
+            m_face.put(*train->preparedData[index]);
         }
         if (!stillAuthorized())
             return;
-        auto report = buildData(ACTIVE_GOODPUT_SEGMENT_COUNT - 1);
+        auto report = buildData(ACTIVE_GOODPUT_SEGMENT_COUNT - 1, &sentAt);
         if (!stillAuthorized())
             return;
         m_face.put(report);

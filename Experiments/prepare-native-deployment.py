@@ -2067,7 +2067,9 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         if model_cache is not None:
             parameters[actor]["cache-compatibility-source-dir"] = model_cache["source_directory"]
         if session_layers:
-            parameters[actor]["runner-cache-entries"] = 4 * session_layers + 2
+            # Allow two full 64-layer TP ranks (130 sessions each) to coexist
+            # during a cross-turn rank switch before idle eviction runs.
+            parameters[actor]["runner-cache-entries"] = 4 * session_layers + 8
         if tensor_layers and profile.get("tensorProjection") and provider_cpus == 3:
             parameters[actor].update({"handler-threads": 1, "ack-threads": 0})
         if wired:

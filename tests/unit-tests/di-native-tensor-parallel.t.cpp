@@ -6028,6 +6028,70 @@ BOOST_AUTO_TEST_CASE(QwenStatefulEntryKeepsItsCertifiedCausalInputPair)
   BOOST_CHECK_THROW(factory.create(parent), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(QwenTpChildSpecPropagatesParentResidencyIdentity)
+{
+  NativeProviderResidencyIdentityV4 identity{
+    nativePlanningDigest("tp-artifact"),
+    nativePlanningDigest("tp-manifest"),
+    nativePlanningDigest("tp-graph"),
+    "/LLM/Pipeline/Stage/0/Tensor/Rank/0",
+    0U,
+    "onnxruntime-cpu",
+    "plaintext-v1",
+    {}};
+  BOOST_REQUIRE(identity.isValid());
+
+  NativeModelRunnerSpec parent;
+  parent.role = identity.role;
+  parent.kind = "onnx";
+  parent.backend = qwen::QWEN_TENSOR_RUNNER_BACKEND;
+  parent.residencyIdentity = identity;
+  parent.metadata = {{"tensorParallelEntryRoot", "/entries"}};
+
+  qwen::QwenTpEntryContract entry;
+  entry.entryId = "S0R0/INIT/0";
+  entry.unitId = parent.role;
+  entry.kind = "INIT";
+  entry.relativeGraphPath = "init.onnx";
+  entry.graphDigest = nativePlanningDigest("tp-init-fixture");
+  entry.inputNames = {"input_ids"};
+  entry.inputSlotByGraphName = {{"input_ids", "input_ids"}};
+  entry.outputNames = {"hidden"};
+  entry.outputSlotByGraphName = {{"hidden", "hidden"}};
+  parent.metadata["tensorParallelEntries"] = qwen::qwenTpEntryTableJson({entry});
+
+  NativeModelRunnerSpec observed;
+  RegistryNativeModelRunnerFactory factory;
+  factory.registerBackend("onnxruntime", [&] (const NativeModelRunnerSpec& child) {
+    observed = child;
+    return makeNativeModelRunner([] (const RoleExecutionContext&) {
+      return std::map<std::string, TensorBundle>{};
+    });
+  });
+  qwen::registerQwenTensorBackend(factory);
+  BOOST_REQUIRE(factory.create(parent));
+  BOOST_REQUIRE(observed.residencyIdentity.has_value());
+  BOOST_CHECK_EQUAL(observed.residencyIdentity->artifactDigest, identity.artifactDigest);
+  BOOST_CHECK_EQUAL(observed.residencyIdentity->modelManifestDigest, identity.modelManifestDigest);
+  BOOST_CHECK_EQUAL(observed.residencyIdentity->graphDigest, identity.graphDigest);
+  BOOST_CHECK_EQUAL(observed.residencyIdentity->role, identity.role);
+  BOOST_CHECK_EQUAL(observed.residencyIdentity->rank, identity.rank);
+  BOOST_CHECK_EQUAL(observed.residencyIdentity->backend, identity.backend);
+  BOOST_CHECK_EQUAL(observed.residencyIdentity->protectionEpoch, identity.protectionEpoch);
+  BOOST_CHECK(observed.residencyIdentity->deviceSet.empty());
+
+  OnnxRuntimeSessionCache cache(OnnxRuntimeSessionCache::Config{std::chrono::seconds(60), 4});
+  auto lease = cache.acquire("tp-entry-session", [] {
+    return std::static_pointer_cast<void>(std::make_shared<int>(42));
+  }, std::chrono::steady_clock::time_point::max(), {}, {*observed.residencyIdentity});
+  BOOST_REQUIRE(lease);
+  const auto queried = cache.queryPlacementResidencyV4(
+    {identity.candidateArtifact()}, "boot-a", 1000, 5000);
+  BOOST_CHECK(queried.complete);
+  BOOST_REQUIRE_EQUAL(queried.rows.size(), 1U);
+  BOOST_CHECK_EQUAL(queried.rows.front().at("state").get<std::string>(), "EXACT_LOADED");
+}
+
 BOOST_AUTO_TEST_CASE(QwenEntryBindsCausalInputsFromAdmittedLineage)
 {
   qwen::QwenTpEntryContract entry;
