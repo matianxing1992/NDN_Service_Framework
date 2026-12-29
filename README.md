@@ -957,6 +957,9 @@ one machine and transfers private keys to another machine.
 
 ### First contact with a device secret
 
+This standalone Linux example is for SDK users. MiniMUAS Live handles these
+steps during deployment. Run Controller and device commands on their own hosts.
+
 The Core SDK installs `ndn-service-framework/device-pairing.hpp` and
 `ndnsf-pair`. Use them before ordinary certificate enrollment when a new
 device knows the Controller name but has no authenticated Controller
@@ -984,8 +987,15 @@ Controller identity. Keep the authenticated certificate as a local pin.
 Never replace an existing pin automatically.
 
 ```sh
-ndnsf-pair discover /fleet/uav1 /fleet/controller device.token <device.secret >controller.new &&
-  ln controller.new controller.cert
+(
+  set -eu
+  umask 077
+  test ! -e controller.cert || { echo "Existing pin. Use the restart instructions." >&2; exit 1; }
+  candidate=$(mktemp ./controller.XXXXXXXX)
+  trap 'rm -f "$candidate"' EXIT
+  ndnsf-pair discover /fleet/uav1 /fleet/controller device.token <device.secret >"$candidate"
+  ln -T "$candidate" controller.cert
+)
 ```
 
 After a successful round, start the normal `App_ServiceController` with
@@ -1001,8 +1011,15 @@ ndnsf-pair enroll /fleet/uav1 /fleet/controller <device.token >issued.cert
 Enrollment uses the existing encrypted CERTBOOTSTRAP request, signature
 and proof of key possession. The default certificate is updated on success.
 On a restart use the same pin and key store with stdin from `/dev/null`
-to reuse a valid certificate. No pairing round is needed. Remove temporary
-secrets and tokens after use and stop the provisioning issuer. Its tokens
+to reuse a valid certificate. Skip offer and discover on restart.
+
+```sh
+export NDNSF_CONTROLLER_CERT_FILE="$PWD/controller.cert"
+ndnsf-pair enroll /fleet/uav1 /fleet/controller </dev/null
+```
+
+Remove temporary secrets and tokens after use and stop the provisioning issuer.
+Its tokens
 remain usable while loaded. On a failed round discard the temporary outputs
 and use fresh secrets. Preserve retained identity keys and verified pins.
 
