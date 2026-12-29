@@ -20,6 +20,7 @@ constexpr double MIN_RETX_RTT_MS = 1.0;
 constexpr double SEGMENT_PAYLOAD_BYTES = 1200.0;
 constexpr std::uint64_t FEEDBACK_TOKEN_BYTES = 64;
 constexpr std::size_t MAX_SEQUENCE_ENUMERATION = 20000;
+constexpr std::size_t MAX_FRONTIER_STATES = 32;
 
 std::uint64_t
 checkedAdd(std::uint64_t left, std::uint64_t right, const char* what)
@@ -331,12 +332,20 @@ struct Solver
     return std::isfinite(total) && total >= 0.0 ? total : INF;
   }
 
-  bool anchorMatches(std::uint64_t begin, std::uint64_t end, std::uint64_t rank) const
+  std::optional<detail::RoleResidencyTier>
+  anchorTier(std::size_t provider, std::uint64_t begin, std::uint64_t end,
+             std::uint64_t rank) const
   {
-    return std::any_of(request.anchors.begin(), request.anchors.end(),
-      [&](const auto& anchor) {
-        return anchor.layerBegin == begin && anchor.layerEnd == end && anchor.rank == rank;
-      });
+    const auto& providerName = providers[provider].profile->provider;
+    std::optional<detail::RoleResidencyTier> best;
+    for (const auto& anchor : request.anchors) {
+      if (!anchor.provider.empty() && anchor.provider != providerName) continue;
+      if (anchor.layerBegin != begin || anchor.layerEnd != end || anchor.rank != rank)
+        continue;
+      if (!best || static_cast<int>(anchor.tier) > static_cast<int>(*best))
+        best = anchor.tier;
+    }
+    return best;
   }
 
   double
@@ -344,9 +353,14 @@ struct Solver
             std::uint64_t rank, std::size_t degree) const
   {
     const auto& profile = *providers[provider].profile;
-    if (anchorMatches(begin, end, rank)) {
-      if (profile.warmMs > 0.0) return profile.warmMs;
-      if (profile.assembledMs > 0.0) return profile.assembledMs;
+    if (const auto tier = anchorTier(provider, begin, end, rank)) {
+      if (*tier == detail::RoleResidencyTier::EXACT_LOADED) {
+        if (profile.warmMs > 0.0) return profile.warmMs;
+        if (profile.assembledMs > 0.0) return profile.assembledMs;
+      }
+      else if (*tier == detail::RoleResidencyTier::ASSEMBLED) {
+        if (profile.assembledMs > 0.0) return profile.assembledMs;
+      }
     }
     if (degree == 1) {
       const auto fit = profile.pipelineColdMs.find({begin, end});
@@ -648,16 +662,60 @@ struct Solver
       // in the maximum wait and preparation times, as in finishCandidate.
       // For three or more stages a later maximum may mask a prefix cost,
       // so pruning to one prefix can miss a better tradeoff.
-      std::vector<std::vector<double>> dp(segmentCount + 1,
-        std::vector<double>(layers + 1, INF));
-      std::vector<std::vector<double>> waits(segmentCount + 1,
-        std::vector<double>(layers + 1, 0.0));
-      auto prepares = waits;
-      std::vector<std::vector<std::uint64_t>> cut(segmentCount + 1,
-        std::vector<std::uint64_t>(layers + 1, 0));
-      // Minimize the largest shard when stage timings cannot break a tie.
-      auto peak = cut;
-      dp[0][0] = 0.0;
+      // Keep a bounded Pareto frontier of nondominated prefixes per (s, end)
+      // because wait and prepare take the cross-stage maximum: a slightly
+      // costlier prefix with higher wait/prepare can become optimal when a
+      // later stage dominates those maxima.
+      struct FrontierState
+      {
+        double computeTransferMs = 0.0;
+        double maxWaitMs = 0.0;
+        double maxPrepareMs = 0.0;
+        double totalCostMs = 0.0;
+        std::uint64_t peakMaterialBytes = 0;
+        std::uint64_t prevBegin = 0;
+        std::size_t prevIndex = 0;
+      };
+      const auto leq = [](double a, double b) {
+        return a < b || detail::equivalentPlacementCost(a, b);
+      };
+      const auto eq = [](double a, double b) {
+        return detail::equivalentPlacementCost(a, b);
+      };
+      const auto dominates = [&](const FrontierState& a, const FrontierState& b) {
+        if (!leq(a.computeTransferMs, b.computeTransferMs) ||
+            !leq(a.maxWaitMs, b.maxWaitMs) ||
+            !leq(a.maxPrepareMs, b.maxPrepareMs))
+          return false;
+        if (eq(a.computeTransferMs, b.computeTransferMs) &&
+            eq(a.maxWaitMs, b.maxWaitMs) &&
+            eq(a.maxPrepareMs, b.maxPrepareMs))
+          return a.peakMaterialBytes <= b.peakMaterialBytes;
+        return true;
+      };
+      const auto betterTotal = [](const FrontierState& a, const FrontierState& b) {
+        const bool tied = detail::equivalentPlacementCost(a.totalCostMs, b.totalCostMs);
+        return tied ? a.peakMaterialBytes < b.peakMaterialBytes : a.totalCostMs < b.totalCostMs;
+      };
+      std::vector<std::vector<std::vector<FrontierState>>> dp(
+        segmentCount + 1, std::vector<std::vector<FrontierState>>(layers + 1));
+      dp[0][0].push_back(FrontierState{});
+      const auto insertState = [&](std::vector<FrontierState>& frontier,
+                                   const FrontierState& candidateState) {
+        for (const auto& existing : frontier) {
+          if (dominates(existing, candidateState))
+            return;
+        }
+        frontier.erase(std::remove_if(frontier.begin(), frontier.end(),
+          [&](const FrontierState& existing) {
+            return dominates(candidateState, existing);
+          }), frontier.end());
+        frontier.push_back(candidateState);
+        if (frontier.size() > MAX_FRONTIER_STATES) {
+          std::stable_sort(frontier.begin(), frontier.end(), betterTotal);
+          frontier.resize(MAX_FRONTIER_STATES);
+        }
+      };
       for (std::size_t s = 1; s <= segmentCount; ++s) {
         const auto provider = sequence[s - 1];
         double edgeCost = 0.0;
@@ -674,36 +732,47 @@ struct Solver
           const auto first = s - 1;
           const auto stop = s == 1 ? 1 : end;
           for (std::uint64_t begin = first; begin < stop; ++begin) {
-            if (!std::isfinite(dp[s - 1][begin])) continue;
+            const auto& prevFrontier = dp[s - 1][begin];
+            if (prevFrontier.empty()) continue;
             const auto* stage = stageFor(provider, begin, end);
             if (stage == nullptr) continue;
-            const auto prior = waits[s - 1][begin];
-            const auto prepared = prepares[s - 1][begin];
-            const auto cost = dp[s - 1][begin] + edgeCost + stage->prefillMs +
-              stage->decodeMs * static_cast<double>(request.generatedTokens - 1) +
-              std::max(0.0, stage->waitMs - prior) +
-              std::max(0.0, stage->prepareMs - prepared) / request.expectedTurns;
-            const auto bytes = std::max(peak[s - 1][begin], stage->materialBytes);
-            const bool tied = detail::equivalentPlacementCost(cost, dp[s][end]);
-            if (tied ? bytes < peak[s][end] : cost < dp[s][end]) {
-              peak[s][end] = bytes;
-              dp[s][end] = cost;
-              waits[s][end] = std::max(prior, stage->waitMs);
-              prepares[s][end] = std::max(prepared, stage->prepareMs);
-              cut[s][end] = begin;
+            const double stageWork = edgeCost + stage->prefillMs +
+              stage->decodeMs * static_cast<double>(request.generatedTokens - 1);
+            for (std::size_t prevIdx = 0; prevIdx < prevFrontier.size(); ++prevIdx) {
+              const auto& prev = prevFrontier[prevIdx];
+              FrontierState next;
+              next.computeTransferMs = prev.computeTransferMs + stageWork;
+              next.maxWaitMs = std::max(prev.maxWaitMs, stage->waitMs);
+              next.maxPrepareMs = std::max(prev.maxPrepareMs, stage->prepareMs);
+              next.totalCostMs = next.computeTransferMs + next.maxWaitMs +
+                next.maxPrepareMs / static_cast<double>(request.expectedTurns);
+              next.peakMaterialBytes = std::max(prev.peakMaterialBytes, stage->materialBytes);
+              next.prevBegin = begin;
+              next.prevIndex = prevIdx;
+              if (!std::isfinite(next.totalCostMs)) continue;
+              insertState(dp[s][end], next);
             }
           }
         }
       }
       const auto s = segmentCount;
-      if (std::isfinite(dp[s][layers])) {
+      const auto& finalFrontier = dp[s][layers];
+      if (!finalFrontier.empty()) {
+        std::size_t bestIdx = 0;
+        for (std::size_t i = 1; i < finalFrontier.size(); ++i) {
+          if (betterTotal(finalFrontier[i], finalFrontier[bestIdx]))
+            bestIdx = i;
+        }
+        const auto finalPeak = finalFrontier[bestIdx].peakMaterialBytes;
         // Reconstruct the cuts for this sequence and segment count.
         std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges(s);
         std::uint64_t cursor = layers;
+        std::size_t stateIdx = bestIdx;
         for (std::size_t index = s; index >= 1; --index) {
-          const auto begin = cut[index][cursor];
-          ranges[index - 1] = {begin, cursor};
-          cursor = begin;
+          const auto& st = dp[index][cursor][stateIdx];
+          ranges[index - 1] = {st.prevBegin, cursor};
+          cursor = st.prevBegin;
+          stateIdx = st.prevIndex;
         }
         std::vector<StageRuntime> stages;
         bool valid = true;
@@ -725,8 +794,8 @@ struct Solver
           candidate.estimatedCostMs = *scored;
         }
         const auto tied = detail::equivalentPlacementCost(candidate.estimatedCostMs, bestCost);
-        if (!best || (tied ? peak[s][layers] < bestPeak : candidate.estimatedCostMs < bestCost)) {
-          bestPeak = peak[s][layers];
+        if (!best || (tied ? finalPeak < bestPeak : candidate.estimatedCostMs < bestCost)) {
+          bestPeak = finalPeak;
           best = std::move(candidate);
           bestCost = best->estimatedCostMs;
         }

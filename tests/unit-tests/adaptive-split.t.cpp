@@ -711,4 +711,120 @@ BOOST_AUTO_TEST_CASE(CalibrationV2ThreeStateAndV1BackwardCompatibility)
   BOOST_CHECK_THROW(NativePlacementCalibration::parse(scoped), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(ParetoFrontierPipelineFindsMaskedOptimum)
+{
+  constexpr std::uint64_t GiB = 1ULL << 30;
+  NativeJointSplitPlacementRequest req;
+  req.layerProfile.totalLayers = 12;
+  req.layerProfile.weightBytesPerLayer = 10ULL << 20;
+  req.layerProfile.hiddenBytes = 1024;
+  req.inputTokens = 4;
+  req.generatedTokens = 2;
+  req.expectedTurns = 1;
+  req.maxCandidates = 4;
+  req.maxPolicyMs = 1000.0;
+  req.skeletons = {{NativeJointSkeletonMode::PIPELINE, 3, {1, 1, 1}, {}}};
+
+  auto makeP = [&](const std::string& id, double prefill, double decode,
+                   double cold, double waitMs) {
+    NativeJointProviderProfile p;
+    p.provider = id;
+    p.cpuMillicores = 4000;
+    p.roleCpuMillicores = 1000;
+    p.hostMemoryBytes = 8ULL * GiB;
+    p.stagingBytes = 8ULL * GiB;
+    p.runtimeMemoryBytes = 64ULL << 20;
+    p.prefillMsPerLayer = prefill;
+    p.decodeMsPerLayer = decode;
+    p.coldMs = cold;
+    p.estimatedWaitMs = waitMs;
+    return p;
+  };
+
+  // Sequence /p/a -> /p/b -> /p/c with /p/c cold=500 dominating final prepare.
+  // /p/a has prefill=1 and pipelineColdMs[{0,end}]=30 for end in [2,10]; /p/b
+  // has prefill=2 and cold=0. At (s=2, end=11):
+  //   [0,10)+[10,11): compute=12, prepare=30, total=42
+  //   [0,1)+[1,11):   compute=21, prepare=0,  total=21
+  // A single-prefix DP drops [0,10)+[10,11), even though /p/c's cold=500
+  // later masks prepare=30 and makes [0,10)+[10,11)+[11,12) globally optimal.
+  req.providers = {
+    makeP("/p/a", 1.0, 1e-6, 0.0, 0.0),
+    makeP("/p/b", 2.0, 1e-6, 0.0, 0.0),
+    makeP("/p/c", 100.0, 1e-6, 500.0, 0.0),
+  };
+  req.edges[{"/p/a", "/p/b"}] = {1000.0, 1.0, 0.0, 1.0, 1024, true};
+  req.edges[{"/p/b", "/p/c"}] = {1000.0, 1.0, 0.0, 1.0, 1024, true};
+  req.edges[{"/p/c", "/p/a"}] = {1000.0, 1.0, 0.0, 1.0, 1024, true};
+  for (std::uint64_t end = 2; end <= 10; ++end)
+    req.providers[0].pipelineColdMs[{0, end}] = 30.0;
+
+  NativeJointSplitPlacementCoordinator coordinator(4, 16);
+  const auto res = coordinator.solve(req, req.skeletons.front(), {});
+  BOOST_REQUIRE(res);
+  BOOST_REQUIRE_EQUAL(res->stageLayers.size(), 3U);
+  // Global optimum gives 10 layers to /p/a (prefill 1), 1 to /p/b (prefill 2),
+  // 1 to /p/c (prefill 100), because /p/c's cold=500 masks /p/a's prep=30.
+  BOOST_CHECK_EQUAL(res->stageLayers[0].second, 10U);
+  BOOST_CHECK_EQUAL(res->stageLayers[1].second, 11U);
+  BOOST_CHECK_EQUAL(res->stageLayers[2].second, 12U);
+}
+
+BOOST_AUTO_TEST_CASE(ProviderScopedResidencyAnchorPricesWarmWithoutRelaxingColdCapacity)
+{
+  constexpr std::uint64_t GiB = 1ULL << 30;
+  NativeJointSplitPlacementRequest req;
+  req.layerProfile.totalLayers = 4;
+  req.layerProfile.weightBytesPerLayer = 128ULL << 20;
+  req.layerProfile.hiddenBytes = 1024;
+  req.inputTokens = 4;
+  req.generatedTokens = 2;
+  req.expectedTurns = 1;
+  req.maxCandidates = 4;
+  req.maxPolicyMs = 1000.0;
+  req.skeletons = {{NativeJointSkeletonMode::SINGLE, 1, {1}, {}}};
+
+  auto makeP = [&](const std::string& id, std::uint64_t ramGiB) {
+    NativeJointProviderProfile p;
+    p.provider = id;
+    p.cpuMillicores = 4000;
+    p.roleCpuMillicores = 1000;
+    p.hostMemoryBytes = ramGiB * GiB;
+    p.stagingBytes = 4ULL * GiB;
+    p.runtimeMemoryBytes = 64ULL << 20;
+    p.prefillMsPerLayer = 10.0;
+    p.decodeMsPerLayer = 5.0;
+    p.coldMs = 1000.0;
+    p.assembledMs = 300.0;
+    p.warmMs = 5.0;
+    p.estimatedWaitMs = 0.0;
+    return p;
+  };
+  req.providers = {makeP("/p/a", 4), makeP("/p/b", 4)};
+
+  NativeJointSplitPlacementCoordinator coordinator(4, 16);
+  // EXACT_LOADED on /p/b picks /p/b with warmMs=5, leaving /p/a cold.
+  const std::vector<NativeJointAnchor> loadedB{
+    {"/LLM/Pipeline/Stage/0", 0, 4, 0, "/p/b", detail::RoleResidencyTier::EXACT_LOADED}};
+  const auto pickB = coordinator.solve(req, req.skeletons.front(), loadedB);
+  BOOST_REQUIRE(pickB);
+  BOOST_CHECK_EQUAL(pickB->stageProviders.front(), "/p/b");
+  BOOST_CHECK_CLOSE(pickB->estimatedPrepareMs, 5.0, 1e-6);
+
+  // ASSEMBLED on /p/a with EXACT_LOADED absent picks /p/a at assembledMs=300.
+  const std::vector<NativeJointAnchor> assembledA{
+    {"/LLM/Pipeline/Stage/0", 0, 4, 0, "/p/a", detail::RoleResidencyTier::ASSEMBLED}};
+  const auto pickA = coordinator.solve(req, req.skeletons.front(), assembledA);
+  BOOST_REQUIRE(pickA);
+  BOOST_CHECK_EQUAL(pickA->stageProviders.front(), "/p/a");
+  BOOST_CHECK_CLOSE(pickA->estimatedPrepareMs, 300.0, 1e-6);
+
+  // Warm anchor never relaxes cold capacity: shrink /p/b below cold hostBytes.
+  req.providers[1].hostMemoryBytes = 256ULL << 20;
+  const auto rejected = coordinator.solve(req, req.skeletons.front(), loadedB);
+  BOOST_REQUIRE(rejected);
+  BOOST_CHECK_EQUAL(rejected->stageProviders.front(), "/p/a");
+  BOOST_CHECK_CLOSE(rejected->estimatedPrepareMs, 1000.0, 1e-6);
+}
+
 BOOST_AUTO_TEST_SUITE_END()

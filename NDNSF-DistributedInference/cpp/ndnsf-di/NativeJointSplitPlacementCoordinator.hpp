@@ -1,6 +1,8 @@
 #ifndef NDNSF_DI_NATIVE_JOINT_SPLIT_PLACEMENT_COORDINATOR_HPP
 #define NDNSF_DI_NATIVE_JOINT_SPLIT_PLACEMENT_COORDINATOR_HPP
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -177,13 +179,17 @@ struct NativeJointCandidate
 };
 
 /** Anchors that bound the DP search: layer intervals that already have a
- * prepared artifact identity, so warm residency may be priced for them. */
+ * verified residency observation on a Provider, so warm preparation may be
+ * priced for them without relaxing cold capacity limits. */
 struct NativeJointAnchor
 {
   std::string role;
   std::uint64_t layerBegin = 0;
   std::uint64_t layerEnd = 0;
   std::uint64_t rank = 0;
+  /** Empty matches any Provider (retained for backward compatibility). */
+  std::string provider;
+  detail::RoleResidencyTier tier = detail::RoleResidencyTier::EXACT_LOADED;
 };
 
 /** Inputs to one joint coordinator run.

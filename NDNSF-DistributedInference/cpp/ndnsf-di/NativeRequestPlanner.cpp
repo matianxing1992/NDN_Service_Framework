@@ -1994,6 +1994,50 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
         profile.warmMs = timing->warmMs;
       }
     }
+    if (values.contains("residency") && values.at("residency").is_array() &&
+        runtime.planningCache) {
+      const auto manifest = context.residencyManifestDigest;
+      for (const auto& entry : values.at("residency")) {
+        if (!entry.is_object()) continue;
+        const auto state = entry.value("state", std::string{});
+        detail::RoleResidencyTier tier;
+        if (state == "EXACT_LOADED")
+          tier = detail::RoleResidencyTier::EXACT_LOADED;
+        else if (state == "ASSEMBLED")
+          tier = detail::RoleResidencyTier::ASSEMBLED;
+        else
+          continue;
+        if (!entry.contains("device_set") || !entry.at("device_set").is_array() ||
+            !entry.at("device_set").empty())
+          continue;
+        const auto backend = entry.value("backend", std::string{});
+        if (backend != "onnxruntime" && backend != "onnxruntime-cpu")
+          continue;
+        const auto artifact = entry.value("artifact_digest", std::string{});
+        const auto roleName = entry.value("role", std::string{});
+        const auto rowRank = jointUnsigned(entry.value("rank", NativeJson{}));
+        const auto rowManifest = entry.value("model_manifest_digest", std::string{});
+        const auto rowGraph = entry.value("graph_digest", std::string{});
+        const auto rowEpoch = entry.value("protection_epoch", std::string{});
+        if (!rowRank || artifact.empty() || roleName.empty())
+          continue;
+        for (const auto& prepared : runtime.planningCache->candidates) {
+          for (const auto& known : prepared.roles) {
+            if (known.artifactDigest != artifact || known.role != roleName ||
+                known.rank != *rowRank || known.graphDigest != rowGraph ||
+                known.protectionEpoch != rowEpoch)
+              continue;
+            const auto& expectedManifest = manifest.empty() ?
+              known.modelManifestDigest : manifest;
+            if (rowManifest != expectedManifest || known.layerEnd <= known.layerBegin)
+              continue;
+            request.anchors.push_back(NativeJointAnchor{
+              known.role, known.layerBegin, known.layerEnd, known.rank,
+              profile.provider, tier});
+          }
+        }
+      }
+    }
     request.providers.push_back(std::move(profile));
   }
   if (tensorPeers < 2) {
