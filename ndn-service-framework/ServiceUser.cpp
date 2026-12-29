@@ -380,22 +380,6 @@ namespace ndn_service_framework
             return textToBuffer(merged);
         }
 
-        ndn::Buffer
-        genericAdmissionLeaseSelectionPayloadFromAck(const RequestAckMessage& ack)
-        {
-            const auto fields = parseSemicolonFields(ack.getAckMetaData());
-            const auto leaseIt = fields.find("leaseId");
-            if (leaseIt == fields.end() || leaseIt->second.empty()) {
-                return ndn::Buffer();
-            }
-            std::string payload = "leaseId=" + leaseIt->second + ";";
-            const auto proofIt = fields.find("resourceBindingProof");
-            if (proofIt != fields.end() && !proofIt->second.empty()) {
-                payload += "resourceBindingProof=" + proofIt->second + ";";
-            }
-            return textToBuffer(payload);
-        }
-
         ndn::security::Certificate
         getExistingSigningCertificateOrFallback(const ndn::security::Certificate& identityCert)
         {
@@ -1730,7 +1714,7 @@ namespace ndn_service_framework
             const std::vector<SelectedParticipant>& participants,
             std::string& reason)
         {
-            if (plan.roles.empty()) {
+            if (plan.roles.empty() || participants.empty()) {
                 reason = "empty collaboration plan";
                 return false;
             }
@@ -1794,12 +1778,22 @@ namespace ndn_service_framework
                     return false;
                 }
             }
+            std::map<CollaborationRole, std::set<ProviderId>> providers;
+            for (const auto& member : participants) {
+              if (!roles.count(member.role) ||
+                  !providers[member.role].insert(member.provider).second) {
+                reason = "unknown role or repeated collaboration participant";
+                return false;
+              }
+            }
             for (const auto& role : plan.roles) {
-                const auto count = static_cast<size_t>(
-                    std::count_if(participants.begin(), participants.end(),
-                                  [&role](const SelectedParticipant& participant) {
-                                      return participant.role == role.role;
-                                  }));
+                if (std::any_of(participants.begin(), participants.end(), [&](const auto& member) {
+                      return member.role == role.role && member.service != role.service;
+                    })) {
+                  reason = "collaboration role service mismatch";
+                  return false;
+                }
+                const auto count = providers[role.role].size();
                 if (count < role.minProviders) {
                     reason = "missing required collaboration role " + role.role;
                     return false;
@@ -1832,6 +1826,51 @@ namespace ndn_service_framework
             }
 
             return true;
+        }
+
+        // Application callbacks may cancel the request and even start a new
+        // invocation under the same ID. Never retain an iterator as proof of life.
+        template<typename Calls>
+        auto
+        watchInvocation(const Calls& calls, RequestId id)
+        {
+          const auto& call = calls.at(id);
+          return [&calls, id = std::move(id), created = call.createdAtUs,
+                  published = call.publishedAtUs, name = call.requestName,
+                  timer = call.requestTimeoutEvent] {
+            const auto current = calls.find(id);
+            return current != calls.end() && current->second.createdAtUs == created &&
+                   current->second.publishedAtUs == published && current->second.requestName == name &&
+                   current->second.requestTimeoutEvent == timer;
+          };
+        }
+
+        // Match the whole plan before projecting even one assignment. Indices
+        // refer to Core's ACKs, never to the selector's copies or telemetry.
+        template<typename StoredAcks>
+        bool
+        matchCollaborationAcks(const std::vector<SelectedParticipant>& participants,
+                               const StoredAcks& offers,
+                               std::vector<size_t>* indices = nullptr)
+        {
+          for (const auto& member : participants) {
+            if (member.ack.providerName != member.provider ||
+                member.ack.serviceName != member.service) {
+              return false;
+            }
+            const auto match = std::find_if(offers.begin(), offers.end(), [&](const auto& offer) {
+              return offer.message.getStatus() && offer.providerName == member.provider &&
+                     offer.serviceName == member.service && offer.requestId == member.ack.requestId &&
+                     offer.message.WireEncode() == member.ack.ack.WireEncode();
+            });
+            if (match == offers.end()) {
+              return false;
+            }
+            if (indices != nullptr) {
+              indices->push_back(static_cast<size_t>(match - offers.begin()));
+            }
+          }
+          return true;
         }
 
         ndn::svs::SeqNo
@@ -2539,6 +2578,10 @@ namespace ndn_service_framework
                 appendDigestField(canonical, participant.service.toUri());
                 appendDigestField(canonical, participant.provider.toUri());
                 appendDigestField(canonical, participant.assignedArtifact.toUri());
+                if (!participant.artifactDataName.empty()) {
+                  appendDigestField(canonical, "artifact-data-name:" +
+                    participant.artifactDataName.toUri(ndn::name::UriFormat::CANONICAL));
+                }
                 appendDigestField(
                     canonical, participant.requiresProvisioning ? "1" : "0");
                 appendDigestField(
@@ -2718,6 +2761,26 @@ namespace ndn_service_framework
 
     namespace
     {
+        class SelectedParticipants final : public ParticipantSelectionPolicy
+        {
+        public:
+          explicit SelectedParticipants(std::vector<SelectedParticipant> selected)
+            : m_selected(std::move(selected))
+          {
+          }
+
+          std::vector<SelectedParticipant>
+          select(
+            const std::vector<AckCandidate>&,
+            const std::vector<CollaborationRoleSpec>&) const override
+          {
+            return m_selected;
+          }
+
+        private:
+          const std::vector<SelectedParticipant> m_selected;
+        };
+
         class FirstRespondingPolicy final : public AckSelectionPolicy
         {
         public:
@@ -2776,6 +2839,12 @@ namespace ndn_service_framework
             return ndn_service_framework::tlv::AllSelected;
             }
         };
+    }
+
+    void
+    CollaborationPlan::setSelectedParticipants(std::vector<SelectedParticipant> participants)
+    {
+      participantSelector = std::make_shared<SelectedParticipants>(std::move(participants));
     }
 
     namespace strategy
@@ -11854,31 +11923,33 @@ namespace ndn_service_framework
         for (const auto& storedAck : call.collaborationClosedAcks) {
             candidates.push_back(makeAckSelectionCandidate(storedAck));
         }
-        const auto selected =
-            plan.participantSelector->select(candidates, plan.roles);
+        const auto isCurrent = watchInvocation(m_pendingCalls, requestId);
+        const auto selected = plan.participantSelector->select(candidates, plan.roles);
+        if (!isCurrent()) {
+          throw std::runtime_error("collaboration cancelled during participant selection");
+        }
+        if (call.requestDeadlineUs && nowMicroseconds() >= call.requestDeadlineUs) {
+          throw std::runtime_error("collaboration plan commit is expired");
+        }
+        if (call.streamOptions) {
+          const auto terminal = std::find_if(plan.roles.begin(), plan.roles.end(),
+            [](const auto& role) { return role.terminalResponseOwner; });
+          if (std::count_if(selected.begin(), selected.end(), [&](const auto& member) {
+                return member.role == terminal->role;
+              }) != 1) {
+            throw std::invalid_argument("streamed collaboration requires one terminal participant");
+          }
+        }
         std::string validationError;
         if (!validateCollaborationSelection(
                 plan, selected, validationError)) {
             throw std::invalid_argument(
                 "invalid collaboration plan: " + validationError);
         }
+        if (!matchCollaborationAcks(selected, call.collaborationClosedAcks)) {
+          throw std::invalid_argument("collaboration plan selected outside ACK_CLOSED");
+        }
         for (const auto& participant : selected) {
-            const bool matched = std::any_of(
-                call.collaborationClosedAcks.begin(),
-                call.collaborationClosedAcks.end(),
-                [&participant, &plan](const StoredAck& storedAck) {
-                    return storedAck.message.getStatus() &&
-                           storedAck.providerName.equals(participant.provider) &&
-                           storedAck.serviceName.equals(participant.service) &&
-                           storedAck.requestId.equals(participant.ack.requestId) &&
-                           ackEquals(storedAck.message, participant.ack.ack) &&
-                           (plan.roles.front().inputAdmissionProfile.empty() ||
-                            storedAck.message.WireEncode() == participant.ack.ack.WireEncode());
-                });
-            if (!matched) {
-                throw std::invalid_argument(
-                    "collaboration plan selected outside ACK_CLOSED");
-            }
             // Validate the complete selection before creating any external
             // assignment objects or marking this deferred plan committed.
             if (!authorizeControllerTransition(participant.service,
@@ -11954,7 +12025,10 @@ namespace ndn_service_framework
             // Publication may have partially reached the network. Fail closed
             // instead of leaving selected state that makes a retry look like
             // an idempotently successful commit. A new invocation is required.
-            CancelCollaboration(requestId);
+            // A lifecycle callback may have already replaced the invocation.
+            if (isCurrent()) {
+              CancelCollaboration(requestId);
+            }
             throw;
         }
         return true;
@@ -13789,10 +13863,12 @@ namespace ndn_service_framework
                 const bool applicationCoverageSatisfied =
                     coverage == AckCoverageEvaluation::Satisfied;
                 if (!usesR1ReservationSelection(pendingCall->second) &&
-                    pendingCall->second.isCollaboration &&
-                    (applicationCoverageSatisfied ||
-                     collaborationAckRoleCoverageSatisfied(
-                         parsedV2->requestId, pendingCall->second))) {
+                    pendingCall->second.isCollaboration) {
+                    if (!applicationCoverageSatisfied &&
+                        !collaborationAckRoleCoverageSatisfied(parsedV2->requestId, pendingCall->second)) {
+                      // The selector may also have removed this pending call.
+                      return true;
+                    }
                     pendingCall->second.ackWindowExpired = true;
                     NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=ACK_SELECTION_EARLY_COLLAB_ROLE_COVERAGE timestamp_us="
                               << nowMicroseconds()
@@ -14113,15 +14189,30 @@ namespace ndn_service_framework
         for (const auto& storedAck : pendingCall.requestAcks) {
             candidates.push_back(makeAckSelectionCandidate(storedAck));
         }
-        const auto selected =
-            pendingCall.collaborationPlan.participantSelector->select(
-                candidates,
-                pendingCall.collaborationPlan.roles);
+        std::vector<SelectedParticipant> selected;
         std::string validationError;
-        const bool valid =
-            validateCollaborationSelection(pendingCall.collaborationPlan,
-                                           selected,
-                                           validationError);
+        bool valid = false;
+        try {
+          const auto isCurrent = watchInvocation(m_pendingCalls, requestId);
+          const auto selector = pendingCall.collaborationPlan.participantSelector;
+          const auto roles = pendingCall.collaborationPlan.roles;
+          selected = selector->select(candidates, roles);
+          if (!isCurrent()) {
+            return false;
+          }
+          valid = validateCollaborationSelection(pendingCall.collaborationPlan,
+                                                 selected, validationError);
+          if (valid && !matchCollaborationAcks(selected, pendingCall.requestAcks)) {
+            valid = false;
+            validationError = "participant outside the accepted ACK set";
+          }
+        }
+        catch (...) {
+          // A failed probe cannot close the window. Final selection can still
+          // run with the full candidate set and its usual failure handling.
+          NDN_LOG_ERROR("Application participant coverage check failed");
+          return false;
+        }
         NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=ACK_SELECTION_COLLAB_ROLE_COVERAGE_CHECK timestamp_us="
                   << nowMicroseconds()
                   << " requestId=" << requestId.toUri()
@@ -14480,8 +14571,12 @@ namespace ndn_service_framework
 
         auto& call = pendingCall->second;
         const bool custom = call.acksHandler || call.ackCandidatesHandler;
+        const auto isCurrent = watchInvocation(m_pendingCalls, requestId);
         const bool validDecision = (custom || call.isCollaboration) ?
             evaluateCustomAckSelection(call) : evaluateBuiltInAckSelection(call);
+        if (!isCurrent()) {
+          return false;
+        }
         const bool hasSelectedCandidate = !call.selectedProvider.empty() ||
             !call.customSelectedAcks.empty() ||
             (call.strategy == tlv::AllSelected && !call.successfulAckProviders.empty());
@@ -14512,6 +14607,9 @@ namespace ndn_service_framework
         if (selected) {
             pendingCall->second.providerSelected = true;
             updateRequestLifecycleState(requestId, RequestLifecycleState::PROVIDER_SELECTED);
+            if (!isCurrent()) {
+              return false;
+            }
             NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=PROVIDER_SELECTED timestamp_us="
                       << pendingCall->second.ackSelectionCompletedAtUs
                       << " requestId=" << requestId.toUri()
@@ -14917,54 +15015,58 @@ namespace ndn_service_framework
 
         if (pendingCall.isCollaboration &&
             pendingCall.collaborationPlan.participantSelector) {
-            std::vector<ndn_service_framework::AckSelectionCandidate> candidates;
             const auto& candidateAcks = pendingCall.collaborationDeferred ?
                 pendingCall.collaborationClosedAcks : pendingCall.requestAcks;
-            for (const auto& storedAck : candidateAcks) {
-                candidates.push_back(makeAckSelectionCandidate(storedAck));
-            }
-
+            const auto& plan = pendingCall.collaborationPlan;
             std::vector<SelectedParticipant> selectedParticipants;
-            if (pendingCall.collaborationDeferred) {
+            std::vector<size_t> indices;
+            if (candidateAcks.empty()) {
+              return false;
+            }
+            const auto isCurrent = watchInvocation(m_pendingCalls, candidateAcks.front().requestId);
+            try {
+              if (pendingCall.collaborationDeferred) {
                 selectedParticipants = pendingCall.collaborationCommittedParticipants;
-            }
-            else {
-                try {
-                    selectedParticipants = pendingCall.collaborationPlan.participantSelector->select(
-                        candidates, pendingCall.collaborationPlan.roles);
+              }
+              else {
+                std::vector<AckCandidate> candidates;
+                for (const auto& ack : candidateAcks) {
+                  candidates.push_back(makeAckSelectionCandidate(ack));
                 }
-                catch (const std::exception& error) {
-                    NDN_LOG_ERROR("Application participant selector failed: " << error.what());
-                    pendingCall.timedOut = true;
-                    return false;
+                const auto selector = plan.participantSelector;
+                const auto roles = plan.roles;
+                selectedParticipants = selector->select(candidates, roles);
+                if (!isCurrent() || (pendingCall.requestDeadlineUs &&
+                                    nowMicroseconds() >= pendingCall.requestDeadlineUs)) {
+                  return false;
                 }
-                catch (...) {
-                    NDN_LOG_ERROR("Application participant selector failed");
-                    pendingCall.timedOut = true;
-                    return false;
-                }
-            }
-            std::map<std::string, std::vector<ndn::Buffer>>
-                assignmentsByProvider;
-            std::string validationError;
-            if (!validateCollaborationSelection(pendingCall.collaborationPlan,
-                                                selectedParticipants,
-                                                validationError)) {
-                NDN_LOG_ERROR("Reject collaboration selection: " << validationError);
+              }
+              std::string reason;
+              if (!validateCollaborationSelection(plan, selectedParticipants, reason)) {
+                NDN_LOG_ERROR("Reject collaboration selection: " << reason);
                 return false;
+              }
+              if (!matchCollaborationAcks(selectedParticipants, candidateAcks, &indices)) {
+                NDN_LOG_ERROR("Reject collaboration selection outside the accepted ACK set");
+                return false;
+              }
             }
+            catch (const std::exception& error) {
+              NDN_LOG_ERROR("Application participant selection failed: " << error.what());
+              if (isCurrent()) {
+                pendingCall.timedOut = true;
+              }
+              return false;
+            }
+            catch (...) {
+              NDN_LOG_ERROR("Application participant selection failed");
+              if (isCurrent()) {
+                pendingCall.timedOut = true;
+              }
+              return false;
+            }
+            std::map<std::string, std::vector<ndn::Buffer>> assignmentsByProvider;
             for (const auto& participant : selectedParticipants) {
-                if (!pendingCall.collaborationPlan.roles.front().inputAdmissionProfile.empty() &&
-                    std::none_of(candidateAcks.begin(), candidateAcks.end(),
-                        [&participant](const StoredAck& ack) {
-                            return ack.message.getStatus() &&
-                                ack.providerName == participant.provider &&
-                                ack.serviceName == participant.service &&
-                                ack.requestId == participant.ack.requestId &&
-                                ack.message.WireEncode() == participant.ack.ack.WireEncode();
-                        })) {
-                    throw std::invalid_argument("strict participant outside authenticated ACK set");
-                }
                 if (!authorizeControllerTransition(participant.service,
                                                    ProtectedTransition::SELECTION)) {
                     throw std::runtime_error("collaboration Selection authorization rejected");
@@ -14973,162 +15075,137 @@ namespace ndn_service_framework
                     throw std::length_error("collaboration assignment exceeds external Data bound");
                 }
             }
-            for (const auto& participant : selectedParticipants) {
-                for (const auto& storedAck : candidateAcks) {
-                    if (!storedAck.providerName.equals(participant.provider) ||
-                        !storedAck.serviceName.equals(participant.service) ||
-                        !storedAck.requestId.equals(participant.ack.requestId) ||
-                        !ackEquals(storedAck.message, participant.ack.ack) ||
-                        !storedAck.message.getStatus()) {
-                        continue;
-                    }
+            for (size_t i = 0; i < selectedParticipants.size(); ++i) {
+                const auto& participant = selectedParticipants[i];
+                const auto& storedAck = candidateAcks[indices[i]];
+                addCustomSelectedAck(pendingCall, storedAck);
+                addUniqueName(pendingCall.successfulAckProviders, storedAck.providerName);
+                addUniqueName(pendingCall.expectedResponseProviders, storedAck.providerName);
+                if (pendingCall.selectedProvider.empty()) {
+                    pendingCall.selectedProvider = storedAck.providerName;
+                }
 
-                    addCustomSelectedAck(pendingCall, storedAck);
-                    addUniqueName(pendingCall.successfulAckProviders, storedAck.providerName);
-                    addUniqueName(pendingCall.expectedResponseProviders, storedAck.providerName);
-                    if (pendingCall.selectedProvider.empty()) {
-                        pendingCall.selectedProvider = storedAck.providerName;
+                ndn::Buffer assignment = participant.assignmentPayload;
+                if (assignment.empty()) {
+                    if (pendingCall.collaborationDeferred) {
+                        NDN_LOG_ERROR(
+                            "Reject deferred collaboration plan with empty "
+                            "opaque participant assignment");
+                        return false;
                     }
-
-        ndn::Buffer assignment = participant.assignmentPayload;
-                    if (assignment.empty()) {
-                        if (pendingCall.collaborationDeferred) {
-                            NDN_LOG_ERROR(
-                                "Reject deferred collaboration plan with empty "
-                                "opaque participant assignment");
-                            return false;
-                        }
-                        // Preplanned V1 compatibility only. Deferred planning
-                        // requires the external participant to provide its
-                        // exact opaque assignment bytes.
-                        const std::string text =
-                            "role=" + participant.role +
-                            ";artifact=" + participant.assignedArtifact.toUri() +
-                            ";requiresProvisioning=" +
-                            (participant.requiresProvisioning ? "1" : "0") +
-                            ";provisioningTimeoutMs=" +
-                            std::to_string(participant.provisioningTimeoutMs) +
-                            ";";
-                        assignment = ndn::Buffer(
-                            reinterpret_cast<const uint8_t*>(text.data()),
-                            text.size());
-                    }
-                    if (pendingCall.isCollaboration) {
-                        CollaborationAssignmentEnvelope envelope;
-                        envelope.role = participant.role;
-                        envelope.assignedArtifact = participant.assignedArtifact;
-                        envelope.artifactDataName = participant.artifactDataName;
-                        envelope.requiresProvisioning =
-                            participant.requiresProvisioning;
-                        envelope.provisioningTimeoutMs =
-                            participant.provisioningTimeoutMs;
-                        const auto roleUsesScope =
-                            [&pendingCall, &participant](const std::string& scope) {
-                                for (const auto& keyScope :
-                                     pendingCall.collaborationPlan.keyScopes) {
-                                    if (keyScope.name != scope) {
-                                        continue;
-                                    }
-                                    return std::any_of(
-                                        keyScope.roles.begin(), keyScope.roles.end(),
-                                        [&participant](const CollaborationRole& role) {
-                                            return role == participant.role;
-                                        });
-                                }
-                                for (const auto& dependency :
-                                     pendingCall.collaborationPlan.dependencies) {
-                                    if (dependency.keyScope != scope) {
-                                        continue;
-                                    }
-                                    return std::any_of(
-                                               dependency.producers.begin(),
-                                               dependency.producers.end(),
-                                               [&participant](const CollaborationRole& role) {
-                                                   return role == participant.role;
-                                               }) ||
-                                           std::any_of(
-                                               dependency.consumers.begin(),
-                                               dependency.consumers.end(),
-                                               [&participant](const CollaborationRole& role) {
-                                                   return role == participant.role;
-                                               });
-                                }
-                                return false;
-                            };
-                        // Carry encrypted scope-key Data references in the
-                        // per-Provider envelope as well as the shared
-                        // Selection metadata.  Preparation runs before the
-                        // application handler and therefore must receive the
-                        // references on the exact assignment it prepares.
-                        for (const auto& field :
-                             parseSemicolonFields(
-                                 pendingCall.collaborationPlan.sharedAssignmentMetadata)) {
-                            static const std::string prefix = "scopeKeyData.";
-                            if (field.first.rfind(prefix, 0) != 0 ||
-                                field.first.substr(prefix.size()).empty() ||
-                                field.second.empty()) {
+                    // Preplanned V1 compatibility only. Deferred planning
+                    // requires the external participant to provide its
+                    // exact opaque assignment bytes.
+                    const std::string text =
+                        "role=" + participant.role +
+                        ";artifact=" + participant.assignedArtifact.toUri() +
+                        ";requiresProvisioning=" +
+                        (participant.requiresProvisioning ? "1" : "0") +
+                        ";provisioningTimeoutMs=" +
+                        std::to_string(participant.provisioningTimeoutMs) +
+                        ";";
+                    assignment = ndn::Buffer(
+                        reinterpret_cast<const uint8_t*>(text.data()),
+                        text.size());
+                }
+                CollaborationAssignmentEnvelope envelope;
+                envelope.role = participant.role;
+                envelope.assignedArtifact = participant.assignedArtifact;
+                envelope.artifactDataName = participant.artifactDataName;
+                envelope.requiresProvisioning =
+                    participant.requiresProvisioning;
+                envelope.provisioningTimeoutMs =
+                    participant.provisioningTimeoutMs;
+                const auto roleUsesScope =
+                    [&pendingCall, &participant](const std::string& scope) {
+                        for (const auto& keyScope :
+                             pendingCall.collaborationPlan.keyScopes) {
+                            if (keyScope.name != scope) {
                                 continue;
                             }
-                            const auto scope = field.first.substr(prefix.size());
-                            if (roleUsesScope(scope)) {
-                                envelope.scopeKeyDataNames.emplace(
-                                    scope, ndn::Name(field.second));
-                            }
+                            return std::any_of(
+                                keyScope.roles.begin(), keyScope.roles.end(),
+                                [&participant](const CollaborationRole& role) {
+                                    return role == participant.role;
+                                });
                         }
-                        for (const auto& [scope, key] :
-                             pendingCall.collaborationScopeKeys) {
-                            if (roleUsesScope(scope)) {
-                                envelope.scopeKeys.emplace(scope, key);
+                        for (const auto& dependency :
+                             pendingCall.collaborationPlan.dependencies) {
+                            if (dependency.keyScope != scope) {
+                                continue;
                             }
+                            return std::any_of(
+                                       dependency.producers.begin(),
+                                       dependency.producers.end(),
+                                       [&participant](const CollaborationRole& role) {
+                                           return role == participant.role;
+                                       }) ||
+                                   std::any_of(
+                                       dependency.consumers.begin(),
+                                       dependency.consumers.end(),
+                                       [&participant](const CollaborationRole& role) {
+                                           return role == participant.role;
+                                       });
                         }
-                        // The envelope is framework metadata; the application
-                        // assignment remains opaque and is carried unchanged.
-                        envelope.opaquePayload = std::move(assignment);
-                        externalizeCollaborationEnvelope(storedAck.providerName,
-                            storedAck.serviceName, storedAck.requestId, envelope);
-                        assignment =
-                            encodeCollaborationAssignmentEnvelope(envelope);
+                        return false;
+                    };
+                // Carry encrypted scope-key Data references in the
+                // per-Provider envelope as well as the shared
+                // Selection metadata.  Preparation runs before the
+                // application handler and therefore must receive the
+                // references on the exact assignment it prepares.
+                for (const auto& field :
+                     parseSemicolonFields(
+                         pendingCall.collaborationPlan.sharedAssignmentMetadata)) {
+                    static const std::string prefix = "scopeKeyData.";
+                    if (field.first.rfind(prefix, 0) != 0 ||
+                        field.first.substr(prefix.size()).empty() ||
+                        field.second.empty()) {
+                        continue;
                     }
-                    else {
-                        assignment = mergeSelectionAssignmentPayloads(
-                            assignment,
-                            genericAdmissionLeaseSelectionPayloadFromAck(
-                                storedAck.message));
+                    const auto scope = field.first.substr(prefix.size());
+                    if (roleUsesScope(scope)) {
+                        envelope.scopeKeyDataNames.emplace(
+                            scope, ndn::Name(field.second));
                     }
-                    auto& providerAssignments = assignmentsByProvider[
-                        storedAck.providerName.toUri()];
-                    const bool duplicateOpaqueTuple = std::any_of(
-                        providerAssignments.begin(),
-                        providerAssignments.end(),
-                        [&assignment] (const ndn::Buffer& existing) {
-                            return existing.size() == assignment.size() &&
-                                std::equal(existing.begin(), existing.end(),
-                                           assignment.begin());
-                        });
-                    if (!duplicateOpaqueTuple) {
-                        providerAssignments.push_back(std::move(assignment));
-                    }
-                    // This is qualification evidence, not verbose diagnostics:
-                    // the ACK-driven role map must remain visible under the
-                    // routine *=WARN filter without enabling all ServiceUser
-                    // INFO records.
-                    NDN_LOG_WARN("NDNSF_COLLAB_ASSIGNMENT_SELECTED requestId="
-                                 << storedAck.requestId.toUri()
-                                 << " providerName=" << storedAck.providerName.toUri()
-                                 << " serviceName=" << storedAck.serviceName.toUri()
-                                 << " role=" << participant.role
-                                 << " assignmentPayloadBytes="
-                                 << providerAssignments.back().size()
-                                 << " ackPayloadBytes="
-                                 << storedAck.message.getPayloadSize());
-                    break;
                 }
+                for (const auto& [scope, key] :
+                     pendingCall.collaborationScopeKeys) {
+                    if (roleUsesScope(scope)) {
+                        envelope.scopeKeys.emplace(scope, key);
+                    }
+                }
+                // The envelope is framework metadata; the application
+                // assignment remains opaque and is carried unchanged.
+                envelope.opaquePayload = std::move(assignment);
+                externalizeCollaborationEnvelope(storedAck.providerName,
+                    storedAck.serviceName, storedAck.requestId, envelope);
+                assignment =
+                    encodeCollaborationAssignmentEnvelope(envelope);
+                auto& providerAssignments = assignmentsByProvider[
+                    storedAck.providerName.toUri()];
+                // The validated (role, provider) pair is unique and the
+                // envelope carries the role even for identical opaque bytes.
+                providerAssignments.push_back(std::move(assignment));
+                // This is qualification evidence, not verbose diagnostics:
+                // the ACK-driven role map must remain visible under the
+                // routine *=WARN filter without enabling all ServiceUser
+                // INFO records.
+                NDN_LOG_WARN("NDNSF_COLLAB_ASSIGNMENT_SELECTED requestId="
+                             << storedAck.requestId.toUri()
+                             << " providerName=" << storedAck.providerName.toUri()
+                             << " serviceName=" << storedAck.serviceName.toUri()
+                             << " role=" << participant.role
+                             << " assignmentPayloadBytes="
+                             << providerAssignments.back().size()
+                             << " ackPayloadBytes="
+                             << storedAck.message.getPayloadSize());
             }
             for (auto& [provider, assignments] : assignmentsByProvider) {
                 pendingCall.collaborationAssignments[provider] =
                     encodeOpaqueAssignmentSet(assignments);
             }
-            pendingCall.collaborationCommittedParticipants = selectedParticipants;
+            pendingCall.collaborationCommittedParticipants = std::move(selectedParticipants);
         }
         else if (pendingCall.ackCandidatesHandler) {
 
@@ -15219,6 +15296,13 @@ namespace ndn_service_framework
             }
         }
 
+        // Publication can synchronously invoke a lifecycle callback that
+        // erases both the pending call and the ACKs being iterated here.
+        const auto publishSelection = [this](const StoredAck& ack) {
+          const auto isCurrent = watchInvocation(m_pendingCalls, ack.requestId);
+          PublishServiceSelectionMessageV2(ack.providerName, ack.serviceName, ack.requestId);
+          return isCurrent();
+        };
         if (usesR1ReservationSelection(pendingCall)) {
             // The timeout-closure path publishes one exact-target decision
             // for every reservation-bearing positive ACK.
@@ -15251,9 +15335,9 @@ namespace ndn_service_framework
                              << " serviceName=" << selectedAck.serviceName.toUri()
                              << " selectedCount="
                              << pendingCall.customSelectedAcks.size());
-                PublishServiceSelectionMessageV2(selectedAck.providerName,
-                                                 selectedAck.serviceName,
-                                                 selectedAck.requestId);
+                if (!publishSelection(selectedAck)) {
+                  return false;
+                }
             }
         }
         else if (pendingCall.customSelectedAcks.size() > 1) {
@@ -15268,9 +15352,9 @@ namespace ndn_service_framework
                           << " serviceName=" << selectedAck.serviceName.toUri()
                           << " providerTokenPresent="
                           << !selectedAck.message.getProviderToken().empty());
-                PublishServiceSelectionMessageV2(selectedAck.providerName,
-                                                    selectedAck.serviceName,
-                                                    selectedAck.requestId);
+                if (!publishSelection(selectedAck)) {
+                  return false;
+                }
             }
         }
 
@@ -16787,6 +16871,15 @@ void ServiceUser::finishRequestAckOnEventLoop(
         if (invocation == m_pendingCalls.end() || invocation->second.serviceName != serviceName)
             throw std::runtime_error("Selection service differs from pending invocation context");
         if (invocation->second.timedOut) { if (onPublished) onPublished(false); return; }
+        const auto isCurrent = watchInvocation(m_pendingCalls, requestId);
+        const auto finishFailure = [this, requestId, isCurrent] {
+          if (isCurrent()) {
+            cancelStreamRequest(requestId);
+            if (isCurrent()) {
+              finalizeTimedOutPendingCall(requestId);
+            }
+          }
+        };
         const auto rejectPreparation = [&](const std::string& error) {
             SelectionExecutionStatus failed;
             failed.providerName = providerName;
@@ -16797,10 +16890,7 @@ void ServiceUser::finishRequestAckOnEventLoop(
             failed.updatedAtUs = nowMicroseconds();
             invocation->second.selectionStatusesByProvider[providerName.toUri()] = std::move(failed);
             invocation->second.timedOut = true;
-            boost::asio::post(m_face.getIoContext(), [this, requestId] {
-                cancelStreamRequest(requestId);
-                finalizeTimedOutPendingCall(requestId);
-            });
+            boost::asio::post(m_face.getIoContext(), finishFailure);
             if (onPublished) onPublished(false);
         };
         if (!authorizeControllerTransition(serviceName,
@@ -16816,10 +16906,7 @@ void ServiceUser::finishRequestAckOnEventLoop(
             failed.updatedAtUs = nowMicroseconds();
             invocation->second.selectionStatusesByProvider[providerName.toUri()] = std::move(failed);
             invocation->second.timedOut = true;
-            boost::asio::post(m_face.getIoContext(), [this, requestId] {
-                cancelStreamRequest(requestId);
-                finalizeTimedOutPendingCall(requestId);
-            });
+            boost::asio::post(m_face.getIoContext(), finishFailure);
             if (onPublished) onPublished(false);
             return;
         }
@@ -17334,10 +17421,10 @@ void ServiceUser::finishRequestAckOnEventLoop(
         pendingIt->second.selectionPreparationContextsByProvider.emplace(providerName.toUri(),
             selectionRetryContext(requestId, providerName));
         PublishMessage(serviceSelectionName, serviceSelectionNameWithoutPrefix, selectionMessage,
-            [this, providerName, serviceName, requestId, selectionDigest, serviceSelectionName, onPublished]
-            (bool accepted, const std::string& error) {
+            [this, providerName, serviceName, requestId, selectionDigest, serviceSelectionName,
+             onPublished, isCurrent, finishFailure](bool accepted, const std::string& error) {
+                if (!isCurrent()) { if (onPublished) onPublished(false); return; }
                 auto pendingIt = m_pendingCalls.find(requestId);
-                if (pendingIt == m_pendingCalls.end()) { if (onPublished) onPublished(false); return; }
                 if (!accepted) {
                     NDN_LOG_ERROR("Selection publication failed provider=" << providerName << " reason=" << error);
                     SelectionExecutionStatus failed;
@@ -17350,10 +17437,7 @@ void ServiceUser::finishRequestAckOnEventLoop(
                     failed.updatedAtUs = nowMicroseconds();
                     pendingIt->second.selectionStatusesByProvider[providerName.toUri()] = std::move(failed);
                     pendingIt->second.timedOut = true;
-                    boost::asio::post(m_face.getIoContext(), [this, requestId] {
-                        cancelStreamRequest(requestId);
-                        finalizeTimedOutPendingCall(requestId);
-                    });
+                    boost::asio::post(m_face.getIoContext(), finishFailure);
                     if (onPublished) onPublished(false);
                     return;
                 }
@@ -17402,6 +17486,10 @@ void ServiceUser::finishRequestAckOnEventLoop(
             logPhaseTiming("user", "selectionCommitted", requestId,
                 {{"selectedCount", std::to_string(pendingIt->second.selectionRequiredProviders.size())}});
             updateRequestLifecycleState(requestId, RequestLifecycleState::SELECTION_PUBLISHED);
+            if (!isCurrent()) {
+              if (onPublished) onPublished(false);
+              return;
+            }
             if (const auto consumer = m_streamConsumers.find(requestId); consumer != m_streamConsumers.end())
                 consumer->second->prefetchWindow();
         }

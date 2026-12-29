@@ -1121,7 +1121,7 @@ public:
       snapshot.operatorAuthorityAlerts = m_operatorAuthorityAlerts;
     }
     {
-      std::lock_guard<std::mutex> guard(m_incidentMutex);
+      std::lock_guard<std::mutex> guard(m_missionSessionMutex);
       if (m_incidentCoordinator) {
         const auto& job = m_incidentCoordinator->job();
         snapshot.collaboration.missionId = job.missionId;
@@ -3870,6 +3870,8 @@ public:
     updateMissionPlan(plan);
     {
       std::lock_guard<std::mutex> guard(m_missionSessionMutex);
+      abandonIncidentLocked("mission replaced");
+      m_incidentCoordinator.reset();
       m_missionSession = UavMissionSession::create(
         plan.taskId, m_config.groundStationIdentity,
         static_cast<uint64_t>(std::max<int64_t>(1, timeout.count())) * 1000,
@@ -4346,6 +4348,8 @@ public:
     }
     if (!reuse) {
       std::lock_guard<std::mutex> guard(m_missionSessionMutex);
+      abandonIncidentLocked("mission replaced");
+      m_incidentCoordinator.reset();
       m_missionSession = UavMissionSession::create(
         missionId, m_config.groundStationIdentity,
         static_cast<uint64_t>(std::max<int64_t>(1000, timeout.count() * 1000)), 64);
@@ -4477,7 +4481,7 @@ public:
         UavCollaborationJobState state = UavCollaborationJobState::Created;
         bool haveCoordinator = false;
         {
-          std::lock_guard<std::mutex> guard(m_incidentMutex);
+          std::lock_guard<std::mutex> guard(m_missionSessionMutex);
           if (m_incidentCoordinator &&
               m_incidentCoordinator->job().incidentId == incidentId) {
             state = m_incidentCoordinator->job().state;
@@ -4490,7 +4494,7 @@ public:
           const bool ok = state == UavCollaborationJobState::Succeeded;
           std::string detail;
           {
-            std::lock_guard<std::mutex> guard(m_incidentMutex);
+            std::lock_guard<std::mutex> guard(m_missionSessionMutex);
             if (m_incidentCoordinator) {
               const auto& job = m_incidentCoordinator->job();
               detail = " failure_stage=" + job.failureStage +
@@ -4504,6 +4508,12 @@ public:
           return ok;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      {
+        std::lock_guard<std::mutex> guard(m_missionSessionMutex);
+        if (m_incidentCoordinator && m_incidentCoordinator->job().incidentId == incidentId) {
+          abandonIncidentLocked("incident campaign timed out", true);
+        }
       }
       publishStatus("SPEC176_INCIDENT_TEST_JOB_RESULT job=" +
                     std::to_string(jobNumber) + " ok=false reason=timeout");
@@ -4553,7 +4563,18 @@ public:
     return ok;
   }
 
-  /** Start one finite, data-centric incident collaboration on the existing User. */
+  /** Caller holds m_missionSessionMutex. Cancel on the same Face as Begin and Commit. */
+  void
+  abandonIncidentLocked(const std::string& detail, bool timedOut = false)
+  {
+    if (m_incidentCoordinator && m_incidentCoordinator->fail("delivery", detail, timedOut)) {
+      m_user->postToIo([this, id = m_incidentCoordinator->job().requestId] {
+        m_user->CancelCollaboration(id);
+      });
+    }
+  }
+
+  /** Queue a finite incident collaboration. The coordinator records dispatch failures. */
   bool
   beginIncidentAnalysis(UavIncidentRecord incident, std::string* reason = nullptr,
                         std::optional<ndn::Name> pinnedDetector = std::nullopt)
@@ -4586,8 +4607,7 @@ public:
       return false;
     }
 
-    class CapabilityParticipant final
-      : public ndn_service_framework::ParticipantSelectionPolicy
+    class CapabilityParticipant
     {
     public:
       CapabilityParticipant(ndn::Name evidenceProducer,
@@ -4657,7 +4677,7 @@ public:
 
       std::vector<ndn_service_framework::SelectedParticipant>
       select(const std::vector<ndn_service_framework::AckCandidate>& candidates,
-             const std::vector<ndn_service_framework::CollaborationRoleSpec>& roles) const override
+             const std::vector<ndn_service_framework::CollaborationRoleSpec>& roles) const
       {
         std::vector<ndn_service_framework::SelectedParticipant> selected;
         for (const auto& role : roles) {
@@ -4762,7 +4782,6 @@ public:
       bool m_fallbackEnabled = false;
       ndn::Name m_fallbackProvider;
       std::optional<ndn::Name> m_pinnedDetector;
-      // Planning and Core validation evaluate the same offer snapshot.
       const uint64_t m_selectionTimeMs = nowMilliseconds();
     };
 
@@ -4839,77 +4858,119 @@ public:
       {"evidence_version", std::to_string(evidence.version)},
       {"evidence_content_type", evidence.contentType},
       {"evidence_retention_deadline_ms", std::to_string(evidence.retentionDeadlineMs)}}));
-    {
-      std::lock_guard<std::mutex> guard(m_incidentMutex);
-      m_incidentCoordinator = coordinator;
+    if (m_missionSession->hasJob(requestId) ||
+        (m_incidentCoordinator && m_incidentCoordinator->job().requestId == requestId)) {
+      if (reason) *reason = "incident analysis requires a new attempt";
+      return false;
     }
+    abandonIncidentLocked("incident superseded");
+    m_incidentCoordinator = coordinator;
     try {
-      m_user->BeginCollaboration(
-      m_config.serviceIncidentAnalyze, requestPayload, std::max(1, m_ackTimeoutMs),
-      std::max(m_timeoutMs, m_ackTimeoutMs + 1),
-      [this, coordinator, evidence, plan, detectorRequirement, fallbackEnabled, pinnedDetector](
-        const ndn_service_framework::CollaborationAckClosure& closure) mutable {
-        std::string callbackReason;
-        if (!coordinator->closeAcks(closure.closedAtUs / 1000, &callbackReason)) {
-          coordinator->fail("ack-closure", callbackReason);
-          return;
+      m_user->postToIo([this, coordinator, incident, evidence, requestId, requestPayload,
+                        plan = std::move(plan), detectorRequirement,
+                        fallbackEnabled, pinnedDetector]() mutable {
+        {
+          std::lock_guard<std::mutex> guard(m_missionSessionMutex);
+          if (m_incidentCoordinator != coordinator ||
+              coordinator->job().state != UavCollaborationJobState::AckCollecting) {
+            return;
+          }
+          const auto now = nowMilliseconds();
+          const auto deadline = coordinator->job().globalDeadlineMs;
+          if (m_shutdownRequested || m_done || now >= deadline ||
+              deadline - now <= static_cast<uint64_t>(plan.ackCollectionTimeMs)) {
+            coordinator->fail("discovery", "no time for incident ACK collection", true);
+            return;
+          }
+          plan.timeoutMs = static_cast<int>(std::min<uint64_t>(plan.timeoutMs, deadline - now));
         }
-        plan.participantSelector = std::make_shared<CapabilityParticipant>(
-          evidence.producerIdentity, detectorRequirement, fallbackEnabled,
-          m_config.groundStationIdentity, pinnedDetector);
-        const auto selectedParticipants = plan.participantSelector->select(
-          closure.candidates, plan.roles);
-        const auto sourceSelected = std::find_if(
-          selectedParticipants.begin(), selectedParticipants.end(),
-          [](const auto& value) { return value.role == "EvidenceSource"; });
-        const auto detectorSelected = std::find_if(
-          selectedParticipants.begin(), selectedParticipants.end(),
-          [](const auto& value) { return value.role == "DetectorReporter"; });
-        if (sourceSelected == selectedParticipants.end() ||
-            detectorSelected == selectedParticipants.end()) {
-          coordinator->fail("ack-closure", "no ready evidence source and detector ACK");
-          return;
-        }
-        UavRoleAssignment sourceAssignment;
-        sourceAssignment.role = "EvidenceSource";
-        sourceAssignment.providerIdentity = sourceSelected->provider;
-        sourceAssignment.terminalResponseOwner = false;
-        sourceAssignment.evidence.push_back(evidence);
-        UavRoleAssignment detectorAssignment;
-        detectorAssignment.role = "DetectorReporter";
-        detectorAssignment.providerIdentity = detectorSelected->provider;
-        detectorAssignment.terminalResponseOwner = true;
-        detectorAssignment.evidence.push_back(evidence);
-        const auto offer = CapabilityParticipant::parseDetectorCandidate(detectorSelected->ack);
-        if (!offer || offer->capability.modelId.empty() || offer->capability.modelDigest.empty()) {
-          coordinator->fail("plan", "detector did not identify its model");
-          return;
-        }
-        const auto digest = incidentPlanDigest(coordinator->job(), detectorSelected->provider,
-                                               evidence, offer->capability.modelId,
-                                               offer->capability.modelDigest);
-        if (!coordinator->commitPlan({sourceAssignment, detectorAssignment},
-                                     detectorSelected->provider, digest, &callbackReason) ||
-            !coordinator->selectProvider(detectorSelected->provider, &callbackReason) ||
-            !coordinator->markEvidenceReady(&callbackReason)) {
-          coordinator->fail("plan", callbackReason);
-          return;
-        }
+        const auto ackMs = plan.ackCollectionTimeMs;
+        const auto timeoutMs = plan.timeoutMs;
+        auto onClosed = [this, coordinator, evidence, plan = std::move(plan),
+                         detectorRequirement, fallbackEnabled, pinnedDetector](
+          const ndn_service_framework::CollaborationAckClosure& closure) mutable {
+          // A rejected plan has no later submission. Release its pending slot immediately.
+          auto abandon = ndn::make_scope_exit([&] { m_user->CancelCollaboration(closure.requestId); });
+          try {
+            std::unique_lock<std::mutex> lock(m_missionSessionMutex);
+            if (m_incidentCoordinator != coordinator) return;
+            std::string callbackReason;
+            if (!coordinator->closeAcks(closure.closedAtUs / 1000, &callbackReason)) {
+              coordinator->fail("ack-closure", callbackReason);
+              return;
+            }
+            CapabilityParticipant selector(
+              evidence.producerIdentity, detectorRequirement, fallbackEnabled,
+              m_config.groundStationIdentity, pinnedDetector);
+            auto selectedParticipants = selector.select(closure.candidates, plan.roles);
+            const auto sourceSelected = std::find_if(
+              selectedParticipants.begin(), selectedParticipants.end(),
+              [](const auto& value) { return value.role == "EvidenceSource"; });
+            const auto detectorSelected = std::find_if(
+              selectedParticipants.begin(), selectedParticipants.end(),
+              [](const auto& value) { return value.role == "DetectorReporter"; });
+            if (sourceSelected == selectedParticipants.end() ||
+                detectorSelected == selectedParticipants.end()) {
+              coordinator->fail("ack-closure", "no ready evidence source and detector ACK");
+              return;
+            }
+            UavRoleAssignment sourceAssignment;
+            sourceAssignment.role = "EvidenceSource";
+            sourceAssignment.providerIdentity = sourceSelected->provider;
+            sourceAssignment.terminalResponseOwner = false;
+            sourceAssignment.evidence.push_back(evidence);
+            UavRoleAssignment detectorAssignment;
+            detectorAssignment.role = "DetectorReporter";
+            detectorAssignment.providerIdentity = detectorSelected->provider;
+            detectorAssignment.terminalResponseOwner = true;
+            detectorAssignment.evidence.push_back(evidence);
+            const auto offer = CapabilityParticipant::parseDetectorCandidate(detectorSelected->ack);
+            if (!offer || offer->capability.modelId.empty() || offer->capability.modelDigest.empty()) {
+              coordinator->fail("plan", "detector did not identify its model");
+              return;
+            }
+            const auto digest = incidentPlanDigest(coordinator->job(), detectorSelected->provider,
+                                                   evidence, offer->capability.modelId,
+                                                   offer->capability.modelDigest);
+            if (!coordinator->commitPlan({sourceAssignment, detectorAssignment},
+                                         detectorSelected->provider, digest, &callbackReason) ||
+                !coordinator->selectProvider(detectorSelected->provider, &callbackReason) ||
+                !coordinator->markEvidenceReady(&callbackReason)) {
+              coordinator->fail("plan", callbackReason);
+              return;
+            }
+            plan.setSelectedParticipants(std::move(selectedParticipants));
+            lock.unlock();
+            m_user->CommitCollaborationPlan(closure.requestId, closure.digest, std::move(plan));
+            abandon.release();
+          }
+          catch (const std::exception& error) {
+            std::lock_guard<std::mutex> guard(m_missionSessionMutex);
+            if (m_incidentCoordinator == coordinator) coordinator->fail("plan", error.what());
+          }
+        };
         try {
-          m_user->CommitCollaborationPlan(closure.requestId, closure.digest,
-                                           std::move(plan));
+          m_user->BeginCollaboration(
+            m_config.serviceIncidentAnalyze, requestPayload, ackMs, timeoutMs, std::move(onClosed),
+            [this, coordinator, incident, evidence](
+              const ndn_service_framework::ResponseMessage& response) {
+              std::lock_guard<std::mutex> guard(m_missionSessionMutex);
+              if (m_incidentCoordinator == coordinator) {
+                handleIncidentResponse(*coordinator, incident, evidence, response);
+              }
+            },
+            [this, coordinator](const ndn::Name&) {
+              std::lock_guard<std::mutex> guard(m_missionSessionMutex);
+              if (m_incidentCoordinator == coordinator) {
+                coordinator->fail("delivery", "collaboration response timeout", true);
+              }
+            }, requestId);
         }
         catch (const std::exception& error) {
-          coordinator->fail("plan", error.what());
+          std::lock_guard<std::mutex> guard(m_missionSessionMutex);
+          if (m_incidentCoordinator == coordinator) coordinator->fail("discovery", error.what());
         }
-      },
-      [coordinator, incident, evidence](
-        const ndn_service_framework::ResponseMessage& response) {
-        handleIncidentResponse(*coordinator, incident, evidence, response);
-      },
-      [coordinator](const ndn::Name&) {
-        coordinator->fail("delivery", "collaboration response timeout", true);
-      }, requestId);
+      });
     }
     catch (const std::exception& error) {
       coordinator->fail("discovery", error.what());
@@ -10367,7 +10428,6 @@ private:
   bool m_patrolCancelRequested = false;
   mutable std::mutex m_missionSessionMutex;
   std::optional<UavMissionSession> m_missionSession;
-  mutable std::mutex m_incidentMutex;
   std::shared_ptr<UavIncidentCoordinator> m_incidentCoordinator;
   std::string m_yoloModel;
   std::string m_yoloScript;

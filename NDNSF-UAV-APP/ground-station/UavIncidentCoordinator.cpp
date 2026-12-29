@@ -292,13 +292,22 @@ UavIncidentCoordinator::fail(const std::string& stage, const std::string& detail
     if (reason) *reason = "invalid collaboration failure";
     return false;
   }
-  m_job.failureStage = stage;
-  m_job.failureReason = detail;
+  // Before commitPlan the mission has no job record to guard this transition.
+  // A late timeout must leave both the first outcome and its reason intact.
+  if (m_job.state == UavCollaborationJobState::Succeeded ||
+      m_job.state == UavCollaborationJobState::Failed ||
+      m_job.state == UavCollaborationJobState::TimedOut ||
+      m_job.state == UavCollaborationJobState::Cancelled) {
+    if (reason) *reason = "incident collaboration already finished";
+    return false;
+  }
   const auto next = timedOut ? UavCollaborationJobState::TimedOut :
                                UavCollaborationJobState::Failed;
   if (m_mission.hasJob(m_job.requestId)) {
     if (!m_mission.updateJob(m_job.requestId, next, stage, detail, reason)) return false;
   }
+  m_job.failureStage = stage;
+  m_job.failureReason = detail;
   m_job.state = next;
   return true;
 }

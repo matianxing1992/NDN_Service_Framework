@@ -28,6 +28,35 @@ process composition, and a common large-data reference abstraction. The UAV and
 DistributedInference applications are application layers that validate and
 stress these framework mechanisms.
 
+### Choosing a C++ invocation
+
+Use `RequestService` for independent work. A single request can select
+several providers. If B needs A's output, the set {A, B} alone cannot
+express which provider should produce it.
+
+* `RequestCollaboration` takes the roles and dependencies up front. Its
+  policy may run during ACK collection and again at the final decision.
+  Keep it free of side effects.
+* `BeginCollaboration` lets a planner choose the roles after seeing the
+  offers. On the user's Face thread, submit the assignments computed from
+  that closure, including any required lease bindings.
+
+```cpp
+// plan already contains the roles, dependencies and original time limits.
+plan.setSelectedParticipants(std::move(participants));
+user.CommitCollaborationPlan(closure.requestId, closure.digest, std::move(plan));
+```
+
+The setter replaces the policy with a snapshot. Core checks every member
+against a positive ACK before sending any Selection. A provider may fill
+different roles once each. Legacy streaming requires exactly one selected
+terminal participant. V3 rejects legacy stream options before publishing
+the request. A changed artifact Data name conflicts with an
+accepted plan. A successful commit still requires the caller to wait for
+the result. If planning is abandoned, call `CancelCollaboration` on the
+Face thread to release the request. An asynchronous planner can return
+from the closure callback and submit later within the original deadline.
+
 For installed NDNSF-DI experiments, start with the
 [Tiger and SIF guide](Experiments/TigerCluster/README.md) or
 [MiniNDN experiment launcher](Experiments/NDNSF_DI_Qwen06B_Native_Minindn.py).

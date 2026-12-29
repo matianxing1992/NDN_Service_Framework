@@ -13852,106 +13852,31 @@ BOOST_AUTO_TEST_CASE(PreconfiguredEnvironmentRunsFourProviderRoleSplitCollaborat
           BOOST_TEST_MESSAGE("D0 handler provider=" << providerName.toUri());
         });
 
-    provider.setLocalPublicationHandler(
-        [&, index] (const ndn::Name& messageName, const ndn::Buffer& wire) {
-          if (!parseRequestAckNameV2(messageName) &&
-              !parseResponseNameV2(messageName)) {
-            return;
-          }
-          environment.providerPubSub(index).publish(
-              messageName,
-              ndn::span<const uint8_t>(wire.data(), wire.size()));
-        });
-
-    environment.providerPubSub(index).subscribeToProducer(
-        environment.profile().userNode,
-        [&, index, providerName] (
-            const ndn::svs::SVSPubSub::SubscriptionData& publication) {
-          if (const auto parsedRequest = parseRequestNameV2(publication.name)) {
-            if (!parsedRequest->serviceName.equals(serviceName)) {
-              return;
-            }
-            RequestMessage request;
-            ndn::Block requestBlock(publication.data);
-            BOOST_REQUIRE(request.WireDecode(requestBlock));
-            requestReceived[index] = true;
-            const auto requestWire = request.WireEncode();
-            const ndn::Buffer requestBuffer(requestWire.data(), requestWire.size());
-            environment.provider(index).OnRequestDecryptionSuccessCallbackV2(
-                parsedRequest->requesterName,
-                parsedRequest->serviceName,
-                parsedRequest->requestId,
-                requestBuffer);
-            return;
-          }
-
-          const auto parsedSelection = parseServiceSelectionNameV2(publication.name);
-          if (!parsedSelection ||
-              !parsedSelection->serviceName.equals(serviceName) ||
-              !parsedSelection->providerName.equals(providerName)) {
-            return;
-          }
-          selectionObserved[index] = true;
-          ndn::Block selectionBlock(publication.data);
-          ndn::Buffer selectionWire(selectionBlock.data(), selectionBlock.size());
-          environment.provider(index)
-              .OnServiceSelectionMessageDecryptionSuccessCallbackV2(
-                  parsedSelection->requesterName,
-                  parsedSelection->providerName,
-                  parsedSelection->serviceName,
-                  parsedSelection->requestId,
-                  selectionWire);
-        },
-        true);
-
-    auto providerNode = environment.provider(index).getName();
-    providerNode.append("provider").append("0");
-    environment.userPubSub().subscribeToProducer(
-        providerNode,
-        [&] (const ndn::svs::SVSPubSub::SubscriptionData& publication) {
-          if (const auto parsedAck = parseRequestAckNameV2(publication.name)) {
-            if (parsedAck->serviceName.equals(serviceName)) {
-              ndn::Block ackBlock(publication.data);
-              environment.user().handleRequestAckByName(publication.name, ackBlock);
-            }
-            return;
-          }
-          const auto parsedResponse = parseResponseNameV2(publication.name);
-          if (!parsedResponse || !parsedResponse->serviceName.equals(serviceName)) {
-            return;
-          }
-          ndn::Block responseBlock(publication.data);
-          responseReceived = environment.user().handleDecryptedResponseByName(
-                                 publication.name, responseBlock) || responseReceived;
-        },
-        true);
+    provider.setProviderRequestLifecycleCallback([&, index](const auto& status) {
+      using State = ServiceProvider::ProviderRequestLifecycleState;
+      if (status.serviceName != serviceName || status.requestId != ndn::Name("/split-roles"))
+        return;
+      if (status.state == State::REQUEST_OBSERVED)
+        requestReceived[index] = true;
+      if (status.state == State::SELECTION_RECEIVED)
+        selectionObserved[index] = true;
+    });
   }
 
-  environment.user().setLocalPublicationHandler(
-      [&] (const ndn::Name& messageName, const ndn::Buffer& wire) {
-        if (!parseServiceSelectionNameV2(messageName)) {
-          return;
-        }
-        environment.userPubSub().publish(
-            messageName,
-            ndn::span<const uint8_t>(wire.data(), wire.size()));
-      });
-  environment.user().setRequestPublisher(
-      [&] (const ndn::Name&, const ndn::Name& requestName,
-           const std::vector<ndn::Name>&, const ndn::Name& publishedService,
-           const RequestMessage& request, size_t strategy) {
-        BOOST_CHECK_EQUAL(publishedService, serviceName);
-        BOOST_CHECK_EQUAL(strategy, tlv::AllSelected);
-        const auto requestBlock = request.WireEncode();
-        environment.userPubSub().publish(
-            requestName,
-            ndn::span<const uint8_t>(requestBlock.data(), requestBlock.size()));
-        environment.markRequestPublished(scope);
-      });
+  if (!environment.user().getControllerVersion(serviceName))
+    installSignedFixtureStatus(environment);
+  environment.enableProductionIngressForTest();
+  environment.user().setRequestLifecycleCallback([&](const auto& status) {
+    if (status.state == ServiceUser::RequestLifecycleState::REQUEST_PUBLISHED &&
+        status.requestId == ndn::Name("/split-roles"))
+      environment.markRequestPublished(scope);
+  });
 
+  // Match the four-provider production-ingress control above. This is a
+  // role-projection check. ACK deadline boundaries use the controlled clock.
   CollaborationPlan plan;
-  plan.ackCollectionTimeMs = 30;
-  plan.timeoutMs = 1000;
+  plan.ackCollectionTimeMs = 500;
+  plan.timeoutMs = 3000;
   plan.roles = roles;
   plan.participantSelector = std::make_shared<OneRolePerProviderSelection>();
 
@@ -13964,10 +13889,10 @@ BOOST_AUTO_TEST_CASE(PreconfiguredEnvironmentRunsFourProviderRoleSplitCollaborat
       [&] (const ResponseMessage& response) {
         responseReceived = response.getStatus() || responseReceived;
       },
-      [&] (const ndn::Name&) { timedOut = true; });
+      [&] (const ndn::Name&) { timedOut = true; }, ndn::Name("/split-roles"));
   BOOST_REQUIRE(!requestId.empty());
 
-  environment.pumpUntil([&] {
+  environment.pumpUntilWithAttributeAuthority([&] {
     bool allRequests = true;
     bool allSelections = true;
     bool allHandlers = true;
@@ -13989,6 +13914,9 @@ BOOST_AUTO_TEST_CASE(PreconfiguredEnvironmentRunsFourProviderRoleSplitCollaborat
                     roles.size() * environment.providerCount());
   BOOST_CHECK(responseReceived);
   BOOST_CHECK(!timedOut);
+  environment.user().setRequestLifecycleCallback({});
+  for (size_t index = 0; index < environment.providerCount(); ++index)
+    environment.provider(index).setProviderRequestLifecycleCallback({});
   environment.updateRequestResidue(scope, {});
   environment.resetRequest(scope);
 }
@@ -14028,6 +13956,7 @@ BOOST_AUTO_TEST_CASE(PreconfiguredEnvironmentRunsSameProviderMultiRoleCollaborat
   std::atomic<size_t> handlerExecutionCount{0};
   std::atomic<bool> responseReceived{false};
   std::atomic<bool> timedOut{false};
+  std::atomic<size_t> publishedEvents{0};
   std::atomic<bool> streamedComplete{false};
   std::atomic<bool> streamedError{false};
   std::atomic<size_t> observedAssignmentCount{0};
@@ -14061,8 +13990,16 @@ BOOST_AUTO_TEST_CASE(PreconfiguredEnvironmentRunsSameProviderMultiRoleCollaborat
       [&] (const ndn::Name& messageName, const ndn::Buffer& wire) {
         const auto parsedAck = parseRequestAckNameV2(messageName);
         const auto parsedResponse = parseResponseNameV2(messageName);
-        if (!parsedAck && !parsedResponse && !test::inspectEventCursorForTest(messageName, environment)) {
-            return;
+        if (const auto cursor = test::inspectEventCursorForTest(messageName, environment)) {
+          const ndn::Data event{ndn::Block(wire)};
+          BOOST_CHECK_EQUAL(*cursor, 1U);
+          BOOST_CHECK_EQUAL(event.getName(), messageName);
+          BOOST_CHECK_NE(environment.providerPubSub().publishPacket(event), 0U);
+          ++publishedEvents;
+          return;
+        }
+        if (!parsedAck && !parsedResponse) {
+          return;
         }
         environment.providerPubSub().publish(
             messageName, ndn::span<const uint8_t>(wire.data(), wire.size()));
@@ -14115,7 +14052,11 @@ BOOST_AUTO_TEST_CASE(PreconfiguredEnvironmentRunsSameProviderMultiRoleCollaborat
         const auto parsedAck = parseRequestAckNameV2(publication.name);
         if (parsedAck && parsedAck->serviceName.equals(serviceName)) {
           ndn::Block ackBlock(publication.data);
-          environment.user().handleRequestAckByName(publication.name, ackBlock);
+          // A compact offer references the Provider security profile. Use
+          // normal post-decryption processing to resolve it before selection.
+          environment.user().OnRequestAckDecryptionSuccessCallback(
+              parsedAck->providerName, parsedAck->serviceName, parsedAck->requestId,
+              ndn::Buffer(ackBlock.data(), ackBlock.size()));
           return;
         }
         const auto parsedResponse = parseResponseNameV2(publication.name);
@@ -14123,8 +14064,8 @@ BOOST_AUTO_TEST_CASE(PreconfiguredEnvironmentRunsSameProviderMultiRoleCollaborat
           return;
         }
         ndn::Block responseBlock(publication.data);
-        responseReceived = environment.user().handleDecryptedResponseByName(
-                               publication.name, responseBlock) || responseReceived;
+        BOOST_CHECK(environment.user().handleDecryptedResponseByName(
+            publication.name, responseBlock));
       },
       true);
 
@@ -14141,22 +14082,11 @@ BOOST_AUTO_TEST_CASE(PreconfiguredEnvironmentRunsSameProviderMultiRoleCollaborat
         environment.markRequestPublished(scope);
       });
 
-  if (!environment.user().getControllerVersion(environment.profile().serviceName))
-    installSignedFixtureStatus(environment);
-  environment.enableProductionIngressForTest();
-  environment.provider().markHybridResponseKeyWrappedForTest(serviceName);
-  const auto ackKey = environment.provider().prepareHybridSendKeyForTest(
-      serviceName, "ACK");
-  const auto responseKey = environment.provider().prepareHybridSendKeyForTest(
-      serviceName, "RESPONSE");
-  environment.user().cacheHybridReceiveKeyForTest(
-      ackKey.keyId, ackKey.epochId, ackKey.key);
-  environment.user().cacheHybridReceiveKeyForTest(
-      responseKey.keyId, responseKey.epochId, responseKey.key);
-  const auto selectionKey = environment.user().prepareHybridSendKeyForTest(
-      serviceName, "SELECTION");
-  environment.provider().cacheHybridReceiveKeyForTest(
-      selectionKey.keyId, selectionKey.epochId, selectionKey.key);
+  // This stream contract uses the fixture's V2 callbacks on both sides.
+  // Attaching the production V3 receiver would reject stream options before
+  // publication. The test below checks that boundary separately.
+  BOOST_REQUIRE(!environment.user().usesInvocationV3());
+  environment.provider().installLocalMockDataIngressForTest();
 
   constexpr int ACK_COLLECTION_MS = 200;
   CollaborationPlan plan;
@@ -14180,7 +14110,6 @@ BOOST_AUTO_TEST_CASE(PreconfiguredEnvironmentRunsSameProviderMultiRoleCollaborat
       ACK_COLLECTION_MS,
       1000,
       [&] (const CollaborationAckClosure& closure) {
-        plan.participantSelector = std::make_shared<SameProviderMultiRoleSelection>();
         BOOST_REQUIRE(environment.user().CommitCollaborationPlan(
             closure.requestId, closure.digest, std::move(plan)));
       },
@@ -14195,22 +14124,59 @@ BOOST_AUTO_TEST_CASE(PreconfiguredEnvironmentRunsSameProviderMultiRoleCollaborat
       RequestCapabilities(),
       std::optional<StreamRequestOptions>(streamOptions),
       [] (const ndn::Buffer&) {},
-      [&] (const ndn::Buffer&) { streamedComplete = true; },
+      [&] (const ndn::Buffer& bytes) {
+        streamedComplete = std::string(bytes.begin(), bytes.end()) == "di-ready";
+      },
       [&] (const StreamedInvocationError&) { streamedError = true; });
   BOOST_REQUIRE(!requestId.empty());
 
-  environment.pumpUntil([&] { return responseReceived || timedOut; });
+  // A Response can arrive while the consumer is still validating End.
+  // Check both callbacks and the bytes delivered by each of them.
+  environment.pumpUntil([&] {
+    return (responseReceived && streamedComplete) || streamedError || timedOut;
+  });
   BOOST_CHECK(requestReceived);
   BOOST_CHECK(selectionObserved);
   BOOST_CHECK(handlerCalled);
   BOOST_CHECK_EQUAL(handlerExecutionCount.load(), 1U);
   BOOST_CHECK_EQUAL(observedAssignmentCount.load(), roles.size());
   BOOST_CHECK(responseReceived);
+  BOOST_CHECK_EQUAL(publishedEvents.load(), 1U);
   BOOST_CHECK(streamedComplete);
   BOOST_CHECK(!streamedError);
   BOOST_CHECK(!timedOut);
   environment.updateRequestResidue(scope, {});
   environment.resetRequest(scope);
+}
+
+BOOST_AUTO_TEST_CASE(ProductionIngressRejectsLegacyCollaborationStreamBeforePublication)
+{
+  test::BootstrapProfile profile;
+  profile.serviceName = ndn::Name("/Inference/NativeTracer");
+  test::NdnsfIntegrationEnvironment environment(profile);
+  environment.bootstrap();
+  if (!environment.user().getControllerVersion(profile.serviceName))
+    installSignedFixtureStatus(environment);
+  environment.enableProductionIngressForTest();
+  auto& user = environment.user();
+  BOOST_REQUIRE(user.usesInvocationV3());
+  const auto before = user.getPendingCallCount();
+  bool published = false;
+  user.setRequestLifecycleCallback([&](const auto& status) {
+    if (status.state == ServiceUser::RequestLifecycleState::REQUEST_PUBLISHED)
+      published = true;
+  });
+  BOOST_CHECK_EXCEPTION(
+    user.BeginCollaboration(profile.serviceName, ndn::Buffer{1}, 200, 1000,
+      [](const CollaborationAckClosure&) {}, [](const ResponseMessage&) {},
+      [](const ndn::Name&) {}, ndn::Name("/no-v3-stream"), {}, {}, StreamRequestOptions{},
+      [](const ndn::Buffer&) {}, [](const ndn::Buffer&) {}, [](const StreamedInvocationError&) {}),
+    std::invalid_argument, [](const auto& error) {
+      return std::string(error.what()) == "UNSUPPORTED_FEATURE: incompatible invocation contract";
+    });
+  user.setRequestLifecycleCallback({});
+  BOOST_CHECK(!published);
+  BOOST_CHECK_EQUAL(user.getPendingCallCount(), before);
 }
 
 BOOST_AUTO_TEST_CASE(CoreCommitAssignmentSizeBoundariesRoundTrip)
@@ -14271,10 +14237,6 @@ BOOST_AUTO_TEST_CASE(CoreCommitAssignmentSizeBoundariesRoundTrip)
     BOOST_TEST_CONTEXT(test.name) {
       const bool rejected = test.bytes > 4 * MiB || test.secondOversize || test.revoke || test.failPublication;
       const ndn::Name serviceName("/Inference/NativeTracer");
-      // V2 treats legacy request IDs as one component (only the reserved
-      // /NDNSF/DI/REQUEST/... suffix supports multiple components). A plain
-      // /core-assignment/<case> made core-test-1 stop at ACK_CLOSED=0: the
-      // Provider parsed core-assignment as part of the unauthorized service.
       const ndn::Name requestId(std::string("/core-assignment-") + test.name);
       // Callback state precedes the environment: Faces, schedulers and runtime
       // owners are destroyed before anything captured by their callbacks.
@@ -14285,7 +14247,7 @@ BOOST_AUTO_TEST_CASE(CoreCommitAssignmentSizeBoundariesRoundTrip)
         size_t selections = 0, handlers = 0;
         size_t requestBytes = 0, selectionBytes = 0, referenceBytes = 0;
         std::string retryError;
-        HybridMessageKey selectionKey;
+        size_t preparedSelectionBytes = 0;
         ndn::Buffer expected;
       } state;
       state.expected.resize(test.bytes);
@@ -14302,8 +14264,10 @@ BOOST_AUTO_TEST_CASE(CoreCommitAssignmentSizeBoundariesRoundTrip)
       if (rejected) environment.user().setEncryptedLargeDataRangeStore(forbiddenStore);
 
       environment.provider().addCollaborationHandler(serviceName,
-        [&] (ServiceProvider::CollaborationContext& context, const RequestMessage&) {
+        [&] (ServiceProvider::CollaborationContext& context, const RequestMessage& request) {
           ++state.handlers;
+          BOOST_CHECK(request.isInvocationV3());
+          BOOST_CHECK(request.getPayload() == ndn::Buffer{0x01});
           const auto& restored = context.assignment().assignmentPayload;
           BOOST_CHECK(restored == state.expected);
           BOOST_CHECK(!parseLargeDataReferencePayload(restored));
@@ -14312,86 +14276,50 @@ BOOST_AUTO_TEST_CASE(CoreCommitAssignmentSizeBoundariesRoundTrip)
           BOOST_CHECK(receipt->complete);
           BOOST_CHECK_EQUAL(receipt->assignmentBytes, test.bytes > 4096 ? test.bytes : 0U);
           BOOST_CHECK_EQUAL(receipt->assignmentObjects, test.bytes > 4096 ? 1U : 0U);
-          BOOST_CHECK_EQUAL(receipt->inputBytes, 0U);
+          BOOST_CHECK_EQUAL(receipt->inputBytes, 1U);
+          BOOST_CHECK_EQUAL(receipt->inputObjects, 1U);
+          BOOST_CHECK_EQUAL(receipt->inputPackets, 0U);
+          BOOST_CHECK(receipt->inputNestedInSelection);
+          BOOST_CHECK(!receipt->inputNestedInRequest);
           BOOST_CHECK(receipt->inputDisposition ==
-            ServiceProvider::InputFetchDisposition::NOT_SCOPED);
+            ServiceProvider::InputFetchDisposition::RETRIEVED);
           context.publishFinalResponse(ndn::Buffer{0x6f, 0x6b});
         });
       if (!environment.user().getControllerVersion(environment.profile().serviceName))
         installSignedFixtureStatus(environment);
       environment.enableProductionIngressForTest();
-      environment.provider().markHybridResponseKeyWrappedForTest(serviceName);
-      for (const auto* direction : {"ACK", "RESPONSE"}) {
-        const auto key = environment.provider().prepareHybridSendKeyForTest(serviceName, direction);
-        environment.user().cacheHybridReceiveKeyForTest(key.keyId, key.epochId, key.key);
-      }
-      state.selectionKey = environment.user().prepareHybridSendKeyForTest(serviceName, "SELECTION");
-      environment.provider().cacheHybridReceiveKeyForTest(
-        state.selectionKey.keyId, state.selectionKey.epochId, state.selectionKey.key);
-      const auto assignmentKey = environment.user().prepareHybridSendKeyForTest(serviceName, "REQUEST-LARGE");
-      environment.provider().cacheHybridReceiveKeyForTest(
-        assignmentKey.keyId, assignmentKey.epochId, assignmentKey.key);
-
-      // Observe, but do not inject/decrypt on behalf of the Provider. Its
-      // production subscription independently processes this same Selection.
-      environment.providerPubSub().subscribeToProducer(profile.userNode,
-        [&] (const ndn::svs::SVSPubSub::SubscriptionData& publication) {
-          const auto parsed = parseServiceSelectionNameV2(publication.name);
-          if (!parsed || parsed->requestId != requestId) return;
-          ++state.selections;
+      // Measure the actual SVS publications. AES-GCM keeps the plaintext
+      // length and the envelope carries its authentication tag separately.
+      const auto requestName = makeRequestNameV2(profile.userIdentity, serviceName, requestId);
+      const auto selectionName = makeServiceSelectionNameV2(
+        profile.userIdentity, profile.providerIdentity, serviceName, requestId);
+      const auto observer = environment.providerPubSub().subscribeToProducer(profile.userNode,
+        [&, requestName, selectionName] (const ndn::svs::SVSPubSub::SubscriptionData& publication) {
+          if (publication.name != requestName && publication.name != selectionName) return;
           HybridMessageEnvelope encrypted;
-          BOOST_REQUIRE(encrypted.WireDecode(ndn::Block(publication.data)));
-          const auto aad = hybridAssociatedData(publication.name, "SELECTION", requestId,
-            serviceName, environment.user().getName(), encrypted.getKeyId(), encrypted.getEpochId());
-          ndn::Buffer plaintext;
-          BOOST_REQUIRE(hybridAesGcmDecrypt(state.selectionKey.key, encrypted,
-            ndn::span<const uint8_t>(aad.data(), aad.size()), plaintext));
-          ServiceSelectionMessage selection;
-          BOOST_REQUIRE(selection.WireDecode(ndn::Block(plaintext)));
-          state.selectionBytes += plaintext.size();
-          BOOST_REQUIRE_EQUAL(selection.getProviderEntries().size(), 1U);
-          CollaborationAssignmentEnvelope envelope;
-          BOOST_REQUIRE(decodeCollaborationAssignmentEnvelope(
-            selection.getProviderEntries().front().assignmentPayload, envelope));
-          const auto reference = parseLargeDataReferencePayload(envelope.opaquePayload);
-          if (test.bytes <= 4096) {
-            BOOST_CHECK(!reference);
-            BOOST_CHECK(envelope.opaquePayload == state.expected);
+          BOOST_REQUIRE(encrypted.wireDecodeV3(ndn::Block(publication.data)));
+          BOOST_REQUIRE_EQUAL(encrypted.getVersion(), 3U);
+          BOOST_REQUIRE(!encrypted.getCipherText().empty());
+          if (publication.name == requestName) {
+            BOOST_CHECK_EQUAL(encrypted.getMessageType(), "REQUEST");
+            state.requestBytes += encrypted.getCipherText().size();
+            environment.markRequestPublished(scope);
           }
           else {
-            BOOST_REQUIRE(reference);
-            BOOST_CHECK(reference->encrypted);
-            BOOST_CHECK_EQUAL(reference->objectType, "application/vnd.ndnsf.collaboration-assignment-v1");
-            BOOST_CHECK_EQUAL(reference->plaintextSize, state.expected.size());
-            BOOST_CHECK_EQUAL(reference->digest, sha256TensorBytes(state.expected));
-            BOOST_CHECK_LT(envelope.opaquePayload.size(), 4096U);
-            state.referenceBytes += envelope.opaquePayload.size();
+            BOOST_CHECK_EQUAL(encrypted.getMessageType(), "SELECTION");
+            ++state.selections;
+            state.selectionBytes += encrypted.getCipherText().size();
           }
-        }, true);
-      environment.user().setRequestPublisher(
-        [&] (const ndn::Name&, const ndn::Name& requestName,
-             const std::vector<ndn::Name>&, const ndn::Name&, const RequestMessage& request, size_t) {
-          const auto parsed = parseRequestNameV2(requestName);
-          BOOST_REQUIRE(parsed);
-          BOOST_REQUIRE_EQUAL(parsed->serviceName, serviceName);
-          BOOST_REQUIRE_EQUAL(parsed->requestId, requestId);
-          BOOST_REQUIRE_EQUAL(parsed->requesterName, environment.user().getName());
-          const auto block = request.WireEncode();
-          state.requestBytes += block.size();
-          const auto encrypted = makeTestHybridPublication(requestName, serviceName, requestId,
-            environment.user().getName(), "REQUEST", ndn::Buffer(block.data(), block.size()));
-          environment.provider().cacheHybridReceiveKeyForTest(
-            encrypted.key.keyId, encrypted.key.epochId, encrypted.key.key);
-          environment.userPubSub().publish(requestName,
-            ndn::span<const uint8_t>(encrypted.wire.data(), encrypted.wire.size()));
-          environment.markRequestPublished(scope);
-        });
+        }, true, false);
       const auto inventory = std::make_shared<ControlByteStatistics>();
       const auto returnedId = environment.user().BeginCollaborationWithProviders(
         serviceName, ndn::Buffer{0x01}, 200, 10000,
         [&] (const CollaborationAckClosure& closure) {
           state.ackClosed = true;
+          BOOST_REQUIRE(closure.invocationV3);
           BOOST_REQUIRE_EQUAL(closure.candidates.size(), 1U);
+          BOOST_REQUIRE_EQUAL(closure.candidates.front().providerName, profile.providerIdentity);
+          BOOST_REQUIRE(closure.candidates.front().authenticationEvidence.trustSchemaValidated);
           // Own the closure independently of the pending invocation. Most
           // cases follow DI's asynchronous commit; the publication failure
           // deliberately exercises Core's synchronous ACK callback protection.
@@ -14419,22 +14347,64 @@ BOOST_AUTO_TEST_CASE(CoreCommitAssignmentSizeBoundariesRoundTrip)
             if (test.revoke) {
               const auto now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::system_clock::now().time_since_epoch()).count());
+              const auto current = environment.user().getControllerVersion(serviceName);
+              BOOST_REQUIRE(current);
+              const ControllerVersion next{current->controllerGenerationTimestamp,
+                                           current->controllerEpoch + 1};
+              const auto certificate = environment.keyChain().getPib()
+                .getIdentity(profile.attributeAuthority).getDefaultKey().getDefaultCertificate();
               PolicyStatusData status;
               status.setServiceName(serviceName);
-              status.setControllerVersion(ControllerVersion{now, 1});
+              status.setControllerVersion(next);
               status.setValidity(now - 1000, now + 60000);
-              status.setPolicyDigest("sha256:" + std::string(64, '0'));
-              status.setControllerCertificate(ndn::Name("/controller/core-assignment"));
-              BOOST_REQUIRE(environment.user().installControllerStatus(status));
-              status.setControllerVersion(ControllerVersion{now, 2});
+              status.setPolicyDigest("sha256:" + std::string(64, 'b'));
+              status.setControllerCertificate(certificate.getName());
+              status.setAbePublicParametersName(environment.attributeAuthorityPublicParametersName());
+              status.setAbePublicParametersDigest(environment.attributeAuthorityPublicParametersDigest());
               RevocationTarget target;
               target.kind = RevocationKind::IDENTITY;
               target.targetIdentity = environment.user().getName();
               status.addRevocation(target);
-              BOOST_REQUIRE(environment.user().installControllerStatus(status));
+              ndn::Data packet(makePolicyStatusName(certificate.getIdentity(), serviceName, next));
+              packet.setContent(status.wireEncode());
+              environment.keyChain().sign(packet, ndn::security::signingByCertificate(certificate));
+              const bool verified = ndn::security::verifySignature(packet, certificate);
+              BOOST_REQUIRE(verified);
+              BOOST_REQUIRE(environment.user().installControllerStatus(status, verified));
             }
             try { state.committed = environment.user().CommitCollaborationPlan(closure.requestId, closure.digest, plan); }
-            catch (const std::exception&) { state.threw = true; }
+            catch (const std::exception& error) {
+              state.threw = true;
+              if (!rejected) BOOST_ERROR("unexpected commit failure: " << error.what());
+            }
+            if (state.committed) {
+              // Observe the exact prepared projection while the invocation is
+              // live. The Provider independently decrypts and admits the wire.
+              const auto selection = environment.user().getPreparedSelectionForTest(
+                requestId, profile.providerIdentity);
+              state.preparedSelectionBytes = selection.wireEncodeV3().size();
+              CollaborationAssignmentEnvelope envelope;
+              BOOST_REQUIRE(decodeCollaborationAssignmentEnvelope(
+                selection.getAssignmentPayload(), envelope));
+              BOOST_CHECK_EQUAL(envelope.role, "/first");
+              const auto reference = parseLargeDataReferencePayload(envelope.opaquePayload);
+              if (test.bytes <= 4096) {
+                BOOST_CHECK(!reference);
+                BOOST_CHECK(envelope.opaquePayload == state.expected);
+              }
+              else {
+                BOOST_REQUIRE(reference);
+                BOOST_CHECK(reference->encrypted);
+                BOOST_CHECK_EQUAL(reference->keyScope, "request");
+                BOOST_CHECK(profile.userIdentity.isPrefixOf(reference->dataName));
+                BOOST_CHECK_EQUAL(reference->objectType,
+                                  "application/vnd.ndnsf.collaboration-assignment-v1");
+                BOOST_CHECK_EQUAL(reference->plaintextSize, state.expected.size());
+                BOOST_CHECK_EQUAL(reference->digest, sha256TensorBytes(state.expected));
+                BOOST_CHECK_LT(envelope.opaquePayload.size(), 4096U);
+                state.referenceBytes += envelope.opaquePayload.size();
+              }
+            }
             if (rejected) {
               // A failed first commit must never become an idempotent success.
               try { state.retryCommitted = environment.user().CommitCollaborationPlan(closure.requestId, closure.digest, plan); }
@@ -14457,11 +14427,11 @@ BOOST_AUTO_TEST_CASE(CoreCommitAssignmentSizeBoundariesRoundTrip)
       BOOST_REQUIRE_EQUAL(returnedId, requestId);
       const auto done = [&] { return state.completed || state.threw || state.timedOut; };
       for (size_t round = 0; round < 8 && !done(); ++round)
-        environment.pumpUntil(done);
+        environment.pumpUntilWithAttributeAuthority(done);
       if (rejected) {
         // Pump queued Selection/handler work too; absence is not tested only
         // inside the synchronous throw boundary.
-        environment.pumpUntil([] { return false; });
+        environment.pumpUntilWithAttributeAuthority([] { return false; });
         BOOST_CHECK(state.threw);
         BOOST_CHECK(state.retryThrew);
         BOOST_CHECK(!state.committed);
@@ -14485,7 +14455,10 @@ BOOST_AUTO_TEST_CASE(CoreCommitAssignmentSizeBoundariesRoundTrip)
         else
           BOOST_CHECK_EQUAL(environment.user().getLargeDataServingMetricsForTest().publicationCount, 0U);
       }
+      environment.providerPubSub().unsubscribe(observer);
       BOOST_CHECK(state.ackClosed);
+      BOOST_CHECK_GT(state.requestBytes, 0U);
+      BOOST_CHECK_EQUAL(state.preparedSelectionBytes, state.selectionBytes);
       const auto measured = inventory->seal();
       BOOST_CHECK(measured.complete);
       const auto entry = [&] (ControlByteKind kind) -> const ControlByteStatistics::Entry& {

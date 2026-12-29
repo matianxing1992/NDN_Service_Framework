@@ -263,19 +263,22 @@ struct GroundStationTrackingTestAccess
   static void
   installLocalUser(GroundStationServiceContainer& runtime, ndn::Face& face,
                    const std::vector<std::pair<ndn::Name, ndn::Name>>& permissions,
-                   const std::shared_ptr<SyncRequestPublication>& publication = nullptr)
+                   const std::shared_ptr<SyncRequestPublication>& publication = nullptr,
+                   const ndn::security::Certificate* authority = nullptr)
   {
     runtime.m_user = std::make_unique<ndn_service_framework::ServiceUser>(
       ndn_service_framework::ServiceUser::LocalMockTag{}, face,
-      runtime.m_config.groupPrefix, runtime.m_gsCert, runtime.m_controllerCert,
+      runtime.m_config.groupPrefix, runtime.m_gsCert,
+      authority ? *authority : runtime.m_controllerCert,
       runtime.m_config.trustSchema);
     runtime.m_user->setHandlerThreads(0);
     runtime.m_user->setUseTokens(false);
+    // Each response replaces the entire permission set, including earlier providers.
+    ndn_service_framework::PermissionResponse response;
+    response.setTargetIdentity(runtime.m_gsCert.getIdentity().toUri());
+    response.setPermissionKind(ndn_service_framework::tlv::UserPermission);
+    response.setPolicyEpoch(1);
     for (const auto& [provider, service] : permissions) {
-      ndn_service_framework::PermissionResponse response;
-      response.setTargetIdentity(runtime.m_gsCert.getIdentity().toUri());
-      response.setPermissionKind(ndn_service_framework::tlv::UserPermission);
-      response.setPolicyEpoch(1);
       ndn_service_framework::PermissionEntry entry;
       entry.setProviderName(provider.toUri());
       entry.setServiceName(service.toUri());
@@ -283,6 +286,8 @@ struct GroundStationTrackingTestAccess
       entry.setTtl(0);
       entry.setVersion(1);
       response.addEntry(entry);
+    }
+    if (!permissions.empty()) {
       runtime.m_user->applyPermissionResponse(response);
     }
     if (publication) {
@@ -315,6 +320,35 @@ struct GroundStationTrackingTestAccess
   {
     runtime.m_user.reset();
     runtime.m_containerReady = false;
+  }
+
+  static ndn_service_framework::ServiceUser&
+  installIncidentUser(GroundStationServiceContainer& runtime,
+                      ndn_service_framework::test::NdnsfIntegrationEnvironment& environment,
+                      const ndn::Name& scout, const ndn::Name& detector,
+                      const std::shared_ptr<SyncRequestPublication>& publication)
+  {
+    const auto& service = runtime.m_config.serviceIncidentAnalyze;
+    // The LocalMock constructor still fetches signed NAC parameters. Use the
+    // fixture's Authority and the same Face that forwards Interests to it.
+    const auto authority = environment.keyChain().getPib()
+      .getIdentity(environment.profile().attributeAuthority).getDefaultKey().getDefaultCertificate();
+    installLocalUser(runtime, environment.userFace(), {{scout, service}, {detector, service}},
+                     publication, &authority);
+    runtime.m_ackTimeoutMs = 100;
+    runtime.m_missionSession = UavMissionSession::create(
+      "mission", runtime.m_config.groundStationIdentity, 60000, 16);
+    BOOST_REQUIRE(runtime.m_missionSession->start());
+    return *runtime.m_user;
+  }
+
+  static std::shared_ptr<UavIncidentCoordinator>
+  queueIncident(GroundStationServiceContainer& runtime, const UavIncidentRecord& incident)
+  {
+    BOOST_REQUIRE(runtime.m_missionSession->recordIncident(incident));
+    std::string reason;
+    BOOST_REQUIRE_MESSAGE(runtime.beginIncidentAnalysis(incident, &reason), reason);
+    return runtime.m_incidentCoordinator;
   }
 
   static ndn::Name
@@ -521,6 +555,86 @@ struct ShortCommandTimeoutFixture : MainAppTrackingFixture
 };
 
 BOOST_AUTO_TEST_SUITE(UavTrackingMainGroundStation)
+
+BOOST_FIXTURE_TEST_CASE(AbandonedIncidentReleasesPendingCallBeforeNextPlan, MainAppTrackingFixture)
+{
+  using namespace ndnsf::examples::uav;
+  using Access = GroundStationTrackingTestAccess;
+  const ndn::Name source("/example/uav/drone/A");
+  const ndn::Name detector("/example/uav/drone/C");
+  const auto service = UavRuntimeConfig{}.serviceIncidentAnalyze;
+  UavCollaborationParticipant scout(source, "EvidenceSource");
+  auto publication = std::make_shared<SyncRequestPublication>();
+  auto& user = Access::installIncidentUser(*runtime, *environment, source, detector, publication);
+  pumpUntilTracking([&] { return user.isNacProducerReadyForTest(); });
+  const auto makeIncident = [&](const std::string& id) {
+    UavIncidentRecord incident;
+    incident.missionId = "mission";
+    incident.incidentId = id;
+    incident.currentAttemptId = "current";
+    incident.triggerKind = "operator";
+    incident.triggerTimeMs = nowMilliseconds();
+    const auto input = scout.freezeEvidence("mission", id, "current", 1, "video", 1, 1, 1,
+                                             1000, 1100, ndn::Buffer{1}, 5000);
+    BOOST_REQUIRE(input);
+    incident.evidence.push_back(*input);
+    return incident;
+  };
+  const auto first = Access::queueIncident(*runtime, makeIncident("first"));
+  BOOST_CHECK_EQUAL(user.getPendingCallCount(), 0U);
+  BOOST_CHECK_EQUAL(publication->publicationCount(), 0U);
+  pumpUntilTracking([&] { return publication->publicationCount() == 1U; });
+  BOOST_REQUIRE_EQUAL(publication->publicationCount(), 1U);
+  BOOST_REQUIRE_EQUAL(user.getPendingCallCount(), 1U);
+  BOOST_REQUIRE(Access::deliverAck(*runtime, first->job().requestId, source, service,
+    {{"capability_role", "evidence-source"}}, publication->userToken));
+  pumpUntilTracking([&] { return first->job().state == UavCollaborationJobState::Failed; });
+  BOOST_CHECK_EQUAL(first->job().failureStage, "ack-closure");
+  BOOST_CHECK_EQUAL(first->job().failureReason, "no ready evidence source and detector ACK");
+  BOOST_CHECK_EQUAL(publication->publishedSelectionCount(), 0U);
+  BOOST_CHECK_EQUAL(user.getPendingCallCount(), 0U);
+
+  const auto next = makeIncident("second");
+  const auto second = Access::queueIncident(*runtime, next);
+  pumpUntilTracking([&] { return publication->publicationCount() == 2U; });
+  BOOST_REQUIRE_EQUAL(publication->publicationCount(), 2U);
+  BOOST_REQUIRE_EQUAL(user.getPendingCallCount(), 1U);
+  BOOST_CHECK(!first->fail("delivery", "late timeout", true));
+  BOOST_CHECK(first->job().state == UavCollaborationJobState::Failed);
+  BOOST_CHECK_EQUAL(first->job().failureStage, "ack-closure");
+  BOOST_CHECK_EQUAL(first->job().failureReason, "no ready evidence source and detector ACK");
+  const auto request = second->job().requestId;
+  BOOST_REQUIRE_EQUAL(request, publication->publishedRequestId());
+  BOOST_REQUIRE(Access::deliverAck(*runtime, request, source, service,
+    {{"capability_role", "evidence-source"}}, publication->userToken));
+  const std::string model = "detector-hq";
+  const std::string modelDigest = "sha256:uav-detector-hq";
+  BOOST_REQUIRE(Access::deliverAck(*runtime, request, detector, service,
+    {{"capability_role", "detector-reporter"}, {"provider", detector.toUri()},
+     {"model_id", model}, {"model_digest", modelDigest}, {"quality", "high"},
+     {"device", "gpu"}, {"ready", "true"}, {"evidence_access", "true"},
+     {"snapshot_ms", std::to_string(nowMilliseconds())}}, publication->userToken));
+  pumpUntilTracking([&] {
+    return second->job().state != UavCollaborationJobState::AckCollecting;
+  });
+  BOOST_REQUIRE_MESSAGE(second->job().state == UavCollaborationJobState::EvidenceReady,
+                        second->job().failureReason);
+  BOOST_CHECK_EQUAL(second->selectedProvider(), detector);
+  BOOST_CHECK_EQUAL(publication->publishedSelectionCount(), 2U);
+  const auto& input = next.evidence.front();
+  ndn::util::Sha256 digest;
+  digest << input.exactDataName.toUri() << model << modelDigest << input.contentDigest;
+  const auto report = makeUavReportName(detector, "mission", "second", "current", 1);
+  BOOST_REQUIRE(Access::deliverResponse(*runtime, request, detector,
+    {{"accepted", "true"}, {"attempt_id", "current"}, {"report_name", report.toUri()},
+     {"model_id", model}, {"model_digest", modelDigest},
+     {"result_digest", "sha256:" + digest.toString()},
+     {"evidence_name", input.exactDataName.toUri()}, {"evidence_digest", input.contentDigest}}));
+  BOOST_CHECK(second->job().state == UavCollaborationJobState::Succeeded);
+  BOOST_CHECK(!second->fail("delivery", "late timeout", true));
+  BOOST_CHECK(second->job().failureStage.empty());
+  Access::clearLocalUser(*runtime);
+}
 
 BOOST_AUTO_TEST_CASE(IncidentResponseMustIdentifyAssignedEvidence)
 {

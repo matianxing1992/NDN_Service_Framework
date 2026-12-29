@@ -24,6 +24,29 @@ execution、面向已知 provider 的 Targeted invocation、同进程 trusted lo
 基于 ServiceContainer 的进程内组合，以及通用 large-data reference abstraction。
 UAV 和 DistributedInference 是应用层 workload，用来验证并压力测试这些框架机制。
 
+### 选择 C++ 调用接口
+
+独立任务用 `RequestService`。一个请求可以选择多个提供者。若 B 需要 A 的输出，
+只列出 A 和 B 还无法表达由谁产生输入。
+
+- 已知角色和依赖时，用 `RequestCollaboration`。收集 ACK 和最终决策时都可能
+  调用选人策略，因此策略应避免副作用。
+- 需要根据报价确定角色时，用 `BeginCollaboration`。应用从闭窗集合生成分工，
+  填入所需的租约绑定，再回到用户的 Face 线程提交。
+
+```cpp
+// plan 已包含角色、依赖和原请求的时间预算
+plan.setSelectedParticipants(std::move(participants));
+user.CommitCollaborationPlan(closure.requestId, closure.digest, std::move(plan));
+```
+
+新方法用已选分工的快照替换原策略。Core 核对所有成员的正 ACK 后才发出
+Selection。同一提供者可承担不同角色，每个角色只能算它一次。旧版流式计划须实际
+选中一个终端成员。V3 会在发布请求前拒绝旧版流式选项。改动制品 Data 名称
+会与已接受的计划冲突。提交成功后仍需等待
+结果。异步规划可以在闭窗回调返回后、原请求到期前提交。若放弃规划，在 Face
+线程调用 `CancelCollaboration` 释放请求。
+
 当前 NDNSF-DI 本机部署结论是有证据支持的 **BLOCK**，不是生产 PASS：evidence
 integrity 与 correctness 通过，但固定 1 RPS 性能、live recovery、operations 和 soak
 未通过或未执行。真机工作只归 Spec 106。架构、CLI、构建测试、实验和 release 细节见

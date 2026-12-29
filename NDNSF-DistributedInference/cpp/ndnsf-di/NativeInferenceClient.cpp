@@ -490,7 +490,7 @@ public:
         throw std::logic_error("leased participant has no role spec");
       role->assignmentPayload = participant.assignmentPayload;
     }
-    plan.participantSelector = nativeFrozenParticipantSelection(std::move(participants));
+    plan.setSelectedParticipants(std::move(participants));
   }
 
   void

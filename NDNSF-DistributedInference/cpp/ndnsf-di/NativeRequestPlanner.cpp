@@ -1356,22 +1356,6 @@ logPlacementObservationSnapshot(const std::string& requestId,
   }
 }
 
-class FrozenSelection final : public ndn_service_framework::ParticipantSelectionPolicy
-{
-public:
-  explicit FrozenSelection(std::vector<ndn_service_framework::SelectedParticipant> selected)
-    : m_selected(std::move(selected)) {}
-  std::vector<ndn_service_framework::SelectedParticipant> select(
-    const std::vector<ndn_service_framework::AckCandidate>&,
-    const std::vector<ndn_service_framework::CollaborationRoleSpec>&) const override
-  {
-    // Core independently compares every returned ACK with its immutable closure.
-    return m_selected;
-  }
-private:
-  const std::vector<ndn_service_framework::SelectedParticipant> m_selected;
-};
-
 std::string conversationRoleMapDigest(
   const std::map<std::string, std::string>& providersByRole)
 {
@@ -1561,7 +1545,10 @@ void bindConversationProjections(
 std::shared_ptr<const ndn_service_framework::ParticipantSelectionPolicy>
 nativeFrozenParticipantSelection(std::vector<ndn_service_framework::SelectedParticipant> selected)
 {
-  return std::make_shared<const FrozenSelection>(std::move(selected));
+  // Preserve the public DI helper for existing callers.
+  ndn_service_framework::CollaborationPlan plan;
+  plan.setSelectedParticipants(std::move(selected));
+  return plan.participantSelector;
 }
 
 NativeRequestRuntime nativeRequestRuntimeFromJson(
@@ -3252,7 +3239,7 @@ NativePlannedRequest planNativeRequestImpl(
         result.onnxCpuThreadsByProvider.emplace(row.provider, row.onnxCpuThreads);
       }
     }
-    plan.participantSelector = nativeFrozenParticipantSelection(std::move(selected));
+    plan.setSelectedParticipants(std::move(selected));
     control.requireActive();
     logPlanPhase(control.requestId, "core_plan_finalize", phaseStarted);
     return result;

@@ -192,6 +192,15 @@ namespace ndn_service_framework{
         ndn::Buffer sharedAssignmentMetadata;
         std::shared_ptr<const ParticipantSelectionPolicy> participantSelector;
         DependencyTransportOptions dependencyTransport;
+
+        /**
+         * Replace the selector with a snapshot of an application decision.
+         * Use after ACK closure to submit the same assignments the application
+         * recorded. Core still checks every role and positive ACK at commit.
+         * A provider can fill several roles, but only once per role.
+         */
+        void
+        setSelectedParticipants(std::vector<SelectedParticipant> participants);
     };
 
     /** Provider-signed and request-scope-decrypted collaboration record
@@ -727,6 +736,13 @@ namespace ndn_service_framework{
             // is not present in production builds and does not alter the
             // public runtime contract.
             static void setTestClockForUnitTests(std::function<uint64_t()> clock);
+
+            /** Inspect the prepared projection independently of transport encryption. */
+            ServiceSelectionMessage
+            getPreparedSelectionForTest(const RequestId& id, const ProviderId& provider) const
+            {
+              return m_pendingCalls.at(id).preparedSelectionsByProvider.at(provider.toUri());
+            }
 #endif
             HybridCryptoCounters& getHybridCryptoCounters();
             void setTimelineTrace(bool enabled);

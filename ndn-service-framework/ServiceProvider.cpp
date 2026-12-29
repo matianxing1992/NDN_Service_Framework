@@ -9377,7 +9377,7 @@ namespace ndn_service_framework
         const auto releaseOwner = [](RegistrationControl* c) { c->releaseOwner(); };
         std::unique_ptr<RegistrationControl, decltype(releaseOwner)>
             dispatchLease(control.get(), releaseOwner);
-        if (!owner->m_svsps) {
+        if (!owner->m_svsps && !owner->m_isLocalMock) {
             throw std::runtime_error("SVS is not attached");
         }
 
@@ -9418,7 +9418,8 @@ namespace ndn_service_framework
                     }
                     std::unique_ptr<RegistrationControl, decltype(releaseOwner)>
                         commitLease(control.get(), releaseOwner);
-                    if (!owner->m_svsps) {
+                    if (!owner->m_svsps &&
+                        !(owner->m_isLocalMock && owner->m_localPublicationHandler)) {
                         throw std::runtime_error("SVS is not attached");
                     }
                     if (timing) timing->points[1] = timelineSteadyMicroseconds();
@@ -9522,6 +9523,13 @@ namespace ndn_service_framework
                                      << data->getName());
                         submission->completion.set_value();
                         return;
+                    }
+                    if (!owner->m_svsps) {
+                      // LocalMock uses the same signed packet as exact Interest
+                      // replies. Never re-encode or re-sign it as a message.
+                      owner->m_localPublicationHandler(data->getName(), event.signedWire);
+                      submission->completion.set_value();
+                      return;
                     }
                     const auto seqNo = owner->m_svsps->publishPacket(*data);
                     if (seqNo == 0) {
