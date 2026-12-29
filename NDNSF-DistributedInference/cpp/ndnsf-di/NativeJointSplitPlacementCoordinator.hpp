@@ -45,6 +45,17 @@ struct NativeJointSkeleton
   void validate() const;
 };
 
+/** Per-tensor-degree calibration timing supplied by calibration v2. */
+struct NativeJointDegreeTiming
+{
+  double prefillMsPerLayer = 0.0;
+  double decodeMsPerLayer = 0.0;
+  double coldMs = 0.0;
+  double assembledMs = 0.0;
+  double warmMs = 0.0;
+  double tpSyncMs = 0.0;
+};
+
 /** Provider-local resource and calibration facts the coordinator prices against.
  *
  * Values are copied from already-admitted offers/observations; the coordinator
@@ -80,6 +91,8 @@ struct NativeJointProviderProfile
   bool acceptsRoles = true;
   /** Cold-only measurements for unsharded pipeline roles, indexed by [begin, end). */
   std::map<std::pair<std::uint64_t, std::uint64_t>, double> pipelineColdMs;
+  /** Optional measured timings keyed by tensor-parallel degree (2, 3, 4). */
+  std::map<std::uint64_t, NativeJointDegreeTiming> timingByDegree;
 };
 
 /** Supported directed transfer observation for one provider pair. */

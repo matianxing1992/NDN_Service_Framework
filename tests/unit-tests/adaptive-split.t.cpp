@@ -827,4 +827,75 @@ BOOST_AUTO_TEST_CASE(ProviderScopedResidencyAnchorPricesWarmWithoutRelaxingColdC
   BOOST_CHECK_CLOSE(rejected->estimatedPrepareMs, 1000.0, 1e-6);
 }
 
+BOOST_AUTO_TEST_CASE(JointCoordinatorPrefersTp4OverTp2OverSingleOnFastNetwork)
+{
+  constexpr std::uint64_t GiB = 1ULL << 30;
+  const auto skeletons = NativeJointSplitPlacementCoordinator::defaultSkeletons(64);
+  bool sawTp3 = false;
+  bool sawTp4 = false;
+  for (const auto& sk : skeletons) {
+    if (sk.mode == NativeJointSkeletonMode::TENSOR_PARALLEL &&
+        sk.stageTensorDegrees == std::vector<std::uint64_t>{3})
+      sawTp3 = true;
+    if (sk.mode == NativeJointSkeletonMode::TENSOR_PARALLEL &&
+        sk.stageTensorDegrees == std::vector<std::uint64_t>{4})
+      sawTp4 = true;
+  }
+  BOOST_CHECK(sawTp3);
+  BOOST_CHECK(sawTp4);
+
+  NativeJointSplitPlacementRequest req;
+  req.layerProfile.totalLayers = 64;
+  req.layerProfile.weightBytesPerLayer = 256ULL << 20;
+  req.layerProfile.hiddenBytes = 5120;
+  req.inputTokens = 16;
+  req.generatedTokens = 16;
+  req.expectedTurns = 10;
+  req.maxCandidates = 8;
+  req.maxPolicyMs = 1000.0;
+  req.skeletons = {
+    {NativeJointSkeletonMode::SINGLE, 1, {1}, {}},
+    {NativeJointSkeletonMode::TENSOR_PARALLEL, 1, {2}, {{1, 1}}},
+    {NativeJointSkeletonMode::TENSOR_PARALLEL, 1, {4}, {{1, 1, 1, 1}}},
+  };
+  for (const auto* id : {"/p/0", "/p/1", "/p/2", "/p/3"}) {
+    NativeJointProviderProfile p;
+    p.provider = id;
+    p.cpuMillicores = 3000;
+    p.roleCpuMillicores = 3000;
+    p.hostMemoryBytes = 64ULL * GiB;
+    p.stagingBytes = 90ULL * GiB;
+    p.runtimeMemoryBytes = 4ULL * GiB;
+    p.prefillMsPerLayer = 55.0;
+    p.decodeMsPerLayer = 20.0;
+    p.coldMs = 2000.0;
+    p.assembledMs = 1000.0;
+    p.warmMs = 5.0;
+    p.estimatedWaitMs = 0.0;
+    p.timingByDegree[2] = {30.0, 12.0, 2000.0, 1000.0, 5.0, 0.0};
+    p.timingByDegree[4] = {18.0, 7.0, 2000.0, 1000.0, 5.0, 0.0};
+    req.providers.push_back(std::move(p));
+  }
+  for (const auto& a : req.providers) {
+    for (const auto& b : req.providers) {
+      if (a.provider == b.provider) continue;
+      req.edges[{a.provider, b.provider}] = {1000.0, 0.05, 0.0, 1.31, 4096, true};
+    }
+  }
+  NativeJointSplitPlacementCoordinator coordinator(4, 16);
+  const auto fast = coordinator.run(req);
+  BOOST_REQUIRE_EQUAL(fast.candidates.size(), 3U);
+  BOOST_CHECK_EQUAL(fast.candidates[0].skeletonLabel, "TP-4(1:1:1:1)");
+  BOOST_CHECK_EQUAL(fast.candidates[1].skeletonLabel, "TP-2(1:1)");
+  BOOST_CHECK_EQUAL(fast.candidates[2].skeletonLabel, "Single");
+  BOOST_CHECK_LT(fast.candidates[0].estimatedCostMs, fast.candidates[1].estimatedCostMs);
+  BOOST_CHECK_LT(fast.candidates[1].estimatedCostMs, fast.candidates[2].estimatedCostMs);
+
+  // When cross-provider links are missing, TP-2/TP-4 fail closed to Single.
+  req.edges.clear();
+  const auto isolated = coordinator.run(req);
+  BOOST_REQUIRE_EQUAL(isolated.candidates.size(), 1U);
+  BOOST_CHECK_EQUAL(isolated.candidates[0].skeletonLabel, "Single");
+}
+
 BOOST_AUTO_TEST_SUITE_END()

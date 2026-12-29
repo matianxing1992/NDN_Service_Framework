@@ -196,6 +196,9 @@ NativeJointSplitPlacementCoordinator::defaultSkeletons(std::uint64_t layers)
     result.push_back({NativeJointSkeletonMode::TENSOR_PARALLEL, 1, {2}, {{1, 1}}});
     result.push_back({NativeJointSkeletonMode::TENSOR_PARALLEL, 1, {2}, {{1, 2}}});
     result.push_back({NativeJointSkeletonMode::TENSOR_PARALLEL, 1, {2}, {{1, 3}}});
+    // Higher-degree symmetric tensor parallelism when enough Providers exist.
+    result.push_back({NativeJointSkeletonMode::TENSOR_PARALLEL, 1, {3}, {{1, 1, 1}}});
+    result.push_back({NativeJointSkeletonMode::TENSOR_PARALLEL, 1, {4}, {{1, 1, 1, 1}}});
     // Hybrid: one tensor-parallel stage plus one pipeline stage.
     result.push_back({NativeJointSkeletonMode::HYBRID, 2, {2, 1}, {{1, 1}, {1}}});
     result.push_back({NativeJointSkeletonMode::HYBRID, 2, {1, 2}, {{1}, {1, 1}}});
@@ -353,13 +356,22 @@ struct Solver
             std::uint64_t rank, std::size_t degree) const
   {
     const auto& profile = *providers[provider].profile;
+    const auto degIt = degree > 1 ? profile.timingByDegree.find(degree) :
+      profile.timingByDegree.end();
+    const bool hasDeg = degIt != profile.timingByDegree.end();
+    const double cold = hasDeg && degIt->second.coldMs > 0.0 ?
+      degIt->second.coldMs : profile.coldMs;
+    const double assembled = hasDeg && degIt->second.assembledMs > 0.0 ?
+      degIt->second.assembledMs : profile.assembledMs;
+    const double warm = hasDeg && degIt->second.warmMs > 0.0 ?
+      degIt->second.warmMs : profile.warmMs;
     if (const auto tier = anchorTier(provider, begin, end, rank)) {
       if (*tier == detail::RoleResidencyTier::EXACT_LOADED) {
-        if (profile.warmMs > 0.0) return profile.warmMs;
-        if (profile.assembledMs > 0.0) return profile.assembledMs;
+        if (warm > 0.0) return warm;
+        if (assembled > 0.0) return assembled;
       }
       else if (*tier == detail::RoleResidencyTier::ASSEMBLED) {
-        if (profile.assembledMs > 0.0) return profile.assembledMs;
+        if (assembled > 0.0) return assembled;
       }
     }
     if (degree == 1) {
@@ -367,9 +379,9 @@ struct Solver
       if (fit != profile.pipelineColdMs.end())
         return fit->second;
     }
-    if (profile.coldMs > 0.0) return profile.coldMs;
-    if (profile.assembledMs > 0.0) return profile.assembledMs;
-    return profile.warmMs > 0.0 ? profile.warmMs : 0.0;
+    if (cold > 0.0) return cold;
+    if (assembled > 0.0) return assembled;
+    return warm > 0.0 ? warm : 0.0;
   }
 
   /** Build one stage's roles and compute/memory costs. Returns false when the
@@ -397,6 +409,7 @@ struct Solver
     double maxDecode = 0.0;
     double maxPrepare = 0.0;
     double maxWait = 0.0;
+    bool allMeasuredDegree = stageProviders.size() > 1;
     for (std::size_t rank = 0; rank < stageProviders.size(); ++rank) {
       const auto provider = stageProviders[rank];
       if (provider >= providers.size()) return false;
@@ -458,8 +471,24 @@ struct Solver
       role.staging = assembled;
       role.prepareMs = prepareMs(provider, begin, end, rank, stageProviders.size());
       const double rankLayers = fraction * static_cast<double>(layers);
-      const double prefill = rankLayers * profile.prefillMsPerLayer;
-      const double decode = rankLayers * profile.decodeMsPerLayer;
+      double prefill = rankLayers * profile.prefillMsPerLayer;
+      double decode = rankLayers * profile.decodeMsPerLayer;
+      const auto degree = stageProviders.size();
+      if (degree > 1) {
+        const auto degIt = profile.timingByDegree.find(degree);
+        if (degIt != profile.timingByDegree.end() &&
+            degIt->second.prefillMsPerLayer > 0.0 &&
+            degIt->second.decodeMsPerLayer > 0.0) {
+          const double scale = fraction * static_cast<double>(degree);
+          prefill = scale * static_cast<double>(layers) * degIt->second.prefillMsPerLayer +
+            static_cast<double>(layers) * degIt->second.tpSyncMs;
+          decode = scale * static_cast<double>(layers) * degIt->second.decodeMsPerLayer +
+            static_cast<double>(layers) * degIt->second.tpSyncMs;
+        }
+        else {
+          allMeasuredDegree = false;
+        }
+      }
       role.waitMs = profile.estimatedWaitMs.value_or(detail::calibratedQueueWait(
         prefill, decode, request.generatedTokens, profile.queueDepth, profile.workerCount));
       role.tensorDegree = stageProviders.size();
@@ -488,8 +517,12 @@ struct Solver
         }
       }
     }
-    out.prefillMs = maxPrefill + static_cast<double>(layers) * collectivePrefill;
-    out.decodeMs = maxDecode + static_cast<double>(layers) * collectiveDecode;
+    // Measured per-degree timings already include collective execution; still
+    // verify all directed peer edges exist so unmeasured links fail closed.
+    out.prefillMs = allMeasuredDegree ? maxPrefill :
+      maxPrefill + static_cast<double>(layers) * collectivePrefill;
+    out.decodeMs = allMeasuredDegree ? maxDecode :
+      maxDecode + static_cast<double>(layers) * collectiveDecode;
     out.prepareMs = maxPrepare;
     out.waitMs = maxWait;
     if (!std::isfinite(out.prefillMs) || !std::isfinite(out.decodeMs))

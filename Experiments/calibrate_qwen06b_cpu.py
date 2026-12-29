@@ -880,6 +880,94 @@ def add_pipeline_pilot(calibration, attempt):
     validate_calibration(calibration)
 
 
+def add_tp_pilot(calibration, attempt):
+    """Add one measured symmetric tensor-parallel (degree >= 2) row from a qualified attempt."""
+    from statistics import median
+
+    result = json.loads((attempt / "result.json").read_text())
+    raw = (attempt / "deployment.json").read_bytes()
+    assertions = result.get("assertions") or {}
+    if (hashlib.sha256(raw).hexdigest() != result["configuration_sha256"]
+            or not result["oracle_pass"] or not result["cleanup_ok"]
+            or assertions.get("DANGLING_RESERVATION", 0) != 0
+            or assertions.get("LEASE_BINDING_MISMATCH", 0) != 0):
+        raise CalibrationError("requires a qualified TP pilot")
+    config = json.loads(raw)
+    if config["requester"]["catalog"]["model"]["content_digest"] != calibration["source_digest"]:
+        raise CalibrationError("TP pilot uses another source")
+    providers = {a["id"]: a["parameters"] for a in config["actors"] if a["kind"] == "provider"}
+    layouts = result["physical_layouts"]
+    if len(layouts) != 2 or layouts[0] != layouts[1] or len(layouts[0]) < 2:
+        raise CalibrationError("expected two matching TP placements")
+    degree = len(layouts[0])
+    cold, warm = result["turns"]
+    if cold["requestId"] == warm["requestId"] or not cold["completed"] or not warm["completed"]:
+        raise CalibrationError("TP pilot needs two completed independent requests")
+    workload = result["workload"]
+    tokens = workload["generated_tokens"]
+    if tokens < 2:
+        raise CalibrationError("TP pilot needs at least 2 generated tokens")
+    threads_set = set()
+    cold_preps, warm_preps, prefills, decodes = [], [], [], []
+    for pid, role, begin, end, rank in layouts[0]:
+        if begin != 0 or end != calibration["total_layers"]:
+            raise CalibrationError("expected whole-model TP ranks")
+        threads_set.add(providers[pid]["onnx-cpu-threads"])
+        lines = (attempt / (pid + ".log")).read_text().splitlines()
+        cold_lines = [line for line in lines if f"requestId={cold['requestId']} " in line
+                      and f"role={role} " in line]
+        warm_lines = [line for line in lines if f"requestId={warm['requestId']} " in line
+                      and f"role={role} " in line]
+        cold_ev = parse_provider_evidence("\n".join(cold_lines))
+        warm_ev = parse_provider_evidence("\n".join(warm_lines))
+        if not cold_ev["cold_intervals_ms"] or not warm_ev["reuse_hits"]:
+            raise CalibrationError("missing TP cold/warm preparation evidence")
+        cold_preps.append(cold_ev["cold_intervals_ms"][0])
+        warm_preps.append(warm_ev["warm_intervals_ms"][0] if warm_ev["warm_intervals_ms"] else 0.0)
+        for turn in (cold, warm):
+            rid = turn["requestId"]
+            recs = [x for x in result["provider_statistics"][pid]
+                    if x.get("type") == "request" and x["requestId"] == rid and x["role"] == role]
+            if len(recs) != 1:
+                raise CalibrationError("missing TP provider statistics record")
+            epochs = recs[0]["workStatistics"]["epochs"]
+            # A TP rank can receive one final stop epoch without an ONNX call.
+            if (len(epochs) == tokens + 1 and epochs[-1]["inferenceEpoch"] == tokens
+                    and "onnx-run-envelope" not in epochs[-1].get("phases", {})):
+                epochs = epochs[:-1]
+            if [e["inferenceEpoch"] for e in epochs] != list(range(tokens)):
+                raise CalibrationError("incomplete TP inference epochs")
+            for epoch in epochs:
+                phase = epoch["phases"].get("onnx-run-envelope", {})
+                if phase.get("kind") != "backend" or phase.get("calls") != 1:
+                    raise CalibrationError("need one measured backend execution per epoch")
+                ms = phase["exclusiveWallNs"] / 1e6
+                _time_ms(ms, "TP epoch", strictly_positive=True)
+                (decode_list := decodes if epoch["inferenceEpoch"] else prefills).append(
+                    ms / (end - begin)
+                )
+    if len(threads_set) != 1:
+        raise CalibrationError("TP pilot ranks must share one thread bucket")
+    threads = next(iter(threads_set))
+    if any(r["degree"] == degree and r["threads"] == threads for r in calibration["rows"]):
+        raise CalibrationError(f"duplicate calibration row for degree={degree}, threads={threads}")
+    cold_ms = median(cold_preps)
+    warm_ms = median(warm_preps) if any(warm_preps) else max(0.0, median(
+        r["warm_ms"] for r in calibration["rows"] if r["degree"] == 1
+    ))
+    calibration["rows"].append(dict(
+        degree=degree,
+        threads=threads,
+        samples=len(prefills),
+        cold_ms=cold_ms,
+        assembled_ms=cold_ms,
+        warm_ms=warm_ms,
+        prefill_ms_per_layer=median(prefills),
+        decode_ms_per_layer=median(decodes),
+    ))
+    validate_calibration(calibration)
+
+
 def run_measurement_plan(args) -> int:
     """Real measurement: requires prefix, root and MiniNDN; delegates via --measure-command."""
     prefix = Path(args.prefix)
@@ -1068,6 +1156,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="qualified CPU Single or PP attempt directory (repeatable)")
     parser.add_argument("--pipeline-pilot", type=Path,
                         help="also derive exact stage cold times from a qualified pipeline attempt")
+    parser.add_argument("--tp-pilot", type=Path, action="append",
+                        help="also add symmetric TP degree>=2 calibration row from a qualified attempt (repeatable)")
     parser.add_argument("--pilot", type=Path, help="verified Spec 295 single attempt directory")
     parser.add_argument("--source-digest", default=None,
                         help="source_digest for --synthetic-dry-run (default all-zero placeholder)")
@@ -1098,6 +1188,8 @@ def main(argv=None) -> int:
         document = calibration_from_pilot(args.pilot)
         if args.pipeline_pilot:
             add_pipeline_pilot(document, args.pipeline_pilot)
+        for tp_attempt in (args.tp_pilot or []):
+            add_tp_pilot(document, tp_attempt)
         args.output.write_text(json.dumps(document, indent=2) + "\n")
         return 0
     if args.validate_only is not None:

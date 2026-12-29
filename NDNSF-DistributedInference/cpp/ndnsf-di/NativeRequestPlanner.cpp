@@ -1926,7 +1926,7 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
   if (!snapshot.is_object() || !snapshot.contains("provider_offers") ||
       !snapshot.at("provider_offers").is_array())
     return request;
-  std::size_t tensorPeers = 0;
+  std::map<std::uint64_t, std::size_t> peersByDegree;
   for (const auto& row : snapshot.at("provider_offers")) {
     if (!row.is_object() || !row.contains("provider") || !row.at("provider").is_string() ||
         !row.contains("values") || !row.at("values").is_object())
@@ -1985,8 +1985,20 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
             " prefill_ms_per_layer=" + std::to_string(profile.prefillMsPerLayer) +
             " decode_ms_per_layer=" + std::to_string(profile.decodeMsPerLayer));
         }
-        if (calibration->timingFor(2, threads))
-          ++tensorPeers;
+        for (std::uint64_t d = 2; d <= 4; ++d) {
+          if (const auto* degTiming = calibration->timingFor(d, threads)) {
+            ++peersByDegree[d];
+            const auto degMult = static_cast<double>(degTiming->threads) / scale;
+            NativeJointDegreeTiming dt;
+            dt.prefillMsPerLayer = degTiming->prefillMsPerLayer * degMult;
+            dt.decodeMsPerLayer = degTiming->decodeMsPerLayer * degMult;
+            dt.coldMs = degTiming->coldMs;
+            dt.assembledMs = degTiming->assembledMs;
+            dt.warmMs = degTiming->warmMs;
+            dt.tpSyncMs = degTiming->tpSyncMs;
+            profile.timingByDegree.emplace(d, dt);
+          }
+        }
         profile.coldMs = timing->coldMs;
         if (threads == timing->threads)
           profile.pipelineColdMs = timing->pipelineColdMs;
@@ -2040,11 +2052,20 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
     }
     request.providers.push_back(std::move(profile));
   }
-  if (tensorPeers < 2) {
+  {
     using Coordinator = NativeJointSplitPlacementCoordinator;
     for (const auto& skeleton : Coordinator::defaultSkeletons(request.layerProfile.totalLayers)) {
-      if (skeleton.mode == NativeJointSkeletonMode::PIPELINE ||
-          skeleton.mode == NativeJointSkeletonMode::SINGLE)
+      bool supported = true;
+      for (const auto d : skeleton.stageTensorDegrees) {
+        if (d > 1) {
+          const auto found = peersByDegree.find(d);
+          if (found == peersByDegree.end() || found->second < d) {
+            supported = false;
+            break;
+          }
+        }
+      }
+      if (supported)
         request.skeletons.push_back(skeleton);
     }
   }

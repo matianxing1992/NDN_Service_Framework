@@ -119,6 +119,7 @@ LAYOUTS = {
     "pp-3-equal": {"layer_counts": [9, 10, 9], "tensor_degrees": [1, 1, 1], "roles": 3},
     "tp-2-sym": {"layer_counts": [28], "tensor_degrees": [2], "roles": 2},
     "tp-2-asym": {"layer_counts": [28], "tensor_degrees": [2], "roles": 2},
+    "tp-4-sym": {"layer_counts": [28], "tensor_degrees": [4], "roles": 4},
     "adaptive-joint": {"layer_counts": [28], "tensor_degrees": [1], "roles": 1},
 }
 STRATEGY_LAYOUT = {
@@ -129,6 +130,7 @@ STRATEGY_LAYOUT = {
     "pp-3-equal": "pp-3-equal",
     "tp-2-sym": "tp-2-sym",
     "tp-2-asym": "tp-2-asym",
+    "tp-4-sym": "tp-4-sym",
     "v4-legacy": "pp-equal",
 }
 STRATEGIES = (
@@ -138,6 +140,7 @@ STRATEGIES = (
     "pp-3-equal",
     "tp-2-sym",
     "tp-2-asym",
+    "tp-4-sym",
     "v4-legacy",
     "spec295-joint",
 )
@@ -508,8 +511,8 @@ def expand_runs(manifest: dict, *, suites: list | None = None, scenario_id: str 
             adaptive = layout == "adaptive-joint"
             score_mode = "request-cost" if strategy == "v4-legacy" else "request-cost-v2"
             if scenario.get("calibration_probe"):
-                if strategy != "single":
-                    raise SuiteError("calibration needs one whole-model provider")
+                if strategy not in ("single", "tp-2-sym", "tp-4-sym"):
+                    raise SuiteError("calibration needs a fixed single or symmetric TP layout")
                 score_mode = "network-only"
             required = _layout_requirement(layout)
             for repeat in range(1, int(scenario["repeats"]) + 1):
@@ -984,7 +987,7 @@ def build_profile(
         "requireResourceEvidence": True,
         "placementScoreMode": score_mode,
         "expectedTurns": int(expected_turns),
-        "maxPolicyMs": 2000,
+        "maxPolicyMs": 15000 if (not adaptive and layout in ("tp-2-sym", "tp-4-sym")) else 2000,
         "maxCandidates": 8,
         "placementCalibration": artifact("calibration.json", artifacts["calibration.json"]),
         "fixture": {"turns": turns},
@@ -1006,6 +1009,12 @@ def build_profile(
     if score_mode == "network-only":
         del profile["placementCalibration"]
         del artifacts["calibration.json"]
+    if scenario.get("calibration_probe") and layout == "tp-4-sym":
+        profile["placementMode"] = "fixed"
+        for key in ("placementScoreMode", "maxPolicyMs", "maxCandidates", "expectedTurns"):
+            profile.pop(key, None)
+        for index, provider_entry in enumerate(profile["providers"]):
+            provider_entry["roles"] = [f"/LLM/Pipeline/Stage/0/Tensor/Rank/{index}"]
     if adaptive:
         profile["adaptive"] = True
     if tensor_rank_weights is not None:
@@ -1139,7 +1148,7 @@ def validate_profile_structure(profile: dict, artifacts: dict) -> None:
     if "adaptive" in profile and type(profile["adaptive"]) is not bool:
         errors.append("adaptive")
     mode = profile.get("placementMode", "fixed")
-    if mode != "dynamic":
+    if mode not in ("dynamic", "fixed"):
         errors.append("placementMode")
     if "expectedTurns" in profile and (
         type(profile["expectedTurns"]) is not int or profile["expectedTurns"] <= 0
@@ -1147,7 +1156,7 @@ def validate_profile_structure(profile: dict, artifacts: dict) -> None:
         errors.append("expectedTurns")
     if "maxPolicyMs" in profile and (
         type(profile["maxPolicyMs"]) is not int
-        or not 0 < profile["maxPolicyMs"] <= 2000
+        or not 0 < profile["maxPolicyMs"] <= (2000 if profile.get("adaptive") else 60000)
     ):
         errors.append("maxPolicyMs")
     if "maxCandidates" in profile and (
@@ -1156,10 +1165,10 @@ def validate_profile_structure(profile: dict, artifacts: dict) -> None:
         errors.append("maxCandidates")
     if profile.get("requireResourceEvidence") is not True:
         errors.append("requireResourceEvidence")
-    if profile.get("placementScoreMode") not in ALLOWED_SCORE_MODES:
+    if mode == "dynamic" and profile.get("placementScoreMode") not in ALLOWED_SCORE_MODES:
         errors.append("placementScoreMode")
     calibration_row = profile.get("placementCalibration")
-    if profile.get("placementScoreMode") != "network-only" and (
+    if mode == "dynamic" and profile.get("placementScoreMode") != "network-only" and (
         not isinstance(calibration_row, dict) or calibration_row.get("path") not in artifacts
     ):
         errors.append("placementCalibration")
