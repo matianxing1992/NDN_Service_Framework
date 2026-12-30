@@ -83,9 +83,18 @@ bool
 NativeJointLayerResourceProfile::mayFitRole(const NativeJointProviderProfile& p) const
 {
   if (!p.acceptsRoles || !p.roleCpuMillicores || p.cpuMillicores < p.roleCpuMillicores ||
-      !p.hostMemoryBytes || !p.stagingBytes || p.hostMemoryBytes < p.runtimeMemoryBytes ||
+      !p.hostMemoryBytes || !p.stagingBytes ||
       !(p.prefillMsPerLayer > 0) || !(p.decodeMsPerLayer > 0))
     return false;
+  const bool isCuda = p.backend == "onnxruntime-cuda";
+  if (isCuda) {
+    if (p.deviceId.empty() || p.deviceId == "cpu" || p.deviceMemoryBytes == 0 ||
+        p.totalDeviceMemoryBytes < p.deviceMemoryBytes)
+      return false;
+  }
+  else if (p.hostMemoryBytes < p.runtimeMemoryBytes) {
+    return false;
+  }
   if (!sourceLimitBytes)
     return true;
 
@@ -147,6 +156,53 @@ NativeJointLayerResourceProfile::hostBytes(std::uint64_t layers,
   const auto source = checkedAdd(weight, fixed, "joint stage source bytes");
   const auto material = checkedAdd(source, assembled, "joint stage host bytes");
   return std::max(material, runtimeMemoryBytes);
+}
+
+std::uint64_t
+NativeJointLayerResourceProfile::deviceBytes(std::uint64_t layers,
+                                             std::uint64_t contextTokens,
+                                             bool isFirst, bool isLast,
+                                             double rankFraction) const
+{
+  if (layers > totalLayers)
+    throw std::invalid_argument("joint stage layer count exceeds the model");
+  if (!std::isfinite(rankFraction) || rankFraction <= 0.0 || rankFraction > 1.0)
+    throw std::invalid_argument("joint stage rank fraction is out of range");
+  const auto weight = static_cast<std::uint64_t>(
+    std::ceil(static_cast<double>(checkedMul(weightBytesPerLayer, layers,
+                                             "joint device weight bytes")) * rankFraction));
+  const auto kvFull = checkedMul(
+    checkedMul(kvBytesPerTokenFullModel, contextTokens, "joint device KV bytes"),
+    layers, "joint device KV bytes") / totalLayers;
+  const auto kv = static_cast<std::uint64_t>(std::ceil(static_cast<double>(kvFull) * rankFraction));
+  const auto fixed = checkedAdd(isFirst ? embeddingBytes : 0,
+                                isLast ? checkedAdd(headBytes, isFirst ? 0 : tiedHeadBytes,
+                                                    "joint device tied head bytes") : 0,
+                                "joint device fixed bytes");
+  auto base = weight;
+  base = checkedAdd(base, kv, "joint device bytes");
+  base = checkedAdd(base, fixed, "joint device bytes");
+  if (runtimeFixedDeviceBytes > 0) {
+    // Catalog-sourced runtimeFixedDeviceBytes already covers full runtime
+    // activation/workspace/transient overhead; do not double-count per-layer terms.
+    base = checkedAdd(base, runtimeFixedDeviceBytes, "joint device bytes");
+  }
+  else {
+    base = checkedAdd(base, checkedMul(activationBytesPerLayer, layers,
+                                       "joint device activation bytes"), "joint device bytes");
+    base = checkedAdd(base, checkedMul(workspaceBytesPerLayer, layers,
+                                       "joint device workspace bytes"), "joint device bytes");
+    base = checkedAdd(base, checkedMul(transientBytesPerLayer, layers,
+                                       "joint device transient bytes"), "joint device bytes");
+  }
+  const double headroom = (std::isfinite(deviceHeadroomFactor) && deviceHeadroomFactor >= 1.0)
+    ? deviceHeadroomFactor : 1.0;
+  const auto scaled = std::max(base,
+    static_cast<std::uint64_t>(std::ceil(static_cast<double>(base) * headroom)));
+  constexpr std::uint64_t kMiB = 1ULL << 20;
+  if (scaled > std::numeric_limits<std::uint64_t>::max() - (kMiB - 1))
+    throw std::overflow_error("joint device bytes overflow uint64");
+  return ((scaled + kMiB - 1) / kMiB) * kMiB;
 }
 
 std::string
@@ -289,6 +345,8 @@ struct Solver
       runtime.cpu = profile.cpuMillicores;
       runtime.host = profile.hostMemoryBytes;
       runtime.staging = profile.stagingBytes;
+      if (!std::isfinite(profile.rttMs) || profile.rttMs < 0)
+        throw std::invalid_argument("invalid joint requester RTT");
       if (profile.estimatedWaitMs &&
           (!std::isfinite(*profile.estimatedWaitMs) || *profile.estimatedWaitMs < 0.0))
         throw std::invalid_argument("joint coordinator provider wait estimate is invalid");
@@ -337,12 +395,13 @@ struct Solver
 
   std::optional<detail::RoleResidencyTier>
   anchorTier(std::size_t provider, std::uint64_t begin, std::uint64_t end,
-             std::uint64_t rank) const
+             std::uint64_t rank, std::size_t degree) const
   {
     const auto& providerName = providers[provider].profile->provider;
     std::optional<detail::RoleResidencyTier> best;
     for (const auto& anchor : request.anchors) {
       if (!anchor.provider.empty() && anchor.provider != providerName) continue;
+      if (anchor.degree != degree) continue;
       if (anchor.layerBegin != begin || anchor.layerEnd != end || anchor.rank != rank)
         continue;
       if (!best || static_cast<int>(anchor.tier) > static_cast<int>(*best))
@@ -365,7 +424,7 @@ struct Solver
       degIt->second.assembledMs : profile.assembledMs;
     const double warm = hasDeg && degIt->second.warmMs > 0.0 ?
       degIt->second.warmMs : profile.warmMs;
-    if (const auto tier = anchorTier(provider, begin, end, rank)) {
+    if (const auto tier = anchorTier(provider, begin, end, rank, degree)) {
       if (*tier == detail::RoleResidencyTier::EXACT_LOADED) {
         if (warm > 0.0) return warm;
         if (assembled > 0.0) return assembled;
@@ -411,6 +470,16 @@ struct Solver
     double maxWait = 0.0;
     bool allMeasuredDegree = stageProviders.size() > 1;
     double minMeasuredSyncMs = std::numeric_limits<double>::infinity();
+    // Tensor-parallel stages synchronize partial activations every layer and
+    // require a homogeneous execution backend within the stage. Pipeline and
+    // hybrid stages may freely mix CPU and CUDA across distinct stages.
+    if (stageProviders.size() > 1) {
+      const auto& firstBackend = providers[stageProviders.front()].profile->backend;
+      for (std::size_t r = 1; r < stageProviders.size(); ++r) {
+        if (providers[stageProviders[r]].profile->backend != firstBackend)
+          return false;
+      }
+    }
     for (std::size_t rank = 0; rank < stageProviders.size(); ++rank) {
       const auto provider = stageProviders[rank];
       if (provider >= providers.size()) return false;
@@ -440,7 +509,9 @@ struct Solver
       base = checkedAdd(base, checkedMul(layerProfile.transientBytesPerLayer, layers,
                                          "joint rank transient bytes"), "joint rank bytes");
       const auto fixed = checkedAdd(isFirst ? layerProfile.embeddingBytes : 0,
-                                    isLast ? layerProfile.headBytes : 0,
+                                    isLast ? checkedAdd(layerProfile.headBytes,
+                                                        isFirst ? 0 : layerProfile.tiedHeadBytes,
+                                                        "joint rank tied head bytes") : 0,
                                     "joint rank fixed bytes");
       base = checkedAdd(base, fixed, "joint rank bytes");
       const auto scaled = static_cast<std::uint64_t>(
@@ -457,7 +528,17 @@ struct Solver
                                                    layerProfile.assemblyLimitBytes);
       }
       const auto material = checkedAdd(source, assembled, "joint rank host bytes");
-      const auto host = std::max(material, profile.runtimeMemoryBytes);
+      const bool isCuda = profile.backend == "onnxruntime-cuda";
+      if (isCuda) {
+        const auto vramBytes = layerProfile.deviceBytes(
+          layers, static_cast<std::uint64_t>(std::ceil(contextTokens)),
+          isFirst, isLast, fraction);
+        if (vramBytes > profile.deviceMemoryBytes || vramBytes > profile.totalDeviceMemoryBytes)
+          return false;
+      }
+      // Match detail::roleHostMemoryCharge: CUDA runtime memory lives in VRAM,
+      // so host RAM carries only source + assembled material.
+      const auto host = isCuda ? material : std::max(material, profile.runtimeMemoryBytes);
       const auto cpu = profile.roleCpuMillicores;
       if (cpu == 0 || cpu > runtime.cpu || host > runtime.host ||
           assembled > runtime.staging)
@@ -584,6 +665,7 @@ struct Solver
     double prepare = 0.0;
     double wait = 0.0;
     double transfer = 0.0;
+    double control = 0.0;
     for (std::size_t s = 0; s < stages.size(); ++s) {
       const auto& stage = stages[s];
       const auto base = "stage-" + std::to_string(s);
@@ -598,7 +680,10 @@ struct Solver
         placement.rank = rank;
         placement.layerBegin = role.layerBegin;
         placement.layerEnd = role.layerEnd;
+        control = std::max(control, providers[role.providerIndex].profile->rttMs);
         placement.provider = providers[role.providerIndex].profile->provider;
+        placement.backend = providers[role.providerIndex].profile->backend;
+        placement.deviceId = providers[role.providerIndex].profile->deviceId;
         placement.cpuMillicores = role.cpu;
         placement.hostBytes = role.host;
         placement.stagingBytes = role.staging;
@@ -634,7 +719,7 @@ struct Solver
     candidate.estimatedPrefillMs = prefill;
     candidate.estimatedDecodeMs = decode * decodeSteps;
     candidate.estimatedTransferMs = transfer + feedback * decodeSteps;
-    const auto cost = amortizedPrepare + wait + prefill + decode * decodeSteps;
+    const auto cost = control + amortizedPrepare + wait + prefill + decode * decodeSteps;
     if (!std::isfinite(cost) || cost < 0.0) return {};
     candidate.estimatedCostMs = cost;
     return candidate;

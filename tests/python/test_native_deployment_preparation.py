@@ -1253,9 +1253,10 @@ class SourceCacheRepoOmissionTest(unittest.TestCase):
             splitter = config["requester"]["catalog"]["splitter"]
             self.assertEqual(splitter["tensor_rank_weights_by_role"],
                              {base: [3, 3, 2]})
+            # Two-layer fixture, including overlap during a TP rank switch.
             self.assertEqual([actor["parameters"]["runner-cache-entries"]
                               for actor in config["actors"] if actor["kind"] == "provider"],
-                             [10, 10, 10])
+                             [16, 16, 16])
             provider_roles = sorted(
                 role for actor in config["actors"] if actor["kind"] == "provider"
                 for role in actor["parameters"]["roles"].split(","))

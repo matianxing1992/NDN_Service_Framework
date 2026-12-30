@@ -167,7 +167,8 @@ def _number(value, field, minimum=None, maximum=None):
 # Spec 295 adaptive splitter catalog fields. The native planner owns layout
 # derivation; configuration only rejects a malformed profile before launch.
 ADAPTIVE_SCORE_MODE = "request-cost-v2"
-CALIBRATION_SCHEMAS = ("ndnsf-di-cpu-calibration-v1", "ndnsf-di-cpu-calibration-v2")
+CALIBRATION_SCHEMAS = ("ndnsf-di-cpu-calibration-v1", "ndnsf-di-cpu-calibration-v2",
+                       "ndnsf-di-hetero-calibration-v1")
 LAYER_RESOURCE_PROFILE_KEYS = frozenset({
     "layers", "hidden", "vocab", "weight_bytes", "embedding_bytes",
     "kv_bytes_per_token", "kv_bytes_at_ref_context", "ref_context_tokens",

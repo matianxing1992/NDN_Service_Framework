@@ -2539,10 +2539,11 @@ BOOST_AUTO_TEST_CASE(FreezesWholeRosterSnapshotWithBootTopologyAndLifetimeBindin
     {sampleB, sampleA}, cache, 1, 3200), std::invalid_argument);
   BOOST_CHECK_EQUAL(snapshot.value.at("plan_deadline_ms").get<std::uint64_t>(), 10000U);
   BOOST_CHECK_EQUAL(snapshot.capturedAtMs, 3200U);
-  // The 5 s Requester sample (3100 + 5000) expires before the Provider's
-  // 30 s telemetry budget, its signed rows (9000) and the plan (10000).
-  BOOST_CHECK_EQUAL(snapshot.expiresAtMs, 8100U);
-  BOOST_CHECK_EQUAL(snapshot.value.at("expires_at_ms").get<std::uint64_t>(), 8100U);
+  // With MAX_REQUESTER_SAMPLE_AGE_MS = 15 s (3100 + 15000 = 18100) and the
+  // Provider's 30 s budget (33000), the signed rows (9000) bind expiry ahead
+  // of the plan deadline (10000).
+  BOOST_CHECK_EQUAL(snapshot.expiresAtMs, 9000U);
+  BOOST_CHECK_EQUAL(snapshot.value.at("expires_at_ms").get<std::uint64_t>(), 9000U);
   BOOST_REQUIRE_EQUAL(snapshot.value.at("eligible_link_observations").size(), 1U);
   BOOST_CHECK_EQUAL(snapshot.value.at("eligible_link_observations")[0]
     .at("source_kind").get<std::string>(), "ACK_CACHE");

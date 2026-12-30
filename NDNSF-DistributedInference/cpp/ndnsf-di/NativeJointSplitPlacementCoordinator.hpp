@@ -66,6 +66,12 @@ struct NativeJointDegreeTiming
 struct NativeJointProviderProfile
 {
   std::string provider;
+  /** Execution backend and device selected from the admitted offer. */
+  std::string backend = "onnxruntime-cpu";
+  std::string deviceId = "cpu";
+  /** Available free and total device VRAM in bytes (CUDA only; 0 for CPU). */
+  std::uint64_t deviceMemoryBytes = 0;
+  std::uint64_t totalDeviceMemoryBytes = 0;
   /** CPU capacity of the Provider (advertised limit). */
   std::uint64_t cpuMillicores = 0;
   /** CPU millicores one role on this Provider charges (threads * 1000). */
@@ -82,6 +88,7 @@ struct NativeJointProviderProfile
   double warmMs = 0.0;
   /** Provider NIC capability; edges carry the measured directed sample. */
   double bandwidthMbps = 0.0;
+  /** Requester ACK RTT for control cost, separate from directed tensor edges. */
   double rttMs = 0.0;
   double lossRatio = 0.0;
   std::uint64_t queueDepth = 0;
@@ -124,6 +131,10 @@ struct NativeJointLayerResourceProfile
   std::uint64_t fixedBytes = 0;
   std::uint64_t embeddingBytes = 0;
   std::uint64_t headBytes = 0;
+  /** Weights shared between embedding and final-norm-head (e.g., tied lm_head).
+   * Charged to the final stage only when !isFirst to avoid double-counting on
+   * a whole-model stage. */
+  std::uint64_t tiedHeadBytes = 0;
   std::uint64_t perStageOverheadBytes = 0;
   /** Hidden-state bytes per token, used to price a cut tensor transfer. */
   std::uint64_t hiddenBytes = 0;
@@ -132,6 +143,10 @@ struct NativeJointLayerResourceProfile
   std::uint64_t sourceLimitBytes = 0;
   std::uint64_t assemblyLimitBytes = 0;
   std::uint64_t runtimePeakBytes = 0;
+  /** Fixed non-weight runtime device overhead (activation + workspace +
+   * transient) used when estimating per-stage CUDA VRAM demand. */
+  std::uint64_t runtimeFixedDeviceBytes = 0;
+  double deviceHeadroomFactor = 1.10;
 
   /** Necessary conditions for any rank, before choosing layers or probing links. */
   bool
@@ -148,6 +163,11 @@ struct NativeJointLayerResourceProfile
   hostBytes(std::uint64_t layers, std::uint64_t contextTokens,
             std::uint64_t runtimeMemoryBytes) const;
 
+  /** Estimated per-rank CUDA VRAM charge rounded up to whole MiB. */
+  std::uint64_t
+  deviceBytes(std::uint64_t layers, std::uint64_t contextTokens,
+              bool isFirst, bool isLast, double rankFraction = 1.0) const;
+
   void validate() const;
 };
 
@@ -160,6 +180,8 @@ struct NativeJointRolePlacement
   std::uint64_t layerBegin = 0;
   std::uint64_t layerEnd = 0;
   std::string provider;
+  std::string backend = "onnxruntime-cpu";
+  std::string deviceId = "cpu";
   std::uint64_t cpuMillicores = 0;
   std::uint64_t hostBytes = 0;
   std::uint64_t stagingBytes = 0;
@@ -203,6 +225,7 @@ struct NativeJointAnchor
   /** Empty matches any Provider (retained for backward compatibility). */
   std::string provider;
   detail::RoleResidencyTier tier = detail::RoleResidencyTier::EXACT_LOADED;
+  std::uint64_t degree = 1;
 };
 
 /** Inputs to one joint coordinator run.

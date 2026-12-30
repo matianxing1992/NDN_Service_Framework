@@ -10359,8 +10359,9 @@ def test_spec295_request_cost_v2_accepts_v2_calibration_and_turns(ops, minindn_d
     assert loaded["requester"]["request"]["placement_score_mode"] == "request-cost-v2"
     assert loaded["requester"]["request"]["expected_turns"] == 5
     assert loaded["requester"]["request"]["max_policy_ms"] == 2000
-    # A v1 calibration object and an empty legacy object stay valid.
-    for schema, raw in (("ndnsf-di-cpu-calibration-v1", None), (None, b"{}")):
+    # Native parsing owns row validation for both CPU and heterogeneous tables.
+    for schema, raw in (("ndnsf-di-hetero-calibration-v1", None),
+                        ("ndnsf-di-cpu-calibration-v1", None), (None, b"{}")):
         request["placement_calibration"] = _spec295_calibration(root, schema, raw)
         assert parser.load_deployment(write_config(root, config))[
             "requester"]["request"]["placement_calibration"]["sha256"].startswith("sha256:")

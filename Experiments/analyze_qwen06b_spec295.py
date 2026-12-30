@@ -129,7 +129,7 @@ def percentile_summary(values) -> dict:
         "p95": percentile(data, 95),
         "p99": percentile(data, 99),
         "max": max(data) if data else None,
-        "mean": round(statistics.fmean(data), 4) if data else None,
+        "mean": statistics.fmean(data) if data else None,
         "median": statistics.median(data) if data else None,
     }
 
@@ -155,8 +155,12 @@ def load_tier_a_dataset(path: Path) -> dict:
         if not line.strip():
             continue
         row = json.loads(line)
-        if row.get("schema") != "ndnsf-spec295-scenario-sample-v1":
+        if row.get("schema") not in ("ndnsf-spec295-scenario-sample-v1",
+                                     "ndnsf-spec295-hetero-scenario-v1",
+                                     "ndnsf-spec295-hetero-scenario-v2"):
             raise ValueError(f"{path}:{index + 1}: unexpected Tier A schema")
+        if row["scenario_id"] in rows:
+            raise ValueError(f"duplicate scenario {row['scenario_id']}")
         rows[row["scenario_id"]] = row
     return rows
 
@@ -841,7 +845,8 @@ def search_quality(rows, dataset):
     result = {}
     for group in ["all"] + sorted({r["split"] for r in joint.values()}):
         sample = {k: v for k, v in joint.items() if group == "all" or v["split"] == group}
-        valid = {k: v for k, v in sample.items() if v["status"] == "COMPLETE"}
+        valid = {k: v for k, v in sample.items() if v["status"] == "COMPLETE"
+                 and references[k]["status"] == "COMPLETE"}
         regret = {k: regret_value(v["cost_ms"], references[k]["cost_ms"])
                   for k, v in valid.items()}
         service = {k: regret_value(v["service_ms"], references[k]["service_ms"])
@@ -872,13 +877,18 @@ def search_quality(rows, dataset):
             parity_errors=sum(not v["lease_charge_parity"] for v in sample.values()),
             planning_ms=percentile_summary(v["planning_ms"] for v in sample.values()),
             regret=percentile_summary(regret.values()),
+            coverage_regret=percentile_summary(
+                regret_value(v["best_retained_ms"], references[k]["cost_ms"])
+                for k, v in valid.items()),
+            ranking_regret=percentile_summary(
+                regret_value(v["cost_ms"], v["best_retained_ms"]) for v in valid.values()),
             service_regret=percentile_summary(service.values()),
             service_spearman_across_scenarios=_spearman(
                 [(v["predicted_service_ms"], v["service_ms"]) for v in valid.values()]),
             worst_service=sorted(service.items(), key=lambda kv: -kv[1])[:5])
     changes = {}
     for sid, left in joint.items():
-        if not sid.startswith("capacity-") or not sid.endswith("-0"):
+        if not sid.startswith(("capacity-", "hetero-")) or not sid.endswith("-0"):
             continue
         right = joint.get(sid[:-1] + "1")
         if right is None:
@@ -1388,6 +1398,62 @@ def _self_test() -> int:
 # ---------------------------------------------------------------------------
 
 
+def analyze_hetero(dataset_path, results_path, calibration_path):
+    """Require complete, matching rows from one experiment before publishing metrics."""
+    dataset = load_tier_a_dataset(dataset_path)
+    rows = load_tier_a_results(results_path)
+    modes = {r["simulated_ranks"] for r in rows}
+    if not dataset or len(modes) != 1:
+        raise ValueError("empty dataset or mixed rank studies")
+    required = {"single", "pp-equal", "pp-3-equal", "pp-4-equal", ORACLE, "spec295-joint"}
+    if True in modes:
+        required.update(["tp-2-sym", "tp-2-asym"])
+    groups = {sid: {} for sid in dataset}
+    for row in rows:
+        sid, strategy = row["scenario_id"], row["strategy"]
+        if (sid not in dataset or strategy in groups[sid] or strategy not in required
+                or row["split"] != dataset[sid]["split"]):
+            raise ValueError(f"unexpected or repeated strategy at {sid}")
+        groups[sid][strategy] = row
+        if row["status"] == "COMPLETE":
+            if (not all(math.isfinite(row[k]) and row[k] > 0 for k in ("cost_ms", "service_ms"))
+                    or not math.isclose(row["cost_ms"], row["service_ms"] +
+                                        row["amortized_prepare_ms"], abs_tol=1e-6)):
+                raise ValueError(f"invalid preparation or service time at {sid}")
+    counts = {}
+    scopes = {}
+    for sid, group in groups.items():
+        if group.keys() != required:
+            raise ValueError(f"incomplete comparison at {sid}")
+        chosen, oracle = group["spec295-joint"], group[ORACLE]
+        if chosen["status"] != "COMPLETE":
+            continue
+        if (oracle["status"] == "COMPLETE" and not
+                oracle["cost_ms"] - 1e-5 <= chosen["best_retained_ms"] <= chosen["cost_ms"] + 1e-5):
+            raise ValueError(f"inconsistent optimum at {sid}")
+        devices = [dataset[sid]["resources"][i]["backend"] for i in chosen["layout"]["providers"]]
+        key = chosen["skeleton"] + "/" + "+".join(d.split("-")[-1] for d in devices)
+        counts[key] = counts.get(key, 0) + 1
+        scope = scopes.setdefault(dataset[sid]["split"], {"mixed": 0, "also_single": 0,
+                                                         "single_savings": []})
+        if len(set(devices)) > 1:
+            scope["mixed"] += 1
+            if group["single"]["status"] == "COMPLETE":
+                scope["also_single"] += 1
+                scope["single_savings"].append(1 - chosen["cost_ms"] / group["single"]["cost_ms"])
+    for scope in scopes.values():
+        scope["single_savings"] = percentile_summary(scope["single_savings"])
+    return dict(schema="spec295-hetero-results-v2", mixed_vs_single=scopes, simulated_ranks=True in modes,
+                sha256={p.name: hashlib.sha256(p.read_bytes()).hexdigest()
+                        for p in (dataset_path, results_path, calibration_path)},
+                scope="simulation only, GPU timings extrapolated from 0.6B",
+                units="ratios as fractions, times in ms",
+                reference="regret and coverage vs exhaustive, ranking vs best retained, "
+                          "service vs service component of total-cost optimum",
+                admission=admission_summary(rows), selected=counts,
+                quality=search_quality(rows, dataset))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -1398,6 +1464,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--dataset-dir", type=Path, default=DATASET_DIR,
                         help=f"fixture dataset dir (default {DATASET_DIR})")
+    parser.add_argument("--hetero-dataset", type=Path)
+    parser.add_argument("--calibration", type=Path)
     parser.add_argument("--qwen27b", action="store_true",
                         help="read the capacity study files from --dataset-dir")
     parser.add_argument("--tier-a-results", type=Path, default=None,
@@ -1416,6 +1484,13 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.self_test:
         return _self_test()
+    if args.hetero_dataset:
+        if not args.tier_a_results or not args.calibration:
+            parser.error("--hetero-dataset requires --calibration and --tier-a-results")
+        summary = analyze_hetero(args.hetero_dataset, args.tier_a_results, args.calibration)
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        return 0
     tier_a_results = args.tier_a_results
     if tier_a_results is None:
         tier_a_results = args.dataset_dir / ("main.jsonl" if args.qwen27b else "tier-a-results.jsonl")

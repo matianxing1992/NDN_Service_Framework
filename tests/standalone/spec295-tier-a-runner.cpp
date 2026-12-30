@@ -98,6 +98,10 @@ studyProfile(const NativePlacementCalibration& calibration)
   const uint64_t weight = large ? profile.sourceLimitBytes : kGiB;
   const uint64_t kv = large ? 165281792 : 134217728;
   profile.runtimePeakBytes = static_cast<uint64_t>((weight + 2 * kGiB + kv) * 1.1);
+  // Match catalog runtime fixed overhead (2 GiB in both qwen06b-full-catalog.json
+  // and 27B catalogs) without double-counting per-layer act/ws/tr terms.
+  profile.runtimeFixedDeviceBytes = 2ULL * kGiB;
+  profile.deviceHeadroomFactor = 1.10;
   profile.validate();
   return profile;
 }
@@ -136,7 +140,9 @@ buildEdges(const std::vector<NativeJointProviderProfile>& providers,
            double jitterMs,
            double lossRatio,
            double asymRatio,
-           const std::string& obsState)
+           const std::string& obsState,
+           double intraGpuBwMbps = 0.0,
+           double intraGpuDelayMs = 0.0)
 {
   std::map<std::pair<std::string, std::string>, NativeJointEdgeObservation> edges;
   const double p90Rtt = 2.0 * oneWayDelayMs + 1.28 * jitterMs;
@@ -145,6 +151,28 @@ buildEdges(const std::vector<NativeJointProviderProfile>& providers,
     for (std::size_t j = 0; j < providers.size(); ++j) {
       if (i == j)
         continue;
+      const bool splitSites = topology == "site-star";
+      const bool localSource = providers[i].backend == "onnxruntime-cpu";
+      const bool localTarget = providers[j].backend == "onnxruntime-cpu";
+      if (splitSites && localSource && localTarget) {
+        edges.emplace(std::make_pair(providers[i].provider, providers[j].provider),
+                      NativeJointEdgeObservation{1000, 0.2, 0, kDefaultWireOverhead, 4096, measured});
+        continue;
+      }
+      const bool bothCuda = intraGpuBwMbps > 0.0 &&
+        providers[i].backend == "onnxruntime-cuda" &&
+        providers[j].backend == "onnxruntime-cuda";
+      if (bothCuda) {
+        NativeJointEdgeObservation edge;
+        edge.bandwidthMbps = intraGpuBwMbps;
+        edge.rttMs = std::max(0.05, 2.0 * intraGpuDelayMs);
+        edge.lossRatio = 0.0;
+        edge.wireOverheadRatio = kDefaultWireOverhead;
+        edge.payloadBytes = 4096;
+        edge.measured = measured;
+        edges.emplace(std::make_pair(providers[i].provider, providers[j].provider), edge);
+        continue;
+      }
       double hops = topology == "star" ? 2.0 : 1.0;
       if (topology == "chain")
         hops = static_cast<double>(std::abs(static_cast<long>(i) - static_cast<long>(j)));
@@ -155,13 +183,13 @@ buildEdges(const std::vector<NativeJointProviderProfile>& providers,
       else if (topology == "near-far")
         hops = (i == 0 || j == 0) ? 1.0 : 2.0;
 
-      const bool reverse = i > j;
+      const bool reverse = splitSites ? !localSource && localTarget : i > j;
       const double dirBw = (reverse && (topology == "asymmetric" || asymRatio > 1.0))
                              ? std::max(0.5, bwMbps / asymRatio)
                              : bwMbps;
       NativeJointEdgeObservation edge;
       edge.bandwidthMbps = measured ? dirBw : std::max(1.0, dirBw * 0.5);
-      edge.rttMs = p90Rtt * hops;
+      edge.rttMs = p90Rtt * hops + (splitSites ? 0.2 : 0.0);
       edge.lossRatio = lossRatio;
       edge.wireOverheadRatio = kDefaultWireOverhead;
       edge.payloadBytes = 4096;
@@ -290,32 +318,74 @@ struct Reference
     const auto bound = (consumed * 29 + 19) / 20 + (32ULL << 20);
     const auto disk = std::min<uint64_t>(model.assemblyLimitBytes,
       std::max<uint64_t>({64ULL << 20, model.runtimePeakBytes, bound}));
+    const bool isCuda = p.backend == "onnxruntime-cuda";
+    if (isCuda) {
+      // Independent integer arithmetic for the study's 10% headroom and MiB rounding.
+      const auto kv = model.kvBytesPerTokenFullModel * (input.inputTokens + input.generatedTokens)
+                      * layers / model.totalLayers;
+      const auto bytes = consumed + (kv * weight + total - 1) / total + model.runtimeFixedDeviceBytes;
+      const auto vram = ((bytes * 11 + 10 * kMiB - 1) / (10 * kMiB)) * kMiB;
+      if (vram > p.deviceMemoryBytes || vram > p.totalDeviceMemoryBytes)
+        return false;
+    }
+    const auto minHost = isCuda ? (model.sourceLimitBytes + disk)
+                                : std::max(model.sourceLimitBytes + disk, p.runtimeMemoryBytes);
     return p.cpuMillicores >= p.roleCpuMillicores && p.stagingBytes >= disk &&
-           p.hostMemoryBytes >= std::max(model.sourceLimitBytes + disk, p.runtimeMemoryBytes);
+           p.hostMemoryBytes >= minHost;
   }
 
   double
-  evaluate(const Layout& plan) const
+  evaluate(const Layout& plan, double* amortized = nullptr) const
   {
     unsigned begin = 0;
     size_t offset = 0;
-    double ready = 0, elapsed = 0, wait = 0;
+    double ready = 0, elapsed = 0, wait = 0, control = 0;
     for (size_t i = 0; i < plan.ends.size(); ++i) {
       const auto degree = plan.degrees[i];
       const auto end = plan.ends[i];
       double transfer = 0, service = 0, collective = 0;
+      double baselineSync = std::numeric_limits<double>::infinity();
       const auto total = degree == 1 ? 1 : 1 + plan.secondWeight;
+      if (degree > 1) {
+        const auto& firstBackend = input.providers[plan.providers[offset]].backend;
+        for (unsigned rank = 1; rank < degree; ++rank) {
+          if (input.providers[plan.providers[offset + rank]].backend != firstBackend)
+            return std::numeric_limits<double>::infinity();
+        }
+      }
       for (unsigned rank = 0; rank < degree; ++rank) {
         const auto id = plan.providers[offset + rank];
         const auto weight = rank ? plan.secondWeight : 1;
         if (!fits(id, begin, end, weight, total))
           return std::numeric_limits<double>::infinity();
         const auto& p = input.providers[id];
-        ready = std::max(ready, p.coldMs);
-        const double queued = compute[id] * (end - begin) * weight / total *
-                              p.queueDepth / p.workerCount;
+        bool isWarm = false;
+        for (const auto& a : input.anchors) {
+          if (a.degree == degree && (a.provider.empty() || a.provider == p.provider) &&
+              a.layerBegin == begin && a.layerEnd == end && a.rank == rank &&
+              a.tier == detail::RoleResidencyTier::EXACT_LOADED) {
+            isWarm = true;
+            break;
+          }
+        }
+        control = std::max(control, p.rttMs);
+        auto duration = compute[id] * weight / total;
+        double setup = isWarm ? p.warmMs : p.coldMs;
+        if (degree > 1) {
+          const auto it = p.timingByDegree.find(degree);
+          if (it != p.timingByDegree.end()) {
+            const auto& timing = it->second;
+            setup = timing.coldMs;
+            duration = (timing.prefillMsPerLayer +
+                        (input.generatedTokens - 1) * timing.decodeMsPerLayer) *
+                       degree * weight / total + timing.tpSyncMs * input.generatedTokens;
+            baselineSync = std::min(baselineSync, timing.tpSyncMs);
+          }
+        }
+        ready = std::max(ready, setup);
+        const double queued = duration * (end - begin) * p.queueDepth / p.workerCount;
         wait = std::max(wait, p.estimatedWaitMs.value_or(queued));
-        service = std::max(service, compute[id] * weight / total);
+        service = std::max(service, duration);
         if (i != 0) {
           for (auto j = offset - plan.degrees[i - 1]; j < offset; ++j)
             transfer = std::max(transfer, forward[plan.providers[j]][id]);
@@ -323,11 +393,15 @@ struct Reference
         if (degree == 2)
           collective = std::max(collective, forward[id][plan.providers[offset + 1 - rank]]);
       }
+      if (std::isfinite(baselineSync))
+        collective = std::max(0.0, collective - baselineSync * input.generatedTokens);
       elapsed += transfer + (end - begin) * (service + collective);
       begin = end;
       offset += degree;
     }
-    return elapsed + wait + ready / input.expectedTurns +
+    if (amortized)
+      *amortized = ready / input.expectedTurns;
+    return control + elapsed + wait + ready / input.expectedTurns +
            feedback[plan.providers.back()][plan.providers.front()];
   }
 
@@ -540,12 +614,15 @@ main(int argc, char** argv)
       ++scenarios;
       const auto row = nativeParseJson(line);
       const auto scenarioId = row.at("scenario_id").get<std::string>();
-      const auto topology = row.at("topology").get<std::string>();
+      const bool paired = row.at("schema") == "ndnsf-spec295-hetero-scenario-v2";
+      const std::string topology = paired ? "site-star" : row.at("topology").get<std::string>();
       const auto& wl = row.at("workload");
       const auto inputTokens = wl.at("input_tokens").get<std::uint64_t>();
       const auto generatedTokens = wl.at("generated_tokens").get<std::uint64_t>();
       const auto contextTokens = wl.at("context_tokens").get<std::uint64_t>();
       const auto expectedTurns = wl.at("expected_turns").get<std::uint64_t>();
+      if (contextTokens != inputTokens + generatedTokens && paired)
+        throw std::invalid_argument("inconsistent study token counts");
       const auto& net = row.at("network");
       const double bwMbps = net.at("bandwidth_mbps").get<double>();
       const double delayMs = net.at("delay_ms").get<double>();
@@ -553,30 +630,42 @@ main(int argc, char** argv)
       const double jitterMs = net.at("jitter_ms").get<double>();
       const double asymRatio = parseAsymmetryRatio(net.at("asymmetry_ratio").get<std::string>());
       const auto obsState = net.at("observation_state").get<std::string>();
+      const double intraGpuBwMbps = net.value("intra_gpu_bandwidth_mbps", 0.0);
+      const double intraGpuDelayMs = net.value("intra_gpu_delay_ms", 0.0);
       auto rateSource = mapRateSource(obsState);
 
       std::vector<NativeJointProviderProfile> providers;
+      std::vector<NativeJointAnchor> anchors;
       std::string waitSource = "offer_estimated_wait_ms";
       bool sawNullWait = false;
       bool sawZeroWait = true;
       std::size_t pid = 0;
       for (const auto& res : row.at("resources")) {
+        const auto backend = res.value("backend", std::string("onnxruntime-cpu"));
+        const bool isCuda = backend == "onnxruntime-cuda";
+        const auto deviceId = res.value("device_id", isCuda ? std::string("cuda:0") : std::string("cpu"));
         const auto threads = res.at("cpu_threads").get<std::uint64_t>();
         const auto cpuMillicores = res.at("cpu_millicores").get<std::uint64_t>();
         const double throttled = res.at("cpu_throttled_ratio").get<double>();
         const auto hostBytes = static_cast<std::uint64_t>(res.at("host_memory_gib").get<double>() * kGiB);
         const auto stagingBytes = static_cast<std::uint64_t>(res.at("staging_gib").get<double>() * kGiB);
+        const auto devBytes = static_cast<std::uint64_t>(res.value("device_memory_gib", 0.0) * kGiB);
+        const auto totalDevBytes = static_cast<std::uint64_t>(res.value("total_device_memory_gib", 0.0) * kGiB);
         const auto queueDepth = res.at("queue_depth").get<std::uint64_t>();
 
-        const auto* bucket = calibration.timingFor(1, threads);
+        const auto* bucket = isCuda
+          ? calibration.timingFor("onnxruntime-cuda", 1, 1)
+          : calibration.timingFor("onnxruntime-cpu", 1, threads);
+        if (!bucket && !isCuda)
+          bucket = calibration.timingFor("onnxruntime-cpu", 1, 1);
         if (!bucket)
-          bucket = calibration.timingFor(1, 1);
-        if (!bucket)
-          throw std::runtime_error("calibration missing degree-1 fallback bucket");
+          throw std::runtime_error("calibration missing degree-1 bucket for backend: " + backend);
 
-        const double scale = detail::effectiveCpuQuotaScale(threads, cpuMillicores, throttled);
-        const double basePrefill = bucket->prefillMsPerLayer * bucket->threads / scale;
-        const double baseDecode = bucket->decodeMsPerLayer * bucket->threads / scale;
+        const double scale = isCuda ? 1.0 :
+          detail::effectiveCpuQuotaScale(threads, cpuMillicores, throttled);
+        const double mult = isCuda ? 1.0 : static_cast<double>(bucket->threads) / scale;
+        const double basePrefill = bucket->prefillMsPerLayer * mult;
+        const double baseDecode = bucket->decodeMsPerLayer * mult;
 
         double waitMs = 0.0;
         if (res.contains("estimated_wait_ms") && res.at("estimated_wait_ms").is_number()) {
@@ -591,25 +680,58 @@ main(int argc, char** argv)
 
         NativeJointProviderProfile p;
         p.provider = "/p/" + std::to_string(pid);
+        p.backend = backend;
+        p.deviceId = deviceId;
+        p.deviceMemoryBytes = devBytes;
+        if (isCuda && (!devBytes || devBytes > totalDevBytes))
+          throw std::invalid_argument("invalid available GPU memory");
+        p.totalDeviceMemoryBytes = totalDevBytes;
         p.cpuMillicores = cpuMillicores;
-        p.roleCpuMillicores = detail::roleCpuMillicores("onnxruntime-cpu",
-                                                        static_cast<std::uint32_t>(threads));
+        p.roleCpuMillicores = detail::roleCpuMillicores(
+          backend, static_cast<std::uint32_t>(isCuda ? 1 : threads));
         p.hostMemoryBytes = hostBytes;
         p.stagingBytes = stagingBytes;
-        p.runtimeMemoryBytes = (profile.runtimePeakBytes + kMiB - 1) / kMiB * kMiB;
+        p.runtimeMemoryBytes = isCuda ? 0ULL : (profile.runtimePeakBytes + kMiB - 1) / kMiB * kMiB;
         p.workerCount = res.value("worker_count", 1U);
         p.prefillMsPerLayer = basePrefill;
         p.decodeMsPerLayer = baseDecode;
         p.coldMs = bucket->coldMs;
         p.assembledMs = bucket->assembledMs;
         p.warmMs = bucket->warmMs;
-        p.bandwidthMbps = bwMbps;
-        p.rttMs = 2.0 * delayMs + 1.28 * jitterMs;
+        p.bandwidthMbps = res.value("nic_mbps", bwMbps);
+        if (paired) {
+          if (res.at("provider") != p.provider ||
+              res.at("site") != (isCuda ? "tiger" : "local") ||
+              (backend != "onnxruntime-cpu" && !isCuda))
+            throw std::invalid_argument("invalid study site or provider identity");
+          p.rttMs = 0.2 + (isCuda ? 2.0 * delayMs + 1.28 * jitterMs : 0.0);
+          // Explicit sensitivity assumptions. Never load these as production pilots.
+          const double factor = res.at("compute_time_factor").get<double>();
+          if (!std::isfinite(factor) || factor <= 0 || p.bandwidthMbps <= 0)
+            throw std::invalid_argument("invalid study throughput");
+          p.prefillMsPerLayer *= factor * (static_cast<double>(inputTokens) / 4.0);
+          p.decodeMsPerLayer *= factor;
+          if (opts.simulateRanks) {
+            const auto* tp = calibration.timingFor(backend, 2, threads);
+            if (!tp)
+              throw std::invalid_argument("missing TP-2 timing for study backend");
+            const double scaleTp = factor * (isCuda ? 1.0 : tp->threads / scale);
+            p.timingByDegree[2] = {
+              tp->prefillMsPerLayer * scaleTp * inputTokens / 4.0,
+              tp->decodeMsPerLayer * scaleTp, tp->coldMs, tp->assembledMs, tp->warmMs,
+              tp->tpSyncMs};
+          }
+        }
         p.lossRatio = lossRatio;
         p.queueDepth = queueDepth;
         if (res.contains("estimated_wait_ms") && res.at("estimated_wait_ms").is_number())
           p.estimatedWaitMs = waitMs;
-        p.cpuThrottledRatio = throttled;
+        p.cpuThrottledRatio = isCuda ? 0.0 : throttled;
+        if (res.value("residency", std::string("COLD")) == "EXACT_LOADED") {
+          anchors.push_back(NativeJointAnchor{
+            "stage-0", 0, profile.totalLayers, 0, p.provider,
+            detail::RoleResidencyTier::EXACT_LOADED});
+        }
         providers.push_back(p);
         ++pid;
       }
@@ -621,8 +743,9 @@ main(int argc, char** argv)
       NativeJointSplitPlacementRequest req;
       req.layerProfile = profile;
       req.providers = providers;
+      req.anchors = anchors;
       req.edges = buildEdges(providers, topology, bwMbps, delayMs, jitterMs,
-                             lossRatio, asymRatio, "complete");
+                             lossRatio, asymRatio, "complete", intraGpuBwMbps, intraGpuDelayMs);
       req.inputTokens = inputTokens;
       req.generatedTokens = generatedTokens;
       req.expectedTurns = expectedTurns;
@@ -631,7 +754,7 @@ main(int argc, char** argv)
       for (std::size_t i = 0; i < req.providers.size(); ++i) {
         auto& p = req.providers[i];
         const auto threads = row.at("resources").at(i).at("cpu_threads").get<std::uint64_t>();
-        const auto* bucket = calibration.timingFor(1, threads);
+        const auto* bucket = calibration.timingFor(p.backend, 1, threads);
         if (!bucket || bucket->providerCompute.empty())
           continue;
         const auto compute = bucket->computeFor(p.provider, threads, inputTokens,
@@ -643,12 +766,12 @@ main(int argc, char** argv)
       }
       req.maxCandidates = 8;
       req.maxPolicyMs = 2000;
-      if (!opts.simulateRanks) {
-        for (auto sk : NativeJointSplitPlacementCoordinator::defaultSkeletons(profile.totalLayers)) {
-          if (sk.mode == NativeJointSkeletonMode::SINGLE ||
-              sk.mode == NativeJointSkeletonMode::PIPELINE)
-            req.skeletons.push_back(sk);
-        }
+      // Match Reference::search exactly. Larger ranks need separate calibration.
+      for (const auto& sk : NativeJointSplitPlacementCoordinator::defaultSkeletons(profile.totalLayers)) {
+        const auto degree = *std::max_element(sk.stageTensorDegrees.begin(),
+                                              sk.stageTensorDegrees.end());
+        if (degree <= (opts.simulateRanks ? 2U : 1U))
+          req.skeletons.push_back(sk);
       }
       const auto start = std::chrono::steady_clock::now();
       if (obsState == "expired") {
@@ -664,14 +787,19 @@ main(int argc, char** argv)
       // hidden per-machine slowdown only after the native decision is frozen.
       auto truth = req;
       truth.providers = providers;
+      truth.anchors = anchors;
       truth.edges = buildEdges(providers, topology, bwMbps, delayMs, jitterMs,
-                               lossRatio, asymRatio, "complete");
+                               lossRatio, asymRatio, "complete", intraGpuBwMbps, intraGpuDelayMs);
       for (size_t i = 0; i < providers.size(); ++i) {
         const double factor = row.at("resources").at(i).value("execution_factor", 1.0);
         if (!std::isfinite(factor) || factor <= 0)
           throw std::invalid_argument("invalid execution factor");
         truth.providers[i].prefillMsPerLayer *= factor;
         truth.providers[i].decodeMsPerLayer *= factor;
+        for (auto& entry : truth.providers[i].timingByDegree) {
+          entry.second.prefillMsPerLayer *= factor;
+          entry.second.decodeMsPerLayer *= factor;
+        }
       }
       Reference ref(truth);
       ref.search(opts.simulateRanks);
@@ -691,9 +819,11 @@ main(int argc, char** argv)
         if (ok) {
           sample["layout"] = describe(best.layout);
           double setup = 0;
-          for (const auto id : best.layout.providers)
-            setup = std::max(setup, providers[id].coldMs);
-          sample["service_ms"] = best.cost - setup / expectedTurns;
+          ref.evaluate(best.layout, &setup);
+          if (setup > best.cost)
+            throw std::logic_error("amortized preparation exceeds total cost");
+          sample["amortized_prepare_ms"] = setup;
+          sample["service_ms"] = best.cost - setup;
         }
         if (planned) {
           sample["candidate_scores"] = scores;
@@ -733,10 +863,23 @@ main(int argc, char** argv)
         ++joint.count;
         for (const auto& role : candidate.roles) {
           const auto charge = detail::roleHostMemoryCharge(
-            profile.sourceLimitBytes, role.stagingBytes, "onnxruntime-cpu",
+            profile.sourceLimitBytes, role.stagingBytes, role.backend,
             (profile.runtimePeakBytes + kMiB - 1) / kMiB);
           parity &= charge && charge->hostBytes == role.hostBytes &&
                     charge->stagingBytes == role.stagingBytes;
+          if (role.backend == "onnxruntime-cuda") {
+            const auto found = std::find_if(req.providers.begin(), req.providers.end(),
+              [&](const auto& p) { return p.provider == role.provider; });
+            if (found != req.providers.end()) {
+              const double share = role.tensorDegree == 1 ? 1.0 :
+                static_cast<double>(role.rankWeight) / (1 + layout.secondWeight);
+              const auto vram = profile.deviceBytes(
+                role.layerEnd - role.layerBegin, inputTokens + generatedTokens,
+                role.layerBegin == 0, role.layerEnd == profile.totalLayers,
+                share);
+              parity &= (vram <= found->deviceMemoryBytes);
+            }
+          }
         }
         parity &= std::isfinite(cost);
       }

@@ -1528,6 +1528,218 @@ def generate_capacity_study(output_dir: Path, seed: int):
         dict(manifest, scenarios=probes, planned_boots=len(probes)), indent=2) + "\n")
 
 
+def generate_hetero_pairs(output_dir: Path, seed: int) -> None:
+    """Matched simulated changes. Device speed classes are assumptions, not model names."""
+    rng = random.Random(seed)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    axes = ("vram", "compute", "cpu", "bandwidth", "delay", "queue",
+            "residency", "gpu_count", "workload", "availability")
+    shapes = [(4, 4), (16, 16), (32, 128), (256, 32), (512, 256), (2048, 128)]
+
+    def peer(i, gpu):
+        threads = 1 if gpu else rng.choice([1, 2, 4, 8])
+        return dict(
+            provider=f"/p/{i}", site="tiger" if gpu else "local",
+            backend="onnxruntime-cuda" if gpu else "onnxruntime-cpu",
+            device_id="cuda:0" if gpu else "cpu",
+            device_memory_gib=rng.choice([10, 14, 16, 20, 23, 40]) if gpu else 0,
+            total_device_memory_gib=48 if gpu else 0,
+            cpu_threads=threads, cpu_millicores=threads * 1000,
+            cpu_throttled_ratio=0.0, host_memory_gib=64, staging_gib=64,
+            nic_mbps=10000 if gpu else 1000, worker_count=1, queue_depth=0,
+            estimated_wait_ms=0, residency="COLD",
+            compute_time_factor=rng.choice([0.65, 1.0, 1.6]) if gpu else 1.0,
+            execution_factor=rng.uniform(0.95, 1.05))
+
+    with (output_dir / "hetero-v2.jsonl").open("w", encoding="utf-8") as stream:
+        for pair in range(2000):
+            trial, axis_index = divmod(pair, len(axes))
+            axis = axes[axis_index]
+            split = "calibration" if trial < 120 else "validation" if trial < 160 else "heldout_test"
+            peers = [peer(0, False), peer(1, True)]
+            if axis not in ("gpu_count", "availability") and trial % 3:
+                peers.append(peer(2, trial % 3 == 1))
+            cpu, gpu = peers[:2]
+            if axis in ("compute", "queue", "residency"):
+                gpu["device_memory_gib"] = 40
+            if axis == "vram":
+                gpu["device_memory_gib"] = rng.choice([10, 16, 20])
+            if axis == "compute":
+                gpu["compute_time_factor"] = 0.5
+            if axis == "gpu_count":
+                gpu["device_memory_gib"] = rng.choice([12, 16, 20, 40])
+            if axis == "availability":
+                # Even pairs require an inter-site edge. Odd pairs lose the
+                # only feasible single-device option when VRAM is withdrawn.
+                cpu["host_memory_gib"] = 8 if trial % 2 else 40
+                gpu["device_memory_gib"] = 40 if trial % 2 else 16
+            net = dict(bandwidth_mbps=rng.choice([1, 10, 50, 200, 1000]),
+                       delay_ms=rng.choice([0.05, 1, 20, 100, 400]),
+                       loss_percent=rng.choice([0, 0.1, 1]), jitter_ms=rng.choice([0, 1, 5]),
+                       asymmetry_ratio=rng.choice(["1:1", "4:1"]),
+                       intra_gpu_bandwidth_mbps=rng.choice([1000, 10000]),
+                       intra_gpu_delay_ms=0.05, observation_state="complete")
+            if axis == "bandwidth":
+                net["bandwidth_mbps"] = 1
+            if axis == "delay":
+                net["delay_ms"] = 0.05
+            turns = rng.choice([1, 2, 5, 10])
+            shape = shapes[0] if axis == "workload" else rng.choice(shapes)
+            for side in range(2):
+                if side:
+                    if axis == "vram":
+                        gpu["device_memory_gib"] = 40
+                    elif axis == "compute":
+                        gpu["compute_time_factor"] = 2.0
+                    elif axis == "cpu":
+                        cpu["cpu_throttled_ratio"] = 0.75
+                    elif axis == "bandwidth":
+                        net["bandwidth_mbps"] = 1000
+                    elif axis == "delay":
+                        net["delay_ms"] = 400
+                    elif axis == "queue":
+                        gpu["estimated_wait_ms"] = rng.choice([1000, 10000, 60000, 180000])
+                    elif axis == "residency":
+                        gpu["residency"] = "EXACT_LOADED"
+                    elif axis == "gpu_count":
+                        peers.append(peer(2, True))
+                    elif axis == "workload":
+                        shape = shapes[1 + trial % (len(shapes) - 1)]
+                    elif trial % 2:
+                        gpu["device_memory_gib"] = 1
+                    else:
+                        net["observation_state"] = "expired"
+                row = dict(schema="ndnsf-spec295-hetero-scenario-v2",
+                           scenario_id=f"hetero-v2-{pair:04d}-{side}", split=split, suite=axis,
+                           topology="hybrid-star", provider_count=len(peers),
+                           workload=dict(input_tokens=shape[0], generated_tokens=shape[1],
+                                         context_tokens=sum(shape), expected_turns=turns),
+                           network=net, resources=peers)
+                stream.write(json.dumps(row, separators=(",", ":")) + "\n")
+
+
+def generate_hetero_gpu_study(output_dir: Path, seed: int) -> None:
+    """Generate 2,000 paired CPU + GPU heterogeneous 27B scenarios (1,000 pairs)."""
+    rng = random.Random(seed)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    gpu_tiers = [
+        ("rtx5000-16g", 16, [10, 14, 15]),
+        ("rtx6000-24g", 24, [14, 20, 23]),
+        ("h100-80g", 80, [16, 22, 48, 76]),
+    ]
+    with (output_dir / "hetero-gpu.jsonl").open("w", encoding="utf-8") as stream:
+        for pair in range(1000):
+            n = [2, 3, 4][pair % 3]
+            axis = pair % 8
+            peers = []
+            # Node 0 is always a local CPU Provider; Node 1 is always a remote GPU Provider.
+            peers.append(dict(
+                backend="onnxruntime-cpu", device_id="cpu",
+                device_tier="cpu-host",
+                device_memory_gib=0, total_device_memory_gib=0,
+                cpu_threads=4, cpu_millicores=4000,
+                cpu_throttled_ratio=rng.choice([0.0, 0.2, 0.5, 0.75]),
+                host_memory_gib=rng.choice([8, 39, 40, 41, 42, 44, 64]),
+                staging_gib=rng.choice([16, 24, 32, 64]),
+                worker_count=1, queue_depth=rng.choice([0, 1]),
+                estimated_wait_ms=rng.choice([0, 250, 2000]),
+                residency="COLD", execution_factor=rng.uniform(0.95, 1.05)))
+            tier_name, total_vram, free_choices = rng.choice(gpu_tiers)
+            peers.append(dict(
+                backend="onnxruntime-cuda", device_id="cuda:0",
+                device_tier=tier_name,
+                device_memory_gib=rng.choice(free_choices),
+                total_device_memory_gib=total_vram,
+                cpu_threads=1, cpu_millicores=4000,
+                cpu_throttled_ratio=0.0,
+                host_memory_gib=rng.choice([48, 64]),
+                staging_gib=64,
+                worker_count=1, queue_depth=rng.choice([0, 1]),
+                estimated_wait_ms=rng.choice([0, 250, 1000]),
+                residency="COLD", execution_factor=rng.uniform(0.95, 1.05)))
+            for _ in range(2, n):
+                if rng.random() < 0.5:
+                    tn, tv, fc = rng.choice(gpu_tiers)
+                    peers.append(dict(
+                        backend="onnxruntime-cuda", device_id="cuda:0",
+                        device_tier=tn,
+                        device_memory_gib=rng.choice(fc),
+                        total_device_memory_gib=tv,
+                        cpu_threads=1, cpu_millicores=4000,
+                        cpu_throttled_ratio=0.0,
+                        host_memory_gib=64, staging_gib=64,
+                        worker_count=1, queue_depth=rng.choice([0, 1]),
+                        estimated_wait_ms=rng.choice([0, 250, 1000]),
+                        residency="COLD", execution_factor=rng.uniform(0.95, 1.05)))
+                else:
+                    peers.append(dict(
+                        backend="onnxruntime-cpu", device_id="cpu",
+                        device_tier="cpu-host",
+                        device_memory_gib=0, total_device_memory_gib=0,
+                        cpu_threads=4, cpu_millicores=4000,
+                        cpu_throttled_ratio=rng.choice([0.0, 0.2, 0.5, 0.75]),
+                        host_memory_gib=rng.choice([8, 41, 64]),
+                        staging_gib=rng.choice([16, 32, 64]),
+                        worker_count=1, queue_depth=rng.choice([0, 1]),
+                        estimated_wait_ms=rng.choice([0, 250, 2000]),
+                        residency="COLD", execution_factor=rng.uniform(0.95, 1.05)))
+            # Keep baseline node 0 staging/memory ample enough for interesting pairs.
+            if axis in (0, 1, 2, 3, 4, 5):
+                peers[0]["host_memory_gib"] = rng.choice([41, 64])
+                peers[0]["staging_gib"] = 64
+            base_row = dict(
+                schema="ndnsf-spec295-hetero-scenario-v1",
+                split=("calibration" if pair < 600 else "validation" if pair < 800
+                       else "heldout_test"),
+                suite=f"H{axis + 1}",
+                topology="hybrid-star",
+                provider_count=n,
+                workload=dict(
+                    input_tokens=4, generated_tokens=4, context_tokens=8,
+                    expected_turns=rng.choice([1, 2, 5, 10])),
+                network=dict(
+                    bandwidth_mbps=rng.choice([10, 50, 200, 1000]),
+                    delay_ms=rng.choice([0.5, 5, 20, 50, 100]),
+                    loss_percent=rng.choice([0, 0.1, 1]),
+                    jitter_ms=rng.choice([0, 1, 5]),
+                    asymmetry_ratio=rng.choice(["1:1", "4:1"]),
+                    intra_gpu_bandwidth_mbps=rng.choice([1000, 10000]),
+                    intra_gpu_delay_ms=0.05,
+                    observation_state="complete"),
+                resources=peers)
+            for side in range(2):
+                row = json.loads(json.dumps(base_row))
+                if side == 1:
+                    rp = row["resources"]
+                    rn = row["network"]
+                    if axis == 0:
+                        rp[1]["device_tier"] = "h100-80g"
+                        rp[1]["total_device_memory_gib"] = 80
+                        rp[1]["device_memory_gib"] = 76
+                    elif axis == 1:
+                        rp[1]["backend"] = "onnxruntime-cpu"
+                        rp[1]["device_id"] = "cpu"
+                        rp[1]["device_tier"] = "cpu-host"
+                        rp[1]["device_memory_gib"] = 0
+                        rp[1]["total_device_memory_gib"] = 0
+                        rp[1]["cpu_threads"] = 4
+                    elif axis == 2:
+                        rn["bandwidth_mbps"] = 1000 if rn["bandwidth_mbps"] != 1000 else 10
+                    elif axis == 3:
+                        rn["delay_ms"] = 100 if rn["delay_ms"] < 50 else 0.5
+                    elif axis == 4:
+                        rp[1]["estimated_wait_ms"] = 5000
+                    elif axis == 5:
+                        rp[1]["residency"] = "EXACT_LOADED" if rp[1]["residency"] == "COLD" else "COLD"
+                    elif axis == 6:
+                        old = rp[0]["cpu_throttled_ratio"]
+                        rp[0]["cpu_throttled_ratio"] = 0.75 if old < 0.5 else 0.0
+                    else:
+                        rp.reverse()
+                row["scenario_id"] = f"hetero-{pair:04d}-{side}"
+                stream.write(json.dumps(row, separators=(",", ":")) + "\n")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Generate/check Spec 295 deterministic Tier A/Tier B fixtures."
@@ -1556,7 +1768,21 @@ def main(argv=None) -> int:
     )
     parser.add_argument("--qwen27b", action="store_true",
                         help="generate a paired 27B capacity study in a separate directory")
+    parser.add_argument("--hetero-gpu", action="store_true",
+                        help="generate 2,000 paired CPU+GPU heterogeneous 27B scenarios")
+    parser.add_argument("--hetero-v2", action="store_true",
+                        help="generate 4,000 matched CPU/GPU simulation rows")
     args = parser.parse_args(argv)
+    if args.hetero_v2:
+        if not args.output_dir or args.check or args.hetero_gpu or args.qwen27b:
+            parser.error("--hetero-v2 needs its own --output-dir")
+        generate_hetero_pairs(Path(args.output_dir), args.seed)
+        return 0
+    if args.hetero_gpu:
+        if not args.output_dir or args.check:
+            parser.error("--hetero-gpu requires --output-dir and cannot use --check")
+        generate_hetero_gpu_study(Path(args.output_dir), args.seed)
+        return 0
     if args.qwen27b:
         if not args.output_dir or args.check:
             parser.error("--qwen27b requires --output-dir and cannot use --check")

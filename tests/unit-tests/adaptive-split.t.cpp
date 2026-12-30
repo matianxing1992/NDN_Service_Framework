@@ -1,6 +1,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/NativeOnnxRecipeAssembler.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/NativeQwenPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-split.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeJointSplitPlacementCoordinator.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
@@ -1592,6 +1593,345 @@ BOOST_AUTO_TEST_CASE(JointCoordinatorWithMeasuredTpCalibrationSwitchesToSingleOn
   const auto wanRes = coordinator.run(wanReq);
   BOOST_REQUIRE(!wanRes.candidates.empty());
   BOOST_CHECK(wanRes.candidates.front().mode == NativeJointSkeletonMode::SINGLE);
+}
+
+BOOST_AUTO_TEST_CASE(HeteroCalibrationParsesCpuAndCudaBackendsAndRejectsInvalid)
+{
+  const std::string digest =
+    "sha256:5f6ebabfc1d433115bcffcf6e8e00717ba1680e9b52859ccb99776f749c1624c";
+  const NativeJson valid = nativeParseJson(NativeJson{
+    {"schema", "ndnsf-di-hetero-calibration-v1"},
+    {"unit", "ms"},
+    {"source_digest", digest},
+    {"precision", "int4"},
+    {"quantization", "b128"},
+    {"max_input_tokens", 128},
+    {"max_context_tokens", 1024},
+    {"result_ms", 1.0},
+    {"total_layers", 64},
+    {"backends", {
+      {"onnxruntime-cpu", {
+        {"device", "Xeon-W2295"},
+        {"rows", NativeJson::array({
+          {{"degree", 1}, {"threads", 4}, {"samples", 2},
+           {"cold_ms", 200000.0}, {"assembled_ms", 50000.0}, {"warm_ms", 100.0},
+           {"prefill_ms_per_layer", 45.0}, {"decode_ms_per_layer", 16.0}}})}}},
+      {"onnxruntime-cuda", {
+        {"device", "RTX-6000-24GB"},
+        {"rows", NativeJson::array({
+          {{"degree", 1}, {"threads", 1}, {"samples", 2},
+           {"cold_ms", 12000.0}, {"assembled_ms", 4000.0}, {"warm_ms", 20.0},
+           {"prefill_ms_per_layer", 2.5}, {"decode_ms_per_layer", 0.9},
+           {"provider_compute", NativeJson::array({
+             {{"provider", "/tiger/gpu/h100"}, {"input_tokens", 4}, {"generated_tokens", 24},
+              {"observed_at_ms", 1000}, {"expires_at_ms", 86401000},
+              {"prefill_ms_per_layer", 0.8}, {"decode_ms_per_layer", 0.3}}})}}})}}}}}}.dump());
+  const auto cal = NativePlacementCalibration::parse(valid);
+  BOOST_CHECK_EQUAL(cal.backend, "onnxruntime");
+  BOOST_CHECK(cal.supportsBackend("onnxruntime-cpu"));
+  BOOST_CHECK(cal.supportsBackend("onnxruntime-cuda"));
+  BOOST_CHECK(!cal.supportsBackend("onnxruntime-rocm"));
+  const auto* cpuT = cal.timingFor("onnxruntime-cpu", 1, 4);
+  const auto* cudaT = cal.timingFor("onnxruntime-cuda", 1, 1);
+  BOOST_REQUIRE(cpuT != nullptr);
+  BOOST_REQUIRE(cudaT != nullptr);
+  BOOST_CHECK_CLOSE(cpuT->prefillMsPerLayer, 45.0, 1e-6);
+  BOOST_CHECK_CLOSE(cudaT->prefillMsPerLayer, 2.5, 1e-6);
+  const auto h100 = cudaT->computeFor("/tiger/gpu/h100", 1, 4, 24, 2000);
+  BOOST_CHECK_CLOSE(h100.prefillMsPerLayer, 0.8, 1e-6);
+  // No cross-backend fallback.
+  BOOST_CHECK(cal.timingFor("onnxruntime-cuda", 2, 1) == nullptr);
+  // Unknown backend key is rejected.
+  auto bad = valid;
+  bad["backends"]["unknown-ep"] = valid["backends"]["onnxruntime-cuda"];
+  BOOST_CHECK_THROW(NativePlacementCalibration::parse(bad), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(JointCoordinatorPrefersRemoteGpuOnFastLinkAndLocalCpuOnSlowWan)
+{
+  constexpr std::uint64_t GiB = 1ULL << 30;
+  NativeJointSplitPlacementRequest req;
+  req.layerProfile.totalLayers = 64;
+  req.layerProfile.weightBytesPerLayer = 200ULL << 20;
+  req.layerProfile.embeddingBytes = 4ULL * GiB;
+  req.layerProfile.headBytes = 640ULL << 20;
+  req.layerProfile.kvBytesPerTokenFullModel = 131072ULL;
+  req.layerProfile.runtimeFixedDeviceBytes = 2ULL * GiB;
+  req.layerProfile.hiddenBytes = 5120ULL * sizeof(float);
+  req.inputTokens = 16;
+  req.generatedTokens = 32;
+  req.expectedTurns = 10;
+  req.maxCandidates = 4;
+  req.maxPolicyMs = 1000.0;
+  req.skeletons = {
+    {NativeJointSkeletonMode::SINGLE, 1, {1}, {}},
+    {NativeJointSkeletonMode::PIPELINE, 2, {1, 1}, {}}};
+
+  NativeJointProviderProfile cpu;
+  cpu.provider = "/local/cpu";
+  cpu.backend = "onnxruntime-cpu";
+  cpu.deviceId = "cpu";
+  cpu.cpuMillicores = 8000;
+  cpu.roleCpuMillicores = 4000;
+  cpu.hostMemoryBytes = 64ULL * GiB;
+  cpu.stagingBytes = 80ULL * GiB;
+  cpu.runtimeMemoryBytes = 24ULL * GiB;
+  cpu.prefillMsPerLayer = 40.0;
+  cpu.decodeMsPerLayer = 15.0;
+  cpu.coldMs = 20000.0;
+  cpu.estimatedWaitMs = 0.0;
+
+  NativeJointProviderProfile gpu;
+  gpu.provider = "/tiger/gpu";
+  gpu.backend = "onnxruntime-cuda";
+  gpu.deviceId = "cuda:0";
+  gpu.cpuMillicores = 4000;
+  gpu.roleCpuMillicores = 1000;
+  gpu.hostMemoryBytes = 64ULL * GiB;
+  gpu.stagingBytes = 80ULL * GiB;
+  gpu.deviceMemoryBytes = 76ULL * GiB;
+  gpu.totalDeviceMemoryBytes = 80ULL * GiB;
+  gpu.prefillMsPerLayer = 1.5;
+  gpu.decodeMsPerLayer = 0.6;
+  gpu.coldMs = 10000.0;
+  gpu.estimatedWaitMs = 0.0;
+
+  req.providers = {cpu, gpu};
+  req.edges[{"/local/cpu", "/tiger/gpu"}] = {1000.0, 1.0, 0.0, 1.25, 4096, true};
+  req.edges[{"/tiger/gpu", "/local/cpu"}] = {1000.0, 1.0, 0.0, 1.25, 4096, true};
+
+  NativeJointSplitPlacementCoordinator coordinator(4, 16);
+  const auto fast = coordinator.run(req);
+  BOOST_REQUIRE(!fast.candidates.empty());
+  BOOST_CHECK(fast.candidates.front().mode == NativeJointSkeletonMode::SINGLE);
+  BOOST_CHECK_EQUAL(fast.candidates.front().stageProviders.front(), "/tiger/gpu");
+  BOOST_CHECK_EQUAL(fast.candidates.front().roles.front().backend, "onnxruntime-cuda");
+  BOOST_CHECK_EQUAL(fast.candidates.front().roles.front().deviceId, "cuda:0");
+
+  // Keep capacity, throughput and queue fixed. Only the Requester RTT changes.
+  auto close = req;
+  close.providers[0].prefillMsPerLayer = 2.0;
+  close.providers[0].decodeMsPerLayer = 0.7;
+  close.providers[0].coldMs = gpu.coldMs;
+  NativeOfferBindingContext context;
+  auto& snapshot = context.placementObservationSnapshot;
+  snapshot = NativeJson::object();
+  for (const auto& p : close.providers) {
+    snapshot["provider_offers"].push_back({{"provider", p.provider}, {"boot_epoch", "boot"}});
+    snapshot["requester_provider_samples"].push_back({{"provider", p.provider},
+      {"sample", {{"provider", p.provider}, {"kind", "ACK_RTT"}, {"peer_boot_epoch", "boot"},
+                  {"observed_at_ms", 100U}, {"rtt_ms", 1.0}}}});
+  }
+  bindJointPlacementLinks(close, context, 101);
+  const auto lowDelay = coordinator.run(close);
+  BOOST_REQUIRE(!lowDelay.candidates.empty());
+  BOOST_CHECK_EQUAL(lowDelay.candidates.front().stageProviders.front(), gpu.provider);
+  snapshot["requester_provider_samples"][1]["sample"]["rtt_ms"] = 800.0;
+  bindJointPlacementLinks(close, context, 101);
+  const auto highDelay = coordinator.run(close);
+  BOOST_REQUIRE(!highDelay.candidates.empty());
+  BOOST_CHECK_EQUAL(highDelay.candidates.front().stageProviders.front(), cpu.provider);
+  snapshot["requester_provider_samples"][1]["sample"]["peer_boot_epoch"] = "old";
+  bindJointPlacementLinks(close, context, 101);
+  BOOST_CHECK_EQUAL(close.providers[1].rttMs, 0.0);
+  BOOST_CHECK_EQUAL(close.providers[0].rttMs, 0.0);
+
+  // When GPU is heavily queued (60s wait), local CPU wins cleanly.
+  req.providers[1].estimatedWaitMs = 60000.0;
+  const auto queued = coordinator.run(req);
+  BOOST_REQUIRE(!queued.candidates.empty());
+  BOOST_CHECK(queued.candidates.front().mode == NativeJointSkeletonMode::SINGLE);
+  BOOST_CHECK_EQUAL(queued.candidates.front().stageProviders.front(), "/local/cpu");
+  BOOST_CHECK_EQUAL(queued.candidates.front().roles.front().backend, "onnxruntime-cpu");
+}
+
+BOOST_AUTO_TEST_CASE(JointCoordinatorSplitsGpuPlusCpuPipelineWhenGpuVramTight)
+{
+  constexpr std::uint64_t GiB = 1ULL << 30;
+  NativeJointSplitPlacementRequest req;
+  req.layerProfile.totalLayers = 64;
+  req.layerProfile.weightBytesPerLayer = 200ULL << 20;
+  req.layerProfile.embeddingBytes = 4ULL * GiB;
+  req.layerProfile.headBytes = 640ULL << 20;
+  req.layerProfile.kvBytesPerTokenFullModel = 131072ULL;
+  req.layerProfile.runtimeFixedDeviceBytes = 2ULL * GiB;
+  req.layerProfile.deviceHeadroomFactor = 1.10;
+  req.layerProfile.hiddenBytes = 5120ULL * sizeof(float);
+  req.inputTokens = 16;
+  req.generatedTokens = 16;
+  req.expectedTurns = 4;
+  req.maxCandidates = 4;
+  req.maxPolicyMs = 1000.0;
+  req.skeletons = {
+    {NativeJointSkeletonMode::SINGLE, 1, {1}, {}},
+    {NativeJointSkeletonMode::PIPELINE, 2, {1, 1}, {}},
+    {NativeJointSkeletonMode::TENSOR_PARALLEL, 1, {2}, {{1, 1}}}};
+
+  // Local CPU is tight too (cannot hold all 64 layers alone), GPU has 14 GiB free VRAM
+  // (cannot hold full ~21 GiB model, CAN hold a substantial layer prefix/suffix).
+  NativeJointProviderProfile cpu;
+  cpu.provider = "/local/cpu";
+  cpu.backend = "onnxruntime-cpu";
+  cpu.deviceId = "cpu";
+  cpu.cpuMillicores = 8000;
+  cpu.roleCpuMillicores = 4000;
+  cpu.hostMemoryBytes = 30ULL * GiB;
+  cpu.stagingBytes = 40ULL * GiB;
+  cpu.runtimeMemoryBytes = 12ULL * GiB;
+  cpu.prefillMsPerLayer = 40.0;
+  cpu.decodeMsPerLayer = 15.0;
+  cpu.coldMs = 15000.0;
+  cpu.estimatedWaitMs = 0.0;
+
+  NativeJointProviderProfile gpu;
+  gpu.provider = "/tiger/rtx5000";
+  gpu.backend = "onnxruntime-cuda";
+  gpu.deviceId = "cuda:0";
+  gpu.cpuMillicores = 4000;
+  gpu.roleCpuMillicores = 1000;
+  gpu.hostMemoryBytes = 64ULL * GiB;
+  gpu.stagingBytes = 80ULL * GiB;
+  gpu.deviceMemoryBytes = 14ULL * GiB;
+  gpu.totalDeviceMemoryBytes = 16ULL * GiB;
+  gpu.prefillMsPerLayer = 2.0;
+  gpu.decodeMsPerLayer = 0.8;
+  gpu.coldMs = 8000.0;
+  gpu.estimatedWaitMs = 0.0;
+
+  req.providers = {cpu, gpu};
+  req.edges[{"/local/cpu", "/tiger/rtx5000"}] = {500.0, 2.0, 0.0, 1.25, 4096, true};
+  req.edges[{"/tiger/rtx5000", "/local/cpu"}] = {500.0, 2.0, 0.0, 1.25, 4096, true};
+
+  NativeJointSplitPlacementCoordinator coordinator(4, 16);
+  const auto res = coordinator.run(req);
+  BOOST_REQUIRE(!res.candidates.empty());
+  // TP-2 must never mix CPU and CUDA.
+  for (const auto& cand : res.candidates)
+    BOOST_CHECK(cand.mode != NativeJointSkeletonMode::TENSOR_PARALLEL);
+  // Winning candidate must be heterogeneous GPU+CPU PP-2, and GPU stays strictly within 14 GiB VRAM.
+  const auto& best = res.candidates.front();
+  BOOST_CHECK(best.mode == NativeJointSkeletonMode::PIPELINE);
+  BOOST_REQUIRE_EQUAL(best.roles.size(), 2U);
+  BOOST_CHECK_NE(best.roles[0].backend, best.roles[1].backend);
+  for (const auto& r : best.roles) {
+    if (r.backend == "onnxruntime-cuda") {
+      const auto need = req.layerProfile.deviceBytes(
+        r.layerEnd - r.layerBegin, 32, r.layerBegin == 0, r.layerEnd == 64, 1.0);
+      BOOST_CHECK_LE(need, 14ULL * GiB);
+    }
+  }
+}
+
+BOOST_AUTO_TEST_CASE(GpuProviderScopedResidencyAnchorPricesWarmWithoutRelaxingVram)
+{
+  constexpr std::uint64_t GiB = 1ULL << 30;
+  NativeJointSplitPlacementRequest req;
+  req.layerProfile.totalLayers = 8;
+  req.layerProfile.weightBytesPerLayer = 1ULL << 30;
+  req.layerProfile.embeddingBytes = 1ULL << 30;
+  req.layerProfile.headBytes = 512ULL << 20;
+  req.layerProfile.runtimeFixedDeviceBytes = 512ULL << 20;
+  req.layerProfile.deviceHeadroomFactor = 1.10;
+  req.layerProfile.hiddenBytes = 1024;
+  req.inputTokens = 4;
+  req.generatedTokens = 2;
+  req.expectedTurns = 1;
+  req.maxCandidates = 4;
+  req.maxPolicyMs = 1000.0;
+  req.skeletons = {{NativeJointSkeletonMode::SINGLE, 1, {1}, {}}};
+
+  auto makeGpu = [&](const std::string& id, std::uint64_t freeGiB) {
+    NativeJointProviderProfile p;
+    p.provider = id;
+    p.backend = "onnxruntime-cuda";
+    p.deviceId = "cuda:0";
+    p.cpuMillicores = 4000;
+    p.roleCpuMillicores = 1000;
+    p.hostMemoryBytes = 64ULL * GiB;
+    p.stagingBytes = 64ULL * GiB;
+    p.deviceMemoryBytes = freeGiB * GiB;
+    p.totalDeviceMemoryBytes = 24ULL * GiB;
+    p.prefillMsPerLayer = 2.0;
+    p.decodeMsPerLayer = 1.0;
+    p.coldMs = 1000.0;
+    p.assembledMs = 300.0;
+    p.warmMs = 5.0;
+    p.estimatedWaitMs = 0.0;
+    return p;
+  };
+  req.providers = {makeGpu("/gpu/a", 20), makeGpu("/gpu/b", 20)};
+  NativeJointSplitPlacementCoordinator coordinator(4, 16);
+  const std::vector<NativeJointAnchor> warmB{
+    {"stage-0", 0, 8, 0, "/gpu/b", detail::RoleResidencyTier::EXACT_LOADED}};
+  const auto pickB = coordinator.solve(req, req.skeletons.front(), warmB);
+  BOOST_REQUIRE(pickB);
+  BOOST_CHECK_EQUAL(pickB->stageProviders.front(), "/gpu/b");
+  BOOST_CHECK_CLOSE(pickB->estimatedPrepareMs, 5.0, 1e-6);
+
+  // Shrink /gpu/b free VRAM below required cold deviceBytes: warm anchor must NOT bypass VRAM limit.
+  req.providers[1].deviceMemoryBytes = 4ULL * GiB;
+  const auto pickA = coordinator.solve(req, req.skeletons.front(), warmB);
+  BOOST_REQUIRE(pickA);
+  BOOST_CHECK_EQUAL(pickA->stageProviders.front(), "/gpu/a");
+  BOOST_CHECK_CLOSE(pickA->estimatedPrepareMs, 1000.0, 1e-6);
+}
+
+BOOST_AUTO_TEST_CASE(HeteroLeaseChargeSeparatesCudaVramFromHostRamAndRejectsMissingVram)
+{
+  constexpr std::uint64_t MiB = 1ULL << 20;
+  NativeSelectionRoleV3 cudaRole;
+  cudaRole.role = "/LLM/Pipeline/Stage/0";
+  cudaRole.backend = "onnxruntime-cuda";
+  cudaRole.deviceSet = {"cuda:0"};
+  cudaRole.maxSourceBytes = 2000 * MiB;
+  cudaRole.maxAssembledBytes = 3000 * MiB;
+  cudaRole.requiredDeviceMemoryMb = 12000;
+  const auto charge = nativeLeaseResourceCharge(cudaRole, 1);
+  // CUDA runtime memory lives in VRAM, so hostBytes = source + assembled (5000 MiB).
+  BOOST_CHECK_EQUAL(charge.hostBytes, 5000ULL * MiB);
+  BOOST_CHECK_EQUAL(charge.stagingBytes, 3000ULL * MiB);
+  BOOST_CHECK_EQUAL(charge.cpuMillicores, 1000ULL);
+  BOOST_REQUIRE_EQUAL(charge.deviceMemoryMiB.size(), 1U);
+  BOOST_CHECK_EQUAL(charge.deviceMemoryMiB.at("cuda:0"), 12000ULL);
+
+  // CPU role keeps hostBytes = max(source + assembled, runtimeMemory).
+  auto cpuRole = cudaRole;
+  cpuRole.backend = "onnxruntime-cpu";
+  cpuRole.deviceSet.clear();
+  const auto cpuCharge = nativeLeaseResourceCharge(cpuRole, 4);
+  BOOST_CHECK_EQUAL(cpuCharge.hostBytes, 12000ULL * MiB);
+  BOOST_CHECK_EQUAL(cpuCharge.cpuMillicores, 4000ULL);
+  BOOST_CHECK(cpuCharge.deviceMemoryMiB.empty());
+}
+
+BOOST_AUTO_TEST_CASE(DeviceBytesDoesNotDoubleCountRuntimeFixedOverPerLayer)
+{
+  constexpr std::uint64_t MiB = 1ULL << 20;
+  NativeJointLayerResourceProfile profile;
+  profile.totalLayers = 28;
+  profile.weightBytesPerLayer = 10ULL * MiB;
+  profile.embeddingBytes = 100ULL * MiB;
+  profile.headBytes = 0;
+  profile.kvBytesPerTokenFullModel = 0;
+  profile.activationBytesPerLayer = 1ULL * MiB;
+  profile.workspaceBytesPerLayer = 2ULL * MiB;
+  profile.transientBytesPerLayer = 1ULL * MiB;
+  profile.deviceHeadroomFactor = 1.0;
+
+  // Without runtimeFixedDeviceBytes, per-layer act/ws/tr sum to 28 * 4 = 112 MiB.
+  BOOST_CHECK_EQUAL(profile.deviceBytes(28, 32, true, true, 1.0), (280ULL + 100ULL + 112ULL) * MiB);
+
+  // With runtimeFixedDeviceBytes set, per-layer act/ws/tr are NOT added on top.
+  profile.runtimeFixedDeviceBytes = 2048ULL * MiB;
+  BOOST_CHECK_EQUAL(profile.deviceBytes(28, 32, true, true, 1.0), (280ULL + 100ULL + 2048ULL) * MiB);
+
+  // Tied embedding/lm_head weights are charged to a split final stage (!isFirst && isLast),
+  // never double-counted on a whole-model stage (isFirst && isLast).
+  profile.tiedHeadBytes = 600ULL * MiB;
+  BOOST_CHECK_EQUAL(profile.deviceBytes(28, 32, true, true, 1.0), (280ULL + 100ULL + 2048ULL) * MiB);
+  BOOST_CHECK_EQUAL(profile.deviceBytes(14, 32, true, false, 1.0), (140ULL + 100ULL + 2048ULL) * MiB);
+  BOOST_CHECK_EQUAL(profile.deviceBytes(14, 32, false, true, 1.0), (140ULL + 600ULL + 2048ULL) * MiB);
+  BOOST_CHECK_EQUAL(MAX_REQUESTER_SAMPLE_AGE_MS, 15000ULL);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

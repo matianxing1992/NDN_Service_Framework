@@ -2022,7 +2022,7 @@ std::optional<double> requesterAckRttMs(
     const auto captured = jsonUnsigned(sample.at("observed_at_ms"));
     const auto rtt = jsonPositiveNumber(sample.at("rtt_ms"));
     if (captured && *captured != 0 && *captured <= nowMs &&
-        nowMs - *captured <= 5000 && rtt)
+        nowMs - *captured <= MAX_REQUESTER_SAMPLE_AGE_MS && rtt)
       return rtt;
   }
   return std::nullopt;
@@ -2295,7 +2295,7 @@ estimateRequestCost(const NativePlacementCostInput& input, const V4BeamState& st
     if (v2Cost) {
       const auto v2Role = costModel->roles.find(role);
       if (v2Role == costModel->roles.end() || !v2Role->second.timing ||
-          choice.backend != profile.backend ||
+          !profile.supportsBackend(choice.backend) ||
           contract.layerEnd <= contract.layerBegin) {
         makeUnscoreable(result, "COMPUTE_BUCKET_UNKNOWN");
         continue;
@@ -2757,6 +2757,23 @@ bindJointPlacementLinks(NativeJointSplitPlacementRequest& request,
     rtts.emplace(row.at("dst_provider"), row.at("src_provider"));
 
   const auto& snapshot = context.placementObservationSnapshot;
+  // Match the final V4 control term before retaining only one Single candidate.
+  // With partial samples, leave the comparison to V4 instead of rewarding a missing RTT.
+  if (snapshot.contains("provider_offers") && snapshot.at("provider_offers").is_array()) {
+    std::map<std::string, double> control;
+    for (const auto& offer : snapshot.at("provider_offers")) {
+      const auto name = offer.value("provider", std::string{});
+      const auto boot = offer.value("boot_epoch", std::string{});
+      if (!boot.empty()) {
+        if (const auto rtt = requesterAckRttMs(snapshot, name, boot, nowMs))
+          control.emplace(name, *rtt);
+      }
+    }
+    const bool complete = std::all_of(request.providers.begin(), request.providers.end(),
+      [&](const auto& p) { return control.count(p.provider) != 0; });
+    for (auto& p : request.providers)
+      p.rttMs = complete ? control.at(p.provider) : 0.0;
+  }
   Bundle selected;
   request.edges.clear();
   if (request.generatedTokens == 0)
@@ -2968,6 +2985,35 @@ NativePlacementCalibration::timingFor(std::uint64_t degree, std::uint64_t thread
   return nullptr;
 }
 
+const NativePlacementCalibration::Timing*
+NativePlacementCalibration::timingFor(std::string_view concreteBackend,
+                                      std::uint64_t degree, std::uint64_t threads) const
+{
+  const auto backendIt = byBackendDegreeAndThreads.find(std::string(concreteBackend));
+  if (backendIt != byBackendDegreeAndThreads.end()) {
+    const auto& table = backendIt->second;
+    if (const auto exact = table.find({degree, threads}); exact != table.end())
+      return &exact->second;
+    if (const auto single = table.find({degree, 1}); single != table.end())
+      return &single->second;
+    return nullptr;
+  }
+  // Legacy fallback only when no multi-backend map was populated for this backend.
+  if (byBackendDegreeAndThreads.empty() && concreteBackend == backend)
+    return timingFor(degree, threads);
+  return nullptr;
+}
+
+bool
+NativePlacementCalibration::supportsBackend(std::string_view concreteBackend) const
+{
+  if (concreteBackend == "onnxruntime")
+    return !byBackendDegreeAndThreads.empty() || !byDegreeAndThreads.empty() || !byDegree.empty();
+  if (byBackendDegreeAndThreads.count(std::string(concreteBackend)) != 0)
+    return true;
+  return byBackendDegreeAndThreads.empty() && concreteBackend == backend;
+}
+
 NativePlacementCalibration
 NativePlacementCalibration::parse(const NativeJson& value)
 {
@@ -2982,11 +3028,169 @@ NativePlacementCalibration::parse(const NativeJson& value)
       throw std::invalid_argument("invalid placement calibration duration");
     return *number;
   };
-  if (!value.is_object() || !value.contains("schema") || !value.at("schema").is_string() ||
-      (value.at("schema") != "ndnsf-di-cpu-calibration-v1" &&
-       value.at("schema") != "ndnsf-di-cpu-calibration-v2"))
+  const auto parseV2Rows = [&](const NativeJson& rows, const std::string& rowBackend,
+                               std::uint64_t totalLayers, std::uint64_t maxInputTokens,
+                               std::uint64_t maxContextTokens, bool allowHeteroCompute,
+                               std::size_t& measuredCount,
+                               std::map<std::pair<std::uint64_t, std::uint64_t>, Timing>& out) {
+    if (!rows.is_array() || rows.empty() || rows.size() > 1024)
+      throw std::invalid_argument("invalid placement calibration schema");
+    for (const auto& row : rows) {
+      if (!row.is_object())
+        throw std::invalid_argument("invalid or duplicate placement calibration row");
+      static const std::set<std::string> required{"degree", "threads", "samples", "cold_ms",
+        "assembled_ms", "warm_ms", "prefill_ms_per_layer", "decode_ms_per_layer"};
+      static const std::set<std::string> optional{
+        "embedding_ms", "head_ms", "tp_sync_ms", "pipeline_cold_ms", "provider_compute"};
+      if (row.size() < required.size() || row.size() > required.size() + optional.size())
+        throw std::invalid_argument("invalid or duplicate placement calibration row");
+      for (auto it = row.begin(); it != row.end(); ++it)
+        if (!required.count(it.key()) && !optional.count(it.key()))
+          throw std::invalid_argument("invalid or duplicate placement calibration row");
+      for (const auto& key : required)
+        if (!row.contains(key))
+          throw std::invalid_argument("invalid or duplicate placement calibration row");
+      const auto degree = positive(row.at("degree"));
+      const auto threads = positive(row.at("threads"));
+      positive(row.at("samples"));
+      if (threads > 4096 || degree > 1024)
+        throw std::invalid_argument("invalid or duplicate placement calibration row");
+      Timing timing;
+      timing.coldMs = time(row.at("cold_ms"));
+      timing.assembledMs = time(row.at("assembled_ms"));
+      timing.warmMs = time(row.at("warm_ms"));
+      timing.prefillMsPerLayer = time(row.at("prefill_ms_per_layer"));
+      timing.decodeMsPerLayer = time(row.at("decode_ms_per_layer"));
+      timing.threads = threads;
+      if (row.contains("provider_compute")) {
+        const auto& samples = row.at("provider_compute");
+        const bool backendAllowed = allowHeteroCompute
+          ? (rowBackend == "onnxruntime-cpu" || rowBackend == "onnxruntime-cuda")
+          : (degree == 1 && rowBackend == "onnxruntime-cpu");
+        if (!backendAllowed || !samples.is_array() ||
+            samples.empty() || samples.size() > 256 - measuredCount)
+          throw std::invalid_argument("invalid provider compute measurements");
+        measuredCount += samples.size();
+        for (const auto& sample : samples) {
+          if (!sample.is_object() || sample.size() != 7 ||
+              !sample.contains("provider") || !sample.at("provider").is_string() ||
+              !sample.contains("input_tokens") || !sample.contains("generated_tokens") ||
+              !sample.contains("observed_at_ms") || !sample.contains("expires_at_ms") ||
+              !sample.contains("prefill_ms_per_layer") || !sample.contains("decode_ms_per_layer"))
+            throw std::invalid_argument("invalid provider compute sample");
+          const auto provider = sample.at("provider").get<std::string>();
+          const auto input = positive(sample.at("input_tokens"));
+          const auto generated = positive(sample.at("generated_tokens"));
+          Compute compute{time(sample.at("prefill_ms_per_layer")),
+                          time(sample.at("decode_ms_per_layer")),
+                          positive(sample.at("observed_at_ms")), positive(sample.at("expires_at_ms"))};
+          if (provider.size() < 2 || provider.size() > 1024 || provider.front() != '/' ||
+              input > maxInputTokens || generated < 2 ||
+              generated > maxContextTokens - input ||
+              compute.prefillMsPerLayer <= 0 || compute.decodeMsPerLayer <= 0 ||
+              compute.expiresAtMs <= compute.observedAtMs ||
+              compute.expiresAtMs - compute.observedAtMs > 86400000 ||
+              !timing.providerCompute.emplace(std::make_tuple(provider, input, generated),
+                                              compute).second)
+            throw std::invalid_argument("invalid or duplicate provider compute sample");
+        }
+      }
+      if (row.contains("pipeline_cold_ms")) {
+        const auto& samples = row.at("pipeline_cold_ms");
+        if (degree != 1 || !samples.is_array() || samples.empty() || samples.size() > 64)
+          throw std::invalid_argument("invalid pipeline cold measurements");
+        for (const auto& sample : samples) {
+          if (!sample.is_array() || sample.size() != 3 || !sample.at(0).is_number_unsigned())
+            throw std::invalid_argument("invalid pipeline cold measurement");
+          const auto begin = sample.at(0).get<std::uint64_t>();
+          const auto end = positive(sample.at(1));
+          const auto ms = time(sample.at(2));
+          if (begin >= end || end > totalLayers || end - begin == totalLayers ||
+              ms <= 0 || !timing.pipelineColdMs.emplace(std::make_pair(begin, end), ms).second)
+            throw std::invalid_argument("invalid or duplicate pipeline cold range");
+        }
+      }
+      timing.embeddingMs = row.contains("embedding_ms") ? time(row.at("embedding_ms")) : 0.0;
+      timing.headMs = row.contains("head_ms") ? time(row.at("head_ms")) : 0.0;
+      timing.tpSyncMs = row.contains("tp_sync_ms") ? time(row.at("tp_sync_ms")) : 0.0;
+      if (timing.prefillMsPerLayer <= 0 || timing.decodeMsPerLayer <= 0 ||
+          !out.emplace(std::make_pair(degree, threads), timing).second)
+        throw std::invalid_argument("invalid or duplicate placement calibration row");
+    }
+  };
+  if (!value.is_object() || !value.contains("schema") || !value.at("schema").is_string())
     throw std::invalid_argument("invalid placement calibration schema");
-  const bool v2 = value.at("schema") == "ndnsf-di-cpu-calibration-v2";
+  const auto schema = value.at("schema").get<std::string>();
+  if (schema == "ndnsf-di-hetero-calibration-v1") {
+    static const std::set<std::string> keys{"schema", "unit", "source_digest", "precision",
+      "quantization", "max_input_tokens", "max_context_tokens", "result_ms",
+      "total_layers", "backends"};
+    if (value.size() != keys.size())
+      throw std::invalid_argument("invalid placement calibration schema");
+    for (auto it = value.begin(); it != value.end(); ++it)
+      if (!keys.count(it.key()))
+        throw std::invalid_argument("invalid placement calibration schema");
+    for (const auto& key : keys)
+      if (!value.contains(key))
+        throw std::invalid_argument("invalid placement calibration schema");
+    if (value.at("unit") != "ms" || !value.at("backends").is_object() ||
+        value.at("backends").empty())
+      throw std::invalid_argument("invalid placement calibration schema");
+    for (const auto* key : {"source_digest", "precision", "quantization"}) {
+      if (!value.at(key).is_string())
+        throw std::invalid_argument("invalid placement calibration domain");
+    }
+    NativePlacementCalibration profile;
+    profile.schema = schema;
+    profile.sourceDigest = value.at("source_digest").get<std::string>();
+    profile.precision = value.at("precision").get<std::string>();
+    profile.quantization = value.at("quantization").get<std::string>();
+    profile.maxInputTokens = positive(value.at("max_input_tokens"));
+    profile.maxContextTokens = positive(value.at("max_context_tokens"));
+    profile.resultMs = time(value.at("result_ms"));
+    profile.totalLayers = positive(value.at("total_layers"));
+    if (profile.precision.empty() || profile.quantization.empty() ||
+        profile.sourceDigest.size() != 71 || profile.sourceDigest.compare(0, 7, "sha256:") != 0 ||
+        profile.sourceDigest.find_first_not_of("0123456789abcdef", 7) != std::string::npos ||
+        profile.maxInputTokens >= profile.maxContextTokens ||
+        profile.totalLayers > 4096 || profile.resultMs > 3600000)
+      throw std::invalid_argument("invalid placement calibration domain");
+    std::size_t measuredCount = 0;
+    for (auto it = value.at("backends").begin(); it != value.at("backends").end(); ++it) {
+      const auto& bKey = it.key();
+      const auto& bObj = it.value();
+      if ((bKey != "onnxruntime-cpu" && bKey != "onnxruntime-cuda") || !bObj.is_object() ||
+          bObj.size() != 2 || !bObj.contains("device") || !bObj.at("device").is_string() ||
+          !bObj.contains("rows"))
+        throw std::invalid_argument("invalid placement calibration backend");
+      const auto deviceLabel = bObj.at("device").get<std::string>();
+      if (deviceLabel.empty())
+        throw std::invalid_argument("invalid placement calibration backend");
+      if (profile.cpu.empty())
+        profile.cpu = deviceLabel;
+      std::map<std::pair<std::uint64_t, std::uint64_t>, Timing> table;
+      parseV2Rows(bObj.at("rows"), bKey, profile.totalLayers, profile.maxInputTokens,
+                  profile.maxContextTokens, true, measuredCount, table);
+      profile.byBackendDegreeAndThreads.emplace(bKey, std::move(table));
+    }
+    if (profile.byBackendDegreeAndThreads.size() == 1) {
+      profile.backend = profile.byBackendDegreeAndThreads.begin()->first;
+      profile.byDegreeAndThreads = profile.byBackendDegreeAndThreads.begin()->second;
+    }
+    else {
+      profile.backend = "onnxruntime";
+      const auto cpuIt = profile.byBackendDegreeAndThreads.find("onnxruntime-cpu");
+      if (cpuIt != profile.byBackendDegreeAndThreads.end())
+        profile.byDegreeAndThreads = cpuIt->second;
+    }
+    for (const auto& [key, timing] : profile.byDegreeAndThreads)
+      if (key.second == 1)
+        profile.byDegree.emplace(key.first, timing);
+    return profile;
+  }
+  if (schema != "ndnsf-di-cpu-calibration-v1" && schema != "ndnsf-di-cpu-calibration-v2")
+    throw std::invalid_argument("invalid placement calibration schema");
+  const bool v2 = schema == "ndnsf-di-cpu-calibration-v2";
   if (v2) {
     static const std::set<std::string> keys{"schema", "unit", "source_digest", "precision",
       "quantization", "backend", "cpu", "max_input_tokens", "max_context_tokens",
@@ -3012,7 +3216,7 @@ NativePlacementCalibration::parse(const NativeJson& value)
       throw std::invalid_argument("invalid placement calibration domain");
   }
   NativePlacementCalibration profile;
-  profile.schema = value.at("schema").get<std::string>();
+  profile.schema = schema;
   profile.sourceDigest = value.at("source_digest").get<std::string>();
   profile.precision = value.at("precision").get<std::string>();
   profile.quantization = value.at("quantization").get<std::string>();
@@ -3031,118 +3235,38 @@ NativePlacementCalibration::parse(const NativeJson& value)
       (v2 && (profile.totalLayers > 4096 || profile.resultMs > 3600000)))
     throw std::invalid_argument("invalid placement calibration domain");
   std::size_t measuredCount = 0;
-  for (const auto& row : value.at("rows")) {
-    if (!row.is_object())
-      throw std::invalid_argument("invalid or duplicate placement calibration row");
-    if (!v2) {
-      if (row.size() != 6 || !row.contains("degree") || !row.contains("samples") ||
-          !row.contains("cold_ms") || !row.contains("warm_ms") ||
-          !row.contains("prefill_ms_per_layer") || !row.contains("decode_ms_per_layer"))
-        throw std::invalid_argument("invalid or duplicate placement calibration row");
-      const auto degree = positive(row.at("degree"));
-      positive(row.at("samples"));
-      Timing timing;
-      timing.coldMs = time(row.at("cold_ms"));
-      timing.warmMs = time(row.at("warm_ms"));
-      timing.prefillMsPerLayer = time(row.at("prefill_ms_per_layer"));
-      timing.decodeMsPerLayer = time(row.at("decode_ms_per_layer"));
-      // v1 never observed an assembled-only materialization, so an ASSEMBLED
-      // residency conservatively keeps the cold preparation estimate.
-      timing.assembledMs = timing.coldMs;
-      if (degree > 1024 || timing.prefillMsPerLayer <= 0 || timing.decodeMsPerLayer <= 0 ||
-          !profile.byDegree.emplace(degree, timing).second)
-        throw std::invalid_argument("invalid or duplicate placement calibration row");
-      continue;
-    }
-    // v2 fixed terms and measured cold ranges are optional.
-    static const std::set<std::string> required{"degree", "threads", "samples", "cold_ms",
-      "assembled_ms", "warm_ms", "prefill_ms_per_layer", "decode_ms_per_layer"};
-    static const std::set<std::string> optional{
-      "embedding_ms", "head_ms", "tp_sync_ms", "pipeline_cold_ms", "provider_compute"};
-    if (row.size() < required.size() || row.size() > required.size() + optional.size())
-      throw std::invalid_argument("invalid or duplicate placement calibration row");
-    for (auto it = row.begin(); it != row.end(); ++it)
-      if (!required.count(it.key()) && !optional.count(it.key()))
-        throw std::invalid_argument("invalid or duplicate placement calibration row");
-    for (const auto& key : required)
-      if (!row.contains(key))
-        throw std::invalid_argument("invalid or duplicate placement calibration row");
-    const auto degree = positive(row.at("degree"));
-    const auto threads = positive(row.at("threads"));
-    positive(row.at("samples"));
-    if (threads > 4096 || degree > 1024)
-      throw std::invalid_argument("invalid or duplicate placement calibration row");
-    Timing timing;
-    timing.coldMs = time(row.at("cold_ms"));
-    timing.assembledMs = time(row.at("assembled_ms"));
-    timing.warmMs = time(row.at("warm_ms"));
-    timing.prefillMsPerLayer = time(row.at("prefill_ms_per_layer"));
-    timing.decodeMsPerLayer = time(row.at("decode_ms_per_layer"));
-    timing.threads = threads;
-    if (row.contains("provider_compute")) {
-      const auto& samples = row.at("provider_compute");
-      if (degree != 1 || profile.backend != "onnxruntime-cpu" || !samples.is_array() ||
-          samples.empty() || samples.size() > 256 - measuredCount)
-        throw std::invalid_argument("invalid provider compute measurements");
-      measuredCount += samples.size();
-      for (const auto& sample : samples) {
-        if (!sample.is_object() || sample.size() != 7 ||
-            !sample.contains("provider") || !sample.at("provider").is_string() ||
-            !sample.contains("input_tokens") || !sample.contains("generated_tokens") ||
-            !sample.contains("observed_at_ms") || !sample.contains("expires_at_ms") ||
-            !sample.contains("prefill_ms_per_layer") || !sample.contains("decode_ms_per_layer"))
-          throw std::invalid_argument("invalid provider compute sample");
-        const auto provider = sample.at("provider").get<std::string>();
-        const auto input = positive(sample.at("input_tokens"));
-        const auto generated = positive(sample.at("generated_tokens"));
-        Compute compute{time(sample.at("prefill_ms_per_layer")),
-                        time(sample.at("decode_ms_per_layer")),
-                        positive(sample.at("observed_at_ms")), positive(sample.at("expires_at_ms"))};
-        if (provider.size() < 2 || provider.size() > 1024 || provider.front() != '/' ||
-            input > profile.maxInputTokens || generated < 2 ||
-            generated > profile.maxContextTokens - input ||
-            compute.prefillMsPerLayer <= 0 || compute.decodeMsPerLayer <= 0 ||
-            compute.expiresAtMs <= compute.observedAtMs ||
-            compute.expiresAtMs - compute.observedAtMs > 86400000 ||
-            !timing.providerCompute.emplace(std::make_tuple(provider, input, generated),
-                                            compute).second)
-          throw std::invalid_argument("invalid or duplicate provider compute sample");
-      }
-    }
-    if (row.contains("pipeline_cold_ms")) {
-      const auto& samples = row.at("pipeline_cold_ms");
-      if (degree != 1 || !samples.is_array() || samples.empty() || samples.size() > 64)
-        throw std::invalid_argument("invalid pipeline cold measurements");
-      for (const auto& sample : samples) {
-        if (!sample.is_array() || sample.size() != 3 || !sample.at(0).is_number_unsigned())
-          throw std::invalid_argument("invalid pipeline cold measurement");
-        const auto begin = sample.at(0).get<std::uint64_t>();
-        const auto end = positive(sample.at(1));
-        const auto ms = time(sample.at(2));
-        if (begin >= end || end > profile.totalLayers || end - begin == profile.totalLayers ||
-            ms <= 0 || !timing.pipelineColdMs.emplace(std::make_pair(begin, end), ms).second)
-          throw std::invalid_argument("invalid or duplicate pipeline cold range");
-      }
-    }
-    timing.embeddingMs = row.contains("embedding_ms") ? time(row.at("embedding_ms")) : 0.0;
-    timing.headMs = row.contains("head_ms") ? time(row.at("head_ms")) : 0.0;
-    timing.tpSyncMs = row.contains("tp_sync_ms") ? time(row.at("tp_sync_ms")) : 0.0;
-    // A single-thread-row calibrator leaves the optional keys absent; a
-    // multi-thread row must still carry an explicit zero when not TP.
-    if (timing.prefillMsPerLayer <= 0 || timing.decodeMsPerLayer <= 0 ||
-        !profile.byDegreeAndThreads.emplace(std::make_pair(degree, threads), timing).second)
-      throw std::invalid_argument("invalid or duplicate placement calibration row");
-  }
   if (v2) {
-    // The degree-only legacy index holds only one-thread buckets. A degree
-    // calibrated solely at another thread count does not silently inherit a
-    // different thread budget: timingFor() fails closed unless the Provider's
-    // thread count matches an accepted bucket or the one-thread fallback.
+    parseV2Rows(value.at("rows"), profile.backend, profile.totalLayers,
+                profile.maxInputTokens, profile.maxContextTokens, false,
+                measuredCount, profile.byDegreeAndThreads);
     profile.byDegree.clear();
     for (const auto& [key, timing] : profile.byDegreeAndThreads)
       if (key.second == 1)
         profile.byDegree.emplace(key.first, timing);
+    profile.byBackendDegreeAndThreads.emplace(profile.backend, profile.byDegreeAndThreads);
+    return profile;
   }
+  for (const auto& row : value.at("rows")) {
+    if (!row.is_object() || row.size() != 6 || !row.contains("degree") ||
+        !row.contains("samples") || !row.contains("cold_ms") || !row.contains("warm_ms") ||
+        !row.contains("prefill_ms_per_layer") || !row.contains("decode_ms_per_layer"))
+      throw std::invalid_argument("invalid or duplicate placement calibration row");
+    const auto degree = positive(row.at("degree"));
+    positive(row.at("samples"));
+    Timing timing;
+    timing.coldMs = time(row.at("cold_ms"));
+    timing.warmMs = time(row.at("warm_ms"));
+    timing.prefillMsPerLayer = time(row.at("prefill_ms_per_layer"));
+    timing.decodeMsPerLayer = time(row.at("decode_ms_per_layer"));
+    timing.assembledMs = timing.coldMs;
+    if (degree > 1024 || timing.prefillMsPerLayer <= 0 || timing.decodeMsPerLayer <= 0 ||
+        !profile.byDegree.emplace(degree, timing).second)
+      throw std::invalid_argument("invalid or duplicate placement calibration row");
+  }
+  std::map<std::pair<std::uint64_t, std::uint64_t>, Timing> v1Table;
+  for (const auto& [degree, timing] : profile.byDegree)
+    v1Table.emplace(std::make_pair(degree, std::uint64_t{1}), timing);
+  profile.byBackendDegreeAndThreads.emplace(profile.backend, std::move(v1Table));
   return profile;
 }
 
@@ -3560,49 +3684,54 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         const auto& profile = *control->costInput->calibration;
         const auto degree = control->costInput->plan->degreeForRole(key);
         if (v2Cost) {
+          const bool isCudaChoice = choice.backend == "onnxruntime-cuda";
           const auto threadsIt = threadsByProvider.find(choice.provider);
-          const std::uint64_t providerThreads =
-            threadsIt == threadsByProvider.end() ? 1 : threadsIt->second;
-          v2Timing = profile.timingFor(degree, providerThreads);
-          if (!v2Timing || choice.backend != profile.backend) {
+          const std::uint64_t providerThreads = isCudaChoice ? 1 :
+            (threadsIt == threadsByProvider.end() ? 1 : threadsIt->second);
+          v2Timing = profile.timingFor(choice.backend, degree, providerThreads);
+          if (!v2Timing || !profile.supportsBackend(choice.backend)) {
             // A missing multi-thread bucket falls back to the one-thread bucket
-            // inside timingFor(); an unknown degree or backend fails closed.
+            // inside the same backend only; unknown degree/backend fails closed.
             makeUnscoreable(result, "COMPUTE_BUCKET_UNKNOWN");
           }
           else {
-            // s_quota(p) = min(t_p, m_p / 1000) * (1 - alpha * rho_p). The
-            // calibrated bucket was measured at `timing.threads` threads, so
-            // the wall-time multiplier is timing.threads / s_quota.
-            std::uint64_t millicores = providerThreads * 1000;
-            bool quotaValid = providerThreads != 0 && providerThreads <= 4096;
-            const NativeJson::json_pointer cpuPath(
-              "/values/resources/limits/cpu_millicores");
-            if (quotaValid && offerIt->second->contains(cpuPath)) {
-              const auto value = jsonUnsigned(offerIt->second->at(cpuPath));
-              if (!value || *value == 0)
-                quotaValid = false;
-              else
-                millicores = *value;
-            }
-            double throttled = 0.0;
-            const NativeJson::json_pointer throttlePath(
-              "/values/resources/cpu_throttled_ratio");
-            if (quotaValid && offerIt->second->contains(throttlePath)) {
-              const auto& value = offerIt->second->at(throttlePath);
-              if (!value.is_number() || !std::isfinite(value.get<double>()) ||
-                  value.get<double>() < 0.0 || value.get<double>() > 1.0)
-                quotaValid = false;
-              else
-                throttled = value.get<double>();
-            }
-            double quotaScale = 0.0;
-            if (quotaValid) {
-              try {
-                quotaScale = detail::effectiveCpuQuotaScale(providerThreads, millicores,
-                                                             throttled);
+            double quotaScale = 1.0;
+            bool quotaValid = true;
+            if (!isCudaChoice) {
+              // s_quota(p) = min(t_p, m_p / 1000) * (1 - alpha * rho_p). The
+              // calibrated bucket was measured at `timing.threads` threads, so
+              // the wall-time multiplier is timing.threads / s_quota.
+              std::uint64_t millicores = providerThreads * 1000;
+              quotaValid = providerThreads != 0 && providerThreads <= 4096;
+              const NativeJson::json_pointer cpuPath(
+                "/values/resources/limits/cpu_millicores");
+              if (quotaValid && offerIt->second->contains(cpuPath)) {
+                const auto value = jsonUnsigned(offerIt->second->at(cpuPath));
+                if (!value || *value == 0)
+                  quotaValid = false;
+                else
+                  millicores = *value;
               }
-              catch (const std::exception&) {
-                quotaScale = 0.0;
+              double throttled = 0.0;
+              const NativeJson::json_pointer throttlePath(
+                "/values/resources/cpu_throttled_ratio");
+              if (quotaValid && offerIt->second->contains(throttlePath)) {
+                const auto& value = offerIt->second->at(throttlePath);
+                if (!value.is_number() || !std::isfinite(value.get<double>()) ||
+                    value.get<double>() < 0.0 || value.get<double>() > 1.0)
+                  quotaValid = false;
+                else
+                  throttled = value.get<double>();
+              }
+              quotaScale = 0.0;
+              if (quotaValid) {
+                try {
+                  quotaScale = detail::effectiveCpuQuotaScale(providerThreads, millicores,
+                                                               throttled);
+                }
+                catch (const std::exception&) {
+                  quotaScale = 0.0;
+                }
               }
             }
             if (!quotaValid || !(quotaScale > 0.0) || !std::isfinite(quotaScale)) {
@@ -3622,7 +3751,8 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
                 choice.provider, providerThreads, control->costInput->inputTokens,
                 control->costInput->generatedTokens, snapshot.value("captured_at_ms", 0ULL));
               v2Role.prepareMs = tierPrepare;
-              v2Role.cpuMultiplier = static_cast<double>(v2Timing->threads) / quotaScale;
+              v2Role.cpuMultiplier = isCudaChoice ? 1.0 :
+                static_cast<double>(v2Timing->threads) / quotaScale;
               v2Role.embeddingMs = v2Timing->embeddingMs;
               v2Role.headMs = v2Timing->headMs;
               v2Role.tpSyncMs = v2Timing->tpSyncMs;

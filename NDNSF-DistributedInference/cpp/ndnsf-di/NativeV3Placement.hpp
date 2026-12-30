@@ -17,6 +17,11 @@ namespace ndnsf::di {
 struct NativeRolePlacementProposalV3;
 struct NativeJointSplitPlacementRequest;
 
+/** Maximum age accepted for one-shot requester ACK_RTT/telemetry samples
+ * during an invocation's ACK and probe collection window. Bounded to stay
+ * within the 30 s provider observation budget while tolerating high-RTT WANs. */
+inline constexpr std::uint64_t MAX_REQUESTER_SAMPLE_AGE_MS = 15000;
+
 /** Consume exactly the observations accepted by final V4 scoring. */
 NativePlacementProbeIntentV1
 bindJointPlacementLinks(NativeJointSplitPlacementRequest& request,
@@ -98,11 +103,25 @@ struct NativePlacementCalibration
   std::map<std::uint64_t, Timing> byDegree;
   /** v2 (degree, threads) buckets; v1 rows populate only (degree, 1). */
   std::map<std::pair<std::uint64_t, std::uint64_t>, Timing> byDegreeAndThreads;
+  /** v13 multi-backend buckets keyed by concrete backend ("onnxruntime-cpu" /
+   * "onnxruntime-cuda") then (degree, threads). Legacy v1/v2 populate their
+   * single backend key automatically. */
+  std::map<std::string, std::map<std::pair<std::uint64_t, std::uint64_t>, Timing>>
+    byBackendDegreeAndThreads;
 
   /** Resolve a timing bucket: exact (degree, threads), then the one-thread
    * bucket of that degree, then the legacy degree-only bucket. Null when no
    * accepted bucket covers the pair. */
   const Timing* timingFor(std::uint64_t degree, std::uint64_t threads) const;
+
+  /** Resolve a timing bucket within one concrete backend (no cross-backend
+   * fallback). Falls back to (degree, 1) inside the same backend only. */
+  const Timing*
+  timingFor(std::string_view concreteBackend, std::uint64_t degree, std::uint64_t threads) const;
+
+  /** True when this calibration carries timing rows for `concreteBackend` (or
+   * any backend when queried with the portable "onnxruntime" tag). */
+  bool supportsBackend(std::string_view concreteBackend) const;
 
   static NativePlacementCalibration parse(const NativeJson& value);
 };

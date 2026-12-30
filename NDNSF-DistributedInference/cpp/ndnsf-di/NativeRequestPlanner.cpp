@@ -258,8 +258,6 @@ private:
 };
 
 namespace {
-constexpr std::uint64_t MAX_REQUESTER_SAMPLE_AGE_MS = 5000;
-
 bool isDigestValue(const std::string& value)
 {
   return value.size() == 71 && value.compare(0, 7, "sha256:") == 0 &&
@@ -1125,7 +1123,7 @@ NativeJson snapshotAckTelemetry(
   const auto& sample = *ack.telemetry;
   if (sample.providerName != ack.providerName || sample.serviceName != ack.serviceName ||
       sample.stale || sample.lastUpdatedMs == 0 || sample.lastUpdatedMs > nowMs ||
-      nowMs - sample.lastUpdatedMs > 5000)
+      nowMs - sample.lastUpdatedMs > MAX_REQUESTER_SAMPLE_AGE_MS)
     return result;
 
   NativeJson probeRtt = NativeJson::array();
@@ -1937,15 +1935,18 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
   const std::string preferredBackend = isGgufFolder && !model.adapter.backends.empty()
     ? model.adapter.backends.front()
     : std::string("onnxruntime-cpu");
-  std::map<std::string, std::uint32_t> threadsByProvider;
+  const bool catalogAllowsCuda = !isGgufFolder &&
+    std::any_of(model.adapter.backends.begin(), model.adapter.backends.end(),
+      [](const std::string& b) { return b == "onnxruntime" || b == "onnxruntime-cuda"; });
+  std::map<std::string, const NativeObservedProviderOfferV3*> offerByProvider;
   for (const auto& offer : offers)
-    threadsByProvider.emplace(offer.observation().provider,
-                              offer.observation().onnxCpuThreads);
+    offerByProvider.emplace(offer.observation().provider, &offer.observation());
   const auto& snapshot = context.placementObservationSnapshot;
   if (!snapshot.is_object() || !snapshot.contains("provider_offers") ||
       !snapshot.at("provider_offers").is_array())
     return request;
-  std::map<std::uint64_t, std::size_t> peersByDegree;
+  std::map<std::uint64_t, std::size_t> cpuPeersByDegree;
+  std::map<std::uint64_t, std::size_t> cudaPeersByDegree;
   for (const auto& row : snapshot.at("provider_offers")) {
     if (!row.is_object() || !row.contains("provider") || !row.at("provider").is_string() ||
         !row.contains("values") || !row.at("values").is_object())
@@ -1953,20 +1954,51 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
     NativeJointProviderProfile profile;
     profile.provider = row.at("provider").get<std::string>();
     const auto& values = row.at("values");
-    const auto admitted = threadsByProvider.find(profile.provider);
-    if (admitted == threadsByProvider.end())
+    const auto admitted = offerByProvider.find(profile.provider);
+    if (admitted == offerByProvider.end())
       continue;
+    const auto& obs = *admitted->second;
     profile.cpuMillicores = detail::advertisedCpuMillicores(row).value_or(0);
-    std::uint32_t threads = admitted->second;
-    if (!threads) {
-      if (!isGgufFolder || !profile.cpuMillicores)
-        continue;
-      threads = std::max<std::uint32_t>(
-        1, static_cast<std::uint32_t>(profile.cpuMillicores / 1000));
+    const auto* calibration = runtime.placementCalibration.get();
+    bool useCuda = false;
+    std::string selectedDevice = "cpu";
+    std::uint64_t bestFreeMb = 0;
+    std::uint64_t bestTotalMb = 0;
+    if (catalogAllowsCuda && calibration && calibration->supportsBackend("onnxruntime-cuda") &&
+        std::find(obs.backends.begin(), obs.backends.end(), "onnxruntime-cuda") !=
+          obs.backends.end()) {
+      for (const auto& res : obs.resources) {
+        if (res.device.rfind("cuda:", 0) == 0 && res.freeMemoryMb > 0 &&
+            res.totalMemoryMb >= res.freeMemoryMb && res.freeMemoryMb > bestFreeMb) {
+          useCuda = true;
+          selectedDevice = res.device;
+          bestFreeMb = res.freeMemoryMb;
+          bestTotalMb = res.totalMemoryMb;
+        }
+      }
     }
-    profile.roleCpuMillicores = isGgufFolder
-      ? 1000ULL * threads
-      : detail::roleCpuMillicores(preferredBackend, threads);
+    std::uint32_t threads = obs.onnxCpuThreads;
+    if (useCuda) {
+      profile.backend = "onnxruntime-cuda";
+      profile.deviceId = selectedDevice;
+      profile.deviceMemoryBytes = bestFreeMb * 1048576ULL;
+      profile.totalDeviceMemoryBytes = bestTotalMb * 1048576ULL;
+      profile.roleCpuMillicores = detail::roleCpuMillicores("onnxruntime-cuda", 1);
+      threads = 1;
+    }
+    else {
+      if (!threads) {
+        if (!isGgufFolder || !profile.cpuMillicores)
+          continue;
+        threads = std::max<std::uint32_t>(
+          1, static_cast<std::uint32_t>(profile.cpuMillicores / 1000));
+      }
+      profile.backend = preferredBackend;
+      profile.deviceId = "cpu";
+      profile.roleCpuMillicores = isGgufFolder
+        ? 1000ULL * threads
+        : detail::roleCpuMillicores(preferredBackend, threads);
+    }
     profile.hostMemoryBytes = detail::advertisedHostMemoryBytes(row).value_or(0);
     profile.stagingBytes = detail::advertisedDiskBytes(row).value_or(0);
     if (values.contains("resources") && values.at("resources").is_object()) {
@@ -1991,31 +2023,41 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
       profile.estimatedWaitMs = jointNumber(values.at("estimated_wait_bound_ms"));
     if (!depth && !profile.estimatedWaitMs)
       continue;
-    // Calibration v2 supplies three-state preparation and per-layer compute.
-    if (const auto* calibration = runtime.placementCalibration.get()) {
-      if (const auto* timing = calibration->timingFor(1, threads)) {
+    // Calibration v2 / hetero-v1 supplies three-state preparation and per-layer compute.
+    if (calibration) {
+      const auto* timing = useCuda
+        ? calibration->timingFor("onnxruntime-cuda", 1, 1)
+        : calibration->timingFor(preferredBackend, 1, threads);
+      if (timing) {
         if (!profile.cpuMillicores) continue;
-        const auto scale = detail::effectiveCpuQuotaScale(
+        const double scale = useCuda ? 1.0 : detail::effectiveCpuQuotaScale(
           threads, profile.cpuMillicores, profile.cpuThrottledRatio);
-        const auto multiplier = static_cast<double>(timing->threads) / scale;
+        const double multiplier = useCuda ? 1.0 :
+          static_cast<double>(timing->threads) / scale;
         const bool matched = calibration->sourceDigest == model.contentDigest &&
           calibration->precision == model.precision &&
           calibration->quantization == model.quantizationSubtype;
         const auto compute = timing->computeFor(
-          profile.provider, threads, request.inputTokens, request.generatedTokens,
+          profile.provider, useCuda ? 1 : threads, request.inputTokens, request.generatedTokens,
           matched ? snapshot.value("captured_at_ms", 0ULL) : 0);
         profile.prefillMsPerLayer = compute.prefillMsPerLayer * multiplier;
         profile.decodeMsPerLayer = compute.decodeMsPerLayer * multiplier;
         if (compute.observedAtMs && isRuntimeEvidenceEnabled()) {
           logRuntimeEvidence("NDNSF_DI_PROVIDER_COMPUTE provider=" + profile.provider +
+            " backend=" + profile.backend +
             " measured_at_ms=" + std::to_string(compute.observedAtMs) +
             " prefill_ms_per_layer=" + std::to_string(profile.prefillMsPerLayer) +
             " decode_ms_per_layer=" + std::to_string(profile.decodeMsPerLayer));
         }
         for (std::uint64_t d = 2; d <= 4; ++d) {
-          if (const auto* degTiming = calibration->timingFor(d, threads)) {
-            ++peersByDegree[d];
-            const auto degMult = static_cast<double>(degTiming->threads) / scale;
+          const auto* degTiming = useCuda
+            ? calibration->timingFor("onnxruntime-cuda", d, 1)
+            : calibration->timingFor(preferredBackend, d, threads);
+          if (degTiming) {
+            if (useCuda) ++cudaPeersByDegree[d];
+            else ++cpuPeersByDegree[d];
+            const double degMult = useCuda ? 1.0 :
+              static_cast<double>(degTiming->threads) / scale;
             NativeJointDegreeTiming dt;
             dt.prefillMsPerLayer = degTiming->prefillMsPerLayer * degMult;
             dt.decodeMsPerLayer = degTiming->decodeMsPerLayer * degMult;
@@ -2027,7 +2069,7 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
           }
         }
         profile.coldMs = timing->coldMs;
-        if (threads == timing->threads)
+        if (useCuda || threads == timing->threads)
           profile.pipelineColdMs = timing->pipelineColdMs;
         profile.assembledMs = timing->assembledMs;
         profile.warmMs = timing->warmMs;
@@ -2046,13 +2088,24 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
           tier = detail::RoleResidencyTier::ASSEMBLED;
         else
           continue;
-        if (!entry.contains("device_set") || !entry.at("device_set").is_array() ||
-            !entry.at("device_set").empty())
+        if (!entry.contains("device_set") || !entry.at("device_set").is_array())
           continue;
+        const auto& devArr = entry.at("device_set");
         const auto backend = entry.value("backend", std::string{});
-        if (backend != "onnxruntime" && backend != "onnxruntime-cpu" &&
-            backend != preferredBackend)
-          continue;
+        if (useCuda) {
+          if (devArr.size() != 1 || !devArr.at(0).is_string() ||
+              devArr.at(0).get<std::string>() != selectedDevice)
+            continue;
+          if (backend != "onnxruntime" && backend != "onnxruntime-cuda")
+            continue;
+        }
+        else {
+          if (!devArr.empty())
+            continue;
+          if (backend != "onnxruntime" && backend != "onnxruntime-cpu" &&
+              backend != preferredBackend)
+            continue;
+        }
         const auto artifact = entry.value("artifact_digest", std::string{});
         const auto roleName = entry.value("role", std::string{});
         const auto rowRank = jointUnsigned(entry.value("rank", NativeJson{}));
@@ -2073,7 +2126,7 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
               continue;
             request.anchors.push_back(NativeJointAnchor{
               known.role, known.layerBegin, known.layerEnd, known.rank,
-              profile.provider, tier});
+              profile.provider, tier, std::max<std::uint64_t>(1, known.tensorParallelDegree)});
           }
         }
       }
@@ -2092,8 +2145,12 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
       bool supported = true;
       for (const auto d : skeleton.stageTensorDegrees) {
         if (d > 1) {
-          const auto found = peersByDegree.find(d);
-          if (found == peersByDegree.end() || found->second < d) {
+          const auto cpuIt = cpuPeersByDegree.find(d);
+          const auto cudaIt = cudaPeersByDegree.find(d);
+          const std::size_t bestPeers = std::max(
+            cpuIt == cpuPeersByDegree.end() ? std::size_t{0} : cpuIt->second,
+            cudaIt == cudaPeersByDegree.end() ? std::size_t{0} : cudaIt->second);
+          if (bestPeers < d) {
             supported = false;
             break;
           }
@@ -2557,6 +2614,20 @@ NativePlannedRequest planNativeRequestImpl(
     extended.expiresAtMs = extended.value.value("expires_at_ms", std::uint64_t{0});
     extended.capturedAtMs = extended.value.value("captured_at_ms", std::uint64_t{0});
     const double bestJointCostMs = jointResult.candidates.front().estimatedCostMs;
+    logRuntimeEvidence("NDNSF_DI_ADAPTIVE_JOINT_CANDIDATES requestId=" + control.requestId +
+      " count=" + std::to_string(jointResult.candidates.size()) +
+      " top=" + [&] {
+        std::string text;
+        const auto limit = std::min<std::size_t>(jointResult.candidates.size(), 4);
+        for (std::size_t idx = 0; idx < limit; ++idx) {
+          const auto& c = jointResult.candidates[idx];
+          if (idx != 0) text += ";";
+          text += c.skeletonLabel + "@" + std::to_string(static_cast<long long>(c.estimatedCostMs)) + "ms";
+          for (const auto& lr : c.stageLayers)
+            text += "[" + std::to_string(lr.first) + "," + std::to_string(lr.second) + "]";
+        }
+        return text;
+      }());
     for (const auto& joint : jointResult.candidates) {
       control.requireActive();
       if (!candidates.empty()) {
@@ -2574,7 +2645,12 @@ NativePlannedRequest planNativeRequestImpl(
       materializeRequest.layout = jointLayoutJson(joint, runtime.expectedTurns);
       materializeRequest.expectedTurns = runtime.expectedTurns;
       auto materialized = runtime.dynamicLayoutMaterializer(materializeRequest, control);
-      if (!materialized) continue;
+      if (!materialized) {
+        logRuntimeEvidence("NDNSF_DI_ADAPTIVE_SPLIT_SKIPPED requestId=" + control.requestId +
+          " skeleton=" + joint.skeletonLabel +
+          " cost_ms=" + std::to_string(joint.estimatedCostMs));
+        continue;
+      }
       auto& candidate = materialized->candidate;
       auto& roles = materialized->roles;
       if (!sameStrategyIdentity(candidate.splitter, ports.splitterIdentity) ||

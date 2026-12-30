@@ -736,3 +736,62 @@ def test_suite_finalize_scans_uncopied_large_provider_logs(tmp_path):
         [["provider-0", "/LLM/Pipeline/Stage/0/Tensor/Rank/0", 0, 64, 0]],
         [["provider-0", "/LLM/Pipeline/Stage/0/Tensor/Rank/0", 0, 64, 0]],
     ]
+
+
+def test_hetero_pairs_are_matched_and_reproducible(tmp_path):
+    import collections
+    import generate_qwen06b_spec295_dataset as generator
+    import analyze_qwen06b_spec295 as analysis
+
+    generator.generate_hetero_pairs(tmp_path, 295)
+    path = tmp_path / "hetero-v2.jsonl"
+    digest = hashlib.sha256(path.read_bytes()).digest()
+    generator.generate_hetero_pairs(tmp_path, 295)
+    assert hashlib.sha256(path.read_bytes()).digest() == digest
+    records = list(analysis.load_tier_a_dataset(path).values())
+    assert len(records) == 4000
+    axes = collections.Counter()
+    for a, b in zip(records[::2], records[1::2]):
+        assert a.pop("scenario_id")[:-1] == b.pop("scenario_id")[:-1]
+        axis = a["suite"]
+        axes[axis, a["split"]] += 1
+        for row in (a, b):
+            assert {p["site"] for p in row["resources"]} == {"local", "tiger"}
+            assert len(row["resources"]) == row["provider_count"]
+            assert all(p["device_memory_gib"] >= 22 for p in row["resources"]
+                       if p["residency"] == "EXACT_LOADED")
+        assert a != b
+        if axis == "gpu_count":
+            assert b["resources"].pop()["backend"] == "onnxruntime-cuda"
+            b["provider_count"] -= 1
+        elif axis == "workload":
+            assert a["workload"]["expected_turns"] == b["workload"]["expected_turns"]
+            b["workload"] = a["workload"]
+        elif axis in ("bandwidth", "delay") or b["network"]["observation_state"] == "expired":
+            key = {"bandwidth": "bandwidth_mbps", "delay": "delay_ms",
+                   "availability": "observation_state"}[axis]
+            b["network"][key] = a["network"][key]
+        else:
+            key = {"compute": "compute_time_factor", "cpu": "cpu_throttled_ratio",
+                   "queue": "estimated_wait_ms", "residency": "residency",
+                   "availability": "device_memory_gib", "vram": "device_memory_gib"}[axis]
+            i = 0 if axis == "cpu" else 1
+            b["resources"][i][key] = a["resources"][i][key]
+        assert a == b
+    assert len(axes) == 30
+    for (_, split), count in axes.items():
+        assert count == (120 if split == "calibration" else 40)
+
+
+def test_search_quality_separates_pruning_from_ranking():
+    import analyze_qwen06b_spec295 as analysis
+
+    row = dict(scenario_id="a", split="heldout_test", status="COMPLETE",
+               oracle_feasible_count=10, cost_ms=100, service_ms=80, strategy="oracle-best")
+    joint = dict(row, strategy="spec295-joint", cost_ms=132, service_ms=112,
+                 best_retained_ms=110, skeleton="PP-2", budget_exhausted=False,
+                 lease_charge_parity=True, planning_ms=10, predicted_service_ms=102)
+    stats = analysis.search_quality([row, joint], {"a": row})["heldout_test"]
+    assert stats["regret"]["max"] == pytest.approx(0.32)
+    assert stats["coverage_regret"]["max"] == pytest.approx(0.10)
+    assert stats["ranking_regret"]["max"] == pytest.approx(0.20)
