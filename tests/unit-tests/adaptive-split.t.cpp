@@ -1076,6 +1076,57 @@ BOOST_AUTO_TEST_CASE(FourNodeBindJointPlacementLinksCoversAllEdgesInTwoRounds)
   const auto round3 = bindJointPlacementLinks(req, context, 100);
   BOOST_CHECK(round3.observers.empty());
   BOOST_CHECK_EQUAL(req.edges.size(), 12U);
+
+  // Exercise the signed request scope, not an unbounded synthetic allowlist.
+  auto fixture = makeFixture();
+  const auto loaded = NativeRequestCatalog::load(nativeCanonicalJson(fixture.configuration),
+                                                 fixture.source, fixture.control);
+  for (unsigned n : {5, 6, 8, 9, 16}) {
+    auto prototype = req.providers.front();
+    req.providers.clear();
+    context = {};
+    auto& snapshot = context.placementObservationSnapshot;
+    snapshot = NativeJson{{"provider_offers", NativeJson::array()},
+                          {"eligible_link_observations", NativeJson::array()}};
+    std::vector<std::string> roster;
+    for (unsigned i = 0; i < n; ++i) {
+      const std::string suffix(1, static_cast<char>('a' + i));
+      prototype.provider = "/" + suffix;
+      prototype.estimatedWaitMs = (7 * i) % n;
+      req.providers.push_back(prototype);
+      roster.push_back(prototype.provider);
+      snapshot["provider_offers"].push_back(
+        NativeJson{{"provider", prototype.provider}, {"boot_epoch", "boot-" + suffix}});
+    }
+    std::reverse(roster.begin(), roster.end());
+    auto scope = buildNativePlacementProbeAllowlistV4(*loaded.planningCache, 8, roster, true);
+    BOOST_REQUIRE(scope);
+    BOOST_REQUIRE_EQUAL(scope->rttPairs.size(), 16U);
+    BOOST_REQUIRE_EQUAL(scope->goodputEdges.size(), 16U);
+    BOOST_CHECK(std::is_sorted(scope->rttPairs.begin(), scope->rttPairs.end()));
+    auto append = [](auto& output, const auto& pairs) {
+      for (const auto& pair : pairs)
+        output.push_back(NativeJson{{"src_provider", pair.sourceProvider},
+                                    {"dst_provider", pair.destinationProvider}});
+    };
+    append(context.allowedGoodputEdges, scope->goodputEdges);
+    append(context.allowedRttPairs, scope->rttPairs);
+    for (unsigned round = 0; round < 2; ++round) {
+      const auto intent = bindJointPlacementLinks(req, context, 100);
+      BOOST_REQUIRE_EQUAL(countItems(intent), 16U);
+      mergeIntent(intent);
+    }
+    context.placementProbeRoundCompleted = true;
+    BOOST_CHECK(bindJointPlacementLinks(req, context, 100).observers.empty());
+    BOOST_REQUIRE_EQUAL(req.edges.size(), 16U);
+    std::set<std::string> covered;
+    for (const auto& [edge, sample] : req.edges) {
+      BOOST_CHECK(sample.measured);
+      BOOST_CHECK_EQUAL(req.edges.count({edge.second, edge.first}), 1U);
+      covered.insert(edge.first);
+    }
+    BOOST_CHECK_EQUAL(covered.size(), n);
+  }
 }
 
 namespace {

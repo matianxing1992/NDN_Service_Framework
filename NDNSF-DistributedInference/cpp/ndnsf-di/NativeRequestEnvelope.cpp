@@ -707,7 +707,6 @@ buildNativePlacementProbeAllowlistV4(
   const std::vector<std::string>& candidateProviders,
   bool adaptive)
 {
-  constexpr std::size_t MAX_PROBE_PAIRS = 16;
   if (maxCandidates == 0 || planningCache.candidates.empty() ||
       candidateProviders.empty() || candidateProviders.size() > 16)
     return std::nullopt;
@@ -748,10 +747,32 @@ buildNativePlacementProbeAllowlistV4(
   NativePlacementProbeAllowlistV4 result;
   if (!hasInterRoleDependency || roster.size() < 2)
     return result;
+  if (adaptive && roster.size() * (roster.size() - 1) > MAX_DISCOVERY_PAIRS) {
+    // The joint probe needs both directions. A lexicographic prefix can
+    // exclude every pair involving a late Provider before any ACK arrives.
+    // Cover adjacent disjoint pairs first, then close the ring and add chords.
+    std::set<NativePlacementProbePairV4> scope;
+    const auto add = [&](std::size_t i, std::size_t j) {
+      if (scope.size() + 2 <= MAX_DISCOVERY_PAIRS) {
+        scope.insert({roster[i], roster[j]});
+        scope.insert({roster[j], roster[i]});
+      }
+    };
+    const auto n = roster.size();
+    for (std::size_t i = 0; i < n; i += 2)
+      add(i, (i + 1) % n);
+    for (std::size_t gap = 1; gap <= n / 2 && scope.size() < MAX_DISCOVERY_PAIRS; ++gap) {
+      for (std::size_t i = 0; i < n && scope.size() < MAX_DISCOVERY_PAIRS; ++i)
+        add(i, (i + gap) % n);
+    }
+    result.rttPairs.assign(scope.begin(), scope.end());
+    result.goodputEdges = result.rttPairs;
+    return result;
+  }
   for (const auto& source : roster) {
     for (const auto& destination : roster) {
       if (source == destination) continue;
-      if (result.rttPairs.size() == MAX_PROBE_PAIRS)
+      if (result.rttPairs.size() == MAX_DISCOVERY_PAIRS)
         return result;
       NativePlacementProbePairV4 pair{source, destination};
       result.rttPairs.push_back(pair);
