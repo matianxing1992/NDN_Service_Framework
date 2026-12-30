@@ -1172,9 +1172,16 @@ approval again or hide an exception in a special-case branch.
   a gain to one mechanism only when the comparison controls other material
   differences. Otherwise describe the combined effect and its limits. Preserve
   negative results and distinguish a baseline's capability from its tested setup.
-- For authorized revisions, first check affected prose for concrete actors,
-  defined terminology, clear quantities and logical transitions; then review
-  necessity, technical accuracy and evidence. A language pass must preserve
+- Review each central claim across the manuscript. Have an independent reader
+  use the manuscript alone to explain the decision, participants, interface,
+  comparison and outcome in reading order. Separately reconstruct the claim
+  from the implementation and original records before comparing interpretations.
+  Follow each question through the method, captions and results to the answer,
+  then trace the answer back to its evidence. Try a contrary interpretation
+  that preserves every number but changes the actor, version, unit, denominator
+  or causal explanation. Resolve ambiguities at first use and reread the
+  affected passages together. Recalculation and PDF checks cannot establish
+  that the reader inferred the intended claim. A language pass must preserve
   numbers, equations, citation keys, protocol terminology and evidence strength.
   Evidence-backed factual corrections are permitted within the requested scope;
   keep prose, figures, captions, abstract and conclusion consistent. The user's
