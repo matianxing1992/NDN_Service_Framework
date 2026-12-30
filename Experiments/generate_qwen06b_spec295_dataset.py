@@ -1740,6 +1740,269 @@ def generate_hetero_gpu_study(output_dir: Path, seed: int) -> None:
                 stream.write(json.dumps(row, separators=(",", ":")) + "\n")
 
 
+# Training scenes are fixtures. The native runner owns action generation and scoring.
+TRAINING_SCHEMA = "ndnsf-spec295-training-v3"
+TRAINING_AXES = ("ram", "vram", "queue", "compute", "material", "repo",
+                 "bandwidth", "rtt", "contention", "length")
+
+
+def _training_slots(rng):
+    """Allocate paired perturbations first. Keep trace slots off singleton scenes."""
+    axes = list(TRAINING_AXES) * 3
+    single_axes = ["ram", "material", "repo"]
+    for axis in single_axes:
+        axes.remove(axis)
+    rng.shuffle(axes)
+    for dual, counts, pair_counts in [
+        (False, [20, 24, 10, 14, 6, 10, 6, 8, 6, 16], [3, 4, 1, 2, 1, 1, 1, 2, 1, 2]),
+        (True, [0, 16, 6, 10, 6, 10, 6, 8, 6, 12], [0, 3, 1, 2, 1, 1, 1, 1, 0, 2]),
+    ]:
+        remaining = []
+        for n, (count, pairs) in enumerate(zip(counts, pair_counts), 1):
+            for k in range(pairs):
+                yield n, dual, "pair", single_axes[k] if n == 1 else axes.pop()
+            remaining.extend([n] * (count - pairs * 2))
+        tenth = sum(counts) // 10
+        trace_count = 16 if dual else 4
+        eligible = [i for i, n in enumerate(remaining) if n > 1]
+        traces = set(rng.sample(eligible, trace_count))
+        faults = set(rng.sample(sorted(set(range(len(remaining))) - traces), tenth))
+        for i, n in enumerate(remaining):
+            yield n, dual, "trace" if i in traces else "fault" if i in faults else "coverage", None
+
+
+def _training_provider(rng, i, gpu):
+    threads = 1 if gpu else rng.choice([1, 2, 4, 8, 16])
+    vram = rng.choice([4, 8, 12, 16, 24, 40, 48, 80]) if gpu else 0
+    workers = rng.choice([1, 2, 4])
+    queue = rng.choice([0, 0, 0, 1, 2, 4, 8, 16])
+    tier = rng.choice(["missing", "partial", "source", "assembled", "loaded"])
+    begin, end = rng.choice([(0, 64), (0, 32), (32, 64)])
+    return dict(provider=f"/p/{i}", backend="onnxruntime-cuda" if gpu else "onnxruntime-cpu",
+                cpu_threads=threads, cpu_millicores=threads * 1000,
+                cpu_throttled_ratio=0 if gpu else rng.choice([0, 0, .25, .5, .75, .9]),
+                host_memory_gib=rng.choice([4, 8, 12, 16, 24, 32, 41, 48, 64, 64, 128, 256]),
+                device_memory_gib=vram * rng.choice([.5, .75, 1, 1]), total_device_memory_gib=vram,
+                staging_gib=rng.choice([0, 8, 16, 32, 64, 128, 512]),
+                nic_mbps=rng.choice([10, 50, 100, 300, 1000, 2500, 10000]),
+                disk_mib_s=rng.choice([50, 150, 500, 1500, 3000, 6000]),
+                queue_depth=queue, worker_count=workers,
+                estimated_wait_ms=round(math.ceil(queue / workers) * rng.uniform(100, 10000), 3),
+                compute_time_factor=round(rng.uniform(.55, 1.8), 4),
+                material=tier, cache_pct=(rng.choice([25, 50, 75]) if tier == "partial"
+                                          else 0 if tier == "missing" else 100),
+                resident_range=[begin, end] if tier in ("loaded", "assembled") else None)
+
+
+def _training_scene(seed, n, dual, suite, axis, trace):
+    rng = random.Random(seed)
+    left = rng.choice([1, n // 2, n - 1]) if dual else n
+    sites = [0] * left + [1] * (n - left)
+    rng.shuffle(sites)
+    if trace and dual:
+        sites.remove(0)
+        sites.remove(1)
+        sites = [0, 1] + sites
+    kind = rng.choice(["shared-bridge", "aggregation"]) if dual else "star"
+    mode = rng.choice(["cpu", "gpu", "mixed", "mixed", "mixed"])
+    gpus = [mode == "gpu" or (mode == "mixed" and rng.random() < .5) for _ in sites]
+    if mode == "mixed" and n > 1:
+        gpus[:2] = [False, True]
+        rng.shuffle(gpus)
+    if axis == "vram":
+        gpus[0] = True
+    resources = [_training_provider(rng, i, gpu) for i, gpu in enumerate(gpus)]
+    # Draw a broad stratum with at least one or two provisioned hosts, alongside
+    # unconstrained and deliberately capacity-starved samples.
+    rich = rng.random() < .75 or suite in ("pair", "trace")
+    for i, p in enumerate(resources):
+        if rich and (i < 2 or rng.random() < .7):
+            p.update(host_memory_gib=rng.choice([48, 64, 128, 256]),
+                     staging_gib=rng.choice([32, 64, 128]))
+            if gpus[i]:
+                p.update(total_device_memory_gib=48, device_memory_gib=rng.choice([16, 24, 40]))
+        if p["material"] in ("loaded", "assembled") and (
+                p["staging_gib"] < 32 or p["host_memory_gib"] < 48 or
+                (gpus[i] and p["device_memory_gib"] < 24)):
+            p.update(material="source", resident_range=None)
+    if suite == "pair":
+        resources[0].update(host_memory_gib=64, staging_gib=64, queue_depth=0,
+                            estimated_wait_ms=0, cache_pct=100, material="source",
+                            resident_range=None)
+        if gpus[0]:
+            resources[0].update(device_memory_gib=40)
+        if axis == "repo":
+            resources[0].update(material="missing", cache_pct=0, nic_mbps=1000)
+        if axis == "contention":
+            for p in resources[:2]:
+                p.update(material="missing", cache_pct=0, resident_range=None, nic_mbps=1000)
+    fault = rng.choice(["capacity", "expired", "unreachable", "unstable"]) if suite == "fault" else ""
+    if fault == "capacity" or (fault and n == 1):
+        fault = "capacity"
+        for p in resources:
+            p.update(host_memory_gib=4, material="missing", cache_pct=0, resident_range=None)
+    local = rng.choice([.2, 1, 3, 8, 15, 19])
+    net = dict(local_ms=local, bridge_ms=rng.choice([5, 15, 30, 60, 100, 180]),
+               bridge_mbps=rng.choice([5, 20, 50, 100, 500, 1000, 10000]),
+               asymmetry=rng.choice([1, 1, 2, 5, 10]), slow_side=rng.choice([0, 1]),
+               background=rng.choice([0, 0, .25, .5, .75, .9]),
+               loss_percent=rng.choice([0, 0, .01, .1, .5, 1, 2]),
+               jitter_ms=min(local / 3, rng.choice([0, .1, .5, 2, 5, 10])),
+               repo_mbps=rng.choice([10, 50, 100, 400, 500, 1000, 10000]),
+               user_site=rng.choice(sites), repo_site=rng.choice(sites), sites=sites,
+               branches=[rng.randrange(2) for _ in sites], trace=trace)
+    if axis == "repo":
+        net["repo_site"] = sites[0]
+    workload = dict(input_tokens=rng.choice([4, 16, 32, 128, 256, 512, 2048]),
+                    generated_tokens=rng.choice([4, 16, 32, 64, 128, 256]),
+                    expected_turns=rng.choice([1, 2, 5, 10]))
+    return dict(schema=TRAINING_SCHEMA, seed=seed, topology=kind, provider_count=n, suite=suite,
+                axis=axis, fault=fault, resources=resources, workload=workload, network=net,
+                execution_factors=[round(rng.uniform(.85, 1.15), 5) for _ in sites])
+
+
+def _training_conditions(row, high):
+    """Apply one intervention before deriving paths. Use common random numbers within a pair."""
+    p, net, w = row["resources"][0], row["network"], row["workload"]
+    axis = row["axis"]
+    if axis == "ram":
+        p["host_memory_gib"] = 44 if high else 42
+    elif axis == "vram":
+        p["device_memory_gib"] = 23 if high else 21
+    elif axis == "queue":
+        if high:
+            p.update(queue_depth=8, estimated_wait_ms=30000)
+    elif axis == "compute":
+        p["compute_time_factor"] = 1.8 if high else .55
+    elif axis == "material" and high:
+        p.update(material="loaded", resident_range=[0, 64])
+    elif axis == "repo":
+        net["repo_mbps"] = 1000 if high else 10
+    elif axis == "bandwidth":
+        p["nic_mbps"] = 10000 if high else 10
+    elif axis == "rtt":
+        net["local_ms"] = 15 if high else .2
+        net["jitter_ms"] = 0
+    elif axis == "contention":
+        net["background"] = .9 if high else 0
+    elif axis == "length":
+        w["generated_tokens"] = 256 if high else 4
+    w["context_tokens"] = w["input_tokens"] + w["generated_tokens"]
+    rng = random.Random(row["seed"] ^ 295)
+    sites, peers = net["sites"], row["resources"]
+    paths = []
+    for i, src in enumerate(peers):
+        remote = sites[i] != net["repo_site"]
+        src["repo_goodput_mbps"] = min(net["repo_mbps"], src["nic_mbps"],
+                                       net["bridge_mbps"] if remote else 10000) * (1-net["background"])
+        src["repo_rtt_ms"] = net["local_ms"] + remote * net["bridge_ms"]
+        src["user_rtt_ms"] = net["local_ms"] + (sites[i] != net["user_site"]) * net["bridge_ms"]
+        for j, dst in enumerate(peers):
+            if i == j:
+                continue
+            cross = sites[i] != sites[j]
+            extra = row["topology"] == "aggregation" and net["branches"][i] != net["branches"][j]
+            cap = min(src["nic_mbps"], dst["nic_mbps"], net["bridge_mbps"] if cross else 10000)
+            slow = (sites[i] if cross else int(i > j)) == net["slow_side"]
+            rate = cap * (1-net["background"]) / (net["asymmetry"] if slow else 1)
+            rtt = net["local_ms"] + cross * net["bridge_ms"] + extra * .4
+            method = "SIM"
+            trace = net["trace"]
+            if trace and max(i, j) == 1:
+                e = trace["samples"][i]
+                rate, rtt, method = e["goodput_mbps"], e["round_trip_ms"], e["rate_source"]
+            period = max(rng.randrange(2400, 3601), math.ceil(65536 * 8 / (10 * rate)))
+            age = int(rng.random() * period)
+            state = "expired" if age > 4000 else "fresh"
+            if row["fault"] in ("expired", "unstable", "unreachable"):
+                state = row["fault"]
+            paths.append(dict(src=i, dst=j, rtt_ms=rtt, goodput_mbps=rate, method=method,
+                              state=state, age_ms=age, period_ms=period,
+                              factor=round(rng.uniform(.75, 1.15), 4)))
+    row["paths"] = paths
+
+
+def _training_stress(seed, n, suite, dual):
+    """Supplement sparse resource regimes without conditioning on the winner."""
+    row = _training_scene(seed, n, dual, suite, None, None)
+    rng = random.Random(seed + 295)
+    net = row["network"]
+    net.update(local_ms=rng.choice([.2, 1, 3]), bridge_ms=rng.choice([5, 15, 30]),
+               background=0, asymmetry=1, loss_percent=0, jitter_ms=0,
+               bridge_mbps=rng.choice([100, 1000, 10000]))
+    row["workload"].update(input_tokens=rng.choice([16, 128, 512, 2048]),
+                           generated_tokens=rng.choice([16, 64, 128, 256]))
+    threads = rng.choice([1, 2, 4])
+    rate = rng.choice([1000, 2500, 10000])
+    first = rng.randrange(n)
+    for i in range(n):
+        gpu = suite == "small_gpu" or (suite == "mixed_cache" and i != first)
+        p = _training_provider(rng, i, gpu)
+        t = 1 if gpu else threads
+        p.update(host_memory_gib=64, staging_gib=64, cpu_threads=t, cpu_millicores=1000*t,
+                 nic_mbps=rate, estimated_wait_ms=0, queue_depth=0, cpu_throttled_ratio=0,
+                 compute_time_factor=round(rng.uniform(.9, 1.1), 4),
+                 disk_mib_s=500, material="source", cache_pct=100, resident_range=None)
+        if gpu:
+            p.update(total_device_memory_gib=24, device_memory_gib=rng.choice([8, 10, 12, 14, 16]))
+        if suite == "mixed_cache" and i == first:
+            p.update(material="loaded", resident_range=rng.choice([[0, 32], [32, 64]]))
+        row["resources"][i] = p
+    return row
+
+
+def generate_training(output, seed, trace_root, batches, stress=False):
+    """Replay paired direction records without treating synthetic rows as new observations."""
+    traces = []
+    for k, name in enumerate(("c02", "c06", "d01", "d05", "d16")):
+        record = json.loads((trace_root / name / "result.json").read_text())
+        for t in record["turns"]:
+            edges = sorted(t["decision"]["edge_costs"], key=lambda e: e["src_peer"])
+            if (len(edges) != 2 or edges[0]["src_peer"] != edges[1]["dst_peer"] or
+                    edges[1]["src_peer"] != edges[0]["dst_peer"]):
+                raise ValueError("expected reciprocal trace")
+            traces.append(dict(job=record["job"], request=t["requestId"], fold=k,
+                               samples=[{f: e[f] for f in ("goodput_mbps", "round_trip_ms",
+                                                         "rate_source", "sample_digest")}
+                                        for e in edges]))
+    output.mkdir(parents=True, exist_ok=True)
+    rng = random.Random(seed)
+    with (output / "scenes.jsonl").open("x") as out:
+        for batch in range(batches):
+            slots = list(_training_slots(rng))
+            rng.shuffle(slots)
+            trace_index = {False: 0, True: 0}
+            for i, (n, dual, suite, axis) in enumerate(slots):
+                trace = None
+                if suite == "trace":
+                    windows = [t for t in traces if (t["fold"] != 1) == dual]
+                    trace = windows[trace_index[dual] % len(windows)]
+                    trace_index[dual] += 1
+                fold = trace["fold"] if trace else rng.randrange(5)
+                group = f"g{batch:03}-{i:03}"
+                base = _training_scene(rng.getrandbits(32), n, dual, suite, axis, trace)
+                for side in range(2 if axis else 1):
+                    row = copy.deepcopy(base)
+                    row.update(group=group, scenario_id=f"{group}-{side}",
+                               split=("train", "train", "train", "validation", "test")[fold])
+                    _training_conditions(row, side)
+                    out.write(json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n")
+
+        if stress:
+            rng = random.Random(seed + 10000)
+            for n in (2, 3, 4, 6, 8, 10):
+                for i in range(100):
+                    suite = ("fast_cpu", "small_gpu", "mixed_cache", "shared_load")[i % 4]
+                    group = f"x{n:02}-{i:03}"
+                    base = _training_stress(rng.getrandbits(32), n, suite, i % 4 == 3)
+                    base.update(group=group, scenario_id=group, split=(
+                        "train", "train", "train", "validation", "test")[i % 5])
+                    if suite == "shared_load":
+                        base["network"]["background"] = rng.choice([.25, .5, .75, .9])
+                    _training_conditions(base, False)
+                    out.write(json.dumps(base, separators=(",", ":"), allow_nan=False) + "\n")
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(
         description="Generate/check Spec 295 deterministic Tier A/Tier B fixtures."
@@ -1772,7 +2035,20 @@ def main(argv=None) -> int:
                         help="generate 2,000 paired CPU+GPU heterogeneous 27B scenarios")
     parser.add_argument("--hetero-v2", action="store_true",
                         help="generate 4,000 matched CPU/GPU simulation rows")
+    parser.add_argument("--training-stress", action="store_true", help="add 600 stress scenes")
+    parser.add_argument("--training-v3", type=Path, metavar="TRACE_ROOT",
+                        help="generate training scenes with paired v14 path observations")
+    parser.add_argument("--batches", type=int, default=1, help="number of 200-scene batches")
     args = parser.parse_args(argv)
+    if args.training_stress and not args.training_v3:
+        parser.error("--training-stress requires --training-v3")
+    if args.training_v3:
+        if (not args.output_dir or args.check or args.hetero_gpu or args.qwen27b
+                or args.hetero_v2 or args.batches < 1):
+            parser.error("--training-v3 requires a separate output directory and positive batches")
+        generate_training(Path(args.output_dir), args.seed, args.training_v3, args.batches,
+                          args.training_stress)
+        return 0
     if args.hetero_v2:
         if not args.output_dir or args.check or args.hetero_gpu or args.qwen27b:
             parser.error("--hetero-v2 needs its own --output-dir")

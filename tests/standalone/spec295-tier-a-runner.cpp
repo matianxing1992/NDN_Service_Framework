@@ -3,6 +3,8 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
 
+#include "ndn-service-framework/NetworkProbeCachePolicy.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -13,6 +15,7 @@
 #include <map>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -231,6 +234,78 @@ refreshExpired(NativeJointSplitPlacementRequest& request, bool drop)
   }
 }
 
+/** Bind the native request budget before revealing any observations to the solver.
+ * The fixture's full graph is retained only for offline outcome evaluation. */
+NativeJson
+observeTrainingPaths(const NativeJson& row, NativeJointSplitPlacementRequest& req)
+{
+  const auto n = req.providers.size();
+  const auto& paths = row.at("paths");
+  if (paths.size() != n * (n - 1))
+    throw std::invalid_argument("training path count mismatch");
+  const auto& net = row.at("network");
+  if (net.at("sites").size() != n || !(net.at("background").get<double>() >= 0 &&
+      net.at("background").get<double>() < 1 && net.at("bridge_mbps").get<double>() > 0))
+    throw std::invalid_argument("invalid training network");
+  const auto loss = net.at("loss_percent").get<double>() / 100;
+  if (loss < 0 || loss >= 1)
+    throw std::invalid_argument("invalid training loss");
+  for (const auto& path : paths) {
+    const auto i = path.at("src").get<size_t>();
+    const auto j = path.at("dst").get<size_t>();
+    const auto& from = req.providers.at(i).provider;
+    const auto& to = req.providers.at(j).provider;
+    const auto rate = path.at("goodput_mbps").get<double>();
+    const auto rtt = path.at("rtt_ms").get<double>();
+    if (i == j || !(rate > 0 && rtt > 0) || req.edges.count({from, to}))
+      throw std::invalid_argument("invalid training path");
+    req.edges[{from, to}] = {rate, rtt, loss, kDefaultWireOverhead, 4096, true};
+  }
+  refreshExpired(req, false);
+  for (size_t i = 0; i < n; ++i)
+    req.providers[i].rttMs = row.at("resources").at(i).at("user_rtt_ms").get<double>();
+  NativeJson samples = NativeJson::array();
+  const auto jitter = row.at("network").at("jitter_ms").get<double>();
+  for (const auto& path : paths) {
+    const auto i = path.at("src").get<size_t>();
+    const auto j = path.at("dst").get<size_t>();
+    const auto key = std::make_pair(req.providers[i].provider, req.providers[j].provider);
+    auto it = req.edges.find(key);
+    if (it == req.edges.end())
+      continue;
+    NativeJson sample{{"src", i}, {"dst", j}, {"state", path.at("state")},
+                      {"period_ms", path.at("period_ms")}, {"age_ms", path.at("age_ms")},
+                      {"method", path.at("method")}};
+    if (path.at("state") == "fresh" && path.at("age_ms").get<unsigned>() <=
+        ndn_service_framework::NETWORK_PROBE_CACHE_MAX_AGE_MS) {
+      it->second.rttMs += 1.28 * jitter;
+      sample["rtt_ms"] = it->second.rttMs;
+      sample["goodput_mbps"] = it->second.bandwidthMbps;
+      sample["loss_ratio"] = loss;
+    }
+    else {
+      req.edges.erase(it);
+    }
+    samples.push_back(std::move(sample));
+  }
+  return samples;
+}
+
+struct TrainingCost
+{
+  const NativeJson& scene;
+  std::string status = "CAPACITY";
+  double networkMs = 0;
+  double computeMs = 0;
+  double prefillMs = 0;
+  double waitMs = 0;
+  double controlMs = 0;
+  double prepareMs = 0;
+  double fetchMs = 0;
+  uint64_t missingBytes = 0;
+  bool scaledDegree = false;
+};
+
 /** Exhaust the small domain independently. A stage is one contiguous range
  * on one Provider or a two-rank group. No planner, DP table, top-B candidate,
  * lease helper or strategy label supplies the reference optimum. */
@@ -276,13 +351,13 @@ struct Reference
   Best optimum;
   std::map<std::string, Best> fixed;
 
-  explicit Reference(const NativeJointSplitPlacementRequest& request)
+  explicit Reference(const NativeJointSplitPlacementRequest& request, bool sampled = false)
     : input(request)
     , model(request.layerProfile)
   {
     const auto n = input.providers.size();
-    if (n < 1 || n > 6 || model.totalLayers > 64)
-      throw std::runtime_error("exhaustive study supports 1..6 peers and 1..64 layers");
+    if (n < 1 || n > (sampled ? 10U : 6U) || model.totalLayers > 64)
+      throw std::runtime_error("invalid reference domain");
     forward.assign(n, std::vector<double>(n));
     feedback = forward;
     const auto steps = input.generatedTokens - 1;
@@ -335,22 +410,43 @@ struct Reference
   }
 
   double
-  evaluate(const Layout& plan, double* amortized = nullptr) const
+  evaluate(const Layout& plan, double* amortized = nullptr,
+           TrainingCost* cost = nullptr) const
   {
     unsigned begin = 0;
     size_t offset = 0;
     double ready = 0, elapsed = 0, wait = 0, control = 0;
+    const auto& ids = plan.providers;
+    if (cost && ids.size() > 1 && cost->scene.at("fault") == "unreachable") {
+      cost->status = "UNREACHABLE";
+      return std::numeric_limits<double>::infinity();
+    }
+    const auto missing = [&](size_t id) {
+      const auto& res = cost->scene.at("resources").at(id);
+      const auto pct = res.at("cache_pct").get<unsigned>();
+      if (pct > 100)
+        throw std::invalid_argument("invalid material coverage");
+      return model.sourceLimitBytes * (100 - pct) / 100;
+    };
+    size_t readers = 0;
+    if (cost) {
+      for (auto id : ids)
+        readers += missing(id) > 0;
+    }
     for (size_t i = 0; i < plan.ends.size(); ++i) {
       const auto degree = plan.degrees[i];
       const auto end = plan.ends[i];
       double transfer = 0, service = 0, collective = 0;
+      double stagePrefill = 0, stageDecode = 0;
       double baselineSync = std::numeric_limits<double>::infinity();
-      const auto total = degree == 1 ? 1 : 1 + plan.secondWeight;
+      const auto total = degree == 2 ? 1 + plan.secondWeight : degree;
       if (degree > 1) {
         const auto& firstBackend = input.providers[plan.providers[offset]].backend;
         for (unsigned rank = 1; rank < degree; ++rank) {
-          if (input.providers[plan.providers[offset + rank]].backend != firstBackend)
+          if (input.providers[plan.providers[offset + rank]].backend != firstBackend) {
+            if (cost) cost->status = "MIXED_TP";
             return std::numeric_limits<double>::infinity();
+          }
         }
       }
       for (unsigned rank = 0; rank < degree; ++rank) {
@@ -370,17 +466,51 @@ struct Reference
         }
         control = std::max(control, p.rttMs);
         auto duration = compute[id] * weight / total;
+        double prefill = p.prefillMsPerLayer * weight / total;
         double setup = isWarm ? p.warmMs : p.coldMs;
         if (degree > 1) {
           const auto it = p.timingByDegree.find(degree);
           if (it != p.timingByDegree.end()) {
             const auto& timing = it->second;
             setup = timing.coldMs;
+            prefill = timing.prefillMsPerLayer * degree * weight / total + timing.tpSyncMs;
             duration = (timing.prefillMsPerLayer +
                         (input.generatedTokens - 1) * timing.decodeMsPerLayer) *
                        degree * weight / total + timing.tpSyncMs * input.generatedTokens;
             baselineSync = std::min(baselineSync, timing.tpSyncMs);
           }
+        }
+        if (cost) {
+          stagePrefill = std::max(stagePrefill, prefill);
+          stageDecode = std::max(stageDecode, duration - prefill);
+          // The current cold recipe stages the full source on every new host.
+          // Fair-share Repo rate is a sensitivity assumption, not a measured fetch.
+          const auto& res = cost->scene.at("resources").at(id);
+          const auto& net = cost->scene.at("network");
+          const auto bytes = missing(id);
+          cost->missingBytes += bytes;
+          if (bytes > 0) {
+            const auto shared = net.at("repo_mbps").get<double>() *
+                                (1 - net.at("background").get<double>()) / readers;
+            const auto rate = std::min(shared, res.at("repo_goodput_mbps").get<double>());
+            if (!(rate > 0))
+              throw std::invalid_argument("missing Repo rate");
+            const auto fetch = bytes / (125 * rate) + res.at("repo_rtt_ms").get<double>();
+            cost->fetchMs = std::max(cost->fetchMs, fetch);
+            setup += fetch;
+          }
+          // Sensitivity to storage relative to a reference 500 MiB/s device.
+          const auto disk = res.at("disk_mib_s").get<double>();
+          if (!(disk > 0))
+            throw std::invalid_argument("invalid disk rate");
+          if (!isWarm) {
+            setup += model.sourceLimitBytes * 1000.0 / kMiB * (1 / disk - 1.0 / 500);
+            if (degree == 1 && res.at("material") == "assembled" &&
+                res.at("resident_range") == NativeJson::array({begin, end}))
+              setup = p.assembledMs * 0.5 + model.sourceLimitBytes * 1000.0 / kMiB / disk;
+            setup = std::max(setup, p.warmMs);
+          }
+          cost->scaledDegree |= degree == 3 || (degree == 4 && p.backend == "onnxruntime-cuda");
         }
         ready = std::max(ready, setup);
         const double queued = duration * (end - begin) * p.queueDepth / p.workerCount;
@@ -390,14 +520,49 @@ struct Reference
           for (auto j = offset - plan.degrees[i - 1]; j < offset; ++j)
             transfer = std::max(transfer, forward[plan.providers[j]][id]);
         }
-        if (degree == 2)
-          collective = std::max(collective, forward[id][plan.providers[offset + 1 - rank]]);
+        for (unsigned other = 0; other < degree; ++other) {
+          if (other == rank) continue;
+          const auto dst = ids[offset + other];
+          auto ms = forward[id][dst];
+          if (cost && degree > 2) {
+            // Concurrent distinct producers compete at each receiver. Never
+            // multiply RTT or count duplicate Interests as separate payloads.
+            const auto bytes = model.hiddenBytes * (input.inputTokens + input.generatedTokens - 1);
+            const auto& link = input.edges.at({p.provider, input.providers[dst].provider});
+            double cap = input.providers[dst].bandwidthMbps;
+            const auto& net = cost->scene.at("network");
+            const auto& sites = net.at("sites");
+            unsigned crossing = 0;
+            for (unsigned r = 0; r < degree; ++r)
+              crossing += sites.at(ids[offset + r]) != sites.at(dst);
+            auto share = cap / (degree - 1);
+            if (sites.at(id) != sites.at(dst))
+              share = std::min(share, net.at("bridge_mbps").get<double>() / crossing);
+            share *= 1 - net.at("background").get<double>();
+            const auto base = std::min({cap, p.bandwidthMbps, link.bandwidthMbps});
+            ms += bytes * link.wireOverheadRatio / 125 * std::max(0.0, 1 / share - 1 / base);
+          }
+          collective = std::max(collective, ms);
+        }
       }
       if (std::isfinite(baselineSync))
         collective = std::max(0.0, collective - baselineSync * input.generatedTokens);
+      if (cost) {
+        service = stagePrefill + stageDecode;
+        cost->prefillMs += (end - begin) * stagePrefill;
+        cost->computeMs += (end - begin) * service;
+        cost->networkMs += transfer + (end - begin) * collective;
+      }
       elapsed += transfer + (end - begin) * (service + collective);
       begin = end;
       offset += degree;
+    }
+    if (cost) {
+      cost->status = "OK";
+      cost->waitMs = wait;
+      cost->controlMs = control;
+      cost->prepareMs = ready;
+      cost->networkMs += feedback[ids.back()][ids.front()];
     }
     if (amortized)
       *amortized = ready / input.expectedTurns;
@@ -489,13 +654,14 @@ readLayout(const NativeJointCandidate& chosen, const NativeJointSplitPlacementRe
       throw std::runtime_error("unexpected or repeated provider");
     if (!role.rank) {
       if (role.layerBegin != (plan.ends.empty() ? 0 : plan.ends.back()) ||
-          role.layerEnd <= role.layerBegin || role.tensorDegree > 2 || role.rankWeight != 1)
+          role.layerEnd <= role.layerBegin || role.tensorDegree > 4 || role.rankWeight != 1)
         throw std::runtime_error("invalid stage or cut");
       plan.ends.push_back(role.layerEnd);
       plan.degrees.push_back(role.tensorDegree);
     }
     else {
-      if (role.rank != 1 || plan.ends.empty() || plan.degrees.back() != 2 ||
+      if (role.rank >= role.tensorDegree || plan.ends.empty() ||
+          plan.degrees.back() != role.tensorDegree ||
           role.layerBegin != (plan.ends.size() == 1 ? 0 : plan.ends[plan.ends.size() - 2]) ||
           role.layerEnd != plan.ends.back() || role.rankWeight < 1 || role.rankWeight > 3)
         throw std::runtime_error("invalid TP rank");
@@ -507,6 +673,89 @@ readLayout(const NativeJointCandidate& chosen, const NativeJointSplitPlacementRe
       plan.providers.size() != std::accumulate(plan.degrees.begin(), plan.degrees.end(), 0U))
     throw std::runtime_error("incomplete placement");
   return plan;
+}
+
+/** Keep all assignments for one and two peers. Beyond that, cover every
+ * skeleton with seeded permutations and cuts, including the actual top B. */
+NativeJson
+trainingActions(const NativeJson& row, const NativeJointSplitPlacementRequest& req,
+                const NativeJointSplitPlacementResult& result, const Reference& ref)
+{
+  const auto n = req.providers.size();
+  const auto layers = static_cast<unsigned>(req.layerProfile.totalLayers);
+  std::mt19937 rng(row.at("seed").get<unsigned>());
+  NativeJson actions = NativeJson::array();
+  std::set<std::string> seen;
+  const auto record = [&](const Layout& layout, size_t retained) {
+    auto action = describe(layout);
+    if (!seen.insert(nativeCanonicalJson(action)).second)
+      return;
+    TrainingCost cost{row};
+    const auto ms = ref.evaluate(layout, nullptr, &cost);
+    NativeJson entry{{"action", std::move(action)}, {"status", cost.status},
+                     {"planner_rank", retained}};
+    if (std::isfinite(ms)) {
+      if (cost.status != "OK")
+        throw std::logic_error("unclassified training label");
+      entry["cost"] = {{"prefill_ms", cost.prefillMs},
+                       {"decode_ms", cost.computeMs - cost.prefillMs},
+                       {"transfer_ms", cost.networkMs},
+                       {"control_ms", cost.controlMs}, {"wait_ms", cost.waitMs},
+                       {"prepare_ms", cost.prepareMs}, {"fetch_max_ms", cost.fetchMs},
+                       {"missing_bytes", cost.missingBytes}, {"scaled_degree", cost.scaledDegree},
+                       {"first_ms", cost.controlMs + cost.computeMs + cost.networkMs +
+                                    cost.waitMs + cost.prepareMs}, {"amortized_ms", ms}};
+    }
+    actions.push_back(std::move(entry));
+  };
+  for (size_t i = 0; i < result.candidates.size(); ++i)
+    record(readLayout(result.candidates[i], req), i + 1);
+
+  std::vector<size_t> ids(n);
+  std::iota(ids.begin(), ids.end(), 0);
+  for (auto id : ids)
+    record({{id}, {layers}, {1}, 1}, 0);
+  for (const auto& sk : req.skeletons) {
+    const auto& degrees = sk.stageTensorDegrees;
+    const auto ranks = std::accumulate(degrees.begin(), degrees.end(), 0U);
+    if (ranks < 2 || ranks > n)
+      continue;
+    Layout plan;
+    plan.degrees.assign(degrees.begin(), degrees.end());
+    if (degrees.front() == 2)
+      plan.secondWeight = sk.stageRankWeights.front().back();
+    if (n == 2) {
+      for (size_t first : ids) {
+        plan.providers = {first, 1 - first};
+        if (degrees.size() == 1) {
+          plan.ends = {layers};
+          record(plan, 0);
+        }
+        else {
+          for (unsigned cut = 1; cut < layers; ++cut) {
+            plan.ends = {cut, layers};
+            record(plan, 0);
+          }
+        }
+      }
+      continue;
+    }
+    for (size_t trial = 0; trial < 12; ++trial) {
+      std::shuffle(ids.begin(), ids.end(), rng);
+      plan.providers.assign(ids.begin(), ids.begin() + ranks);
+      std::set<unsigned> cuts;
+      while (cuts.size() + 1 < degrees.size()) {
+        cuts.insert(trial % 2 ? std::uniform_int_distribution<unsigned>(1, layers - 1)(rng)
+                             : layers * (cuts.size() + 1) / degrees.size());
+      }
+      plan.ends.assign(cuts.begin(), cuts.end());
+      plan.ends.push_back(layers);
+      record(plan, 0);
+    }
+  }
+  // Candidate index must not encode the planner's recommendation.
+  std::shuffle(actions.begin(), actions.end(), rng);
+  return actions;
 }
 
 /** Vary the information available at decision time only. Always evaluate the
@@ -614,7 +863,12 @@ main(int argc, char** argv)
       ++scenarios;
       const auto row = nativeParseJson(line);
       const auto scenarioId = row.at("scenario_id").get<std::string>();
-      const bool paired = row.at("schema") == "ndnsf-spec295-hetero-scenario-v2";
+      const bool training = row.at("schema") == "ndnsf-spec295-training-v3";
+      if (training && (!opts.simulateRanks || opts.dropProbe || profile.totalLayers != 64 ||
+          row.at("resources").size() > 10 || row.at("resources").empty() ||
+          row.at("provider_count") != row.at("resources").size()))
+        throw std::invalid_argument("training requires 1..10 peers, 27B and --simulate-ranks");
+      const bool paired = training || row.at("schema") == "ndnsf-spec295-hetero-scenario-v2";
       const std::string topology = paired ? "site-star" : row.at("topology").get<std::string>();
       const auto& wl = row.at("workload");
       const auto inputTokens = wl.at("input_tokens").get<std::uint64_t>();
@@ -624,12 +878,13 @@ main(int argc, char** argv)
       if (contextTokens != inputTokens + generatedTokens && paired)
         throw std::invalid_argument("inconsistent study token counts");
       const auto& net = row.at("network");
-      const double bwMbps = net.at("bandwidth_mbps").get<double>();
-      const double delayMs = net.at("delay_ms").get<double>();
+      const double bwMbps = training ? 0.0 : net.at("bandwidth_mbps").get<double>();
+      const double delayMs = training ? 0.0 : net.at("delay_ms").get<double>();
       const double lossRatio = net.at("loss_percent").get<double>() / 100.0;
       const double jitterMs = net.at("jitter_ms").get<double>();
-      const double asymRatio = parseAsymmetryRatio(net.at("asymmetry_ratio").get<std::string>());
-      const auto obsState = net.at("observation_state").get<std::string>();
+      const double asymRatio = training ? 1.0 :
+        parseAsymmetryRatio(net.at("asymmetry_ratio").get<std::string>());
+      const auto obsState = training ? "budget" : net.at("observation_state").get<std::string>();
       const double intraGpuBwMbps = net.value("intra_gpu_bandwidth_mbps", 0.0);
       const double intraGpuDelayMs = net.value("intra_gpu_delay_ms", 0.0);
       auto rateSource = mapRateSource(obsState);
@@ -701,10 +956,12 @@ main(int argc, char** argv)
         p.bandwidthMbps = res.value("nic_mbps", bwMbps);
         if (paired) {
           if (res.at("provider") != p.provider ||
-              res.at("site") != (isCuda ? "tiger" : "local") ||
+              (!training && res.at("site") != (isCuda ? "tiger" : "local")) ||
               (backend != "onnxruntime-cpu" && !isCuda))
             throw std::invalid_argument("invalid study site or provider identity");
           p.rttMs = 0.2 + (isCuda ? 2.0 * delayMs + 1.28 * jitterMs : 0.0);
+          if (training)
+            p.rttMs = res.at("user_rtt_ms").get<double>();
           // Explicit sensitivity assumptions. Never load these as production pilots.
           const double factor = res.at("compute_time_factor").get<double>();
           if (!std::isfinite(factor) || factor <= 0 || p.bandwidthMbps <= 0)
@@ -720,6 +977,23 @@ main(int argc, char** argv)
               tp->prefillMsPerLayer * scaleTp * inputTokens / 4.0,
               tp->decodeMsPerLayer * scaleTp, tp->coldMs, tp->assembledMs, tp->warmMs,
               tp->tpSyncMs};
+            if (training) {
+              for (unsigned degree : {3U, 4U}) {
+                const auto* measured = calibration.timingFor(backend, degree, threads);
+                auto timing = p.timingByDegree.at(2);
+                if (measured) {
+                  const auto speed = factor * (isCuda ? 1.0 : measured->threads / scale);
+                  timing = {measured->prefillMsPerLayer * speed * inputTokens / 4.0,
+                            measured->decodeMsPerLayer * speed, measured->coldMs,
+                            measured->assembledMs, measured->warmMs, measured->tpSyncMs};
+                }
+                else {
+                  timing.prefillMsPerLayer *= 2.0 / degree;
+                  timing.decodeMsPerLayer *= 2.0 / degree;
+                }
+                p.timingByDegree[degree] = timing;
+              }
+            }
           }
         }
         p.lossRatio = lossRatio;
@@ -731,6 +1005,17 @@ main(int argc, char** argv)
           anchors.push_back(NativeJointAnchor{
             "stage-0", 0, profile.totalLayers, 0, p.provider,
             detail::RoleResidencyTier::EXACT_LOADED});
+        }
+        if (training && !res.at("resident_range").is_null()) {
+          const auto& range = res.at("resident_range");
+          const auto first = range.at(0).get<unsigned>();
+          const auto last = range.at(1).get<unsigned>();
+          if (first >= last || last > profile.totalLayers || res.at("cache_pct") != 100 ||
+              (res.at("material") != "loaded" && res.at("material") != "assembled"))
+            throw std::invalid_argument("invalid training material");
+          const auto tier = res.at("material") == "loaded" ?
+            detail::RoleResidencyTier::EXACT_LOADED : detail::RoleResidencyTier::ASSEMBLED;
+          anchors.push_back({"stage", first, last, 0, p.provider, tier});
         }
         providers.push_back(p);
         ++pid;
@@ -744,8 +1029,9 @@ main(int argc, char** argv)
       req.layerProfile = profile;
       req.providers = providers;
       req.anchors = anchors;
-      req.edges = buildEdges(providers, topology, bwMbps, delayMs, jitterMs,
-                             lossRatio, asymRatio, "complete", intraGpuBwMbps, intraGpuDelayMs);
+      if (!training)
+        req.edges = buildEdges(providers, topology, bwMbps, delayMs, jitterMs,
+                               lossRatio, asymRatio, "complete", intraGpuBwMbps, intraGpuDelayMs);
       req.inputTokens = inputTokens;
       req.generatedTokens = generatedTokens;
       req.expectedTurns = expectedTurns;
@@ -770,10 +1056,13 @@ main(int argc, char** argv)
       for (const auto& sk : NativeJointSplitPlacementCoordinator::defaultSkeletons(profile.totalLayers)) {
         const auto degree = *std::max_element(sk.stageTensorDegrees.begin(),
                                               sk.stageTensorDegrees.end());
-        if (degree <= (opts.simulateRanks ? 2U : 1U))
+        if (training || degree <= (opts.simulateRanks ? 2U : 1U))
           req.skeletons.push_back(sk);
       }
       const auto start = std::chrono::steady_clock::now();
+      NativeJson samples;
+      if (training)
+        samples = observeTrainingPaths(row, req);
       if (obsState == "expired") {
         refreshExpired(req, opts.dropProbe);
         if (!req.edges.empty())
@@ -788,10 +1077,25 @@ main(int argc, char** argv)
       auto truth = req;
       truth.providers = providers;
       truth.anchors = anchors;
-      truth.edges = buildEdges(providers, topology, bwMbps, delayMs, jitterMs,
-                               lossRatio, asymRatio, "complete", intraGpuBwMbps, intraGpuDelayMs);
+      if (training) {
+        truth.edges.clear();
+        for (const auto& path : row.at("paths")) {
+          const auto& src = providers.at(path.at("src").get<size_t>()).provider;
+          const auto& dst = providers.at(path.at("dst").get<size_t>()).provider;
+          const auto rate = path.at("goodput_mbps").get<double>() * path.at("factor").get<double>();
+          if (!(rate > 0))
+            throw std::invalid_argument("invalid execution rate");
+          truth.edges[{src, dst}] = {rate, path.at("rtt_ms").get<double>() + jitterMs,
+                                     lossRatio, kDefaultWireOverhead, 4096, true};
+        }
+      }
+      else {
+        truth.edges = buildEdges(providers, topology, bwMbps, delayMs, jitterMs,
+                                 lossRatio, asymRatio, "complete", intraGpuBwMbps, intraGpuDelayMs);
+      }
       for (size_t i = 0; i < providers.size(); ++i) {
-        const double factor = row.at("resources").at(i).value("execution_factor", 1.0);
+        const double factor = training ? row.at("execution_factors").at(i).get<double>() :
+                                         row.at("resources").at(i).value("execution_factor", 1.0);
         if (!std::isfinite(factor) || factor <= 0)
           throw std::invalid_argument("invalid execution factor");
         truth.providers[i].prefillMsPerLayer *= factor;
@@ -801,7 +1105,17 @@ main(int argc, char** argv)
           entry.second.decodeMsPerLayer *= factor;
         }
       }
-      Reference ref(truth);
+      Reference ref(truth, training);
+      if (training) {
+        NativeJson sample{{"scenario_id", scenarioId}, {"source", "SIM"},
+                          {"model_digest", calibration.sourceDigest},
+                          {"observations", std::move(samples)}, {"planning_ms", planning},
+                          {"budget_exhausted", result.budgetExhausted},
+                          {"actions", trainingActions(row, req, result, ref)}};
+        out << nativeCanonicalJson(sample) << '\n';
+        ++rowsWritten;
+        continue;
+      }
       ref.search(opts.simulateRanks);
       NativeJson scores = NativeJson::array();
       bool parity = true;
@@ -894,6 +1208,9 @@ main(int argc, char** argv)
       }
     }
 
+    out.flush();
+    if (!out)
+      throw std::runtime_error("incomplete Tier A output");
     std::cout << "SPEC295_TIER_A_DONE scenarios=" << scenarios
               << " rows=" << rowsWritten
               << " parityFailures=" << parityFailures << std::endl;

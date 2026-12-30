@@ -1454,6 +1454,185 @@ def analyze_hetero(dataset_path, results_path, calibration_path):
                 quality=search_quality(rows, dataset))
 
 
+def _check_training_action(entry, count, turns):
+    action = entry["action"]
+    ids, ends, degrees = (action[k] for k in ("providers", "ends", "degrees"))
+    if (not ends or len(ends) != len(degrees) or ends[-1] != 64 or
+            any(x >= y for x, y in zip([0] + ends, ends)) or
+            not all(1 <= k <= 4 for k in degrees) or sum(degrees) != len(ids) or
+            len(set(ids)) != len(ids) or min(ids) < 0 or max(ids) >= count or
+            action["second_weight"] not in ((1, 2, 3) if degrees == [2] else (1,))):
+        raise ValueError("bad placement or partition")
+    if entry["status"] != "OK":
+        if ("cost" in entry or entry["planner_rank"] or
+                entry["status"] not in ("MIXED_TP", "CAPACITY", "UNREACHABLE")):
+            raise ValueError("bad rejected action or planner admission")
+        return
+    cost = entry["cost"]
+    if any(not math.isfinite(v) or v < 0 for v in cost.values()):
+        raise ValueError("invalid cost")
+    service = sum(cost[k] for k in ("transfer_ms", "control_ms", "wait_ms",
+                                     "prefill_ms", "decode_ms"))
+    if (not math.isclose(service + cost["prepare_ms"], cost["first_ms"]) or
+            not math.isclose(service + cost["prepare_ms"] / turns, cost["amortized_ms"]) or
+            cost["fetch_max_ms"] > cost["prepare_ms"] or not cost["first_ms"]):
+        raise ValueError("inconsistent phase accounting")
+
+
+def _training_mode(action):
+    d = action["degrees"]
+    if len(d) == 1:
+        return "Single" if d == [1] else f"TP-{d[0]}"
+    return "Hybrid" if max(d) > 1 else f"PP-{len(d)}"
+
+
+def export_training(scenes, outcomes, calibration, directory):
+    """Export one observation and many counterfactuals, isolated from hidden conditions."""
+    import sqlite3
+    from collections import Counter, defaultdict
+    from itertools import zip_longest
+
+    def pack(value):
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    directory.mkdir(parents=True, exist_ok=True)
+    db_path = directory / "training.sqlite"
+    if db_path.exists():
+        raise FileExistsError(db_path)
+    db = sqlite3.connect(db_path)
+    db.executescript("""
+        PRAGMA foreign_keys=ON;
+        CREATE TABLE scene(id TEXT PRIMARY KEY, group_id TEXT, split TEXT, stratum TEXT,
+                           topology TEXT, trace_job TEXT, hidden_json TEXT, planner_ms REAL,
+                           exhausted INT, feature_hash TEXT);
+        CREATE TABLE observation(id TEXT PRIMARY KEY REFERENCES scene, model TEXT,
+                                 workload_json TEXT, provider_count INT, paths_json TEXT);
+        CREATE TABLE provider(id TEXT REFERENCES scene, idx INT, facts_json TEXT,
+                              PRIMARY KEY(id,idx));
+        CREATE TABLE action(id TEXT REFERENCES scene, idx INT, mode TEXT, layout_json TEXT,
+                            PRIMARY KEY(id,idx), UNIQUE(id,layout_json));
+        CREATE TABLE outcome(id TEXT, idx INT, source TEXT, status TEXT, planner_rank INT,
+                            first_ms REAL, amortized_ms REAL, phases_json TEXT,
+                            PRIMARY KEY(id,idx), FOREIGN KEY(id,idx) REFERENCES action);
+        CREATE TABLE provenance(name TEXT PRIMARY KEY, value TEXT);
+        CREATE VIEW simulation AS
+            SELECT s.split, s.group_id, a.id, a.idx, a.mode, a.layout_json, o.status,
+                   o.first_ms, o.amortized_ms FROM action a JOIN scene s USING(id)
+                   JOIN outcome o USING(id,idx) WHERE o.source='SIM';
+    """)
+    splits, groups, jobs, features = Counter(), defaultdict(list), {}, {}
+    modes, statuses, topologies, strata, count_by_n = (Counter() for _ in range(5))
+    coverage = defaultdict(Counter)
+    selected, winners = Counter(), Counter()
+    planning, ranks = [], []
+    for name, path in (("calibration", calibration), ("scenes", scenes), ("outcomes", outcomes)):
+        db.execute("INSERT INTO provenance VALUES (?,?)",
+                   (name + "_sha256", hashlib.sha256(path.read_bytes()).hexdigest()))
+    db.execute("INSERT INTO provenance VALUES (?,?)", ("calibration", calibration.read_text()))
+    with scenes.open() as raw, outcomes.open() as labels, db:
+        for row, sample in zip_longest(raw, labels):
+            if not row or not sample:
+                raise ValueError("scene/label count mismatch")
+            s, t = json.loads(row), json.loads(sample)
+            key, split, group = s["scenario_id"], s["split"], s["group"]
+            n, peers, w = s["provider_count"], s["resources"], s["workload"]
+            if (s["schema"] != "ndnsf-spec295-training-v3" or t["scenario_id"] != key or
+                    t["source"] != "SIM" or n != len(peers) or not 1 <= n <= 10):
+                raise ValueError("scene/label mismatch")
+            job = (s["network"]["trace"] or {}).get("job")
+            if job and jobs.setdefault(job, split) != split:
+                raise ValueError("trace leakage")
+            groups[group].append(s)
+            strata[s["suite"]] += 1
+            count_by_n[n] += 1
+            topologies[s["topology"]] += 1
+            splits[split] += 1
+            planning.append(t["planning_ms"])
+            paths = t["observations"]
+            edges = {(p["src"], p["dst"]) for p in paths}
+            if len(edges) != len(paths) or len(edges) > 8 or any(
+                    not (0 <= i < n and 0 <= j < n and i != j) for i, j in edges):
+                raise ValueError("probe budget or endpoint mismatch")
+            fresh = 0
+            for path in paths:
+                if path["state"] == "fresh":
+                    if (path["age_ms"] > 4000 or path["goodput_mbps"] <= 0 or
+                            path["rtt_ms"] <= 0):
+                        raise ValueError("invalid measurement")
+                    fresh += 1
+                elif "goodput_mbps" in path or "rtt_ms" in path:
+                    raise ValueError("unknown rate leaked")
+            # Keep only data available before assignment. The full graph and time noise
+            # are in scene.hidden_json. Do not join them into training features.
+            facts = [{k: p[k] for k in (
+                "backend", "cpu_threads", "cpu_millicores", "cpu_throttled_ratio",
+                "host_memory_gib", "device_memory_gib", "total_device_memory_gib",
+                "staging_gib", "nic_mbps", "disk_mib_s", "queue_depth", "worker_count",
+                "estimated_wait_ms", "compute_time_factor", "material", "cache_pct",
+                "resident_range", "repo_goodput_mbps", "repo_rtt_ms", "user_rtt_ms")}
+                     for p in peers]
+            fingerprint = hashlib.sha256(pack([w, facts, paths]).encode()).hexdigest()
+            if features.setdefault(fingerprint, group) != group:
+                raise ValueError("duplicate decision input in unrelated groups")
+            db.execute("INSERT INTO scene VALUES (?,?,?,?,?,?,?,?,?,?)",
+                       (key, group, split, s["suite"], s["topology"], job, pack(s),
+                        t["planning_ms"], t["budget_exhausted"], fingerprint))
+            db.execute("INSERT INTO observation VALUES (?,?,?,?,?)",
+                       (key, "Qwen3.6-27B-INT4", pack(w), n, pack(paths)))
+            db.executemany("INSERT INTO provider VALUES (?,?,?)",
+                           ((key, i, pack(p)) for i, p in enumerate(facts)))
+            eligible, rank_one = [], []
+            if n < 3 and len(t["actions"]) != (1 if n == 1 else 134):
+                raise ValueError("incomplete small action domain")
+            for idx, entry in enumerate(t["actions"]):
+                _check_training_action(entry, n, w["expected_turns"])
+                action, status = entry["action"], entry["status"]
+                mode = _training_mode(action)
+                statuses[status] += 1
+                cost = entry.get("cost", {})
+                db.execute("INSERT INTO action VALUES (?,?,?,?)", (key, idx, mode, pack(action)))
+                db.execute("INSERT INTO outcome VALUES (?,?,?,?,?,?,?,?)", (
+                    key, idx, t["source"], status, entry["planner_rank"], cost.get("first_ms"),
+                    cost.get("amortized_ms"), pack(cost) if cost else None))
+                if status == "OK":
+                    eligible.append((cost["amortized_ms"], mode))
+                    modes[mode] += 1
+                    if entry["planner_rank"] == 1:
+                        rank_one.append((cost["amortized_ms"], mode))
+            c = coverage[f"{split}/{n}"]
+            c["scenes"] += 1
+            c["partial"] += fresh < n * (n - 1)
+            c["multi_action"] += len(eligible) >= 2
+            c["no_valid_sample"] += not eligible
+            c["exhausted"] += t["budget_exhausted"]
+            if eligible:
+                best, winner = min(eligible)
+                winners[winner] += 1
+                if not rank_one:
+                    c["missed"] += 1
+                elif len(rank_one) != 1:
+                    raise ValueError("duplicate planner selection")
+                else:
+                    score, chosen = rank_one[0]
+                    selected[chosen] += 1
+                    if split == "test":
+                        ranks.append(100 * (score / best - 1))
+        for pair in groups.values():
+            if len(pair) != (2 if pair[0]["suite"] == "pair" else 1) or len(
+                    {(s["split"], s["seed"], s["axis"]) for s in pair}) != 1:
+                raise ValueError("broken pair or group leakage")
+    if db.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+        raise ValueError("sqlite integrity check failed")
+    db.close()
+    return dict(source="SIM", scenes=sum(splits.values()), distinct_inputs=len(features),
+                groups=len(groups), trace_jobs=jobs, by_split=splits, strata=strata,
+                topologies=topologies, counts=count_by_n, coverage=dict(coverage),
+                outcomes=statuses, feasible_actions=modes, sampled_winners=winners,
+                planner_selected=selected, planning_p95_ms=sorted(planning)[math.ceil(.95*len(planning))-1],
+                test_matched=len(ranks), test_median_regret_pct=statistics.median(ranks) if ranks else None,
+                test_p95_regret_pct=sorted(ranks)[math.ceil(.95*len(ranks))-1] if ranks else None)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
@@ -1474,6 +1653,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Tier B results root (<suite>/<run_id>/attempt-N/result.json)")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR,
                         help=f"analysis output directory (default {DEFAULT_OUTPUT_DIR})")
+    parser.add_argument("--training-scenes", type=Path, help="v3 counterfactual input JSONL")
     parser.add_argument("--self-test", action="store_true",
                         help="synthesize fixtures in a temp dir and verify metrics")
     return parser
@@ -1484,6 +1664,13 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.self_test:
         return _self_test()
+    if args.training_scenes:
+        if not args.tier_a_results or not args.calibration:
+            parser.error("--training-scenes needs --tier-a-results and --calibration")
+        summary = export_training(args.training_scenes, args.tier_a_results,
+                                  args.calibration, args.output_dir)
+        (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+        return 0
     if args.hetero_dataset:
         if not args.tier_a_results or not args.calibration:
             parser.error("--hetero-dataset requires --calibration and --tier-a-results")
