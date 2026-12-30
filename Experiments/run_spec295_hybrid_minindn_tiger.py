@@ -467,6 +467,19 @@ def provider_evidence(folder):
     return ranges, offers
 
 
+def check_gpu_bindings(turns, allocated):
+    """project_tiger assigns one exclusive device to each CUDA Provider for the boot."""
+    bindings = {}
+    for turn in turns:
+        for role in turn["roles"]:
+            if role["device"] != "cuda":
+                continue
+            provider, uuid = role["provider"], role["uuid"]
+            require(uuid and uuid in allocated, "unallocated GPU")
+            require(bindings.setdefault(provider, uuid) == uuid, "Provider changed GPU")
+    require(len(set(bindings.values())) == len(bindings), "Providers shared an exclusive GPU")
+
+
 def verify_run(folder, reference, *, external=False, fixed=None):
     """Join one frozen allocation to its Requester, roles and independent token oracle."""
     def records(path):
@@ -488,7 +501,7 @@ def verify_run(folder, reference, *, external=False, fixed=None):
                 all(job[k] == gpu[k] for k in ("boot_id", "job_id", "configuration_sha256",
                                                "release_sha256")), "incomplete allocation")
     uuids = {item["uuid"] for item in gpu["devices"]}
-    require(gpu["status"] == "OBSERVED" and uuids and
+    require(gpu["status"] == "OBSERVED" and uuids and len(uuids) == len(gpu["devices"]) and
             uuids == set(gpu["native_probe"]["visible_uuids"]), "GPU visibility mismatch")
     if external:
         local = load_json(folder / "local-up.json")
@@ -554,16 +567,17 @@ def verify_run(folder, reference, *, external=False, fixed=None):
                     ev["requestId"] == req["requestId"] and ev["executionCompleted"] == "true" and
                     ev["realCompute"] == "true", f"turn {i} execution")
             device = ev["device"]["kind"]
+            offer = offers[req["requestId"]][role["provider"]]
+            require(str(offer["boot"]) == str(role["providerBootId"]), "unbound Provider offer")
             if device == "cuda":
-                offer = offers[req["requestId"]][role["provider"]]
-                require(str(offer["boot"]) == str(role["providerBootId"]) and
-                        any(d["device"].startswith("cuda:") and d["free_memory_mb"] > 0
+                require(any(d["device"].startswith("cuda:") and d["free_memory_mb"] > 0
                             for d in offer["devices"]), "missing CUDA offer")
                 require(ev["runnerKind"] == "onnxruntime-cuda" and
-                        ev["cpuFallbackUsed"] == "false" and ev["gpuUuid"] in uuids,
+                        ev["cpuFallbackUsed"] == "false",
                         "unverified CUDA execution")
             else:
-                require(external and device == "cpu", "unexpected device")
+                require(external and device == "cpu" and ev["runnerKind"] == "onnxruntime-cpu"
+                        and ev["cpuFallbackUsed"] == "false", "unexpected device")
             bounds = layers[(role["provider"], role["providerBootId"], role["role"],
                              role["admittedArtifactDigest"])]
             execution.append(dict(provider=role["provider"], role=role["role"], layers=bounds,
@@ -593,6 +607,7 @@ def verify_run(folder, reference, *, external=False, fixed=None):
                           decision=decision, probes=measurements,
                           offers=offers.get(req["requestId"], {}),
                           elapsedMs=req["elapsedMs"], tokenIds=output["tokenIds"], roles=execution))
+    check_gpu_bindings(turns, uuids)
     return dict(job=job["job_id"], boot=job["boot_id"], turns=turns)
 
 

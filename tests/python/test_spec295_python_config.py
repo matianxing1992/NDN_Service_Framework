@@ -827,3 +827,22 @@ def test_cross_site_fixed_control_preserves_order_and_rejects_adaptive_catalog()
     fix_placement(config, ["gpu", "cpu"])
     assert requester["fixed_placement"]["role_providers"] == {"/first": "/gpu", "/last": "/cpu"}
     assert request == {"max_candidates": 8}
+
+
+def test_tiger_exclusive_gpu_bindings_across_turns():
+    from run_spec295_hybrid_minindn_tiger import check_gpu_bindings
+
+    def role(provider, uuid):
+        return dict(provider=provider, device="cuda", uuid=uuid)
+
+    devices = {"A", "B"}
+    first = dict(roles=[role("p1", "A"), role("p2", "B")])
+    # A CPU-only decision can leave the allocated GPUs idle.
+    check_gpu_bindings([dict(roles=[dict(device="cpu")])], devices)
+    check_gpu_bindings([first, first], devices)
+    with pytest.raises(ValueError, match="shared"):
+        check_gpu_bindings([dict(roles=[role("p1", "A"), role("p2", "A")])], devices)
+    with pytest.raises(ValueError, match="changed"):
+        check_gpu_bindings([first, dict(roles=[role("p1", "B")])], devices)
+    with pytest.raises(ValueError, match="unallocated"):
+        check_gpu_bindings([first], {"A"})
