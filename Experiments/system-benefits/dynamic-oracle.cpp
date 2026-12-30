@@ -106,8 +106,17 @@ checkRecoveryRecords(const Json& manifest, const Json& run,
     check(unsignedField(warmExecutions.at(name), "end_ns") <= unsignedField(response, "mono_ns")
           && unsignedField(response, "mono_ns") < unsignedField(prepared, "mono_ns")
           && unsignedField(prepared, "mono_ns") < origin, "recovery preparation order");
+    const bool isB = std::string(name).back() == 'B';
+    const bool crossing = schema == "ndnsf-feedback-window-v1"
+                          && manifest.at("availability_trace").at("profile") == "window-crossing";
     const auto first = std::find_if(tasks.begin(), tasks.end(), [&](const PlannedTask& task) {
-      return task.description.memory == (std::string(name).back() == 'B');
+      if (crossing) {
+        // A compute-only plan alternates sole eligibility after the common first task.
+        const auto seed = unsignedField(manifest, "seed");
+        const bool bFirst = seed != 30399 && seed % 2 == 1;
+        return task.description.id == (bFirst == isB ? 2U : 3U);
+      }
+      return task.description.memory == isB;
     });
     check(first != tasks.end() || unsignedField(manifest, "window_ms") == 3000,
           "missing recovery-sensitive planned visit");
@@ -194,13 +203,17 @@ checkFeedbackV2(const FeedbackV2View& view)
   const bool ackAll = arm != "FEEDBACK";
   const bool filterResources = windowStudy || arm != "ACK_ALL";
   uint64_t windowAckMs = 250;
+  bool crossing = false;
+  bool closeOnBest = false;
+  size_t earlyCoverageClosures = 0;
   if (windowStudy) {
     // The per-run cell is authoritative; there is no manifest-wide window.
     check(!view.manifest.contains("ack_ms"), "feedback-window manifest ack_ms");
     check(view.run.contains("cell") && view.run.at("cell").is_string(),
           "feedback-window cell");
     const auto cell = view.run.at("cell").get<std::string>();
-    check(cell == "F250" || cell == "U250" || cell == "F175" || cell == "U175",
+    closeOnBest = cell == "F250best";
+    check(closeOnBest || cell == "F250" || cell == "U250" || cell == "F175" || cell == "U175",
           "feedback-window cell");
     windowAckMs = cell.compare(1,3,"250") == 0 ? 250 : 175;
     check(arm == (cell[0] == 'F' ? "FEEDBACK" : "ACK_ALL_USER_FILTER"),
@@ -209,8 +222,11 @@ checkFeedbackV2(const FeedbackV2View& view)
           && view.run.at("ack_ms").get<uint64_t>() == windowAckMs,
           "feedback-window cell window");
     const auto& reference = view.manifest.at("availability_trace");
+    crossing = reference.at("profile") == "window-crossing";
+    check(!closeOnBest || (crossing && !reserveLastRetry), "best closure profile");
     check(reference.at("profile") == "window-paired"
           || reference.at("profile") == "fast"
+          || crossing
           || reference.at("profile") == "shortage",
           "feedback-window availability profile");
   }
@@ -235,6 +251,8 @@ checkFeedbackV2(const FeedbackV2View& view)
     if (row.at("event") == "strategy") strategies.push_back(row);
   check(strategies.size() == 1, "feedback-v2 startup strategy record");
   const auto& strategy = strategies.front();
+  check(strategy.contains("close_on_best") ? strategy.at("close_on_best") == closeOnBest
+                                           : !closeOnBest, "best closure strategy");
   check(strategy.at("mode") == "SOLICIT" && strategy.at("participation_study") == true
         && strategy.at("filter_resources") == filterResources
         && strategy.at("exclude_declined") == true
@@ -278,6 +296,19 @@ checkFeedbackV2(const FeedbackV2View& view)
     const auto task = decodeTask(state.at("task").dump());
     const auto observed = unsignedField(state,"observed_ns");
     check(observed == unsignedField(ack,"mono_ns"), "feedback-v2 Provider clock");
+    if (crossing && ack.at("provider") == "/example/hello/provider/B") {
+      const auto seed = unsignedField(view.manifest, "seed");
+      const auto rotation = seed == 30399 ? 0 : seed - 30400;
+      constexpr uint64_t delays[] = {0, 0, 165, 165, 230, 230};
+      const auto delay = task.warmup || task.id == 1 ? 0 : delays[(rotation + task.id - 2) % 6];
+      const auto ready = unsignedField(ack, "ready_ns");
+      check(unsignedField(ack, "delay_ms") == delay && ready >= observed
+            && ready - observed >= delay * 1000000, "crossing ACK preparation time");
+    }
+    else {
+      check(!ack.contains("delay_ms") && !ack.contains("ready_ns"),
+            "unexpected ACK preparation delay");
+    }
     if (task.warmup) {
       check(observed < view.origin, "feedback-v2 warmup decision time");
     }
@@ -370,6 +401,8 @@ checkFeedbackV2(const FeedbackV2View& view)
       check(unsignedField(attempt,"deadline_ns") == std::min<uint64_t>(deadline,begin+600000000),
             "feedback-v2 attempt deadline");
       uint64_t plannedAckNs = 0;
+      uint64_t publishNs = 0;
+      bool published = false;
       if (windowStudy) {
         check(attempt.contains("effective_ack_ms")
               && attempt.at("effective_ack_ms").is_number_unsigned(),
@@ -387,7 +420,7 @@ checkFeedbackV2(const FeedbackV2View& view)
           ? unsignedField(view.selections.at(key),"mono_ns") : deadline;
         const auto found = lifecycles.find(request);
         size_t publishes = 0, matched = 0;
-        uint64_t publishNs = 0, earliestMatch = 0;
+        uint64_t earliestMatch = 0;
         if (found != lifecycles.end()) {
           for (const Json* row : found->second) {
             const auto state = row->at("state").get<std::string>();
@@ -397,6 +430,7 @@ checkFeedbackV2(const FeedbackV2View& view)
             if (state == "REQUEST_PUBLISHED") {
               check(++publishes == 1, "feedback-window duplicate publish");
               publishNs = observed;
+              published = true;
             }
             else if (state == "ACK_MATCHED") {
               if (matched == 0 || observed < earliestMatch) earliestMatch = observed;
@@ -490,6 +524,28 @@ checkFeedbackV2(const FeedbackV2View& view)
             && selection.at("resource_eligible") == eligible
             && selection.at("excluded_count") == excludedCount
             && selection.at("remaining") == remaining, "feedback-v2 candidate counts");
+      if (closeOnBest) {
+        check(selection.contains("coverage_calls")
+              && selection.at("coverage_calls").is_number_unsigned()
+              && selection.contains("coverage_closed")
+              && selection.at("coverage_closed").is_boolean(),
+              "best closure observation");
+        const auto coverageCalls = selection.at("coverage_calls").get<uint64_t>();
+        check(advertised.empty() || unsignedField(selection, "sequence") == 1 ||
+              coverageCalls > 0,
+              "best closure hook missing for received offers");
+        if (selection.at("coverage_closed").get<bool>()) {
+          // The ACK window starts at publication, not at submission.  A hook
+          // may only claim an early closure if the decision really preceded
+          // that window; otherwise the flag hides a full wait and the
+          // mechanism comparison would silently pass.
+          const uint64_t windowStart = published ? publishNs : begin;
+          check(decision < windowStart
+                  + static_cast<uint64_t>(windowAckMs) * 1000000ULL,
+                "best closure did not shorten collection");
+          ++earlyCoverageClosures;
+        }
+      }
       const auto actual = selection.at("selected").get<std::string>();
       check(actual.empty() || advertised.count(actual),
             "feedback-v2 selected unknown candidate");
@@ -647,6 +703,8 @@ checkFeedbackV2(const FeedbackV2View& view)
         return names;
       }()}});
   }
+  check(!closeOnBest || earlyCoverageClosures > 0,
+        "best closure never triggered");
   return {{"feedback_v2",true},{"arm",arm},{"filter_resources",filterResources},
           {"exclude_declined",true},
           {"retry_policy",retryPolicy},
@@ -659,6 +717,7 @@ checkFeedbackV2(const FeedbackV2View& view)
           {"ineligible_candidates",ineligibleCandidates},
           {"filtered_candidates",filteredCandidates},
           {"excluded_candidates",excludedCandidates},
+          {"early_coverage_closures",earlyCoverageClosures},
           {"retry_edges",retryEdges},{"task_results",taskResults}};
 }
 
@@ -671,9 +730,10 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
                                    unsignedField(manifest,"period_ms"));
   const auto schema = manifest.value("schema", std::string{});
   const bool feedbackWindow = schema == "ndnsf-feedback-window-v1";
-  const bool shortage = feedbackWindow
-    && manifest.value("availability_trace", Json::object())
-         .value("profile", std::string{}) == "shortage";
+  const auto profile = feedbackWindow ? manifest.at("availability_trace").at("profile")
+                                     : Json(nullptr);
+  const bool crossing = feedbackWindow && profile == "window-crossing";
+  const bool shortage = feedbackWindow && (profile == "shortage" || crossing);
   const bool feedbackV2 = schema == "ndnsf-feedback-ablation-v2" || feedbackWindow;
   // The opt-in equal-budget control declares and records its own two-attempt cap.
   const bool equalAttempts = manifest.value("equal_attempts", false);
@@ -730,6 +790,31 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
   const auto dwell = unsignedField(manifest,"dwell_ms") * 1000000;
   const bool forced = manifest.at("force_unavailable").get<bool>();
   const std::vector<std::string> names{"/example/hello/provider/A","/example/hello/provider/B"};
+  if (crossing) {
+    const auto seed = unsignedField(manifest, "seed");
+    check(seed >= 30399 && seed <= 30411 && taskBusy && tasks.size() == 13
+          && manifest.at("window_ms") == 60000 && manifest.at("period_ms") == 4700
+          && manifest.at("retry_policy") == "exclude-confirmed-decline-v1"
+          && traces.size() == 2, "crossing schedule or retry policy");
+    // First arrival uses both full capacities. Then only one Provider meets
+    // the four-unit demand. Rebuild the trace independently of the launcher.
+    const size_t rotation = seed == 30399 ? 0 : seed - 30400;
+    for (size_t actor = 0; actor < 2; ++actor) {
+      bool previous = true;
+      auto expected = Json::array({{{"offset_ms", 0}, {"available", true}}});
+      for (const auto& task : tasks) {
+        check(!task.description.memory, "crossing task class");
+        if (task.description.id == 1)
+          continue;
+        const bool full = (task.description.id + rotation) % 2 == actor;
+        if (full != previous) {
+          expected.push_back({{"offset_ms", task.arrivalMs - 1000}, {"available", full}});
+          previous = full;
+        }
+      }
+      check(traces.at(actor).at("changes") == expected, "crossing capacity trace");
+    }
+  }
   if (irregular) {
     check(traces.size() == 2 && dwell == 0 && !forced
           && manifest.at("recovery_condition") == "prepared", "E3 trace/mode binding");
@@ -907,6 +992,7 @@ checkRecords(const Json& plan, const Json& manifest, const Json& run,
           "successful response failed native admission");
   }
   for (const auto& row : providers) {
+    check(row.at("event") != "crossing_owner_thread", "ACK delay on owner thread");
     if (row.at("event") == "ack_handler") acknowledgments.push_back(row);
     if (row.at("event") != "execution") continue;
     const auto name = row.at("provider").get<std::string>();
@@ -2079,6 +2165,293 @@ checkRecordFixtures()
     {v2Compute,0,{{100000000,{b},b,"",b,140000000,150000000,"success"}}},
     {v2Memory,4700,{{4800000000,{a,b},a,"",a,4840000000,4850000000,"success"}}}});
   v2Require(fWindow,0,2,0);
+  auto wrongClosure = fWindow;
+  for (auto& row : wrongClosure.users) {
+    if (row.at("event") == "strategy")
+      row["close_on_best"] = true;
+  }
+  denyV2(wrongClosure, "best closure strategy");
+  wrongClosure.run["cell"] = "F250best";
+  wrongClosure.run["ack_ms"] = uint64_t{250};
+  denyV2(wrongClosure, "best closure profile");
+
+  // Spec301 coverage fixture: a complete 13-task window-crossing run with the
+  // same traces and ACK-preparation schedule as the MiniNDN comparison.  The
+  // coverage negatives depend on a fixture that passes the crossing checks.
+  auto crossingBuild = [&]() {
+    constexpr uint64_t window = 60000;
+    constexpr uint64_t period = 4700;
+    constexpr uint64_t seed = 30400;
+    constexpr size_t taskCount = 13;
+    constexpr uint64_t delays[] = {0, 0, 165, 165, 230, 230};
+    V2Archive archive;
+    Json planTasks = Json::array();
+    for (size_t index = 0; index < taskCount; ++index)
+      planTasks.push_back({{"task",uint64_t{index + 1}},
+        {"arrival_ms",uint64_t{index * period}},{"class","compute"}});
+    archive.plan = {{"version",uint64_t{1}},{"window_ms",window},
+      {"period_ms",period},{"tasks",planTasks}};
+    archive.manifest = {
+      {"schema","ndnsf-feedback-window-v1"},{"seed",seed},
+      {"window_ms",window},{"period_ms",period},{"dwell_ms",uint64_t{0}},
+      {"force_unavailable",false},{"condition","task-busy"},
+      {"recovery_condition","prepared"},
+      {"retry_policy","exclude-confirmed-decline-v1"},
+      {"post_selection_wait",true},
+      {"clock_anchor",{{"mono_ns",uint64_t{0}},
+                       {"wall_ns",uint64_t{1000000000000ULL}}}},
+      {"availability_trace",{{"profile","window-crossing"},
+                             {"files",Json::array()}}}};
+    archive.run = {{"id","crossing-fixture"},{"arm","FEEDBACK"},
+      {"session","crossing-session"},{"origin_ns",v2Origin},{"user_exit",0},
+      {"ack_all",false},{"filter_resources",true},{"exclude_declined",true},
+      {"cell","F250best"},{"ack_ms",uint64_t{250}}};
+    for (size_t actor = 0; actor < 2; ++actor) {
+      bool previous = true;
+      Json changes = Json::array({Json{{"offset_ms",uint64_t{0}},{"available",true}}});
+      for (size_t index = 1; index < taskCount; ++index) {
+        const bool full = actor == ((index - 1 + (seed - 30400)) % 2);
+        if (full != previous) {
+          changes.push_back({{"offset_ms",uint64_t{index * period - 1000}},
+                             {"available",full}});
+          previous = full;
+        }
+      }
+      archive.traces.push_back({{"version",uint64_t{1}},
+        {"producer",actor == 0 ? a : b},{"window_ms",window},{"tail","hold"},
+        {"changes",changes}});
+    }
+    auto stateFor = [&](const std::string& name,const TaskDescription& task,
+                        uint64_t observed) {
+      const bool isB = name == b;
+      bool full = true;
+      if (task.id > 1)
+        full = ((task.id - 2 + (seed - 30400)) % 2) == (isB ? 1U : 0U);
+      Json state{{"available",true},{"observed_ns",observed},
+                 {"task",taskJson(task)}};
+      if (full) {
+        state["compute_units"] = isB ? 4 : 8;
+        state["memory_units"] = isB ? 8 : 4;
+      }
+      else {
+        state["compute_units"] = 3;
+        state["memory_units"] = 3;
+      }
+      return state;
+    };
+    auto executionFor = [&](const std::string& name,const TaskDescription& task,
+                            const std::string& request,uint64_t begin,uint64_t end,
+                            bool warmup) {
+      return Json{{"event","execution"},{"provider",name},{"request_id",request},
+        {"registration_generation",uint64_t{1}},
+        {"request_mode",uint64_t{warmup ? nsf::tlv::TargetedBootstrapRequest
+                                        : nsf::tlv::NormalRequest}},
+        {"invocation_v3",true},{"command",taskInput(task)},{"task",taskJson(task)},
+        {"eligible",true},{"payload_valid",true},{"available",true},
+        {"compute_units",name == a ? 8 : 4},
+        {"memory_units",name == a ? 4 : 8},
+        {"begin_ns",begin},{"end_ns",end}};
+    };
+    std::vector<Json> users, providers;
+    users.push_back({{"event","strategy"},{"mode","SOLICIT"},
+      {"participation_study",true},{"filter_resources",true},
+      {"exclude_declined",true},
+      {"retry_policy","exclude-confirmed-decline-v1"},
+      {"attempt_ms",uint64_t{600}},{"ack_ms",uint64_t{250}},
+      {"max_attempts",uint64_t{3}},{"close_on_best",true},
+      {"mono_ns",v2Origin - 500}});
+    providers.push_back(executionFor(a,{1,false,true},"/warm/1",
+      v2Origin - 300000000,v2Origin - 299000000,true));
+    providers.push_back(executionFor(b,{2,false,true},"/warm/2",
+      v2Origin - 300000000,v2Origin - 299000000,true));
+    for (size_t index = 0; index < 2; ++index) {
+      const auto name = index == 0 ? a : b;
+      Json binding{{"targeted.providerBootEpoch",index == 0 ? "123" : "456"},
+        {"targeted.registrationGeneration","1"},
+        {"targeted.expiresAtMs","1040000"},
+        {"targeted.batchCount",uint64_t{1}}};
+      users.push_back({{"event","warmup_response"},{"provider",name},
+        {"mono_ns",v2Origin - 200000000},{"response_binding",binding}});
+      providers.push_back({{"event","recovery_prepared"},{"provider",name},
+        {"boot_epoch",index == 0 ? "123" : "456"},{"condition","prepared"},
+        {"before_generation",uint64_t{1}},{"after_generation",uint64_t{1}},
+        {"mono_ns",v2Origin - 100000000}});
+    }
+    users.push_back({{"event","window"},{"t0_ns",v2Origin},
+      {"t1_ns",v2Origin + window * 1000000},{"period_ms",period}});
+    for (size_t index = 0; index < taskCount; ++index) {
+      const uint64_t id = index + 1;
+      const TaskDescription description{id,false,false};
+      const uint64_t arrival = v2Origin + index * period * 1000000ULL;
+      const uint64_t delay = id == 1
+        ? 0 : delays[((seed - 30400) + id - 2) % 6];
+      const bool bFull = id > 1 && id % 2 == 1;
+      const bool aFull = id == 1 || !bFull;
+      // Tasks 7 and 13 are B-only visits whose 230 ms ACK preparation delay
+      // pushes the offer past the 250 ms ACK window; all three attempts settle
+      // empty exactly like the recorded MiniNDN run.
+      const bool exhausted = id == 7 || id == 13;
+      const size_t attempts = exhausted ? 3 : 1;
+      const std::string selected = aFull ? a : b;
+      users.push_back({{"event","arrival"},{"sequence",id},
+        {"planned_ns",arrival},{"dispatch_ns",arrival},
+        {"task",taskJson(description)}});
+      uint64_t begin = arrival + 400000ULL;
+      std::string lastRequest;
+      uint64_t lastSettled = 0, lastResponse = 0;
+      for (size_t number = 1; number <= attempts; ++number) {
+        const uint64_t localDeadline = begin + 600000000ULL;
+        const uint64_t observed = begin + (exhausted ? 22000000ULL : 24000000ULL);
+        const std::string request = "/request/" + std::to_string(id) + "/"
+          + std::to_string(number);
+        lastRequest = request;
+        users.push_back({{"event","attempt_submitted"},{"sequence",id},
+          {"attempt",uint64_t{number}},{"request_id",request},{"target",""},
+          {"begin_ns",begin},{"deadline_ns",localDeadline},
+          {"effective_ack_ms",uint64_t{250}}});
+        Json candidates = Json::array();
+        uint64_t decision = begin + 250000000ULL;
+        if (!exhausted && id == 1)
+          decision = begin + 114000000ULL;
+        else if (!exhausted && aFull)
+          decision = begin + 47000000ULL;
+        std::vector<uint64_t> matchedAt;
+        for (const auto& name : {a,b}) {
+          const bool positive = id == 1 || (name == a) == aFull;
+          const auto state = stateFor(name,description,observed);
+          const bool isB = name == b;
+          if (positive && !exhausted)
+            candidates.push_back({{"provider",name},{"authenticated",true},
+              {"signer",name},{"status",true},{"message",state.dump()},
+              {"request_id",request},{"service","/HELLO"}});
+          Json ack{{"event","ack_handler"},{"provider",name},{"state",state},
+            {"decision_status",positive},{"ack_all",false},
+            {"invocation_v3",true},{"mono_ns",observed}};
+          if (isB) {
+            ack["delay_ms"] = delay;
+            ack["ready_ns"] = observed + delay * 1000000ULL;
+          }
+          providers.push_back(ack);
+          if (positive && !exhausted)
+            matchedAt.push_back(isB ? observed + (delay ? delay * 1000000ULL
+                                                       : 0ULL) + 4000000ULL
+                                    : begin + 10000000ULL);
+        }
+        const bool closed = !exhausted && id > 1 && aFull;
+        users.push_back({{"event","ack_selection"},{"sequence",id},
+          {"attempt",uint64_t{number}},{"candidates",candidates},
+          {"selected",exhausted ? "" : selected},{"filter_resources",true},
+          {"exclude_declined",true},{"excluded",Json::array()},
+          {"candidate_count",candidates.size()},
+          {"resource_eligible",candidates.size()},
+          {"excluded_count",uint64_t{0}},{"remaining",candidates.size()},
+          {"coverage_calls",id > 1 && !candidates.empty() ? uint64_t{1}
+                                                          : uint64_t{0}},
+          {"coverage_closed",closed},
+          {"mono_ns",decision}});
+        users.push_back({{"event","ack_lifecycle"},{"state","REQUEST_PUBLISHED"},
+          {"request_id",request},{"mono_ns",begin + 5000000ULL}});
+        for (size_t candidate = 0; candidate < candidates.size(); ++candidate)
+          users.push_back({{"event","ack_lifecycle"},{"state","ACK_MATCHED"},
+            {"request_id",request},
+            {"mono_ns",matchedAt.at(candidate) < decision
+              ? matchedAt.at(candidate) : decision - 1000000ULL}});
+        if (exhausted) {
+          const uint64_t settledNs = begin + 600000000ULL;
+          users.push_back({{"event","attempt_settled"},{"sequence",id},
+            {"attempt",uint64_t{number}},{"request_id",request},
+            {"settled_ns",settledNs},{"reason","empty"}});
+          lastSettled = settledNs;
+          begin = settledNs + 100000ULL;
+          continue;
+        }
+        const uint64_t executionBegin = decision + 2000000ULL;
+        const uint64_t executionEnd = executionBegin + 5000000ULL;
+        const uint64_t responseNs = executionEnd + 2000000ULL;
+        const uint64_t settledNs = responseNs + 2000000ULL;
+        providers.push_back(executionFor(selected,description,request,
+          executionBegin,executionEnd,false));
+        Json binding{{"targeted.providerBootEpoch",nullptr},
+          {"targeted.registrationGeneration",nullptr},
+          {"targeted.expiresAtMs",nullptr},{"targeted.batchCount",uint64_t{0}}};
+        users.push_back({{"event","attempt_response"},{"sequence",id},
+          {"attempt",uint64_t{number}},{"provider",selected},{"status",true},
+          {"request_id",request},{"identity_verified",true},
+          {"echo_verified",true},{"late",false},{"error",""},
+          {"data_name",nsf::makeResponseNameV2(ndn::Name(selected),
+            ndn::Name("/example/hello/user"),ndn::Name("/HELLO"),
+            ndn::Name(request)).toUri()},
+          {"wire_digest","sha256:" + sha256Hex(request + ":wire")},
+          {"echo_sha256",sha256Hex(taskInput(description))},
+          {"mono_ns",responseNs},{"response_binding",binding}});
+        users.push_back({{"event","attempt_settled"},{"sequence",id},
+          {"attempt",uint64_t{number}},{"request_id",request},
+          {"settled_ns",settledNs},{"reason","success"}});
+        lastSettled = settledNs;
+        lastResponse = responseNs;
+      }
+      users.push_back({{"event","terminal"},{"sequence",id},
+        {"command",taskInput(description)},{"begin_ns",arrival},
+        {"deadline_ns",arrival + 2000000000ULL},
+        {"terminal_ns",lastSettled + 10000000ULL},
+        {"terminal",exhausted ? "attempts_exhausted" : "success"},
+        {"attempts",uint64_t{attempts}},
+        {"success_attempt",exhausted ? uint64_t{0} : uint64_t{1}},
+        {"success_provider",exhausted ? "" : selected},
+        {"success_request_id",exhausted ? "" : lastRequest},
+        {"success_response_ns",exhausted ? uint64_t{0} : lastResponse}});
+    }
+    users.push_back({{"event","cohort_closed"},{"tasks",taskCount},
+      {"mono_ns",v2Origin + window * 1000000 + 10000000ULL}});
+    users.push_back({{"event","shutdown"},{"started",true},{"invalid",0},
+      {"tasks",taskCount},{"terminals",taskCount},{"planned_tasks",taskCount}});
+    for (auto& row : users) row = Json::parse(row.dump());
+    for (auto& row : providers) row = Json::parse(row.dump());
+    archive.users = std::move(users);
+    archive.providers = std::move(providers);
+    return archive;
+  };
+  auto bestWindow = crossingBuild();
+  check(v2Require(bestWindow, 0, 11, 6).at("early_coverage_closures") == 6,
+        "best closure trigger count");
+  auto missingClosure = bestWindow;
+  for (auto& row : missingClosure.users)
+    if (row.at("event") == "ack_selection") row["coverage_closed"] = false;
+  denyV2(missingClosure, "best closure never triggered");
+  auto missingHook = bestWindow;
+  v2FindUser(missingHook.users, "ack_selection", 2, 1)["coverage_calls"] = uint64_t{0};
+  denyV2(missingHook, "best closure hook missing for received offers");
+  auto missingObservation = bestWindow;
+  v2FindUser(missingObservation.users, "ack_selection", 2, 1)
+    .erase("coverage_closed");
+  denyV2(missingObservation, "best closure observation");
+  // A recorded early closure whose selection actually happened at the full
+  // window must be rejected: moving task 2's decision (and only the records
+  // that depend on it) past 250 ms leaves every other check intact.
+  auto lateClosure = bestWindow;
+  {
+    const uint64_t shift = 210000000ULL;
+    auto& selection = v2FindUser(lateClosure.users, "ack_selection", 2, 1);
+    selection["mono_ns"] = selection["mono_ns"].get<uint64_t>() + shift;
+    auto& response = v2FindUser(lateClosure.users, "attempt_response", 2, 1);
+    response["mono_ns"] = response["mono_ns"].get<uint64_t>() + shift;
+    auto& settled = v2FindUser(lateClosure.users, "attempt_settled", 2, 1);
+    settled["settled_ns"] = settled["settled_ns"].get<uint64_t>() + shift;
+    auto& terminal = v2FindUser(lateClosure.users, "terminal", 2, 0);
+    terminal["terminal_ns"] = terminal["terminal_ns"].get<uint64_t>() + shift;
+    terminal["success_response_ns"] =
+      terminal["success_response_ns"].get<uint64_t>() + shift;
+    for (auto& row : lateClosure.providers)
+      if (row.at("event") == "execution" && row.at("request_id") == "/request/2/1") {
+        row["begin_ns"] = row["begin_ns"].get<uint64_t>() + shift;
+        row["end_ns"] = row["end_ns"].get<uint64_t>() + shift;
+      }
+    for (auto& row : lateClosure.users)
+      if (row.at("event") == "ack_lifecycle" && row.at("state") == "ACK_MATCHED"
+          && row.at("request_id") == "/request/2/1")
+        row["mono_ns"] = row["mono_ns"].get<uint64_t>() + shift;
+  }
+  denyV2(lateClosure, "best closure did not shorten collection");
   auto delayed = unresolved(windowBuild("U175",3000,{{v2Compute,0,{
     {100000000,{a,b},b,"",b,140000000,150000000,"success"}}}}));
   v2FindUser(delayed.users,"ack_selection",1,1)["mono_ns"] = v2Origin + 2000000000ULL;
@@ -2459,6 +2832,7 @@ checkArchive(const std::string& manifestPath, const std::string& runId)
           && (reference.at("profile") == "stable" || reference.at("profile") == "slow"
               || reference.at("profile") == "fast"
               || (feedbackWindow && (reference.at("profile") == "window-paired"
+                                     || reference.at("profile") == "window-crossing"
                                      || reference.at("profile") == "shortage")))
           && reference.at("files").is_array() && reference.at("files").size() == 2,
           "archive trace references");

@@ -1621,6 +1621,7 @@ std::shared_ptr<NativeInferenceClient> makeRuntimeClient(
     if (multipart && (gguf || storedModel->bundleReceipts.empty()))
       throw DiError("STORED_MODEL_PREPARATION_INVALID", "local", "request",
                     "multipart model has no authenticated bundle receipts");
+    runtime.requiresStoredModelRecipient = true;
     runtime.requiresStoredModelParts = multipart;
     modelObjectKeyIndex = gguf ? nativeBuildStoredGgufObjectKeyIndex(storedModel->objects) :
       nativeBuildStoredModelObjectKeyIndex(storedModel->objects.publication(),

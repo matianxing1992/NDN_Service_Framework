@@ -4228,7 +4228,8 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           return;
         }
         validateNativeAutomaticSelectionRequestBinding(requestPayloadText, *selectionProjection);
-        if (request.isInvocationV3() && !selectionProjection->plan.dependencies.empty()) {
+        if (request.isInvocationV3() && (selectionProjection->modelObjectKeys ||
+                                         !selectionProjection->plan.dependencies.empty())) {
           const auto* metadata = request.getLocalAckMetaData();
           if (!metadata) {
             failInvocation("DI_SELECTION_OFFER_MISSING");
@@ -4381,7 +4382,8 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
                << " artifactDigest="
                << selectionProjection->selectedRoleContract().artifactDigest
                << " layerBegin=" << selectionProjection->selectedRoleContract().layerBegin
-               << " layerEnd=" << selectionProjection->selectedRoleContract().layerEnd;
+               << " layerEnd=" << selectionProjection->selectedRoleContract().layerEnd
+               << " ackDigest=" << selectionProjection->ackClosedDigest;
         logRuntimeEvidence(record.str());
       }
       const NativeExecutionPlan& executionPlan = selectionProjection

@@ -260,7 +260,7 @@ def validate_reserve_retry(records, tasks, origin, window_ack_ms):
 
 def validate_feedback_archive(directory, manifest, tasks):
     """Validate the whole block only after the runner has released its resources."""
-    from run_dynamic import (FEEDBACK_ARMS, RESERVE_RETRY_POLICY, WINDOW_CELLS, WINDOW_SCHEMA,
+    from run_dynamic import (FEEDBACK_ARMS, RESERVE_RETRY_POLICY, window_cell, WINDOW_SCHEMA,
                              availability_traces, feedback_context)
     window = manifest["schema"] == WINDOW_SCHEMA
     policy = feedback_retry_policy(manifest)
@@ -297,10 +297,14 @@ def validate_feedback_archive(directory, manifest, tasks):
     profile = references["profile"]
     paired = window and profile == "window-paired"
     shortage = window and profile == "shortage"
-    require((profile == "fast" or paired or shortage) and len(references["files"]) == 2,
+    crossing = window and profile == "window-crossing"
+    require((profile == "fast" or paired or shortage or crossing) and len(references["files"]) == 2,
             "wrong feedback profile")
     require(not shortage or seed == 30300, "wrong shortage seed")
-    classes = (["compute"] + ["memory"] * 12 if paired else
+    require(not crossing or (30399 <= seed <= 30411 and policy != RESERVE_RETRY_POLICY),
+            "wrong crossing seed or retry rule")
+    classes = (["compute"] * 13 if crossing else
+               ["compute"] + ["memory"] * 12 if paired else
                [("compute", "compute", "memory", "memory")[(seed + i) % 4] for i in range(13)])
     require([task["class"] for task in tasks] == classes, "feedback task phase mismatch")
     traces = availability_traces(profile, 60000, seed)
@@ -320,7 +324,7 @@ def validate_feedback_archive(directory, manifest, tasks):
         label, arm = run["id"], run["arm"]
         tag = run["cell"] if window else arm
         if window:
-            require(WINDOW_CELLS.get(tag) == (arm, run["ack_ms"]), "wrong window treatment")
+            require(window_cell(tag) == (arm, run["ack_ms"]), "wrong window treatment")
         require(arm in FEEDBACK_ARMS and label == f"b{seed}-d0-p4700-{tag}"
                 and run["user_exit"] == 0 and run["ack_all"] is (arm != "FEEDBACK")
                 and run["exclude_declined"] is True and run["filter_resources"] is (arm != "ACK_ALL"),
@@ -337,6 +341,9 @@ def validate_feedback_archive(directory, manifest, tasks):
             command = manifest["commands"][label + suffix]
             flags = dict(zip(command[1::2], command[2::2], strict=True))
             role = "user" if suffix == "-user" else "provider"
+            require(flags.get("--crossing-seed") ==
+                    (str(seed) if crossing and suffix == "-drone2" else None),
+                    "wrong crossing provider or seed")
             require(len(flags) * 2 + 1 == len(command)
                     and command[0] == "/usr/local/bin/ndnsf-dynamic-" + role
                     and Path(flags["--records"]).name == label + suffix + ".jsonl"
@@ -344,6 +351,13 @@ def validate_feedback_archive(directory, manifest, tasks):
                     and flags["--mode"] == "SOLICIT" and flags["--session"] == run["session"]
                     and flags["--group"] == run["group"], "actor invocation mismatch")
             if suffix == "-user":
+                if crossing:
+                    timing_env = manifest["actor_environment"][label + suffix]
+                    require(timing_env.get("NDNSF_CONTROL_TIMING") == "1"
+                            and timing_env.get("NDNSF_TIMELINE_TRACE_SAMPLE_RATE") == "1",
+                            "missing crossing receipt timing")
+                require(flags.get("--close-on-best") == ("1" if tag == "F250best" else None),
+                        "early closure option mismatch")
                 require(flags.get("--study-ack-ms") == (str(run["ack_ms"]) if window else None),
                         "window option mismatch")
                 require(flags["--period-ms"] == "4700" and Path(flags["--task-plan"]).name == "task-plan.json"
@@ -355,8 +369,24 @@ def validate_feedback_archive(directory, manifest, tasks):
                 strategies = [row for row in user_records
                               if row.get("event") == "strategy"]
                 require(len(strategies) == 1
+                        and strategies[0].get("close_on_best", False) is (tag == "F250best")
                         and strategies[0].get("retry_policy") == policy,
                         "retry policy strategy mismatch")
+                if tag == "F250best":
+                    selections = [row for row in user_records
+                                  if row.get("event") == "ack_selection"]
+                    require(selections, "best closure selections missing")
+                    for selection in selections:
+                        calls = selection.get("coverage_calls")
+                        closed = selection.get("coverage_closed")
+                        require(isinstance(calls, int) and calls >= 0
+                                and isinstance(closed, bool),
+                                "best closure observation missing")
+                        if selection.get("sequence") != 1 and selection.get("candidates"):
+                            require(calls > 0,
+                                    "best closure hook missing for received offers")
+                    require(any(selection["coverage_closed"] for selection in selections),
+                            "best closure never triggered")
                 if policy == RESERVE_RETRY_POLICY:
                     validate_reserve_retry(user_records, tasks, run["origin_ns"],
                                            run["ack_ms"])
@@ -365,7 +395,7 @@ def validate_feedback_archive(directory, manifest, tasks):
                 require(flags["--identity"] == trace["producer"]
                         and flags["--recovery-condition"] == "prepared"
                         and flags["--force-unavailable"] == flags["--dwell-ms"] == "0"
-                        and flags.get("--joint-shortage") == ("1" if shortage else None)
+                        and flags.get("--joint-shortage") == ("1" if shortage or crossing else None)
                         and Path(flags["--availability-trace"]).name ==
                         references["files"][0 if suffix == "-drone1" else 1]["file"]
                         and flags["--ack-all"] == str(int(run["ack_all"])) and
@@ -440,7 +470,8 @@ def analyze(directory, oracle, *, ndnsf_only=False):
     coarse = manifest["schema"] == "ndnsf-spec207-coarse-v1"
     window = manifest["schema"] == "ndnsf-feedback-window-v1"
     audited = window or manifest["schema"] == "ndnsf-feedback-ablation-v2"
-    shortage = window and manifest.get("availability_trace", {}).get("profile") == "shortage"
+    profile = manifest.get("availability_trace", {}).get("profile")
+    shortage = window and profile in ("shortage", "window-crossing")
     feedback = audited or manifest["schema"] == "ndnsf-feedback-ablation-v1"
     require(not manifest.get("cleanup_errors") and manifest.get("children") and
             all(child["exit"] == 0 for child in manifest["children"]),
@@ -490,7 +521,8 @@ def analyze(directory, oracle, *, ndnsf_only=False):
     expected = arms[offset:] + arms[:offset]
     if window:
         from run_dynamic import window_order
-        expected = window_order(manifest["seed"], manifest["availability_trace"]["profile"])
+        expected = window_order(manifest["seed"], manifest["availability_trace"]["profile"],
+                                best_pair="F250best" in manifest["arm_order"])
     elif audited:
         from run_dynamic import feedback_order
         expected = feedback_order(manifest["seed"])
@@ -549,6 +581,13 @@ def analyze(directory, oracle, *, ndnsf_only=False):
                     row.update({"class": task["class"],
                                 "a_eligible_at_arrival": arrival_eligibility(
                                     task, changes, shortage)})
+                    if profile == "window-crossing":
+                        slot = (task["task"] - 2 + max(0, manifest["seed"] - 30400)) % 6
+                        first = task["task"] == 1
+                        row["eligible"] = "both" if first else "AB"[slot % 2]
+                        row["b_delay_ms"] = 0 if first else (0, 165, 230)[slot // 2]
+                        require(row["a_eligible_at_arrival"] == (row["eligible"] != "B"),
+                                "crossing eligibility mismatch")
             if window:
                 window_measurements(records, outcomes, run["origin_ns"], tasks)
             require(sum(row["success"] for row in outcomes) == native["successes"] and

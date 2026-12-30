@@ -566,45 +566,47 @@ public:
       m_status.set_text("Emergency stop requested for Drone " + m_runtime.targetDroneId());
       m_runtime.sendMavlinkCommand("emergency_stop", {{"force_code", "21196"}});
     });
+    m_patrolUploadDone = m_patrolUploadDispatcher.connect([this] {
+      m_patrolUploadThread.join();
+      m_patrolUploadInFlight = false;
+      m_status.set_text(m_patrolUploadOk ? "Mission uploaded. Check readiness before starting."
+                                         : "Mission upload failed");
+      updateVehicleRows();
+    });
     m_patrol.signal_clicked().connect([this] {
-      m_patrolUploadInFlight = true;
+      if (m_patrolUploadInFlight.exchange(true)) {
+        return;
+      }
       updateSelectedActionControls();
       m_status.set_text("Uploading mission plan...");
       const auto editablePlan = currentEditableMissionPlan();
-      if (editablePlan) {
-        std::thread([this, editablePlan] {
-          const bool ok = m_runtime.uploadMissionPlan(*editablePlan, std::chrono::seconds(30));
-          Glib::signal_idle().connect_once([this, ok] {
-            m_patrolUploadInFlight = false;
-            m_status.set_text(ok ? "Mission plan uploaded; arm/takeoff and start mission mode to fly it"
-                                 : "Mission plan upload failed");
-            updateVehicleRows();
-          });
-        }).detach();
-        return;
-      }
       double centerLat = 35.1186;
       double centerLon = -89.9375;
       double sideMeters = 140.0;
-      try {
-        centerLat = std::stod(m_patrolLat.get_text());
-        centerLon = std::stod(m_patrolLon.get_text());
-        sideMeters = std::stod(m_patrolSizeMeters.get_text());
+      if (!editablePlan) {
+        try {
+          centerLat = std::stod(m_patrolLat.get_text());
+          centerLon = std::stod(m_patrolLon.get_text());
+          sideMeters = std::stod(m_patrolSizeMeters.get_text());
+        }
+        catch (const std::exception&) {
+          m_status.set_text("Invalid patrol input, using University of Memphis fallback");
+        }
       }
-      catch (const std::exception&) {
-        m_status.set_text("Invalid patrol input; using University of Memphis fallback");
-      }
-      const auto routeWaypoints = m_planWaypoints;
-      std::thread([this, centerLat, centerLon, sideMeters, routeWaypoints] {
-        const bool ok = m_runtime.runPatrolCompensationTask(
-          std::chrono::seconds(30), centerLat, centerLon, sideMeters, false, routeWaypoints);
-        Glib::signal_idle().connect_once([this, ok] {
-          m_patrolUploadInFlight = false;
-          m_status.set_text(ok ? "Patrol mission uploaded; arm/takeoff and start mission mode to fly it"
-                               : "Patrol mission upload failed");
-          updateVehicleRows();
-        });
-      }).detach();
+      m_patrolUploadThread = std::thread([this, editablePlan, centerLat, centerLon, sideMeters,
+                                          route = m_planWaypoints] {
+        try {
+          const auto timeout = std::chrono::seconds(30);
+          m_patrolUploadOk = editablePlan ? m_runtime.uploadMissionPlan(*editablePlan, timeout) :
+            m_runtime.runPatrolCompensationTask(timeout, centerLat, centerLon,
+                                                sideMeters, false, route);
+        }
+        catch (const std::exception& error) {
+          NDN_LOG_ERROR("PATROL_UPLOAD_EXCEPTION reason=" << error.what());
+          m_patrolUploadOk = false;
+        }
+        m_patrolUploadDispatcher.emit();
+      });
     });
     m_startMission.signal_clicked().connect([this] {
       m_missionStartInFlight = true;
@@ -618,20 +620,11 @@ public:
         return;
       }
 
-      const auto activePatrolMission = m_runtime.activePatrolMissionId();
-      if (!activePatrolMission.has_value()) {
-        m_status.set_text("No active patrol mission to stop");
-        return;
-      }
-
       m_patrolStopInFlight = true;
-      const auto missionId = *activePatrolMission;
-      if (m_runtime.cancelCurrentPatrolMission()) {
-        m_status.set_text("Cancelling patrol mission: " + missionId);
-      }
-      else {
-        m_status.set_text("Patrol stop already requested for mission: " + missionId);
-      }
+      m_stopSequence = m_runtime.stopPatrol();
+      m_missionStartTimer.disconnect();
+      m_startSequence.clear();
+      m_missionStartInFlight = false;
       updateSelectedActionControls();
       schedulePatrolLandSequence(0);
     });
@@ -1522,9 +1515,27 @@ public:
     }
   }
 
+  /** Drain patrol work while the runtime still owns its Face. Safe to repeat. */
+  void
+  stopPatrolWorker()
+  {
+    m_controlMode = false;
+    m_manualActive = false;
+    m_manualControlDone = true;
+    m_gamepadDone = true;
+    m_autoControlStop = true;
+    m_missionStartTimer.disconnect();
+    m_telemetryPoll.disconnect();
+    m_patrolUploadDone.disconnect();
+    if (m_patrolUploadThread.joinable()) {
+      m_runtime.cancelCurrentPatrolMission();
+      m_patrolUploadThread.join();
+    }
+  }
+
   ~GroundStationWindow() override
   {
-    m_telemetryPoll.disconnect();
+    stopPatrolWorker();
     m_mapStop = true;
     if (m_mapThread.joinable()) {
       m_mapThread.join();
@@ -1534,11 +1545,6 @@ public:
     if (m_runtime.isStreaming()) {
       m_runtime.stopVideo();
     }
-    m_controlMode = false;
-    m_manualActive = false;
-    m_manualControlDone = true;
-    m_gamepadDone = true;
-    m_autoControlStop = true;
     if (m_autoMavlinkThread.joinable()) {
       m_autoMavlinkThread.join();
     }
@@ -3239,13 +3245,15 @@ private:
     const auto confirmed = m_runtime.missionStartableDrones();
     std::vector<MissionStartGateState> gates;
     gates.reserve(m_droneIds.size());
-    bool otherUpload = false;
+    bool hasHolder = false;
+    const auto assigned = m_runtime.missionReadyDrones();
     for (const auto& droneId : m_droneIds) {
       auto gate = missionStartGateForDrone(droneId);
+      hasHolder |= gate.canStop && std::find(assigned.begin(), assigned.end(), droneId) !=
+                                   assigned.end();
       if (gate.missionUploaded &&
           std::find(confirmed.begin(), confirmed.end(), droneId) == confirmed.end()) {
-        // An old upload remains visible and stoppable, but cannot join the task.
-        otherUpload = true;
+        // An old upload remains visible but cannot join the current task.
         gate.missionUploaded = false;
         gate.canStart = false;
       }
@@ -3255,9 +3263,9 @@ private:
                                                  m_patrolUploadInFlight.load(),
                                                  m_missionStartInFlight.load(),
                                                  m_patrolStopInFlight.load());
-    if (otherUpload && !state.stopPending) {
-      state.canStop = true;
-      state.stopReason = "ok";
+    if (state.canStop && !hasHolder && !m_runtime.activePatrolMissionId()) {
+      state.canStop = false;
+      state.stopReason = "no-current-patrol";
     }
     if (state.canStart && state.startEligibleCount != m_runtime.missionReadyDrones().size()) {
       state.canStart = false;
@@ -4389,10 +4397,27 @@ private:
     refreshMapTile();
   }
 
-  void
-  scheduleMissionStartPhase(int phase, size_t droneIndex)
+  static Fields
+  patrolCommand(const MissionState& owner)
   {
-    // Timers must never reinterpret the previous index in a different list.
+    return {{"patrol_task_id", owner.missionId}, {"patrol_part_id", owner.partId},
+            {"patrol_attempt_id", owner.attemptId}};
+  }
+
+  void
+  scheduleMissionStartPhase(int phase, size_t droneIndex, size_t waitTicks = 30,
+                            std::optional<std::chrono::steady_clock::time_point> armDeadline = {})
+  {
+    using Clock = std::chrono::steady_clock;
+    // The GTK thread owns a single pending transition. Stop and destruction
+    // disconnect it before a later launch can install a different sequence.
+    auto defer = [this] (int next, size_t index, unsigned delayMs, size_t ticks = 30,
+                         std::optional<Clock::time_point> deadline = {}) {
+      m_missionStartTimer = Glib::signal_timeout().connect([this, next, index, ticks, deadline] {
+        scheduleMissionStartPhase(next, index, ticks, deadline);
+        return false;
+      }, delayMs);
+    };
     auto abortStart = [this] {
       m_missionStartInFlight = false;
       m_status.set_text("Mission start stopped. Check assignments and flight readiness.");
@@ -4416,19 +4441,13 @@ private:
     }
     if (droneIndex >= eligibleDrones.size()) {
       if (phase == 0) {
-        m_status.set_text("Mission sequence: all patrol drones armed; taking off next");
-        Glib::signal_timeout().connect([this] {
-          scheduleMissionStartPhase(1, 0);
-          return false;
-        }, 1800);
+        m_status.set_text("Arm commands sent. Checking readiness before takeoff.");
+        defer(1, 0, 1800);
         return;
       }
       if (phase == 1) {
         m_status.set_text("Mission sequence: all patrol drones takeoff sent; starting missions next");
-        Glib::signal_timeout().connect([this] {
-          scheduleMissionStartPhase(2, 0);
-          return false;
-        }, 6500);
+        defer(2, 0, 6500);
         return;
       }
       m_status.set_text("Mission start sequence sent to patrol drones");
@@ -4444,7 +4463,7 @@ private:
     if (!mission || mission->missionId != expected.missionId ||
         mission->partId != expected.partId || mission->attemptId != expected.attemptId ||
         std::find(current.begin(), current.end(), droneId) == current.end() ||
-        !missionStartGateForDrone(droneId).canStart) {
+        (phase < 2 && !missionStartGateForDrone(droneId).canStart)) {
       abortStart();
       return;
     }
@@ -4457,56 +4476,111 @@ private:
       m_status.set_text("Mission sequence: arming Drone " + droneId +
                         " (" + std::to_string(droneIndex + 1) + "/" +
                         std::to_string(eligibleDrones.size()) + ")");
-      m_runtime.sendMavlinkCommandToDrone(droneId, "arm", {{"arm", "true"}});
-      Glib::signal_timeout().connect([this, droneIndex] {
-        scheduleMissionStartPhase(0, droneIndex + 1);
-        return false;
-      }, 900);
+      auto params = patrolCommand(expected);
+      params["arm"] = "true";
+      if (!m_runtime.sendMavlinkCommandToDrone(droneId, "arm", std::move(params))) {
+        abortStart();
+        return;
+      }
+      defer(0, droneIndex + 1, 900);
       return;
     }
     if (phase == 1) {
-      const auto flightGate = flightSafetyGateForDrone(droneId);
-      if (!flightGate || !flightGate->canTakeoff) {
+      const auto ready = m_runtime.readinessForDrone(droneId);
+      const auto safety = m_runtime.safetyForDrone(droneId);
+      const auto arm = m_runtime.commandForDrone(droneId);
+      const auto gate = FlightSafetyGateState::fromStates(droneId, ready, safety);
+      const auto now = Clock::now();
+      if (armDeadline && now >= *armDeadline) {
+        NDN_LOG_WARN("PATROL_START_BLOCKED drone=" << droneId << " phase=arm-confirmation"
+                     << " reason=deadline");
+        abortStart();
+        return;
+      }
+      if (FlightSafetyGateState::canAwaitArmTelemetry(droneId, ready, safety, arm)) {
+        if (!armDeadline) {
+          // The accepted command and the next status sample are asynchronous.
+          // Ask for fresh telemetry once. No arm command is repeated.
+          armDeadline = now + std::chrono::milliseconds(2500);
+          NDN_LOG_INFO("PATROL_ARM_WAIT drone=" << droneId << " budget_ms=2500");
+          m_runtime.requestTelemetryStatusForDrone(droneId);
+        }
+        defer(1, droneIndex, 250, waitTicks, armDeadline);
+        return;
+      }
+      if (!gate.canTakeoff || gate.linkState != "connected" ||
+          !ready || ready->droneId != droneId || !safety || safety->droneId != droneId ||
+          !arm || arm->droneId != droneId || arm->command != "arm" || !arm->isAccepted() ||
+          (armDeadline && arm->ackResult != "accepted")) {
+        NDN_LOG_WARN("PATROL_START_BLOCKED drone=" << droneId << " phase=takeoff"
+                     << " armed=" << gate.armed << " link=" << gate.linkState);
         abortStart();
         return;
       }
       m_status.set_text("Mission sequence: takeoff Drone " + droneId +
                         " (" + std::to_string(droneIndex + 1) + "/" +
                         std::to_string(eligibleDrones.size()) + ")");
-      m_runtime.sendMavlinkCommandToDrone(droneId, "takeoff", {{"altitude_m", PX4_SITL_TAKEOFF_AMSL_M}});
-      Glib::signal_timeout().connect([this, droneIndex] {
-        scheduleMissionStartPhase(1, droneIndex + 1);
-        return false;
-      }, 900);
+      auto params = patrolCommand(expected);
+      params["altitude_m"] = PX4_SITL_TAKEOFF_AMSL_M;
+      if (!m_runtime.sendMavlinkCommandToDrone(droneId, "takeoff", std::move(params))) {
+        abortStart();
+        return;
+      }
+      defer(1, droneIndex + 1, 900);
       return;
     }
 
+    // The launch gate requires a landed aircraft. After takeoff require
+    // fresh, safe, armed flight instead. A timer cannot establish readiness.
+    const auto gate = flightSafetyGateForDrone(droneId);
+    if (!gate || !gate->canStartAirborneMission) {
+      const auto ready = m_runtime.readinessForDrone(droneId);
+      if (waitTicks && gate && gate->linkState == "connected" && !gate->operatorAttention &&
+          ready && ready->armed == "true" && ready->readyForArm() &&
+          ready->landedStateName == "takeoff") {
+        defer(2, droneIndex, 500, waitTicks - 1);
+        return;
+      }
+      NDN_LOG_WARN("PATROL_START_BLOCKED drone=" << droneId << " phase=airborne state="
+                   << (ready ? ready->landedStateName : "unknown") << " link="
+                   << (gate ? gate->linkState : "unknown"));
+      abortStart();
+      return;
+    }
     m_status.set_text("Mission sequence: starting mission on Drone " + droneId +
                       " (" + std::to_string(droneIndex + 1) + "/" +
                       std::to_string(eligibleDrones.size()) + ")");
-    m_runtime.sendMavlinkCommandToDrone(droneId, "start_mission");
-    Glib::signal_timeout().connect([this, droneIndex] {
-      scheduleMissionStartPhase(2, droneIndex + 1);
-      return false;
-    }, 900);
+    if (!m_runtime.sendMavlinkCommandToDrone(droneId, "start_mission", patrolCommand(expected))) {
+      abortStart();
+      return;
+    }
+    defer(2, droneIndex + 1, 900);
   }
 
   void
   schedulePatrolLandSequence(size_t droneIndex)
   {
-    if (droneIndex >= m_droneIds.size()) {
-      m_status.set_text("Stop Patrol sequence sent to patrol drones");
+    if (droneIndex >= m_stopSequence.size()) {
+      m_stopSequence.clear();
+      m_status.set_text("Patrol stop requested. Check each controller's current state.");
       m_patrolStopInFlight = false;
       updateVehicleRows();
       return;
     }
-    const auto droneId = m_droneIds[droneIndex];
-    m_status.set_text("Stop Patrol: landing Drone " + droneId);
-    m_runtime.sendMavlinkCommandToDrone(droneId, "land");
-    Glib::signal_timeout().connect([this, droneIndex] {
+    const auto& expected = m_stopSequence.at(droneIndex);
+    const auto& droneId = expected.droneId;
+    const auto mission = m_runtime.missionForDrone(droneId);
+    const auto gate = flightSafetyGateForDrone(droneId);
+    if (!mission || !mission->isStoppable() || mission->missionId != expected.missionId ||
+        mission->partId != expected.partId || mission->attemptId != expected.attemptId ||
+        !gate || !gate->canLand || gate->linkState != "connected" ||
+        !m_runtime.sendMavlinkCommandToDrone(droneId, "land", patrolCommand(expected))) {
+      NDN_LOG_WARN("PATROL_STOP_UNCONFIRMED task=" << expected.missionId
+                   << " part=" << expected.partId << " provider=" << droneId);
+    }
+    Glib::signal_timeout().connect_once(sigc::track_object([this, droneIndex] {
       schedulePatrolLandSequence(droneIndex + 1);
-      return false;
-    }, 1800);
+    }, *this), 1800);
   }
 
   std::pair<double, double>
@@ -4927,6 +5001,7 @@ private:
   Gtk::Image m_image;
   Gtk::Label m_stats;
   sigc::connection m_telemetryPoll;
+  sigc::connection m_missionStartTimer;
   Glib::Dispatcher m_mapDispatcher;
   std::mutex m_mapReadyMutex;
   std::function<void()> m_mapReady;
@@ -5006,7 +5081,12 @@ private:
   std::atomic<bool> m_manualControlDone{false};
   std::atomic<bool> m_gamepadDone{false};
   std::atomic<bool> m_patrolUploadInFlight{false};
+  std::thread m_patrolUploadThread;
+  Glib::Dispatcher m_patrolUploadDispatcher;
+  sigc::connection m_patrolUploadDone;
+  bool m_patrolUploadOk = false;
   std::vector<MissionState> m_startSequence;
+  std::vector<MissionState> m_stopSequence;
   std::atomic<bool> m_missionStartInFlight{false};
   std::atomic<bool> m_patrolStopInFlight{false};
   std::atomic<bool> m_authorityRefreshInFlight{false};

@@ -87,21 +87,38 @@ def feedback_order(seed):
     return arms[offset:] + arms[:offset]
 
 
-def window_order(seed, profile):
-    """Counterbalance four treatments. The separate pilots never enter a matrix."""
+def crossing_index(seed):
+    if not 30399 <= seed <= 30411:
+        raise ValueError("invalid window-crossing seed")
+    return max(0, seed - 30400)  # 30399 is a separate pilot.
+
+
+def window_cell(tag):
+    # The four-cell matrix and its historical treatment list are unchanged.
+    return WINDOW_CELLS["F250" if tag == "F250best" else tag]
+
+
+def window_order(seed, profile, best_pair=False):
+    """Counterbalance the default matrix or an explicit same-window pair."""
+    if best_pair:
+        if profile != "window-crossing":
+            raise ValueError("best pair requires window-crossing")
+        order = ["F250", "F250best"]
+        return order[::-1] if crossing_index(seed) % 2 else order
     if profile == "shortage":
         if seed != 30300:
             raise ValueError("invalid shortage-study seed/profile")
         return [tuple(WINDOW_CELLS)[index] for index in (0, 1, 3, 2)]
     paired = profile == "window-paired"
     base = 30100 if paired else 30200
-    if profile not in ("fast", "window-paired") or not base - 1 <= seed < base + 8:
+    crossing = profile == "window-crossing"
+    if not crossing and (profile not in ("fast", "window-paired") or not base - 1 <= seed < base + 8):
         raise ValueError("invalid window-study seed/profile")
-    index = max(0, seed - base)
+    index = crossing_index(seed) if crossing else max(0, seed - base)
     row = ((0, 1, 3, 2), (1, 2, 0, 3), (2, 3, 1, 0), (3, 0, 2, 1))[index % 4]
     cells = tuple(WINDOW_CELLS)
     order = [cells[i] for i in row]
-    return order[::-1] if not paired and index in WINDOW_OFFSETS[4:] else order
+    return order[::-1] if profile == "fast" and index in WINDOW_OFFSETS[4:] else order
 
 
 def validate_equal_attempts(args, parser):
@@ -146,10 +163,22 @@ def usage():
 
 def availability_traces(profile, window_ms, seed):
     """Freeze complementary, balanced traces; users never receive future states."""
-    if profile not in ("stable", "slow", "fast", "window-paired", "shortage") or window_ms not in (3000, 60000):
+    if (profile not in ("stable", "slow", "fast", "window-paired", "shortage", "window-crossing")
+            or window_ms not in (3000, 60000)):
         raise ValueError("unsupported availability profile/window")
     rows = [[{"offset_ms": 0, "available": True}] for _ in range(2)]
-    if profile == "window-paired":
+    if profile == "window-crossing":
+        if window_ms != 60000:
+            raise ValueError("invalid window-crossing trace")
+        rotation = crossing_index(seed)
+        for index in range(1, 13):
+            # Compute tasks need four units. Exactly one Provider has enough.
+            eligible = (index - 1 + rotation) % 2
+            for provider, row in enumerate(rows):
+                full = provider == eligible
+                if row[-1]["available"] != full:
+                    row.append({"offset_ms": index * 4700 - 1000, "available": full})
+    elif profile == "window-paired":
         if window_ms != 60000 or not 30099 <= seed <= 30107:
             raise ValueError("invalid paired window trace")
         # A stays eligible. Change B in the idle gap before each planned visit.
@@ -316,7 +345,8 @@ def run_locked(args, parser, root, output, lock, started):
     task_plan = {
         "version": 1, "window_ms": args.window_ms, "period_ms": args.period_ms,
         "tasks": [{"task": index + 1, "arrival_ms": arrival,
-                   "class": (("compute" if index == 0 else "memory")
+                   "class": ("compute" if args.availability_profile == "window-crossing" else
+                             ("compute" if index == 0 else "memory")
                              if args.availability_profile == "window-paired" else
                              task_classes[(index + args.seed) % 4]
                              if args.comparison_condition == "task-busy" else
@@ -330,7 +360,8 @@ def run_locked(args, parser, root, output, lock, started):
     calibrated_handler = (coarse_comparison and args.comparison_condition in ("task-busy", "offline")
                           and args.handler_ms == 80)
     if comparison:
-        if (args.availability_profile not in ("legacy", "slow", "fast", "window-paired", "shortage") or args.dwell_ms != 0 or
+        if (args.availability_profile not in ("legacy", "slow", "fast", "window-paired",
+                                              "shortage", "window-crossing") or args.dwell_ms != 0 or
                 (args.handler_ms != 5 and not calibrated_handler)
                 or args.force_unavailable or
                 args.recovery_condition not in ("none", "prepared")):
@@ -421,7 +452,8 @@ def run_locked(args, parser, root, output, lock, started):
                                             ["relay", "drone2"]], "mbps": 1000,
                                   "delay_ms": 10, "loss_percent": 0})
         if args.feedback_window:
-            manifest.update(schema=WINDOW_SCHEMA, arm_order=window_order(args.seed, profile))
+            manifest.update(schema=WINDOW_SCHEMA, arm_order=window_order(
+                args.seed, profile, args.best_pair))
             del manifest["ack_ms"]
         manifest.pop("baseline_attempt_ms")
         certs = [seed / "root.cert", *sorted(seed.glob("leaf-*.cert"))]
@@ -486,6 +518,9 @@ def run_locked(args, parser, root, output, lock, started):
                 env["NDNSF_CONTROLLER_CERT_FILE"] = str(controller_cert)
         if extra_env:
             env.update(extra_env)
+        if args.availability_profile == "window-crossing" and label.endswith("-user"):
+            # Distinguish ACK observation from candidate admission at the deadline.
+            env.update(NDNSF_CONTROL_TIMING="1", NDNSF_TIMELINE_TRACE_SAMPLE_RATE="1")
         if node.name in ("gs", "drone1", "drone2"):
             owned = keychain_environment(seed / node.name)
             env.update({key: owned[key] for key in ("NDN_CLIENT_PIB", "NDN_CLIENT_TPM")})
@@ -714,7 +749,7 @@ def run_locked(args, parser, root, output, lock, started):
         if cross_baselines and args.arm == "SOLICIT":
             manifest["arm_scope"] = "ndnsf-only"
         for index, cell in enumerate(arms):
-            mode, study_ms = WINDOW_CELLS[cell] if args.feedback_window else (cell, None)
+            mode, study_ms = window_cell(cell) if args.feedback_window else (cell, None)
             arm_start = usage()
             if comparison:
                 origin_path.write_text("0\n")
@@ -733,8 +768,8 @@ def run_locked(args, parser, root, output, lock, started):
             # In a single-UID network namespace the launcher can lack permission
             # to send SIGINT to tcpdump. Rotate once, outside the measured window.
             privilege = tcpdump_privilege()
-            timed_capture = bool(privilege and (args.availability_profile == "shortage"
-                                                or args.equal_attempts))
+            timed_capture = bool(privilege and (args.equal_attempts or
+                                 args.availability_profile in ("shortage", "window-crossing")))
             rotation = ["-G", "85", "-W", "1"] if timed_capture else []
             for peer in capture_peers:
                 interface = ("any" if comparison else
@@ -767,7 +802,9 @@ def run_locked(args, parser, root, output, lock, started):
                          "--records", str(output / (label + "-" + node_name + ".jsonl"))]
                         + (["--task-busy", "1"] if args.comparison_condition == "task-busy" else [])
                         + (["--joint-shortage", "1"]
-                           if args.availability_profile == "shortage" else [])
+                           if args.availability_profile in ("shortage", "window-crossing") else [])
+                        + (["--crossing-seed", str(args.seed)]
+                           if args.availability_profile == "window-crossing" and provider_index == 1 else [])
                         + (["--ack-all", str(int(ack_all))] if study or ack_all else [])
                         + (["--availability-trace", str(output / trace_references[provider_index]["file"]),
                             "--window-ms", str(args.window_ms)]
@@ -786,6 +823,7 @@ def run_locked(args, parser, root, output, lock, started):
                        if study else [])
                     + (["--equal-attempts", "1"] if args.equal_attempts else [])
                     + (["--study-ack-ms", str(study_ms)] if args.feedback_window else [])
+                    + (["--close-on-best", "1"] if cell == "F250best" else [])
                     + (["--reserve-last-retry", "1"] if args.reserve_last_retry else []))
                 wait_marker(user, log, "SPEC204_USER_WARM_READY")
                 if args.recovery_condition != "none":
@@ -970,13 +1008,15 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=20401)
     parser.add_argument("--dwell-ms", type=int, choices=(0, 500, 5000), default=0)
     parser.add_argument("--availability-profile", choices=("legacy", "stable", "slow", "fast", "window-paired",
-                                                           "shortage"),
+                                                           "shortage", "window-crossing"),
                         default="legacy")
     parser.add_argument("--window-ms", type=int, choices=(3000, 60000), default=60000)
     parser.add_argument("--period-ms",type=int,choices=(100,1000,4700),default=4700)
     parser.add_argument("--arm", choices=ARMS + ["ADS_COARSE", "NSC", "GRPC", "FEEDBACK", "ACK_ALL"])
     parser.add_argument("--participation-study", action="store_true",
                         help="paired 2-second task-feedback/ACK-all ablation")
+    parser.add_argument("--best-pair", action="store_true",
+                        help="compare learned closure and application coverage at 250 ms")
     parser.add_argument("--feedback-window", action="store_true",
                         help="paired 250/175 ms F and U runs, first task at 250 ms")
     parser.add_argument("--reserve-last-retry", action="store_true",
@@ -1000,18 +1040,22 @@ if __name__ == "__main__":
         parser.error("--result-dir would move reusable state")
     validate_equal_attempts(args, parser)
     validate_retry_policy(args, parser)
+    if args.best_pair and not args.feedback_window:
+        parser.error("--best-pair requires --feedback-window")
     if args.feedback_window:
+        if args.availability_profile == "window-crossing" and args.reserve_last_retry:
+            parser.error("window-crossing fixes the immediate retry policy")
         if args.feedback_v2:
             parser.error("choose one feedback study")
         if args.availability_profile == "shortage" and (
                 args.seed != 30300 or args.window_ms != 60000 or args.period_ms != 4700):
             parser.error("shortage profile requires seed 30300, 60 s and 4700 ms arrivals")
         try:
-            window_order(args.seed, args.availability_profile)
+            window_order(args.seed, args.availability_profile, args.best_pair)
         except ValueError as error:
             parser.error(str(error))
-    elif args.availability_profile in ("window-paired", "shortage"):
-        parser.error("window-paired/shortage profile requires --feedback-window")
+    elif args.availability_profile in ("window-paired", "shortage", "window-crossing"):
+        parser.error("paired, shortage and crossing profiles require --feedback-window")
     if (args.feedback_v2 or args.feedback_window) and (not args.participation_study or args.arm or extra
                              or (args.feedback_v2 and args.availability_profile != "fast") or args.dwell_ms
                              or args.recovery_condition not in ("none", "prepared")

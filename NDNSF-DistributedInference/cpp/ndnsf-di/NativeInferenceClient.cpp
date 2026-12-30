@@ -2,6 +2,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/conflict-permit.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-probe-refresh.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/pipeline-recovery.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/Conversation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeGenerationLimits.hpp"
@@ -491,7 +492,7 @@ public:
         throw std::logic_error("leased participant has no role spec");
       role->assignmentPayload = participant.assignmentPayload;
     }
-    plan.participantSelector = nativeFrozenParticipantSelection(std::move(participants));
+    plan.setSelectedParticipants(std::move(participants));
   }
 
   void
@@ -3415,13 +3416,26 @@ bool beginReplacement(const std::shared_ptr<NativeInferenceHandle::Operation>& o
         !operation->planned->sealed.core.offerDigestByProvider.count(error.providerName.toUri()) ||
         std::chrono::steady_clock::now() + std::chrono::milliseconds(operation->options.ackTimeoutMs) >= operation->deadline)
       return false;
+    auto excluded = error.providerName.toUri();
+    if (error.message.rfind(detail::PIPELINE_INPUT_TIMEOUT, 0) == 0) {
+      if (error.code != Code::ProviderFailure || operation->acceptedTokenIds.empty() ||
+          operation->planned->terminalProvider != excluded) {
+        return false;
+      }
+      const auto source = detail::missingActivationProvider(
+        operation->planned->sealed, excluded, error.message);
+      if (!source) {
+        return false;
+      }
+      excluded = *source;
+    }
     oldRequest = operation->coreRequestId;
     oldConversationTurn = operation->conversationTurn;
     conversations = operation->conversations;
     recovery = {operation->generationId, oldRequest,
       operation->requestId + "/recovery/" + std::to_string(NEXT_REQUEST_ID.fetch_add(1)),
       operation->encodedRequest->inputManifestDigest, operation->planned->sealed.planDigest,
-      error.providerName.toUri(), operation->acceptedTokenIds};
+      excluded, operation->acceptedTokenIds};
     input = operation->input;
     input.payload = operation->preparedInput->payload;
     input.taskName = operation->preparedInput->taskName;
@@ -3441,6 +3455,7 @@ bool beginReplacement(const std::shared_ptr<NativeInferenceHandle::Operation>& o
     operation->runtime ? operation->runtime->optionsTransport : std::string("INLINE"),
     operation->options.workStatistics, automaticShapeSeed);
   const auto replacementRequest = recovery.recoveryRequestId;
+  const auto excludedProvider = recovery.failedProvider;
   const auto acceptedPrefixSize = recovery.committedTokenIds.size();
   if (oldConversationTurn && conversations) {
     try {
@@ -3494,7 +3509,7 @@ bool beginReplacement(const std::shared_ptr<NativeInferenceHandle::Operation>& o
   }
   logRuntimeEvidence("NDNSF_DI_NATIVE_REQUEST_REPLACEMENT requestId=" + operation->requestId +
     " previousCoreRequestId=" + oldRequest + " replacementCoreRequestId=" + replacementRequest +
-    " excludedProvider=" + error.providerName.toUri() +
+    " excludedProvider=" + excludedProvider +
     " acceptedPrefixTokens=" + std::to_string(acceptedPrefixSize));
   const auto user = operation->user;
   if (cancelOldRecovery) cancelOldRecovery();
@@ -3692,7 +3707,8 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
                    << " attemptEpoch=" << sourceAttempt
                    << " epochMs=" << std::chrono::duration_cast<std::chrono::milliseconds>(
                          std::chrono::system_clock::now().time_since_epoch()).count()
-                   << " ackDigest=" << closure.digest;
+                   << " ackDigest=" << closure.digest
+                   << " coreRequestId=" << coreRequestId;
             logRuntimeEvidence(record.str());
           }
           NativeRequestControl control{coreRequestId, sourceAttempt, operation->deadline,
@@ -3872,7 +3888,9 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
                        << " attemptEpoch=" << sourceAttempt
                        << " epochMs=" << std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::system_clock::now().time_since_epoch()).count()
-                       << " planDigest=" << sealedPlanDigest;
+                       << " planDigest=" << sealedPlanDigest
+                       << " ackDigest=" << digest
+                       << " coreRequestId=" << coreRequestId;
                 if (!selectedRoles.empty())
                   record << " selectedRolesJson=" << selectedRoles;
                 if (!manifestJson.empty())
@@ -4091,6 +4109,8 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
       const bool generation = operation->options.generation && operation->options.generation->enabled;
       if (operation->user->usesInvocationV3())
         capabilities.setField(NATIVE_TENSOR_RECIPIENT_V1, "optional");
+      else
+        capabilities.setField("RequestScopedConfidentialityV1", "required");
       capabilities.setField(NATIVE_PROVIDER_TENSOR_TRANSPORT_V1_FIELD, "optional");
       capabilities.setField(NATIVE_PROVIDER_SEGMENT_MANIFEST_V1_FIELD,
                             generation ? NATIVE_GENERATION_SEGMENT_MANIFEST_REQUEST : "optional");
@@ -5124,7 +5144,7 @@ NativeInferenceClient::requestCooperative(
         (options.stream || options.conversation || !input.repositoryReference.empty() ||
          (m_runtime && m_runtime->requiresStoredModelParts)))
       throw NativeDiError("UNSUPPORTED_FEATURE", "local", "request",
-                          "stream, KV, external input or stored model keys require another contract");
+                          "stream, KV, external input or multipart stored models require another contract");
     const NativeRequestContract* requestContract =
       m_runtime ? &m_runtime->contract : m_requestContract.get();
     if (options.requireTensorSegmentManifests && !m_runtime)

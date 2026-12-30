@@ -1140,6 +1140,10 @@ namespace ndn_service_framework
         {
           if (selection.hasCollaborationDataflowMetadata()) {
             const auto& metadata = selection.getCollaborationDataflowMetadata();
+            // The authenticated roster supersedes legacy roleProvider.*
+            // hints. A scalar lookup is unambiguous only for singletons.
+            assignment.roleProviders.clear();
+            assignment.selectedRoleProviders = metadata.roleBindings;
             for (const auto& [role, providers] : metadata.roleBindings) {
               if (providers.size() == 1)
                 assignment.roleProviders.emplace(role, providers.front());
@@ -1147,10 +1151,10 @@ namespace ndn_service_framework
             if (metadata.profile == "role-bindings-v1")
               return;
             assignment.inputAdmissionProfile = metadata.profile;
-            assignment.selectedRoleProviders = metadata.roleBindings;
             assignment.dependencyTransport.redundancy =
               metadata.dependencyRecoveryProfile == "xor-packet-set-v1"
                 ? DependencyRedundancy::Xor : DependencyRedundancy::None;
+            return;
           }
           for (const auto& entry : selection.getProviderEntries()) {
             for (const auto& role : rolesFromAssignmentPayload(entry.assignmentPayload))
@@ -9377,7 +9381,7 @@ namespace ndn_service_framework
         const auto releaseOwner = [](RegistrationControl* c) { c->releaseOwner(); };
         std::unique_ptr<RegistrationControl, decltype(releaseOwner)>
             dispatchLease(control.get(), releaseOwner);
-        if (!owner->m_svsps) {
+        if (!owner->m_svsps && !owner->m_isLocalMock) {
             throw std::runtime_error("SVS is not attached");
         }
 
@@ -9418,7 +9422,8 @@ namespace ndn_service_framework
                     }
                     std::unique_ptr<RegistrationControl, decltype(releaseOwner)>
                         commitLease(control.get(), releaseOwner);
-                    if (!owner->m_svsps) {
+                    if (!owner->m_svsps &&
+                        !(owner->m_isLocalMock && owner->m_localPublicationHandler)) {
                         throw std::runtime_error("SVS is not attached");
                     }
                     if (timing) timing->points[1] = timelineSteadyMicroseconds();
@@ -9522,6 +9527,13 @@ namespace ndn_service_framework
                                      << data->getName());
                         submission->completion.set_value();
                         return;
+                    }
+                    if (!owner->m_svsps) {
+                      // LocalMock uses the same signed packet as exact Interest
+                      // replies. Never re-encode or re-sign it as a message.
+                      owner->m_localPublicationHandler(data->getName(), event.signedWire);
+                      submission->completion.set_value();
+                      return;
                     }
                     const auto seqNo = owner->m_svsps->publishPacket(*data);
                     if (seqNo == 0) {
@@ -20445,11 +20457,11 @@ namespace ndn_service_framework
             assignment.role = serviceName.toUri();
         }
         const auto artifact = readField("artifact");
-        if (!artifact.empty()) {
+        if (assignment.assignedArtifact.empty() && !artifact.empty()) {
             assignment.assignedArtifact = ndn::Name(artifact);
         }
         const auto artifactDataName = readField("artifactDataName");
-        if (!artifactDataName.empty()) {
+        if (assignment.artifactDataName.empty() && !artifactDataName.empty()) {
             assignment.artifactDataName = ndn::Name(artifactDataName);
         }
         if (fields.find("requiresProvisioning") != fields.end()) {
@@ -20470,14 +20482,13 @@ namespace ndn_service_framework
             if (field.first.rfind(prefix, 0) == 0) {
                 auto key = hexDecode(field.second);
                 if (key.size() == HybridMessageCrypto::MESSAGE_KEY_SIZE) {
-                    assignment.scopeKeys[field.first.substr(prefix.size())] =
-                        std::move(key);
+                    assignment.scopeKeys.emplace(field.first.substr(prefix.size()), std::move(key));
                 }
             }
             static const std::string keyDataPrefix = "scopeKeyData.";
             if (field.first.rfind(keyDataPrefix, 0) == 0 && !field.second.empty()) {
-                assignment.scopeKeyDataNames[field.first.substr(keyDataPrefix.size())] =
-                    ndn::Name(field.second);
+                assignment.scopeKeyDataNames.try_emplace(
+                    field.first.substr(keyDataPrefix.size()), field.second);
             }
             static const std::string roleProviderPrefix = "roleProvider.";
             if (field.first.rfind(roleProviderPrefix, 0) == 0 && !field.second.empty()) {

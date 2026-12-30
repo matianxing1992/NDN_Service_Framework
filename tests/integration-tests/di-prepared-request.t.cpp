@@ -43,6 +43,7 @@
 #include "tests/fixtures/spec182/native-model-fixture.hpp"
 #include "tests/unit-tests/generic-dynamic-api-fixture.hpp"
 
+#include <boost/asio/post.hpp>
 #include <boost/test/unit_test.hpp>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
@@ -2840,7 +2841,7 @@ makeLocalRepoOwner(const RuntimeFixture& fixture,
 #endif
 
 static void
-runServedProvider(bool full, bool split = false, bool stored = false, bool staleBoot = false)
+runServedProvider(bool full, bool split = false, bool ownerRecovery = false, bool staleBoot = false)
 {
   // This is the production-chain counterpart to the Core collaboration
   // fixture above. Use the maintained compact ONNX oracle so the selector does
@@ -2941,7 +2942,7 @@ runServedProvider(bool full, bool split = false, bool stored = false, bool stale
   runtimeConfiguration.repositorySourceProvider = repoOwner.sourceProvider;
   // Durable owner recovery needs a recipient key table. The stateless case
   // uses the normal transient Core model publication with the same source.
-  if (stored)
+  if (ownerRecovery)
     runtimeConfiguration.encryptedRangeStore = encryptedRangeStore;
   runtimeConfiguration.fixedPlacementStrategy =
     std::make_shared<Spec194RecordingV4Placement>(placementCapture);
@@ -2952,7 +2953,7 @@ runServedProvider(bool full, bool split = false, bool stored = false, bool stale
   ndnsf::di::detail::RuntimeTestAccess::bindProviderFixture(
     runtime, environmentUser, earlyGrants, admission);
 #if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
-  if (stored)
+  if (ownerRecovery)
     environmentUser->setEncryptedLargeDataRangeStore(encryptedRangeStore);
 #endif
   auto prepared = prepareWithInProcessPump(runtime, *environment);
@@ -2960,7 +2961,7 @@ runServedProvider(bool full, bool split = false, bool stored = false, bool stale
   const auto repoStats = repoOwner.concreteProvider->stats();
   BOOST_CHECK_GT(repoStats.lookups, 0U);
   BOOST_CHECK_GT(repoStats.missIngests, 0U);
-  if (stored) {
+  if (ownerRecovery) {
     const auto encryptedRepoObjects = repoOwner.repo->list();
     BOOST_CHECK(std::any_of(encryptedRepoObjects.begin(), encryptedRepoObjects.end(),
       [] (const auto& manifest) {
@@ -3180,7 +3181,7 @@ runServedProvider(bool full, bool split = false, bool stored = false, bool stale
         environment->keyChain().sign(data, ndn::security::signingByCertificate(
           authorityCertificate.getName()));
         grantDataFetches->fetch_add(1, std::memory_order_relaxed);
-        environment->providerFace(i).getIoContext().post(
+        boost::asio::post(environment->providerFace(i).getIoContext(),
           [environment, i, data = std::move(data)] {
             environment->providerFace(i).receive(data);
           });
@@ -3202,7 +3203,7 @@ runServedProvider(bool full, bool split = false, bool stored = false, bool stale
       const auto deadline = std::chrono::steady_clock::now() +
         std::chrono::milliseconds(std::max(1, timeoutMs));
       grantFetchDispatches->fetch_add(1, std::memory_order_relaxed);
-      face->getIoContext().post([state, face, name] {
+      boost::asio::post(face->getIoContext(), [state, face, name] {
         ndn::Interest interest{ndn::Name(name)};
         interest.setCanBePrefix(false);
         interest.setMustBeFresh(false);
@@ -3232,14 +3233,14 @@ runServedProvider(bool full, bool split = false, bool stored = false, bool stale
       std::unique_lock<std::mutex> lock(state->mutex);
       while (!state->done) {
         if (cancelled && cancelled()) {
-          face->getIoContext().post([state] { state->pending.cancel(); });
+          boost::asio::post(face->getIoContext(), [state] { state->pending.cancel(); });
           throw std::runtime_error("Di served Provider grant fetch cancelled");
         }
         if (state->condition.wait_until(lock, deadline) == std::cv_status::timeout)
           break;
       }
       if (!state->done || !state->received) {
-        face->getIoContext().post([state] { state->pending.cancel(); });
+        boost::asio::post(face->getIoContext(), [state] { state->pending.cancel(); });
         throw std::runtime_error(
           "Di served Provider exact grant Data fetch failed" +
           std::string(" publications=") + std::to_string(
@@ -3375,7 +3376,7 @@ runServedProvider(bool full, bool split = false, bool stored = false, bool stale
     Input::inlineBytes(fixtureTensor("images", 1, 2, 3).payload), options);
   auto observation = startConversationResultObservation(handle, requestResultTimeout);
 #if defined(SPEC194_PLACEMENT_COMPOSITION_SELECTOR)
-  if (stored || staleBoot) {
+  if (ownerRecovery || staleBoot) {
     pumpUntilConversationResultReady(*environment, observation, requestResultTimeout);
     BOOST_CHECK_EXCEPTION(observation->get(), DiError, [staleBoot] (const DiError& error) {
       if (staleBoot)
@@ -3631,7 +3632,7 @@ BOOST_AUTO_TEST_CASE(InvocationV3RejectsStaleProviderBootBeforeExecution)
   runServedProvider(false, false, false, true);
 }
 
-BOOST_AUTO_TEST_CASE(InvocationV3RejectsStoredModelKeyDistribution)
+BOOST_AUTO_TEST_CASE(InvocationV3RejectsOwnerRecoveryKeyDistribution)
 {
   runServedProvider(false, false, true);
 }

@@ -3330,7 +3330,7 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
   Input input(f, *sample, true);
   ndn::security::KeyChain recipientKeyChain(
     "pib-memory:spec222-stored-key-table", "tpm-memory:spec222-stored-key-table");
-  (void)groupCertificates(input, recipientKeyChain);
+  const auto certificates = groupCertificates(input, recipientKeyChain);
   class Splitter final : public CooperativeModelSplitStrategy {
   public:
     explicit Splitter(NativeSplitCandidate candidate) : value(std::move(candidate)) {}
@@ -3552,9 +3552,11 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
     boundedRuntime.fixedRoleAssignments = std::make_shared<NativeFixedRoleAssignmentCache>();
     std::size_t keyTablePreflights = 0;
     std::size_t fixedSourcePublications = 0;
+    ndn::Name publishedRecipient;
     boundedRuntime.modelObjectKeyPublisher = [&](const auto&, const auto&, const auto&,
-        const auto&, const auto&, const auto&, const auto&) ->
+        const auto& recipient, const auto&, const auto&, const auto&) ->
         ndn_service_framework::LargeDataPublishResult {
+      publishedRecipient = recipient.certificateName;
       ++keyTablePreflights;
       throw std::runtime_error("stored object key table exceeds its bound");
     };
@@ -3568,7 +3570,52 @@ BOOST_AUTO_TEST_CASE(RequestPlannerComposesAuthenticatedGrantsAndCoreAssignments
       control, input.context.deadlineMs, cancelled), std::runtime_error);
     BOOST_CHECK_EQUAL(keyTablePreflights, 1U);
     BOOST_CHECK_EQUAL(fixedSourcePublications, 0U);
+
+    // With no tensor edges, only the stored model requires an encryption recipient.
+    BOOST_REQUIRE(input.split.executionPlan.dependencies.empty());
+    boundedRuntime.requiresStoredModelRecipient = true;
+    BOOST_REQUIRE_GE(closure.candidates.size(), 2U);
+    const auto& eligible = closure.candidates.back().providerName;
+    const auto planStored = [&] (bool includeRecipient) {
+      auto current = closure;
+      current.invocationV3 = true;
+      for (auto& ack : current.candidates) {
+        const auto payload = ack.ack.getPayload();
+        auto offer = nativeParseJson(std::string(payload.begin(), payload.end()));
+        if (includeRecipient && ack.providerName == eligible) {
+          const auto& cert = certificates.at(ack.providerName.toUri()).wireEncode();
+          offer["tensor_recipient_v1"] = ndn_service_framework::selectionGatedHex(
+            ndn::span<const uint8_t>(cert.data(), cert.size()));
+        }
+        const auto wire = signOffer(std::move(offer));
+        ndn_service_framework::RequestAckMessage message;
+        message.setStatus(true);
+        message.setUserToken(std::string(32, 'a'));
+        message.setProviderToken(std::string(32, 'b'));
+        message.setControllerVersion({5, 9});
+        message.setAckMetaData(ndn::Buffer(wire.begin(), wire.end()));
+        BOOST_REQUIRE(ack.ack.wireDecodeV3(message.wireEncodeV3()));
+        BOOST_REQUIRE(!ack.ack.hasSelectionInputKeyOffer());
+      }
+      planNativeRequestCooperative(boundedRuntime, {}, input.inspected, encoded, splitter,
+        NativePreSplitFirstPlacement(), preparation, admission, current, control,
+        input.context.deadlineMs, cancelled);
+    };
+    const auto beforeMissing = grantPublications;
+    BOOST_CHECK_THROW(planStored(false), std::runtime_error);
+    BOOST_CHECK_EQUAL(grantPublications, beforeMissing);
+    BOOST_CHECK_EQUAL(keyTablePreflights, 1U);
+    BOOST_CHECK_EXCEPTION(planStored(true), std::runtime_error, [] (const auto& error) {
+      return std::string(error.what()) == "stored object key table exceeds its bound";
+    });
+    BOOST_CHECK_EQUAL(keyTablePreflights, 2U);
+    BOOST_CHECK_EQUAL(publishedRecipient, certificates.at(eligible.toUri()).getName());
     binding.modelObjectKeyIndex.reset();
+    BOOST_CHECK_EXCEPTION(planStored(true), std::invalid_argument, [] (const auto& error) {
+      return std::string(error.what()) == "stored model binding differs from the prepared request";
+    });
+    BOOST_CHECK_EQUAL(keyTablePreflights, 2U);
+    BOOST_CHECK_EQUAL(fixedSourcePublications, 0U);
   }
 
   // The real planner must reuse the same fixed-source owner. Publication is a

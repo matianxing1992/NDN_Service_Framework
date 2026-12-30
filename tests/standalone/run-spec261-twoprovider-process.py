@@ -24,12 +24,19 @@ parser.add_argument('--run-root', type=Path, default=None,
                     help='retain the raw run under this directory')
 parser.add_argument('--restart-provider2', action='store_true',
                     help='stop and restart the second Provider before a second request')
+repeat_mode = parser.add_mutually_exclusive_group()
+repeat_mode.add_argument('--repeat', action='store_true',
+                         help='issue two independent requests from the same Requester process')
+repeat_mode.add_argument('--restart-requester', action='store_true',
+                         help='start a new Requester for the second request with both Providers live')
 parser.add_argument('--no-local-nfd', action='store_true',
                     help='use external per-actor transports instead of a private NFD')
 parser.add_argument('--revoke', action='store_true',
                     help='revoke the Provider identity from the real Controller before the request')
 parser.add_argument('--compare-cuts', action='store_true',
                     help='compare two component cuts of the same Conv model through V4 placement')
+parser.add_argument('--source-model', action='store_true',
+                    help='use the requester source for the two-cut Conv test instead of a stored handle')
 parser.add_argument('--memory-cut-pair', action='store_true',
                     help='repeat the two-cut request after reducing the Suffix Provider RAM cap')
 parser.add_argument('--cross-candidate-links', action='store_true',
@@ -69,7 +76,14 @@ if args.int8_weights and (args.memory_cut_pair or args.cross_candidate_links or
 if args.cross_candidate_links or args.int8_weights:
  args.compare_cuts = True
 wide_conv = args.memory_cut_pair or args.cross_candidate_links
-uses_repo = args.compare_cuts or args.whole_model_tp
+if (args.repeat or args.restart_requester) and (
+    not args.compare_cuts or args.restart_provider2 or args.revoke or
+    wide_conv or args.int8_weights or args.source_model):
+ parser.error('repeating requires stored --compare-cuts without Provider restart or revocation')
+if args.source_model and (not args.compare_cuts or wide_conv or args.int8_weights):
+ parser.error('--source-model requires the standard --compare-cuts model')
+compare_placements = args.compare_cuts or args.whole_model_tp
+uses_repo = compare_placements and not args.source_model
 provider_tags = ['provider', *(f'provider{i}' for i in range(2, (args.hybrid_providers or 2) + 1))]
 provider_ids = {tag: '/example/hello/' + tag for tag in provider_tags}
 hybrid_placement = {}
@@ -167,7 +181,7 @@ if uses_repo:
                     'INSERT', 'STORE_MANIFEST', 'FETCH', 'FETCH_RANGE', 'MANIFEST', 'DATA_RECEIPT',
                     'DATA_LOCATION', 'INVENTORY', 'CAPABILITY', 'CACHE_STATUS', 'STATUS',
                     'CATALOG_STATUS', 'CATALOG_SNAPSHOT')
-if uses_repo:
+if compare_placements:
  if args.whole_model_tp:
   catalog['splitter'] = {
    'kind': 'ONNX_SOURCE', 'selection_mode': 'tensor_parallel', 'roles': ['Rank0', 'Rank1'],
@@ -303,7 +317,7 @@ actor_identities=['/example/hello/controller','/example/hello/authority',*provid
 if uses_repo:
  actor_identities.append(repo_identity)
 root_certificate=b.provision_actor_identities(run_root,bootenv,actor_identities)
-if uses_repo:
+if compare_placements:
  sys.path.insert(0, str(ROOT/'Experiments'))
  from native_probe_validation_links import render_anchored_probe_validation_schema
  root_anchor = run_root/'shared/root.cert'
@@ -407,13 +421,14 @@ for d in dims: hdr+=struct.pack('<q',d)
 hdr+=struct.pack('<Q',len(payload))
 (run_root/'requester/input.bin').write_bytes(hdr+payload)
 rc['oracle']={'tensor':'predictions','float32':oracle['float32'],'tolerance':1e-4}
-if uses_repo:
+if compare_placements:
  rc['request'].update(placement_strategy='native-observation-aware-v4',
                       placement_score_mode='network-only')
  if args.memory_cut_pair:
   rc['request']['placement_score_mode'] = 'preparation-and-network'
  if wide_conv:
   rc['limits'].update(max_source_bytes=8 << 20, max_assembled_bytes=8 << 20)
+if uses_repo:
  stored_input = {'mode': 'stored', 'repo_target': repo_target,
                  'private_handle_file': 'stored-handle.json'}
  prepare_config = dict(rc, model_input=dict(
@@ -421,6 +436,12 @@ if uses_repo:
  (run_root/'requester/prepare.json').write_text(json.dumps(prepare_config))
  rc['catalog']['source'].pop('file')
  rc['model_input'] = stored_input
+if args.repeat:
+ rc['request']['independent_requests'] = True
+ (run_root/'requester/options.json').write_text('{}')
+ rc['turns'] = [{'input_file': 'input.bin', 'options_file': 'options.json', 'output_file': name}
+                for name in ('output.bin', 'output-warm.bin')]
+ rc['statistics_file'] = 'statistics.jsonl'
 if hybrid_placement:
  rc['fixed_placement'] = {'role_providers': {role: provider_ids[tag]
                                              for role, tag in hybrid_placement.items()}}
@@ -449,7 +470,10 @@ def wrap_for(role):
  # the PID of that node's init process is handed over per role.
  pid=os.environ.get('SPEC261_NETNS_PID_'+role,'')
  if not pid: return []
- return ['/usr/bin/mnexec','-a',pid]
+ command = shutil.which('mnexec')
+ if not command:
+  raise RuntimeError('mnexec is required for a network namespace')
+ return [command,'-a',pid]
 
 def launch(cmd,env,name,role=''):
  full=wrap_for(role)+[str(value) for value in cmd]
@@ -490,7 +514,7 @@ try:
   controller_command += ['--revoke-after-ms',str(revoke_after_ms),'--revoke-kind','identity','--revoke-identity','/example/hello/provider']
  controller_command += ['--run-for-ms','120000']
  controller_started_at=time.monotonic()
- c=launch(controller_command,penv(run_root/'controller-store','controller'),'controller','controller');children.append(c); b.wait_marker(c,run_root/'controller.log','ServiceController started...',30)
+ c=launch(controller_command,penv(run_root/'controller-store','controller'),'controller','controller');children.append(c); b.wait_marker(c,run_root/'controller.log','NDNSF_CONTROLLER_READY',30)
  def start_authority(marker):
   process = launch([AUTHORITY, '--config', run_root/'authority/authority.json'],
                    penv(run_root/'authority-store', 'authority'), 'authority', 'authority')
@@ -604,16 +628,38 @@ try:
   # startup/transport margin instead of a shorter fixed timeout.
   revoke_wait_seconds=max(30, int(revoke_after_ms / 1000) + 30)
   b.wait_marker(c,run_root/'controller.log','NDNSF_REVOCATION_APPLIED success=1',revoke_wait_seconds)
- # requester direct first
- rq=launch([str(REQUESTER),'--config',str(run_root/'requester/config.json'),'--input',str(run_root/'requester/input.bin'),'--output',str(run_root/'requester/output.bin')],re,'requester','requester');children.append(rq)
- try:
-  rq.wait(timeout=120)
- except subprocess.TimeoutExpired:
-  b.stop(rq)
-  raise RuntimeError('requester did not finish within 120s')
- print('requester rc',rq.returncode)
- if rq.returncode != 0:
-  raise SystemExit(rq.returncode)
+ def request_once(tag, output):
+  cmd = [str(REQUESTER), '--config', run_root/'requester/config.json']
+  if not args.repeat:
+   cmd.extend(['--input', run_root/'requester/input.bin', '--output', run_root/'requester'/output])
+  start = time.monotonic()
+  process = launch(cmd, re, tag, 'requester')
+  children.append(process)
+  try:
+   process.wait(timeout=120)
+  except subprocess.TimeoutExpired:
+   b.stop(process)
+   raise RuntimeError(tag + ' did not finish within 120s')
+  print(tag, 'rc', process.returncode, 'wall_ms', round(1000 * (time.monotonic() - start), 3))
+  if process.returncode != 0:
+   raise SystemExit(process.returncode)
+ request_once('requester', 'output.bin')
+ if args.restart_requester:
+  request_once('requester-warm', 'output-warm.bin')
+  ids = set()
+  for tag in ('requester', 'requester-warm'):
+   text = (run_root / (tag + '.log')).read_text()
+   request_id, = regex.findall(r'^NATIVE_REQUEST_SUCCEEDED request=(\S+) ', text, regex.M)
+   ids.add(request_id)
+   if text.count(f'NATIVE_NUMERICAL_ORACLE_PASS tensor=predictions values={len(oracle["float32"])}') != 1:
+    raise RuntimeError(f'{tag} did not verify the entire output exactly once')
+  if len(ids) != 2:
+   raise RuntimeError('the restarted Requester reused the previous request ID')
+ if args.repeat:
+  text = (run_root/'requester.log').read_text()
+  if (text.count(f'NATIVE_NUMERICAL_ORACLE_PASS tensor=predictions values={len(oracle["float32"])}') != 2
+      or 'NATIVE_INDEPENDENT_REQUESTS_SUCCEEDED count=2' not in text):
+   raise RuntimeError('both independent requests must pass the native oracle')
  if args.central_permit or hybrid_placement:
   text = (run_root/'requester.log').read_text()
   request_id, = regex.findall(r'^NATIVE_REQUEST_SUCCEEDED request=(\S+) ', text, regex.M)
@@ -654,15 +700,7 @@ try:
   cap = 634 if args.memory_cut_pair else None
   running['provider2']=start_provider('/example/hello/provider2',second_roles,'provider2',offer_keys['provider2'],
                                       memory_mib=cap,log_tag='provider2-restarted')
-  rq2=launch([str(REQUESTER),'--config',str(run_root/'requester/config.json'),'--input',str(run_root/'requester/input.bin'),'--output',str(run_root/'requester/output-restarted.bin')],re,'requester-restarted','requester');children.append(rq2)
-  try:
-   rq2.wait(timeout=120)
-  except subprocess.TimeoutExpired:
-   b.stop(rq2)
-   raise RuntimeError('restarted-provider requester did not finish within 120s')
-  print('requester after restart rc',rq2.returncode)
-  if rq2.returncode != 0:
-   raise SystemExit(rq2.returncode)
+  request_once('requester-restarted', 'output-restarted.bin')
  if args.ndnping_reference:
   # Run after inference so the independent diagnostic cannot warm the planner's links.
   for observer, target in (('provider', 'provider2'), ('provider2', 'provider')):
@@ -686,11 +724,7 @@ try:
    if client.wait(timeout=8) or server.wait(timeout=4):
     raise RuntimeError('ndnping reference failed from ' + observer + ' to ' + target)
  print('ROOT',run_root)
- # This script owns process startup, scheduled revocation and cleanup only.
- # Business success/failure, grant identity and Provider execution are
- # asserted by the C++ parent selector from these retained logs.  Keeping the
- # Python layer free of those assertions prevents a Python marker check from
- # being mistaken for native qualification evidence.
+ # A clean exit checks process lifecycle. Retain the native oracle and role logs separately.
  if args.revoke:
   time.sleep(0.2)
   print('NATIVE_REQUEST_REVOKE_ORCHESTRATION_COMPLETE')
@@ -699,13 +733,16 @@ finally:
  for process in reversed(children):
   returncode = b.stop(process)
   exit_codes.append(returncode)
-  if args.cross_candidate_links or args.whole_model_tp or args.int8_weights or args.hybrid_providers:
+  if compare_placements or args.hybrid_providers:
    print('NDNSF_FIXTURE_PROCESS_EXIT', f'pid={process.pid}', f'returncode={returncode}')
  if central_verified:
   if any(code != 0 for code in exit_codes):
    raise RuntimeError('the central permit fixture did not drain cleanly')
   if not args.hybrid_providers:
    print('NDNSF_DI_NATIVE_TWO_PROVIDER_CENTRAL_PERMIT_OK')
+
+if args.compare_cuts and any(code != 0 for code in exit_codes):
+ raise RuntimeError('the cut comparison did not drain cleanly')
 
 if hybrid_placement:
  if any(code != 0 for code in exit_codes):

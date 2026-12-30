@@ -66,6 +66,11 @@ public:
   capability(uint64_t nowMs, uint64_t queueDepth = 0,
              bool evidenceAccess = true) const;
 
+  /** Metadata receipt for the single-view detector. Does not validate or execute the input. */
+  static std::string
+  computeResultDigest(const UavEvidenceReference& evidence, const std::string& modelId,
+                      const std::string& modelDigest);
+
   UavDetectorExecution
   execute(const UavVerifiedEvidence& evidence) const;
 

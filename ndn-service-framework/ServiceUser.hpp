@@ -192,6 +192,15 @@ namespace ndn_service_framework{
         ndn::Buffer sharedAssignmentMetadata;
         std::shared_ptr<const ParticipantSelectionPolicy> participantSelector;
         DependencyTransportOptions dependencyTransport;
+
+        /**
+         * Replace the selector with a snapshot of an application decision.
+         * Use after ACK closure to submit the same assignments the application
+         * recorded. Core still checks every role and positive ACK at commit.
+         * A provider can fill several roles, but only once per role.
+         */
+        void
+        setSelectedParticipants(std::vector<SelectedParticipant> participants);
     };
 
     /** Provider-signed and request-scope-decrypted collaboration record
@@ -554,6 +563,7 @@ namespace ndn_service_framework{
                         std::string trustSchemaPath);
 
             virtual ~ServiceUser();
+            /** Enable reply subscriptions. They become active before the first request is sent. */
             void init();
 
             /**
@@ -727,6 +737,13 @@ namespace ndn_service_framework{
             // is not present in production builds and does not alter the
             // public runtime contract.
             static void setTestClockForUnitTests(std::function<uint64_t()> clock);
+
+            /** Inspect the prepared projection independently of transport encryption. */
+            ServiceSelectionMessage
+            getPreparedSelectionForTest(const RequestId& id, const ProviderId& provider) const
+            {
+              return m_pendingCalls.at(id).preparedSelectionsByProvider.at(provider.toUri());
+            }
 #endif
             HybridCryptoCounters& getHybridCryptoCounters();
             void setTimelineTrace(bool enabled);
@@ -1085,6 +1102,21 @@ namespace ndn_service_framework{
                                  ndn_service_framework::RequestMessage requestMessage,
                                  int ackTimeoutMs,
                                  AckCandidatesHandler onAcksHandler,
+                                 int timeoutMs,
+                                 TimeoutHandler onTimeout,
+                                 ResponseHandler onResponseHandler,
+                                 size_t requestStrategy = ndn_service_framework::tlv::FirstResponding,
+                                 const RequestId& requestId = RequestId());
+
+            /** Ordinary multi-provider request with an application-owned
+             * early-ACK coverage predicate.  The original overload forwards
+             * here with an empty hook, preserving its symbol and behavior. */
+            ndn::Name RequestService(const std::vector<ndn::Name>& providers,
+                                 const ndn::Name& serviceName,
+                                 ndn_service_framework::RequestMessage requestMessage,
+                                 int ackTimeoutMs,
+                                 AckCandidatesHandler onAcksHandler,
+                                 CollaborationAckCoverageHandler onAckCoverage,
                                  int timeoutMs,
                                  TimeoutHandler onTimeout,
                                  ResponseHandler onResponseHandler,
@@ -2296,6 +2328,8 @@ namespace ndn_service_framework{
             // bootstrap lifecycle.  Keep their refresh path fail-closed until
             // the fixture explicitly completes its bootstrap.
             bool m_isLocalMock = false;
+            enum class ReplySubscriptions : uint8_t { DISABLED, PENDING, ACTIVE };
+            ReplySubscriptions m_replySubscriptions = ReplySubscriptions::DISABLED;
             //ndn::nacabe::Producer nacProducer;
             ndn::nacabe::CacheProducer nacProducer;
             std::unique_ptr<ndn::nacabe::CacheProducer> m_testNacProducer;

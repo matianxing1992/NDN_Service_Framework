@@ -2889,7 +2889,47 @@ FlightSafetyGateState::fromStates(const std::string& droneId,
     state.canControlPanel = blockIfAttention(true, state.controlPanelReason);
   }
 
+  state.canStartAirborneMission =
+    state.droneId != "unknown" &&
+    safety &&
+    safety->droneId == state.droneId &&
+    safety->linkState == "connected" &&
+    !safety->needsOperatorAttention() &&
+    readiness->droneId == state.droneId &&
+    readiness->readyForArm() &&
+    readiness->armed == "true" &&
+    readiness->landedStateName == "in-air";
+
   return state;
+}
+
+bool
+FlightSafetyGateState::canAwaitArmTelemetry(
+  const std::string& droneId,
+  const std::optional<ReadinessState>& readiness,
+  const std::optional<SafetyState>& safety,
+  const std::optional<FlightCommandState>& command)
+{
+  if (droneId.empty() || droneId == "unknown" ||
+      !readiness || !safety || !command) {
+    return false;
+  }
+  if (readiness->droneId != droneId ||
+      safety->droneId != droneId ||
+      command->droneId != droneId) {
+    return false;
+  }
+  if (safety->linkState != "connected" || safety->needsOperatorAttention()) {
+    return false;
+  }
+  if (!readiness->readyForArm() ||
+      !readiness->landedForTakeoff() ||
+      readiness->armed != "false") {
+    return false;
+  }
+  return command->command == "arm" &&
+         command->isAccepted() &&
+         command->ackResult == "accepted";
 }
 
 bool
@@ -4343,7 +4383,8 @@ MissionState::isAssigned() const
 bool
 MissionState::isBusyForAssignment() const
 {
-  return isUploading() || isExecuting() || isStopping();
+  // An uploaded route still owns the controller until its lifecycle ends.
+  return isAssigned();
 }
 
 bool
@@ -7357,6 +7398,43 @@ buildMavlinkHeartbeatFrame(const Fields& params)
   payload.push_back(3); // mavlink_version
   return buildMavlinkV1Frame(heartbeatMsgId, heartbeatCrcExtra,
                              sourceSystem, sourceComponent, std::move(payload));
+}
+
+bool
+hasValidMavlinkCrc(const uint8_t* frame, size_t length, uint8_t extra)
+{
+  if (frame == nullptr || length < 8 || (frame[0] != 0xfe && frame[0] != 0xfd)) {
+    return false;
+  }
+  const bool v2 = frame[0] == 0xfd;
+  const size_t crcOffset = (v2 ? 10 : 6) + frame[1];
+  if (length != crcOffset + 2 + ((v2 && (frame[2] & 1)) ? 13 : 0)) {
+    return false;
+  }
+  const auto crc = mavlinkCrcX25({frame + 1, frame + crcOffset}, extra);
+  return frame[crcOffset] == (crc & 0xff) && frame[crcOffset + 1] == (crc >> 8);
+}
+
+std::vector<uint8_t>
+buildMavlinkMissionRequestListFrame(const Fields& params)
+{
+  constexpr uint8_t MESSAGE_ID = 43;
+  constexpr uint8_t CRC_EXTRA = 132;
+  return buildMavlinkV1Frame(MESSAGE_ID, CRC_EXTRA, fieldUint8Or(params, "source_system", 255),
+                             fieldUint8Or(params, "source_component", 190),
+                             {fieldUint8Or(params, "target_system", 1),
+                              fieldUint8Or(params, "target_component", 1)});
+}
+
+std::vector<uint8_t>
+buildMavlinkMissionAckFrame(const Fields& params)
+{
+  constexpr uint8_t MESSAGE_ID = 47;
+  constexpr uint8_t CRC_EXTRA = 153;
+  return buildMavlinkV1Frame(MESSAGE_ID, CRC_EXTRA, fieldUint8Or(params, "source_system", 255),
+                             fieldUint8Or(params, "source_component", 190),
+                             {fieldUint8Or(params, "target_system", 1),
+                              fieldUint8Or(params, "target_component", 1), 0});
 }
 
 std::vector<uint8_t>

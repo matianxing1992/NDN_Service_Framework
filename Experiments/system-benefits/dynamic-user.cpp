@@ -59,6 +59,11 @@ int main(int argc,char** argv) try {
   if(mode!="SOLICIT" && mode!="ADS100" && mode!="ADS1000" && mode!="ADS_EVENT"
       && mode!="ADS_COARSE")
     throw std::invalid_argument("mode");
+  const bool closeOnBest = flag("--close-on-best");
+  if (closeOnBest &&
+      (studyAckMs != 250 || reserveLastRetry || !participationStudy || !excludeDeclined))
+    throw std::invalid_argument(
+      "best closure requires the immediate 250 ms participation study");
   const ndn::Name identity("/example/hello/user"),controller("/example/hello/controller"),service("/HELLO");
   const ndn::Name group(options.get("--group"));
   const std::vector<ndn::Name> providers{ndn::Name("/example/hello/provider/A"),ndn::Name("/example/hello/provider/B")};
@@ -82,6 +87,7 @@ int main(int argc,char** argv) try {
   if (excludeDeclined)
     records.write({{"event","strategy"},{"mode",mode},
       {"participation_study",participationStudy},{"filter_resources",filterResources},
+      {"close_on_best",closeOnBest},
       {"exclude_declined",excludeDeclined},
       {"retry_policy",reserveLastRetry ? "reserve-last-empty-v1"
                                        : "exclude-confirmed-decline-v1"},
@@ -439,36 +445,89 @@ int main(int argc,char** argv) try {
       };
       try {
         ndn::Name id;
-        if(mode=="SOLICIT") id=user.RequestService(providers,service,request,effectiveAckMs,
-          nsf::ServiceUser::AckCandidatesHandler([&,attempt](const std::vector<nsf::AckSelectionCandidate>& candidates) {
+        if (mode == "SOLICIT") {
+          // The hint and the final decision use the same eligibility checks.
+          // Recheck freshness at selection, after any outstanding decryptions.
+          const auto eligible = [&, attempt](const nsf::AckSelectionCandidate& c,
+                                             uint64_t at, size_t& sufficient,
+                                             size_t& excluded) {
+            try {
+              const auto j = Json::parse(stringPayload(c.ack.getPayload()));
+              const auto observed = unsignedField(j, "observed_ns");
+              const int score = participationStudy && !excludeDeclined ? 1 :
+                taskScore(attempt->task->description, j.at("available").get<bool>(),
+                          resourceUnits(j, "compute_units"), resourceUnits(j, "memory_units"));
+              const bool declined = excludeDeclined && attempt->excluded.count(c.providerName);
+              sufficient += score > 0;
+              excluded += declined;
+              return c.authenticationEvidence.trustSchemaValidated &&
+                     c.authenticationEvidence.signerIdentity == c.providerName.toUri() &&
+                     certs.count(c.providerName) && c.ack.getStatus() &&
+                     j.at("task") == taskJson(attempt->task->description) &&
+                     (!excludeDeclined || observed >= attempt->begin) &&
+                     observed <= at && at - observed < TTL_NS &&
+                     ((!filterResources && participationStudy) || score > 0) && !declined;
+            }
+            catch (const std::exception&) {
+              return false;
+            }
+          };
+          struct CoverageObservation
+          {
+            size_t calls = 0;
+            bool closed = false;
+          };
+          const auto coverageObservation = std::make_shared<CoverageObservation>();
+          nsf::CollaborationAckCoverageHandler coverage;
+          if (closeOnBest && task->sequence > 1) {
+            // This study orders eligible offers by name. A provider that has
+            // not replied can still win. A provider that already replied and
+            // fails the same eligibility check cannot send a second ACK for
+            // this request, so it no longer constrains the best possible offer.
+            coverage = [eligible, providers, attempt, coverageObservation](
+                         const auto& candidates) {
+              ++coverageObservation->calls;
+              const auto at = nowNs();
+              std::optional<ndn::Name> bestPossible;
+              bool bestAlreadyEligible = false;
+              for (const auto& name : providers) {
+                if (attempt->excluded.count(name)) {
+                  continue;
+                }
+                const auto candidate = std::find_if(
+                  candidates.begin(), candidates.end(),
+                  [&name](const auto& item) { return item.providerName == name; });
+                bool alreadyEligible = false;
+                if (candidate != candidates.end()) {
+                  size_t sufficient = 0;
+                  size_t excluded = 0;
+                  alreadyEligible = eligible(*candidate, at, sufficient, excluded);
+                  if (!alreadyEligible) {
+                    continue;
+                  }
+                }
+                if (!bestPossible || name < *bestPossible) {
+                  bestPossible = name;
+                  bestAlreadyEligible = alreadyEligible;
+                }
+              }
+              coverageObservation->closed = bestPossible && bestAlreadyEligible;
+              return coverageObservation->closed;
+            };
+          }
+          auto select = [&, attempt, eligible, coverageObservation](
+                          const std::vector<nsf::AckSelectionCandidate>& candidates) {
             std::vector<nsf::AckSelectionCandidate> selected;
             Json observed=Json::array();
             const auto selectionNow = nowNs();
             size_t resourceEligible=0, excluded=0;
-            // The resource gate preserves the old default for non-study modes.
-            const bool requireResources = filterResources || !participationStudy;
             for(const auto& c:candidates) {
               observed.push_back({{"provider",c.providerName.toUri()},{"authenticated",c.authenticationEvidence.trustSchemaValidated},
                 {"signer",c.authenticationEvidence.signerIdentity},{"status",c.ack.getStatus()},
                 {"message",stringPayload(c.ack.getPayload())},
                 {"request_id",c.requestId.toUri()},{"service",c.serviceName.toUri()}});
-              try {
-                const auto j=Json::parse(stringPayload(c.ack.getPayload()));
-                const auto observedNs = unsignedField(j,"observed_ns");
-                const int score=participationStudy && !excludeDeclined ? 1 :
-                  taskScore(attempt->task->description, j.at("available").get<bool>(),
-                                          resourceUnits(j,"compute_units"),
-                                          resourceUnits(j,"memory_units"));
-                if(score>0)++resourceEligible;
-                const bool excludedHere=excludeDeclined && attempt->excluded.count(c.providerName);
-                if(excludedHere)++excluded;
-                if(c.authenticationEvidence.trustSchemaValidated
-                   && c.authenticationEvidence.signerIdentity==c.providerName.toUri() && certs.count(c.providerName)
-                   && c.ack.getStatus() && j.at("task") == taskJson(attempt->task->description)
-                   && (!excludeDeclined || observedNs >= attempt->begin)
-                   && observedNs <= selectionNow && selectionNow - observedNs < TTL_NS
-                   && (!requireResources || score>0) && !excludedHere) selected.push_back(c);
-              }catch(...){}
+              if (eligible(c, selectionNow, resourceEligible, excluded))
+                selected.push_back(c);
             }
             std::sort(selected.begin(),selected.end(),[&](const auto& a,const auto& b) {
               if (participationStudy) return a.providerName < b.providerName;
@@ -489,6 +548,10 @@ int main(int argc,char** argv) try {
               {"attempt",attempt->index},{"candidates",observed},
               {"selected",selected.empty()?"":selected.front().providerName.toUri()},
               {"mono_ns",selectionNow}};
+            if (closeOnBest) {
+              record.update(Json{{"coverage_calls",coverageObservation->calls},
+                                 {"coverage_closed",coverageObservation->closed}});
+            }
             if (excludeDeclined) {
               Json excludedNames = Json::array();
               for (const auto& name : attempt->excluded) excludedNames.push_back(name.toUri());
@@ -499,8 +562,11 @@ int main(int argc,char** argv) try {
             }
             records.write(record);
             return selected;
-          }),std::max<int>(1,(task->deadline-now)/1000000),timeout,response,
-          nsf::tlv::FirstResponding);
+          };
+          id = user.RequestService(providers, service, request, effectiveAckMs, std::move(select),
+                                   std::move(coverage), std::max<int>(1, (task->deadline-now)/1000000),
+                                   timeout, response, nsf::tlv::FirstResponding);
+        }
         else id=user.RequestServiceTargeted(attempt->target,service,request,budget,timeout,response);
         attempt->requestId=id;
         Json submitted{{"event","attempt_submitted"},{"sequence",task->sequence},

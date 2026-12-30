@@ -1,6 +1,6 @@
 # Repository Skills
 
-本目录是两台机器共享的维护版本，仅包含近期使用的五项skill及必要references。
+本目录维护两台机器共用的技能和必要的参考材料。
 先获取同一个明确Git版本，再使用相应skill；这些文件不修改个人配置，也不包含实验凭据。
 
 | Skill | Use |
@@ -9,6 +9,8 @@
 | [itiger-ndnsf-ops](itiger-ndnsf-ops/SKILL.md) | 路由现有SIF交付与Tiger工具，保持开发/实验分工及来源证据 |
 | [ndnsf-minindn-experiment](ndnsf-minindn-experiment/SKILL.md) | 本地拓扑、应用生命周期、独立判据和实验结果 |
 | [codegraph-first](codegraph-first/SKILL.md) | 有索引时优先图查询，没有时精确源码检索 |
+| [cs-dissertation-review](cs-dissertation-review/SKILL.md) | 按证据独立评阅计算机科学博士论文，分离书面诊断分数与正式答辩评价 |
+| [claim-scope-audit](claim-scope-audit/SKILL.md) | 核对结论范围，区分证据缺口、实现缺陷与表达问题 |
 | [review](review/SKILL.md) | 基于明确Git差异分别审查Standards和Spec |
 
 `speckit-agent-context-update` 是本机安装的运维入口：它只维护 `AGENTS.md` 等上下文文件中的

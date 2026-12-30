@@ -3953,7 +3953,6 @@ RepoNode::makeResponse(const std::vector<uint8_t>& payload)
   ndn::Buffer responsePayload(payload.data(), payload.size());
   ndn_service_framework::ResponseMessage response;
   response.setStatus(true);
-  response.setErrorInfo("No error");
   response.setPayload(responsePayload, responsePayload.size());
   return response;
 }

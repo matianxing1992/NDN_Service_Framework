@@ -3069,6 +3069,8 @@ BOOST_AUTO_TEST_CASE(LiveStreamAdaptiveConsumerPrefetchesNextUnpublishedMappingB
   // measured Mapping loss-detection horizon instead of the old hard-coded
   // 20 ms lifetime that formed a Nack/retry feedback loop.
   BOOST_REQUIRE_GE(nextBlockLifetimes.size(), 2);
+  // A variable-size group keeps the full two-period speculative horizon.
+  BOOST_CHECK_EQUAL(nextBlockLifetimes.front(), 166U);
   BOOST_CHECK(std::all_of(nextBlockLifetimes.begin(), nextBlockLifetimes.end(),
                           [] (auto lifetime) { return lifetime > 20; }));
 
@@ -3088,7 +3090,8 @@ BOOST_AUTO_TEST_CASE(LiveStreamAdaptiveConsumerPrefetchesNextUnpublishedMappingB
   publisher->stop();
 }
 
-BOOST_AUTO_TEST_CASE(LiveStreamAdaptiveFirstFutureGroupKeepsOneProductionPeriod)
+static void
+checkFirstFutureGroup(const std::vector<int>& expectedMappingLifetimesMs)
 {
   boost::asio::io_context providerIo;
   boost::asio::io_context consumerIo;
@@ -3114,7 +3117,7 @@ BOOST_AUTO_TEST_CASE(LiveStreamAdaptiveFirstFutureGroupKeepsOneProductionPeriod)
   definition.sessionEpoch = 103;
   definition.mappingVersion = 1;
   definition.mappingBlockCapacity = 1;
-  definition.mappingAheadBlocks = 2;
+  definition.mappingAheadBlocks = expectedMappingLifetimesMs.size();
   definition.retainedItems = 16;
   definition.maxPendingInterests = 16;
   definition.samplePeriodMs = 50.0;
@@ -3173,6 +3176,21 @@ BOOST_AUTO_TEST_CASE(LiveStreamAdaptiveFirstFutureGroupKeepsOneProductionPeriod)
   }
   BOOST_REQUIRE_EQUAL(delivered.load(), 1);
 
+  // Only block 0 exists. Each later block represents exactly one 50 ms
+  // sample beyond the initial 100 ms retrieval delay. Advancing past block 0
+  // must leave the pending Interest for block 1 intact.
+  for (size_t block = 0; block < expectedMappingLifetimesMs.size(); ++block) {
+    const auto name = makeStreamNameMapBlockName(
+      definition.mappingRoot(), definition.mappingVersion, block);
+    size_t requests = 0;
+    for (const auto& interest : consumerFace.sentInterests) {
+      if (interest.getName() != name) continue;
+      ++requests;
+      BOOST_CHECK_EQUAL(interest.getInterestLifetime().count(), expectedMappingLifetimesMs[block]);
+    }
+    BOOST_CHECK_EQUAL(requests, 1U);
+  }
+
   const auto second = publisher->announceSample(1, "state", nameFor(1));
   for (size_t iteration = 0; iteration < 100; ++iteration) {
     pump(1);
@@ -3211,6 +3229,16 @@ BOOST_AUTO_TEST_CASE(LiveStreamAdaptiveFirstFutureGroupKeepsOneProductionPeriod)
   BOOST_CHECK_GE(publisher->status().providerFutureHits, 1);
   consumer->stop();
   publisher->stop();
+}
+
+BOOST_AUTO_TEST_CASE(LiveStreamAdaptiveFirstFutureGroupKeepsOneProductionPeriod)
+{
+  checkFirstFutureGroup({150, 150});
+}
+
+BOOST_AUTO_TEST_CASE(LiveStreamSingleItemMappingLifetimeTracksBlockOffset)
+{
+  checkFirstFutureGroup({150, 150, 200, 250});
 }
 
 BOOST_AUTO_TEST_CASE(LiveStreamPublisherCommitsMappingBeforeSemanticDataAndActivatesAtomically)

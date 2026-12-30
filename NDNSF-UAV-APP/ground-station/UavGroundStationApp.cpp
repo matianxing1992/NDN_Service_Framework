@@ -509,6 +509,7 @@ runGroundStationApp(int argc, char** argv, bool& gtkInitialized)
               << " operator_authority_state_file=" << operatorAuthorityStateFile
               << std::endl;
     const int rc = app->run(window);
+    window.stopPatrolWorker();
     const bool drained = runtime->shutdownRuntime();
     const bool trackingSuccess = trackingControls.finalize(drained);
     if (!drained) {

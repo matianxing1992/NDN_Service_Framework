@@ -52,7 +52,8 @@ public:
       ++forwardedWaypoints;
     }
     return {
-      {"accepted", forwardedWaypoints == 0 || acceptedWaypointAcks > 0 ? "true" : "false"},
+      {"accepted", forwardedWaypoints > 0 && acceptedWaypointAcks == forwardedWaypoints
+                     ? "true" : "false"},
       {"mission_transport", forwardedWaypoints > 0 ? "mavlink-command-long-waypoints" : "mock"},
       {"waypoints_forwarded", std::to_string(forwardedWaypoints)},
       {"waypoint_acks_accepted", std::to_string(acceptedWaypointAcks)},
@@ -275,8 +276,73 @@ private:
   Fields m_parameters;
 };
 
+/** A retransmission cannot substitute for a missing mission sequence number. */
+class MissionUploadProgress
+{
+public:
+  explicit MissionUploadProgress(uint16_t count)
+    : m_sent(count)
+  {
+  }
+
+  bool
+  noteSend(uint16_t seq, bool sent)
+  {
+    if (!sent || seq >= m_sent.size() || m_ack) {
+      return false;
+    }
+    ++m_total;
+    if (m_sent[seq]) {
+      return false;
+    }
+    m_sent[seq] = true;
+    ++m_distinct;
+    return true;
+  }
+
+  /** Return true for a terminal ACK. Ignore success before every item was sent. */
+  bool
+  noteAck(const std::string& result)
+  {
+    if (!m_ack && (result != "accepted" || allDistinctSent())) {
+      m_ack = result;
+    }
+    return m_ack.has_value();
+  }
+
+  static bool validExpectedCount(size_t count) { return count > 0 && count <= UINT16_MAX; }
+  bool allDistinctSent() const { return !m_sent.empty() && m_distinct == m_sent.size(); }
+  bool accepted() const { return m_ack && *m_ack == "accepted"; }
+  std::string missionAck() const { return m_ack.value_or("no-mission-ack"); }
+  size_t totalTransmissions() const { return m_total; }
+  size_t distinctSent() const { return m_distinct; }
+
+private:
+  std::vector<bool> m_sent;
+  size_t m_total = 0;
+  size_t m_distinct = 0;
+  std::optional<std::string> m_ack;
+};
+
+/** Describe the actual mission upload result without implying an unverified action. */
+inline std::string
+missionUploadDetail(bool accepted, const Fields& result, const std::string& backendDescription)
+{
+  if (!accepted) {
+    const auto reason = fieldOr(result, "mission_ack", "");
+    return reason.empty() || reason == "unknown" ? "mission-upload-failed" : reason;
+  }
+  if (backendDescription == "mock-flight-controller") {
+    return "mission-executed-with-mock-fc";
+  }
+  return "mission-waypoints-forwarded-to-fc";
+}
+
 class UdpFlightControllerBackend : public FlightControllerBackend
 {
+#ifdef NDNSF_UAV_MAIN_APP_TEST_SEAM
+  friend struct DroneTrackingTestAccess;
+#endif
 public:
   UdpFlightControllerBackend(std::string droneId, std::string host, std::string port,
                              std::string listenPort, bool configurePx4SitlDemoParams)
@@ -382,82 +448,76 @@ public:
   executeMissionWaypoints(const std::vector<std::pair<std::string, std::string>>& waypoints,
                           const Fields& missionFields) override
   {
-    // A compensation attempt is a bounded reassignment.  Clear PX4's prior
-    // mission transaction before starting a fresh upload; otherwise PX4 may
-    // reject a second MISSION_COUNT while the previous transaction state is
-    // still retained.  This keeps the retry a real flight-controller action,
-    // rather than treating an application response as proof of execution.
-    if (fieldOr(missionFields, "mission_mode", "") == "compensation-goto") {
-      const auto clearFrame = buildMavlinkMissionClearAllFrame(missionFields);
-      if (sendFrameLocked(clearFrame) == static_cast<ssize_t>(clearFrame.size())) {
-        NDN_LOG_INFO("UDP_FC_MISSION_CLEAR_ALL drone=" << m_droneId);
-        const auto clearDeadline = std::chrono::steady_clock::now() +
-          std::chrono::milliseconds(1000);
-        while (std::chrono::steady_clock::now() < clearDeadline) {
-          std::array<pollfd, 2> pfds{};
-          nfds_t fdCount = 0;
-          pfds[fdCount].fd = m_socket;
-          pfds[fdCount].events = POLLIN;
-          ++fdCount;
-          if (m_listenSocket >= 0) {
-            pfds[fdCount].fd = m_listenSocket;
-            pfds[fdCount].events = POLLIN;
-            ++fdCount;
-          }
-          const int pollRc = poll(pfds.data(), fdCount, 100);
-          if (pollRc <= 0) {
-            continue;
-          }
-          const auto clearEvent = drainMissionUploadPackets(pfds.data(), fdCount);
-          if (clearEvent.type == MissionUploadEvent::Type::Ack) {
-            NDN_LOG_INFO("UDP_FC_MISSION_CLEAR_ACK drone=" << m_droneId
-                         << " result=" << clearEvent.ackResult);
-            break;
-          }
-        }
-      }
-    }
-    std::lock_guard<std::mutex> guard(m_socketMutex);
-    if (!ensureConnected()) {
+    // A retry is a new assignment. It cannot authorize clearing another mission.
+    const auto rejectUpload = [](const std::string& reason) -> Fields {
       return {
         {"accepted", "false"},
         {"mission_transport", "mavlink-mission-upload"},
-        {"mission_ack", "connect-failed"},
+        {"mission_ack", reason},
         {"waypoints_forwarded", "0"},
         {"waypoint_acks_accepted", "0"},
-        {"last_waypoint_ack", "connect-failed"},
+        {"last_waypoint_ack", reason},
+        {"mission_item_requests", "0"},
       };
+    };
+    if (!MissionUploadProgress::validExpectedCount(waypoints.size())) {
+      const auto reason = waypoints.empty() ? "empty-waypoint-list" : "too-many-waypoints";
+      NDN_LOG_WARN("UDP_FC_MISSION_REJECTED drone=" << m_droneId
+                   << " reason=" << reason
+                   << " count=" << waypoints.size());
+      return rejectUpload(reason);
+    }
+    std::lock_guard<std::mutex> guard(m_socketMutex);
+    if (!ensureConnected()) {
+      return rejectUpload("connect-failed");
+    }
+
+    // The application may have restarted while the controller retained a
+    // mission. MISSION_COUNT replaces that list even without a prior clear.
+    // Drain old traffic, then require a fresh, addressed, empty inventory.
+    (void)drainMavlinkTelemetry(std::chrono::milliseconds(5));
+    const auto query = buildMavlinkMissionRequestListFrame(missionFields);
+    const auto target = query[6];
+    const auto component = query[7];
+    std::optional<uint16_t> inventory;
+    if (sendFrameLocked(query) == static_cast<ssize_t>(query.size())) {
+      const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(650);
+      while (std::chrono::steady_clock::now() < until) {
+        const auto event = pollMissionUpload(target, component);
+        if (event.type == MissionUploadEvent::Type::Inventory) {
+          inventory = event.seq;
+          sendFrameLocked(buildMavlinkMissionAckFrame(missionFields));
+          break;
+        }
+      }
+    }
+    NDN_LOG_INFO("UDP_FC_MISSION_INVENTORY drone=" << m_droneId << " count="
+                 << (inventory ? std::to_string(*inventory) : "unknown"));
+    if (!inventory || *inventory != 0) {
+      return rejectUpload(inventory ? "controller-slot-busy" : "controller-slot-unknown");
     }
 
     const auto altitudeM = std::stof(fieldOr(missionFields, "altitude_m", "15"));
-    const auto count = static_cast<uint16_t>(std::min<size_t>(waypoints.size(), 65535));
-    const auto countFrame = buildMavlinkMissionCountFrame(count, missionFields);
-    sendFrameLocked(countFrame);
+    const auto count = static_cast<uint16_t>(waypoints.size());
+    MissionUploadProgress progress(count);
+    size_t itemRequests = 0;
+    const auto countFrame = buildMavlinkMissionCountFrame(
+      count, missionFields);
+    if (sendFrameLocked(countFrame) != static_cast<ssize_t>(countFrame.size())) {
+      NDN_LOG_WARN("UDP_FC_MISSION_COUNT_SEND_FAILED drone=" << m_droneId
+                   << " count=" << waypoints.size());
+      return rejectUpload("count-send-failed");
+    }
     NDN_LOG_INFO("UDP_FC_MISSION_COUNT drone=" << m_droneId
                  << " count=" << count);
 
-    size_t itemRequests = 0;
-    size_t sentItems = 0;
-    std::string missionAck = "no-mission-ack";
-    bool accepted = false;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(12);
     while (std::chrono::steady_clock::now() < deadline) {
-      std::array<pollfd, 2> pfds{};
-      nfds_t fdCount = 0;
-      pfds[fdCount].fd = m_socket;
-      pfds[fdCount].events = POLLIN;
-      ++fdCount;
-      if (m_listenSocket >= 0) {
-        pfds[fdCount].fd = m_listenSocket;
-        pfds[fdCount].events = POLLIN;
-        ++fdCount;
-      }
-      const int pollRc = poll(pfds.data(), fdCount, 200);
-      if (pollRc <= 0) {
-        continue;
-      }
-      auto event = drainMissionUploadPackets(pfds.data(), fdCount);
-      if (event.type == MissionUploadEvent::Type::RequestItem && event.seq < count) {
+      const auto event = pollMissionUpload(target, component);
+      if (event.type == MissionUploadEvent::Type::RequestItem) {
+        if (event.seq >= count) {
+          continue;
+        }
         ++itemRequests;
         NDN_LOG_INFO("UDP_FC_MISSION_REQUEST drone=" << m_droneId
                      << " seq=" << event.seq);
@@ -465,34 +525,46 @@ public:
         const auto itemFrame = buildMavlinkMissionItemIntFrame(
           event.seq, std::stod(latText), std::stod(lonText), altitudeM, event.seq == 0,
           missionFields);
-        if (sendFrameLocked(itemFrame) == static_cast<ssize_t>(itemFrame.size())) {
-          ++sentItems;
+        const bool sent =
+          sendFrameLocked(itemFrame) == static_cast<ssize_t>(itemFrame.size());
+        progress.noteSend(event.seq, sent);
+        if (sent) {
           NDN_LOG_INFO("UDP_FC_MISSION_ITEM_SENT drone=" << m_droneId
                        << " seq=" << event.seq);
         }
       }
       else if (event.type == MissionUploadEvent::Type::Ack) {
-        missionAck = event.ackResult;
-        accepted = event.ackResult == "accepted";
+        if (!progress.noteAck(event.ackResult)) {
+          NDN_LOG_WARN("UDP_FC_MISSION_ACK_PREMATURE drone=" << m_droneId
+                       << " result=" << event.ackResult
+                       << " distinct_sent=" << progress.distinctSent()
+                       << " total_sends=" << progress.totalTransmissions());
+          continue;
+        }
         NDN_LOG_INFO("UDP_FC_MISSION_ACK drone=" << m_droneId
-                     << " result=" << missionAck);
+                     << " result=" << event.ackResult
+                     << " distinct_sent=" << progress.distinctSent()
+                     << " total_sends=" << progress.totalTransmissions());
         break;
       }
     }
-    if (!accepted) {
+    if (!progress.accepted()) {
       NDN_LOG_WARN("UDP_FC_MISSION_UPLOAD_INCOMPLETE drone=" << m_droneId
                    << " count=" << count
                    << " item_requests=" << itemRequests
-                   << " sent_items=" << sentItems
-                   << " ack=" << missionAck);
+                   << " distinct_sent=" << progress.distinctSent()
+                   << " total_sends=" << progress.totalTransmissions()
+                   << " ack=" << progress.missionAck());
     }
 
+    const auto missionAck = progress.missionAck();
     Fields result{
-      {"accepted", accepted ? "true" : "false"},
+      {"accepted", progress.accepted() ? "true" : "false"},
       {"mission_transport", "mavlink-mission-upload"},
       {"mission_ack", missionAck},
-      {"waypoints_forwarded", std::to_string(sentItems)},
-      {"waypoint_acks_accepted", accepted ? std::to_string(count) : "0"},
+      {"waypoints_forwarded", std::to_string(progress.distinctSent())},
+      {"waypoint_acks_accepted",
+       progress.accepted() ? std::to_string(count) : "0"},
       {"last_waypoint_ack", missionAck},
       {"mission_item_requests", std::to_string(itemRequests)},
     };
@@ -928,6 +1000,7 @@ private:
   {
     enum class Type {
       None,
+      Inventory,
       RequestItem,
       Ack,
     };
@@ -937,8 +1010,13 @@ private:
   };
 
   MissionUploadEvent
-  drainMissionUploadPackets(pollfd* pfds, nfds_t fdCount)
+  pollMissionUpload(uint8_t target, uint8_t component)
   {
+    std::array<pollfd, 2> pfds{{{m_socket, POLLIN, 0}, {m_listenSocket, POLLIN, 0}}};
+    const nfds_t fdCount = m_listenSocket >= 0 ? 2 : 1;
+    if (poll(pfds.data(), fdCount, 100) <= 0) {
+      return {};
+    }
     std::array<uint8_t, 4096> buffer{};
     for (nfds_t fdIndex = 0; fdIndex < fdCount; ++fdIndex) {
       if ((pfds[fdIndex].revents & POLLIN) == 0) {
@@ -949,7 +1027,8 @@ private:
         if (n <= 0) {
           break;
         }
-        auto event = parseMissionUploadFrames(buffer.data(), static_cast<size_t>(n));
+        auto event = parseMissionUploadFrames(buffer.data(), static_cast<size_t>(n),
+                                              target, component);
         if (event.type != MissionUploadEvent::Type::None) {
           return event;
         }
@@ -959,7 +1038,8 @@ private:
   }
 
   MissionUploadEvent
-  parseMissionUploadFrames(const uint8_t* buffer, size_t size)
+  parseMissionUploadFrames(const uint8_t* buffer, size_t size,
+                           uint8_t target, uint8_t component)
   {
     for (size_t i = 0; i + 8 <= size; ++i) {
       uint32_t msgId = 0;
@@ -991,11 +1071,33 @@ private:
         continue;
       }
 
-      if ((msgId == 40 || msgId == 51) && payloadLen >= 2) {
-        return {MissionUploadEvent::Type::RequestItem, readLe16(payload), ""};
-      }
-      if (msgId == 47 && payloadLen >= 3) {
-        return {MissionUploadEvent::Type::Ack, 0, mavlinkAckResultName(payload[2])};
+      if (msgId == 40 || msgId == 51 || msgId == 44 || msgId == 47) {
+        const auto* sender = buffer + i + (buffer[i] == 0xfe ? 3 : 5);
+        const uint8_t extra = msgId == 40 ? 230 : msgId == 51 ? 196 : msgId == 44 ? 221 : 153;
+        const size_t recipient = msgId == 47 ? 0 : 2;
+        const size_t typeOffset = msgId == 47 ? 3 : 4;
+        // MAVLink 1 has no truncated payloads; only MAVLink 2 may omit the
+        // zero-valued result byte.
+        const bool ackLengthValid = msgId != 47 || buffer[i] == 0xfd || payloadLen == 3;
+        if (!ackLengthValid || sender[0] != target || sender[1] != component ||
+            payloadLen < recipient + 2 ||
+            payload[recipient] != 255 || payload[recipient + 1] != 190 ||
+            (payloadLen > typeOffset && payload[typeOffset] != 0) ||
+            !hasValidMavlinkCrc(buffer + i, frameLen, extra)) {
+          i += frameLen - 1;
+          continue;
+        }
+        if (msgId == 47) {
+          // MAVLink 2 truncates zero-valued trailing ACK bytes.
+          const auto result = payloadLen >= 3 ? payload[2] : 0;
+          // Preserve the MAV_MISSION_RESULT code independently of COMMAND_ACK's MAV_RESULT.
+          const auto status = result == 0 ? "accepted" :
+                                            "mission-result-" + std::to_string(result);
+          return {MissionUploadEvent::Type::Ack, 0, status};
+        }
+        const auto kind = msgId == 44 ? MissionUploadEvent::Type::Inventory :
+                                       MissionUploadEvent::Type::RequestItem;
+        return {kind, readLe16(payload), ""};
       }
       auto ignored = parseMavlinkPayload(msgId, payload, payloadLen, 0, "");
       (void)ignored;
@@ -4881,24 +4983,29 @@ private:
     };
 
     auto missionAckHandler = [this, missionState, missionMutex, missionBusy, backend](
-                               const ndn_service_framework::RequestMessage&) {
+                               const ndn_service_framework::RequestMessage& request) {
       MissionState mission;
       {
         std::lock_guard<std::mutex> guard(*missionMutex);
         mission = *missionState;
       }
-      const bool busyForAssignment = mission.isBusyForAssignment();
-      const bool busy = missionBusy->load() || busyForAssignment;
+      const bool busy = missionBusy->load() || mission.isBusyForAssignment();
+      // Targeted bootstrap establishes keys for the response to the named caller.
+      // Return an explicit, request-bound refusal through that protected response.
+      // An ordinary call may only select an idle drone.
+      const bool bootstrap =
+        request.getRequestMode() == ndn_service_framework::tlv::TargetedBootstrapRequest;
       ndn_service_framework::ServiceProvider::AckDecision decision;
-      decision.status = m_available && !busy;
-      decision.message = decision.status ? "mission slot available" :
-                         (busy ? "mission slot busy" : "drone unavailable");
+      decision.status = m_available && (!busy || bootstrap);
+      decision.message = !m_available ? "drone unavailable" :
+                         (busy ? "mission slot busy" : "mission slot available");
       decision.payload = bufferFromString(encodeFields({
         {"drone_id", m_droneId},
         {"backend", backend->description()},
         {"capture", isCapturing() ? "true" : "false"},
         {"recording", isRecording() ? "true" : "false"},
         {"mission_busy", busy ? "true" : "false"},
+        {"mission_per_drone_route", "1"},
         {"mission_phase", mission.phase},
         {"mission_detail", busy ? mission.detail : "mission-slot-available"},
         {"queue", busy ? "1" : "0"},
@@ -5104,11 +5211,27 @@ private:
           const auto fields = decodeFields(payloadToString(request));
           const auto command = fieldOr(fields, "command", "unknown");
           const auto frame = hexDecode(fieldOr(fields, "mavlink_hex", ""));
+          std::unique_lock<std::mutex> lock(*missionMutex, std::defer_lock);
+          if (fields.count("patrol_task_id") || fields.count("patrol_part_id") ||
+              fields.count("patrol_attempt_id")) {
+            lock.lock();
+            if (fieldOr(fields, "target_drone", "") != m_droneId ||
+                fieldOr(fields, "patrol_task_id", "") != missionState->missionId ||
+                fieldOr(fields, "patrol_part_id", "") != missionState->partId ||
+                fieldOr(fields, "patrol_attempt_id", "") != missionState->attemptId ||
+                !(command == "land" ? missionState->isStoppable() : missionState->isStartable())) {
+              return makeResponse(false, encodeFields({{"accepted", "false"},
+                                  {"reason", "patrol-assignment-changed"}}),
+                                  "patrol assignment changed");
+            }
+          }
           auto result = backend->sendMavlink(frame, command);
           const bool ok = fieldOr(result, "accepted", "false") == "true";
           if (ok && (command == "start_mission" || command == "land" ||
                      command == "emergency_stop" || command == "disarm")) {
-            std::lock_guard<std::mutex> guard(*missionMutex);
+            if (!lock.owns_lock()) {
+              lock.lock();
+            }
             missionState->droneId = m_droneId;
             missionState->updatedMs = nowMilliseconds();
             if (command == "start_mission") {
@@ -5214,7 +5337,13 @@ private:
           const auto role = fieldOr(fields, "role", "survey");
           const auto partId = fieldOr(fields, "part_id", role);
           const auto attemptId = fieldOr(fields, "attempt_id", "1");
-          const auto waypoints = fieldOr(fields, "waypoints", "");
+          const bool perDrone = fieldOr(fields, "per_drone_route", "0") == "1";
+          const auto waypoints = fieldOr(fields, perDrone ? "waypoints_for_" + m_droneId :
+                                                          "waypoints", "");
+          const auto waypointPairs = parseWaypointPairs(waypoints);
+          if (waypointPairs.empty()) {
+            return makeResponse(false, "", "missing route for selected drone");
+          }
           std::string targetSystemReason;
           const auto missionTargetSystem = resolveMavlinkMissionTargetSystem(
             m_droneId, fieldOr(fields, "target_system", ""), &targetSystemReason);
@@ -5230,8 +5359,10 @@ private:
               {"attempt_id", attemptId},
             }), "mission target system rejected");
           }
-          bool expectedIdle = false;
-          if (!missionBusy->compare_exchange_strong(expectedIdle, true)) {
+          auto refuseBusy = [&] {
+            NDN_LOG_INFO("UAV_MISSION_REFUSED drone=" << m_droneId << " task=" << missionId
+                         << " part=" << partId << " attempt=" << attemptId
+                         << " reason=mission-slot-busy");
             return makeResponse(false, encodeFields({
               {"accepted", "false"},
               {"reason", "mission-slot-busy"},
@@ -5240,6 +5371,10 @@ private:
               {"part_id", partId},
               {"attempt_id", attemptId},
             }), "mission slot busy");
+          };
+          bool expectedIdle = false;
+          if (!missionBusy->compare_exchange_strong(expectedIdle, true)) {
+            return refuseBusy();
           }
           struct BusyGuard
           {
@@ -5270,6 +5405,9 @@ private:
           {
             std::lock_guard<std::mutex> guard(*missionMutex);
             missionState->droneId = m_droneId;
+            if (missionState->isBusyForAssignment()) {
+              return refuseBusy();
+            }
             missionState->missionId = missionId;
             missionState->partId = partId;
             missionState->attemptId = attemptId;
@@ -5278,7 +5416,6 @@ private:
             missionState->updatedMs = nowMilliseconds();
           }
 
-          const auto waypointPairs = parseWaypointPairs(waypoints);
           auto missionResult = backend->executeMissionWaypoints(waypointPairs, {
             {"mission_id", missionId},
             {"role", role},
@@ -5288,28 +5425,25 @@ private:
             {"target_system",
              std::to_string(static_cast<unsigned int>(*missionTargetSystem))},
             {"target_component", fieldOr(fields, "target_component", "1")},
-            {"mission_mode", attemptId == "1" ? "initial-upload" : "compensation-goto"},
           });
-          if (waypointPairs.empty()) {
-            backend->sendMavlink(buildMockMavlinkFrame("mission-waypoints", {
-              {"mission_id", missionId},
-              {"role", role},
-              {"part_id", partId},
-              {"attempt_id", attemptId},
-              {"waypoints", waypoints},
-            }), "mission-waypoints");
-          }
           const auto frameId = "mission-" + missionId + "-" + partId + "-capture";
           const auto image = buildMockJpeg(m_droneId, frameId);
           const auto forwardedWaypoints = fieldOr(missionResult, "waypoints_forwarded", "0");
-          const bool missionAccepted = fieldOr(missionResult, "accepted", "true") == "true";
+          const bool missionAccepted = fieldOr(missionResult, "accepted", "false") == "true";
+          const auto missionBackend = backend->description();
+          const auto missionDetail = missionUploadDetail(
+            missionAccepted, missionResult, missionBackend);
+          if (!missionAccepted) {
+            NDN_LOG_WARN("UAV_MISSION_UPLOAD_FAILED drone=" << m_droneId << " task=" << missionId
+                         << " part=" << partId << " attempt=" << attemptId
+                         << " detail=" << missionDetail << " forwarded=" << forwardedWaypoints);
+          }
           const auto updatedMissionState = MissionState{
             m_droneId,
             missionId,
             partId,
             missionAccepted ? "uploaded" : "failed",
-            forwardedWaypoints != "0" ? "mission-waypoints-forwarded-to-fc"
-                                      : "mission-executed-with-mock-fc",
+            missionDetail,
             fieldOr(missionResult, "mission_ack", "unknown"),
             fieldOr(missionResult, "mission_transport", "unknown"),
             forwardedWaypoints,
@@ -5327,7 +5461,7 @@ private:
             {"role", role},
             {"attempt_id", attemptId},
             {"status", updatedMissionState.detail},
-            {"mission_backend", backend->description()},
+            {"mission_backend", missionBackend},
             {"last_waypoint_ack", fieldOr(missionResult, "last_waypoint_ack", "unknown")},
             {"mission_item_requests", fieldOr(missionResult, "mission_item_requests", "0")},
             {"captured_frame_id", frameId},

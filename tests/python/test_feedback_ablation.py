@@ -611,6 +611,47 @@ def test_reject_mixed_window_options_before_launch(tmp_path, monkeypatch, extra)
     assert failure.value.code == 2 and not (tmp_path / "out").exists()
 
 
+def test_best_pair_keeps_both_caps_and_does_not_expand_historical_matrix():
+    import run_dynamic as actor
+    assert actor.window_order(30400, "window-crossing", True) == ["F250", "F250best"]
+    assert actor.window_order(30401, "window-crossing", True) == ["F250best", "F250"]
+    assert actor.window_cell("F250best") == actor.window_cell("F250") == ("FEEDBACK", 250)
+    assert "F250best" not in actor.WINDOW_CELLS
+    with pytest.raises(ValueError, match="crossing"):
+        actor.window_order(30200, "fast", True)
+    with pytest.raises(ValueError, match="crossing"):
+        actor.window_order(30300, "window-crossing", True)
+
+
+def test_window_crossing_rotation_and_eligibility():
+    import run_dynamic as actor
+    orders = []
+    for seed in range(30400, 30412):
+        order = actor.window_order(seed, "window-crossing")
+        orders.append(order)
+        assert set(order) == {"F175", "F250", "U175", "U250"}
+        traces = actor.availability_traces("window-crossing", 60000, seed)
+        for actor_id, trace in enumerate(traces):
+            expected = [{"offset_ms": 0, "available": True}]
+            for task in range(2, 14):
+                full = actor_id == (task + seed) % 2
+                if full != expected[-1]["available"]:
+                    expected.append({"offset_ms": (task - 1) * 4700 - 1000, "available": full})
+            assert trace["changes"] == expected
+    for column in zip(*orders, strict=True):
+        assert Counter(column) == dict.fromkeys(orders[0], 3)
+    assert actor.window_order(30399, "window-crossing") == orders[0]
+    assert actor.availability_traces("window-crossing", 60000, 30399) == (
+        actor.availability_traces("window-crossing", 60000, 30400))
+    for seed in (30300, 30398, 30412):
+        with pytest.raises(ValueError, match="crossing"):
+            actor.window_order(seed, "window-crossing")
+        with pytest.raises(ValueError, match="crossing"):
+            actor.availability_traces("window-crossing", 60000, seed)
+    with pytest.raises(ValueError, match="crossing"):
+        actor.availability_traces("window-crossing", 3000, 30400)
+
+
 def test_shortage_schedule_and_shared_states():
     import run_dynamic as actor
     assert actor.window_order(30300, "shortage") == ["F250", "U250", "U175", "F175"]
