@@ -148,6 +148,18 @@ struct NativeJointLayerResourceProfile
   std::uint64_t runtimeFixedDeviceBytes = 0;
   double deviceHeadroomFactor = 1.10;
 
+  /** Bytes per token by cut index. Empty without inspected boundary facts. */
+  std::vector<std::uint64_t> pipelineBytesPerToken;
+
+  struct PipelineMemory
+  {
+    std::uint64_t initializerBytes;
+    std::uint64_t peakBytes;
+  };
+
+  /** Source-bound accounting for an unsharded [begin, end) stage. */
+  std::function<PipelineMemory(std::uint64_t, std::uint64_t)> pipelineMemory;
+
   /** Necessary conditions for any rank, before choosing layers or probing links. */
   bool
   mayFitRole(const NativeJointProviderProfile& provider) const;

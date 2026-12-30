@@ -2631,9 +2631,11 @@ NativePlannedRequest planNativeRequestImpl(
     for (const auto& joint : jointResult.candidates) {
       control.requireActive();
       if (!candidates.empty()) {
-        if (candidates.size() >= 2 && std::isfinite(bestJointCostMs) &&
+        // Keep a feasible whole-model control in the final comparison. A cheap
+        // coarse split can change rank after exact role and transfer binding.
+        if (candidates.size() >= 2 && joint.roles.size() > 1 && std::isfinite(bestJointCostMs) &&
             bestJointCostMs > 0.0 && joint.estimatedCostMs > bestJointCostMs * 1.15)
-          break;
+          continue;
         if (strategyDeadline != std::chrono::steady_clock::time_point{}) {
           const auto leftMs = std::chrono::duration_cast<std::chrono::milliseconds>(
             strategyDeadline - std::chrono::steady_clock::now()).count();
@@ -4091,6 +4093,94 @@ std::optional<NativeJson> bindNativeRequestTransferProfileV1(
 
 namespace {
 
+using TransferTensors = std::map<std::string, NativeAssemblyTensorContractV3>;
+
+TransferTensors
+sharedTransferTensors(const NativeDependencySpec& dependency,
+                      const std::vector<NativeSelectionRoleV3>& roles)
+{
+  if (dependency.producers.size() != 1 || dependency.consumers.size() != 1 ||
+      dependency.tensors.size() != 1 || !dependency.redistributions.empty() ||
+      dependency.operationKind != "ACTIVATION")
+    return {};
+  const NativeSelectionRoleV3* producer = nullptr;
+  const NativeSelectionRoleV3* consumer = nullptr;
+  for (const auto& role : roles) {
+    if (role.selectedRole == dependency.producers.front()) {
+      if (producer) return {};
+      producer = &role;
+    }
+    if (role.selectedRole == dependency.consumers.front()) {
+      if (consumer) return {};
+      consumer = &role;
+    }
+  }
+  if (!producer || !consumer) return {};
+  // Match the production projection's shared output/input bundle rule.
+  TransferTensors shared;
+  const auto append = [&](const auto& tensor) {
+    const auto match = std::find_if(consumer->expectedInputs.begin(),
+      consumer->expectedInputs.end(), [&](const auto& input) {
+        return tensor.name == input.name && tensor.dtype == input.dtype &&
+          tensor.shape == input.shape;
+      });
+    if (match != consumer->expectedInputs.end()) shared.emplace(tensor.name, tensor);
+  };
+  for (const auto& tensor : producer->expectedOutputs) append(tensor);
+  for (const auto& tensor : producer->expectedInputs) append(tensor);
+  if (shared.empty() || shared.size() > 128) return {};
+  return shared;
+}
+
+/** Resolve physical bundle members, including residuals and forwarded inputs.
+ * The planning graph's one hidden tensor can represent several ONNX ports. */
+std::pair<NativeJson, std::string>
+pipelineByteEstimate(const NativeDependencySpec& dependency, const NativeGraphSnapshot& graph,
+                     const TransferTensors& tensors, const GraphInputDimensions& dimensions)
+{
+  const auto logical = dependencyByteEstimate(dependency, &graph, &dimensions);
+  if (dimensions.empty() || tensors.empty()) return logical;
+  std::vector<TensorBundleEncodingMember> members;
+  bool complete = true;
+  try {
+    for (const auto& [name, tensor] : tensors) {
+      std::vector<std::int64_t> shape;
+      for (const auto& dim : tensor.shape) {
+        if (const auto* fixed = std::get_if<std::int64_t>(&dim)) {
+          shape.push_back(*fixed);
+        }
+        else {
+          const auto& symbol = std::get<std::string>(dim);
+          auto it = dimensions.find(symbol);
+          if (it == dimensions.end() && symbol == "batch_size")
+            it = dimensions.find("batch");
+          if (it == dimensions.end() && symbol == "sequence_length")
+            it = dimensions.find("sequence");
+          if (it == dimensions.end()) break;
+          shape.push_back(it->second);
+        }
+        if (shape.back() <= 0) return logical;
+      }
+      // An auxiliary input can have unknown rank or unbound ONNX dimensions.
+      // Retain its known framing and the other members' resolved payloads.
+      const bool known = !shape.empty() && shape.size() == tensor.shape.size();
+      complete = complete && known;
+      const auto bytes = known ?
+        tensorStorageByteSize(tensorElementTypeFromName(tensor.dtype), shape) : 0;
+      members.push_back({name.size(), tensor.shape.size(), bytes});
+    }
+    const auto bytes = tensorBundleEncodedSize(members);
+    if (complete)
+      return {NativeJson(bytes), "request-bound-physical-tensor-bundle"};
+    if (!logical.first.is_null() && bytes > logical.first.get<std::uint64_t>())
+      return {NativeJson(bytes), "request-bound-partial-tensor-bundle"};
+  }
+  catch (const std::invalid_argument&) {
+    return logical;
+  }
+  return logical;
+}
+
 std::optional<std::uint64_t> estimateRequestTransferBytes(
   const NativeJson& profile, const std::string& sourceDigest,
   const std::string& inputDigest, const NativeDependencySpec& dependency,
@@ -4112,36 +4202,10 @@ std::optional<std::uint64_t> estimateRequestTransferBytes(
       profile.at("past_sequence_length").get<std::int64_t>() <= 1024 * 1024;
     if ((!initial && !continued) || !isDigestValue(sourceDigest) ||
         !isDigestValue(inputDigest) || profile.at("source_digest") != sourceDigest ||
-        profile.at("input_digest") != inputDigest || dependency.producers.size() != 1 ||
-        dependency.consumers.size() != 1 || dependency.tensors.size() != 1 ||
-        !dependency.redistributions.empty() || dependency.operationKind != "ACTIVATION")
+        profile.at("input_digest") != inputDigest)
       return std::nullopt;
-    const NativeSelectionRoleV3* producer = nullptr;
-    const NativeSelectionRoleV3* consumer = nullptr;
-    for (const auto& role : roles) {
-      if (role.selectedRole == dependency.producers.front()) {
-        if (producer) return std::nullopt;
-        producer = &role;
-      }
-      if (role.selectedRole == dependency.consumers.front()) {
-        if (consumer) return std::nullopt;
-        consumer = &role;
-      }
-    }
-    if (!producer || !consumer) return std::nullopt;
-    // Match the production projection's shared output/input bundle rule.
-    std::map<std::string, NativeAssemblyTensorContractV3> shared;
-    const auto append = [&](const auto& tensor) {
-      const auto match = std::find_if(consumer->expectedInputs.begin(),
-        consumer->expectedInputs.end(), [&](const auto& input) {
-          return tensor.name == input.name && tensor.dtype == input.dtype &&
-            tensor.shape == input.shape;
-        });
-      if (match != consumer->expectedInputs.end()) shared.emplace(tensor.name, tensor);
-    };
-    for (const auto& tensor : producer->expectedOutputs) append(tensor);
-    for (const auto& tensor : producer->expectedInputs) append(tensor);
-    if (shared.empty() || shared.size() > 128) return std::nullopt;
+    const auto shared = sharedTransferTensors(dependency, roles);
+    if (shared.empty()) return std::nullopt;
     const auto* selected = requestTransferRow(profile, dependency, candidateDigest);
     if (!selected) return std::nullopt;
     const auto& tensors = selected->at(decode ? "decode_tensors" : "tensors");
@@ -4346,9 +4410,11 @@ buildPreparedRoleGraphEntry(const NativeOfferBindingContext& context,
     if (byteEstimate.first.is_null() && modelGraph && initialRequest) {
       if (!inputDimensions)
         inputDimensions = bindGraphInputDimensions(*modelGraph, *initialRequest, tokenInputName);
-      byteEstimate = dependencyByteEstimate(dependency, modelGraph, &inputDimensions->prefill);
+      const auto shared = sharedTransferTensors(dependency, candidateRoles);
+      byteEstimate = pipelineByteEstimate(dependency, *modelGraph, shared, inputDimensions->prefill);
       if (!byteEstimate.first.is_null() && !inputDimensions->decode.empty())
-        decodeBytes = dependencyByteEstimate(dependency, modelGraph, &inputDimensions->decode).first;
+        decodeBytes = pipelineByteEstimate(
+          dependency, *modelGraph, shared, inputDimensions->decode).first;
     }
     if (byteEstimate.first.is_null()) {
       // Every derivation path failed, so the edge cannot be priced and the

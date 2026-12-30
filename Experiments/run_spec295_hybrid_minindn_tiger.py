@@ -1,8 +1,8 @@
 """Prepare and verify matched CPU, CUDA and cross-site Qwen deployments.
 
 The prepared pair has a base/workstation.json, edge/ and <run id>/deployment.json.
-Use an isolated source cache with the same Requester prefix prepublished on the
-workstation. Transfer only the remote bundle, then submit its installed cluster
+Prepublish each distinct graph with the installed MiniNDN Requester and pass
+its evidence directory as publication. Transfer only the remote bundle, then submit its installed cluster
 owner before joining the window. --reference checks the collected run directory.
 """
 
@@ -125,6 +125,9 @@ def make_adaptive_profile(
         adaptive=adaptive,
         score_mode="request-cost-v2",
         expected_turns=expected_turns,
+        # Match the adaptive recipe. The legacy PP ceiling would reduce
+        # host reservations independently of the selected layer range.
+        max_assembled_override=s295.FULL_MAX_ASSEMBLED_BYTES,
         base_pp_budgets=base_pp_budgets,
         prefix=prefix, use_native=prefix is not None,
     )
@@ -196,7 +199,36 @@ def fix_placement(config, provider_ids):
         requester["request"].pop(key, None)
 
 
+def check_published_root(config, publication, packs):
+    """A source namespace can hold distinct native manifests for different cuts."""
+    require(publication is not None, "missing local Requester publication evidence")
+    prior = load_json(publication / "requester.json")
+    requester = config["requester"]
+    identity = next(a["identity"] for a in config["actors"] if a["kind"] == "requester")
+    require(prior["core"]["requester_identity"] == identity and
+            prior["catalog"]["model"] == requester["catalog"]["model"] and
+            prior["catalog"]["recipe"] == requester["catalog"]["recipe"] and
+            prior["cache_compatibility"]["source_namespace"] ==
+            requester["model_input"]["source_namespace"], "different Requester, graph or recipe")
+    with (publication / "requester.log").open() as lines:
+        roots = {line.split(" manifestDigest=sha256:", 1)[1].split()[0] for line in lines
+                 if " NDNSF_DI_NATIVE_SELECTION_COMMITTED " in line and
+                 " manifestDigest=sha256:" in line}
+    require(len(roots) == 1, "missing or ambiguous Requester publication")
+    digest = roots.pop()
+    matches = [line.split() for line in (packs / "index.txt").read_text().splitlines()
+               if line.startswith(digest + " ")]
+    require(len(matches) == 1, "current layout manifest absent from source cache")
+    index, offset, size = map(int, matches[0][1:])
+    with (packs / f"pack-{index:06d}.bin").open("rb") as stream:
+        stream.seek(offset)
+        payload = stream.read(size)
+    require(len(payload) == size and hashlib.sha256(payload).hexdigest() == digest,
+            "current layout manifest digest mismatch")
+
+
 def project_tiger(base, bundle, remote, node, address, port, gpu_type, budgets, *,
+                  publication=None,
                   peer=None, window=180, cache=DEFAULT_TIGER_SOURCE_CACHE,
                   model=DEFAULT_TIGER_06B_MODEL_DIR, sif=DEFAULT_TIGER_SIF,
                   apptainer=DEFAULT_TIGER_APPTAINER,
@@ -211,6 +243,8 @@ def project_tiger(base, bundle, remote, node, address, port, gpu_type, budgets, 
     require(budgets and set(budgets) <= {a["id"] for a in config["actors"]
                                         if a["kind"] == "provider"}, "invalid GPU owners")
     source = config["requester"]["model_input"]
+    if peer:
+        check_published_root(config, publication, Path(source["source_directory"]) / "objects/packs")
     if source["mode"] != "source-cache" or Path(cache).name != source["source_namespace"].split(":")[-1]:
         raise ValueError("frozen source-cache namespace differs")
     remote = Path(remote)

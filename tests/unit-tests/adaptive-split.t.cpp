@@ -275,6 +275,77 @@ BOOST_AUTO_TEST_CASE(MaterializesPipelineStagesWithPerStageStateMapping)
   BOOST_CHECK_EQUAL(candidate.roleStateOutputsByRole.at("/LLM/Pipeline/Stage/1").size(), 4U);
 }
 
+BOOST_AUTO_TEST_CASE(FixedAndAdaptivePipelineUseTheSameStageBudgets)
+{
+  auto fixture = makeFixture();
+  auto& root = fixture.configuration;
+  auto& split = root["splitter"];
+  const std::string first = "/LLM/Pipeline/Stage/0";
+  const std::string last = "/LLM/Pipeline/Stage/1";
+  constexpr auto mib = 1ULL << 20;
+  split["resources_by_role"][first]["kv_bytes"] = 16 * mib;
+  root["recipe"]["max_assembled_bytes"] = 128 * mib;
+  const auto adaptive = NativeRequestCatalog::load(nativeCanonicalJson(root), fixture.source,
+                                                   fixture.control);
+  const auto joint = jointLayout({{0, 1}, {1, 4}}, {1, 1},
+                                 {NativeJson::array(), NativeJson::array()});
+  const auto dynamic = adaptive.dynamicLayoutMaterializer({joint, 2}, requestControl());
+  BOOST_REQUIRE(dynamic);
+  split.erase("adaptive");
+  split.erase("layer_resource_profile");
+  const auto layouts = NativeJson::array({NativeJson{
+    {"layer_counts", {1U, 3U}}, {"tensor_degrees", {1U, 1U}}}});
+  auto fixed = qwen::deriveQwenLayoutCatalog(root, layouts, 1);
+  const auto load = [&] {
+    return NativeRequestCatalog::load(nativeCanonicalJson(fixed), fixture.source, fixture.control);
+  };
+  const auto catalog = load();
+  const auto& prepared = catalog.planningCache->candidates.front();
+  BOOST_REQUIRE_EQUAL(prepared.roles.size(), 2U);
+  for (const auto& role : prepared.roles) {
+    const auto& req = prepared.candidate.requirementsByRole.at(role.role);
+    BOOST_CHECK_EQUAL(*req.kvBytes, role.role == first ? 4 * mib : 12 * mib);
+    BOOST_CHECK_LT(*req.weightBytes, 64 * mib);
+    BOOST_CHECK_EQUAL(req.canonicalJson(),
+                      dynamic->candidate.requirementsByRole.at(role.role).canonicalJson());
+    const auto memory = adaptive.jointLayerProfile.pipelineMemory(role.layerBegin, role.layerEnd);
+    BOOST_CHECK_EQUAL(memory.initializerBytes, *req.weightBytes);
+    BOOST_CHECK_EQUAL(memory.peakBytes, *req.estimatedPeakGpuMemoryBytes());
+    BOOST_CHECK_EQUAL(role.requiredDeviceMemoryMb, (memory.peakBytes + mib - 1) / mib);
+  }
+  NativeJointProviderProfile peer;
+  peer.provider = "/cpu";
+  peer.prefillMsPerLayer = peer.decodeMsPerLayer = 1;
+  peer.cpuMillicores = 1000;
+  peer.hostMemoryBytes = 128 * mib;
+  peer.stagingBytes = 64 * mib;
+  const auto& profile = adaptive.jointLayerProfile;
+  BOOST_REQUIRE(profile.mayFitRole(peer));
+  NativeJointSplitPlacementRequest request;
+  request.layerProfile = profile;
+  request.generatedTokens = 2;
+  request.providers.push_back(peer);
+  peer.provider = "/other";
+  request.providers.push_back(peer);
+  request.edges[{"/cpu", "/other"}] = {1000, 1, 0, 1, 4096, true};
+  request.edges[{"/other", "/cpu"}] = {1000, 1, 0, 1, 4096, true};
+  const NativeJointSplitPlacementCoordinator coordinator;
+  request.skeletons = {{NativeJointSkeletonMode::SINGLE, 1, {1}, {}}};
+  BOOST_CHECK(coordinator.run(request).candidates.empty());
+  request.skeletons = {{NativeJointSkeletonMode::PIPELINE, 2, {1, 1}, {}}};
+  BOOST_CHECK(!coordinator.run(request).candidates.empty());
+  --request.providers[0].hostMemoryBytes;
+  BOOST_CHECK(coordinator.run(request).candidates.empty());
+  ++request.providers[0].hostMemoryBytes;
+  BOOST_CHECK(!coordinator.run(request).candidates.empty());
+  fixed["splitter"]["resources_by_role"][last]["kv_bytes"] = 8 * mib;
+  BOOST_CHECK_THROW(load(), std::invalid_argument);
+  fixed["splitter"].erase("resources_from_whole_model");
+  const auto manual = load();
+  BOOST_CHECK_EQUAL(*manual.planningCache->candidates.front().candidate
+                      .requirementsByRole.at(last).kvBytes, 8 * mib);
+}
+
 BOOST_AUTO_TEST_CASE(MaterializesTensorParallelRanksWithDistinctArtifacts)
 {
   auto fixture = makeFixture();
@@ -1312,6 +1383,9 @@ BOOST_AUTO_TEST_CASE(AdaptiveLlamaOnnxDynamicLayoutsAndCoordinator)
   constexpr std::uint64_t GiB = 1ULL << 30;
   NativeJointSplitPlacementRequest req;
   req.layerProfile = loaded.jointLayerProfile;
+  // This capacity test substitutes a synthetic 1 GiB/layer model for the tiny graph.
+  req.layerProfile.pipelineMemory = {};
+  req.layerProfile.pipelineBytesPerToken.clear();
   req.layerProfile.weightBytesPerLayer = 1ULL << 30;
   req.layerProfile.hiddenBytes = 4096 * sizeof(float);
   req.layerProfile.sourceLimitBytes = 0;

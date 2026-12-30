@@ -360,6 +360,8 @@ def derive_layout_catalog(full_catalog: dict, layer_counts: list, tensor_degrees
                     base_outputs[out_name]
                 )
         begin = finish
+    if len(roles) > 1 and all(degree == 1 for degree in tensor_degrees):
+        layout["resources_from_whole_model"] = True
     layout["input_ingress_role"] = roles[0]
     layout["result_egress_role"] = roles[-1]
     layout["roles"] = roles

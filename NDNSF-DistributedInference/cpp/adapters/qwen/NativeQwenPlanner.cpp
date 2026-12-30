@@ -435,6 +435,11 @@ deriveQwenLayoutCatalog(NativeJson catalog, const NativeJson& requests, std::siz
         }
         begin = finish;
       }
+      // Resolve replicated whole-model budgets at catalog load, where the
+      // inspected graph can identify the actual initializers of each stage.
+      if (stages > 1 && std::all_of(degrees.begin(), degrees.end(),
+                                   [] (const auto& degree) { return degree == 1; }))
+        layout["resources_from_whole_model"] = true;
       layout["input_ingress_role"] = roles.front();
       layout["result_egress_role"] = roles.back();
       layout["roles"] = std::move(roles);

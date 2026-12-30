@@ -2638,6 +2638,41 @@ BOOST_AUTO_TEST_CASE(FreezesWholeRosterSnapshotWithBootTopologyAndLifetimeBindin
   requestGraph.edges.front().tensor.shape[1] = "unbound-seq";
   BOOST_CHECK(estimateHandoff().at("estimated_bytes").is_null());
   requestGraph.edges.front().tensor.shape[1] = "seq";
+  // An abstract activation can include a residual and a forwarded input.
+  handoff.operationKind = "ACTIVATION";
+  handoff.tensors = {"activation-tensor"};
+  auto& producer = graphCache.candidates.front().roles[0];
+  auto& consumer = graphCache.candidates.front().roles[1];
+  producer.expectedOutputs = {{"hidden", "float32", {1, "seq", 16}},
+                              {"residual", "float32", {1, "seq", 16}}};
+  producer.expectedInputs = {{"position", "int64", {1, "seq"}}};
+  consumer.expectedInputs = producer.expectedOutputs;
+  consumer.expectedInputs.push_back(producer.expectedInputs.front());
+  const auto physical = estimateHandoff();
+  const auto encoded = [] (std::int64_t n) {
+    return encodeTensorBundle({
+      NamedTensor{"hidden", TensorElementType::Float32, {1, n, 16},
+                  std::vector<std::uint8_t>(64 * n)},
+      NamedTensor{"residual", TensorElementType::Float32, {1, n, 16},
+                  std::vector<std::uint8_t>(64 * n)},
+      NamedTensor{"position", TensorElementType::Int64, {1, n},
+                  std::vector<std::uint8_t>(8 * n)}}).size();
+  };
+  BOOST_CHECK_EQUAL(physical.at("estimated_bytes_source"), "request-bound-physical-tensor-bundle");
+  BOOST_CHECK_EQUAL(physical.at("estimated_bytes"), encoded(3));
+  BOOST_CHECK_EQUAL(physical.at("decode_estimated_bytes"), encoded(1));
+  // ONNX may infer anonymous axes for position IDs at a real PP cut.
+  producer.expectedInputs.front().shape = {"unk__2", "unk__3"};
+  consumer.expectedInputs.back() = producer.expectedInputs.front();
+  const auto partial = estimateHandoff();
+  BOOST_CHECK_EQUAL(partial.at("estimated_bytes_source"), "request-bound-partial-tensor-bundle");
+  BOOST_CHECK_EQUAL(partial.at("estimated_bytes"), encoded(3) - 24);
+  BOOST_CHECK_EQUAL(partial.at("decode_estimated_bytes"), encoded(1) - 8);
+  BOOST_CHECK(estimateHandoff("other").at("decode_estimated_bytes").is_null());
+  consumer.expectedInputs.resize(1);
+  BOOST_CHECK_EQUAL(estimateHandoff().at("estimated_bytes"), encodeTensorBundle({
+    NamedTensor{"hidden", TensorElementType::Float32, {1, 3, 16},
+                std::vector<std::uint8_t>(192)}}).size());
   inlineInput.logicalInputDigest = nativePlanningDigest("different-input");
   BOOST_CHECK(estimateHandoff().at("estimated_bytes").is_null());
   BOOST_CHECK_EQUAL(snapshot.digest,

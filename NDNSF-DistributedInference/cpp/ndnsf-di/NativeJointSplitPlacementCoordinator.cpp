@@ -100,7 +100,8 @@ NativeJointLayerResourceProfile::mayFitRole(const NativeJointProviderProfile& p)
 
   // Even a fractional tensor rank stages the source. Zero consumed weights
   // give a lower bound without assuming a cut, rank ratio or endpoint role.
-  const auto floor = detail::roleMaxAssembledBytes(0, runtimePeakBytes, assemblyLimitBytes);
+  const auto minimumPeak = pipelineMemory ? runtimeFixedDeviceBytes : runtimePeakBytes;
+  const auto floor = detail::roleMaxAssembledBytes(0, minimumPeak, assemblyLimitBytes);
   return p.stagingBytes >= floor && p.hostMemoryBytes >= sourceLimitBytes &&
          p.hostMemoryBytes - sourceLimitBytes >= floor;
 }
@@ -443,6 +444,14 @@ struct Solver
     return warm > 0.0 ? warm : 0.0;
   }
 
+  double
+  pipelineBytes(std::uint64_t cut) const
+  {
+    const auto& profile = request.layerProfile;
+    const auto& facts = profile.pipelineBytesPerToken;
+    return static_cast<double>(cut < facts.size() && facts[cut] ? facts[cut] : profile.hiddenBytes);
+  }
+
   /** Build one stage's roles and compute/memory costs. Returns false when the
    * stage cannot fit any involved provider. */
   bool buildStage(std::uint64_t begin, std::uint64_t end,
@@ -519,18 +528,29 @@ struct Solver
       auto assembled = std::max(
         checkedAdd(scaled, layerProfile.perStageOverheadBytes, "joint rank assembled bytes"),
         base);
-      const auto consumed = checkedAdd(weightBytes, fixed, "joint rank source bytes");
+      auto consumed = checkedAdd(weightBytes, fixed, "joint rank source bytes");
+      auto peak = layerProfile.runtimePeakBytes;
+      const bool exact = stageProviders.size() == 1 && layerProfile.pipelineMemory;
+      if (exact) {
+        const auto memory = layerProfile.pipelineMemory(begin, end);
+        consumed = memory.initializerBytes;
+        peak = memory.peakBytes;
+      }
       out.materialBytes = std::max(out.materialBytes, consumed);
       auto source = consumed;
       if (layerProfile.sourceLimitBytes != 0) {
         source = layerProfile.sourceLimitBytes;
-        assembled = detail::roleMaxAssembledBytes(consumed, layerProfile.runtimePeakBytes,
-                                                   layerProfile.assemblyLimitBytes);
+        assembled = exact && !consumed ? layerProfile.assemblyLimitBytes :
+          detail::roleMaxAssembledBytes(consumed, peak, layerProfile.assemblyLimitBytes);
       }
       const auto material = checkedAdd(source, assembled, "joint rank host bytes");
       const bool isCuda = profile.backend == "onnxruntime-cuda";
+      constexpr auto mib = 1ULL << 20;
+      const auto peakMiB = peak / mib + (peak % mib != 0);
+      if (exact && peakMiB > std::numeric_limits<std::uint64_t>::max() / mib)
+        return false;
       if (isCuda) {
-        const auto vramBytes = layerProfile.deviceBytes(
+        const auto vramBytes = exact ? peakMiB * mib : layerProfile.deviceBytes(
           layers, static_cast<std::uint64_t>(std::ceil(contextTokens)),
           isFirst, isLast, fraction);
         if (vramBytes > profile.deviceMemoryBytes || vramBytes > profile.totalDeviceMemoryBytes)
@@ -538,7 +558,8 @@ struct Solver
       }
       // Match detail::roleHostMemoryCharge: CUDA runtime memory lives in VRAM,
       // so host RAM carries only source + assembled material.
-      const auto host = isCuda ? material : std::max(material, profile.runtimeMemoryBytes);
+      const std::uint64_t runtimeBytes = exact ? peakMiB * mib : profile.runtimeMemoryBytes;
+      const auto host = isCuda ? material : std::max(material, runtimeBytes);
       const auto cpu = profile.roleCpuMillicores;
       if (cpu == 0 || cpu > runtime.cpu || host > runtime.host ||
           assembled > runtime.staging)
@@ -629,8 +650,7 @@ struct Solver
     double worst = 0.0;
     for (const auto& source : producer.roles) {
       for (const auto& target : consumer.roles) {
-        const auto payload = static_cast<double>(request.layerProfile.hiddenBytes) *
-          static_cast<double>(sequenceTokens);
+        const auto payload = pipelineBytes(producer.layerEnd) * static_cast<double>(sequenceTokens);
         const auto ms = transferMs(source.providerIndex, target.providerIndex, payload);
         if (!std::isfinite(ms)) return INF;
         worst = std::max(worst, ms);
@@ -845,13 +865,20 @@ struct Solver
       };
       for (std::size_t s = 1; s <= segmentCount; ++s) {
         const auto provider = sequence[s - 1];
-        double edgeCost = 0.0;
+        std::vector<double> edgeCosts(layers, 0.0);
         if (s > 1) {
           const auto prev = sequence[s - 2];
-          const auto bytes = static_cast<double>(request.layerProfile.hiddenBytes);
-          edgeCost = transferMs(prev, provider, bytes * request.inputTokens) +
-                     transferMs(prev, provider, bytes) * (request.generatedTokens - 1);
-          if (!std::isfinite(edgeCost)) break;
+          double previousBytes = -1;
+          for (auto cut = s - 1; cut < layers; ++cut) {
+            const auto bytes = pipelineBytes(cut);
+            if (bytes == previousBytes) {
+              edgeCosts[cut] = edgeCosts[cut - 1];
+              continue;
+            }
+            previousBytes = bytes;
+            edgeCosts[cut] = transferMs(prev, provider, bytes * request.inputTokens) +
+                             transferMs(prev, provider, bytes) * (request.generatedTokens - 1);
+          }
         }
         const auto last = equalCuts ? layers * s / segmentCount : layers - (segmentCount - s);
         for (auto end = equalCuts || s == segmentCount ? last : s; end <= last; ++end) {
@@ -860,10 +887,10 @@ struct Solver
           const auto stop = s == 1 ? 1 : end;
           for (std::uint64_t begin = first; begin < stop; ++begin) {
             const auto& prevFrontier = dp[s - 1][begin];
-            if (prevFrontier.empty()) continue;
+            if (prevFrontier.empty() || !std::isfinite(edgeCosts[begin])) continue;
             const auto* stage = stageFor(provider, begin, end);
             if (stage == nullptr) continue;
-            const double stageWork = edgeCost + stage->prefillMs +
+            const double stageWork = edgeCosts[begin] + stage->prefillMs +
               stage->decodeMs * static_cast<double>(request.generatedTokens - 1);
             for (std::size_t prevIdx = 0; prevIdx < prevFrontier.size(); ++prevIdx) {
               const auto& prev = prevFrontier[prevIdx];

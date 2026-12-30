@@ -813,6 +813,53 @@ def test_actual_role_ranges_are_bound_to_provider_boot_and_artifact(tmp_path):
         provider_evidence(tmp_path)
 
 
+def test_cross_site_fixed_and_adaptive_share_assembly_ceiling(tmp_path, monkeypatch):
+    import run_qwen06b_spec295_suite as suite
+    from run_spec295_hybrid_minindn_tiger import make_adaptive_profile
+
+    binary = tmp_path / "bin" / "DI_NativeRequester"
+    binary.parent.mkdir()
+    binary.touch()
+    monkeypatch.setattr(suite, "derive_layout_catalog_with_prefix",
+                        lambda source, counts, degrees, **kw:
+                        (suite.derive_layout_catalog(source, counts, degrees), "fixture"))
+    for layout in ("adaptive-joint", "single", "pp-equal", "pp-offset"):
+        root = tmp_path / layout
+        make_adaptive_profile(root, layout, 2, 16, {}, root / "topo.conf",
+                              layout=layout, adaptive=layout == "adaptive-joint", prefix=tmp_path)
+        catalog = json.loads((root / "catalog.json").read_text())
+        assert catalog["recipe"]["max_assembled_bytes"] == suite.FULL_MAX_ASSEMBLED_BYTES
+        assert bool(catalog["splitter"].get("resources_from_whole_model")) == layout.startswith("pp-")
+
+
+def test_cross_site_snapshot_needs_the_published_graph(tmp_path):
+    from run_spec295_hybrid_minindn_tiger import check_published_root
+
+    catalog = {"model": {"graph_digest": "cut-14"}, "recipe": {}}
+    source = {"source_namespace": "weights"}
+    config = {"actors": [{"kind": "requester", "identity": "/user"}],
+              "requester": {"catalog": catalog, "model_input": source}}
+    (tmp_path / "requester.json").write_text(json.dumps(
+        dict(catalog=catalog, core={"requester_identity": "/user"}, cache_compatibility=source)))
+    root = hashlib.sha256(b"root").hexdigest()
+    (tmp_path / "requester.log").write_text(
+        f"log NDNSF_DI_NATIVE_SELECTION_COMMITTED manifestDigest=sha256:{root} end\n")
+    index = tmp_path / "index.txt"
+    index.write_text("old 1 0 4\n")
+    with pytest.raises(ValueError, match="absent"):
+        check_published_root(config, tmp_path, tmp_path)
+    index.write_text(f"{root} 1 1 4\n")
+    pack = tmp_path / "pack-000001.bin"
+    pack.write_bytes(b"_fake")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        check_published_root(config, tmp_path, tmp_path)
+    pack.write_bytes(b"_root")
+    check_published_root(config, tmp_path, tmp_path)
+    catalog["model"]["graph_digest"] = "cut-23"
+    with pytest.raises(ValueError, match="different Requester, graph or recipe"):
+        check_published_root(config, tmp_path, tmp_path)
+
+
 def test_cross_site_fixed_control_preserves_order_and_rejects_adaptive_catalog():
     from run_spec295_hybrid_minindn_tiger import fix_placement
 

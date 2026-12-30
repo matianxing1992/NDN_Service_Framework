@@ -388,6 +388,148 @@ resourceProfilesFromCatalog(const NativeJson& split, const std::vector<std::stri
 }
 
 
+std::uint64_t
+scaleUp(std::uint64_t value, std::uint64_t num, std::uint64_t den)
+{
+  if (value == 0 || num >= den)
+    return value;
+  if (num && value % den > (UINT64_MAX - (den - 1)) / num)
+    throw std::overflow_error("role resource scaling exceeds uint64");
+  return (value / den) * num + ((value % den) * num + (den - 1)) / den;
+}
+
+/** Price contiguous stages without reparsing graph metadata for every cut.
+ * Charge a shared initializer once per stage containing at least one user. */
+class PipelineWeights
+{
+public:
+  PipelineWeights(std::uint64_t layers, const NativeCanonicalRolePreparer::NodeMap& groups,
+                  const NativeOnnxGraphInspection& inspection, const NativeAssemblyControl& control)
+  {
+    if (!layers || layers > 4096)
+      throw std::invalid_argument("invalid pipeline layer count");
+    m_prefix.resize(layers + 1);
+    std::map<std::uint64_t, std::uint64_t> owner;
+    const auto add = [&] (const std::string& group, std::uint64_t layer) {
+      for (const auto node : groups.at(group))
+        if (!owner.emplace(node, layer).second)
+          throw std::invalid_argument("overlapping pipeline node groups");
+    };
+    add("embedding", 0);
+    add("final-norm-head", layers - 1);
+    for (std::uint64_t i = 0; i < layers; ++i)
+      add(std::string(i < 10 ? "layer-0" : "layer-") + std::to_string(i), i);
+    const auto metadata = nativeParseJson(inspection.graphMetadataJson);
+    const auto& tensors = metadata.at("tensors");
+    // The logical hidden edge may carry multiple residual activations.
+    // Count sequence tensors crossing each decoder cut before ranking it.
+    m_boundary.resize(layers);
+    for (const auto& row : metadata.at("tensorProducers").items()) {
+      control.requireActive();
+      const auto& consumers = metadata.at("tensorConsumers");
+      const auto found = consumers.find(row.key());
+      if (found == consumers.end() || !tensors.contains(row.key()))
+        continue;
+      const auto first = owner.at(row.value().get<std::uint64_t>());
+      auto last = first;
+      for (const auto& node : *found)
+        last = std::max(last, owner.at(node.get<std::uint64_t>()));
+      if (first >= last) continue;
+      const auto& tensor = tensors.at(row.key());
+      const auto& shape = tensor.at("shape");
+      if (shape.size() != 3 ||
+          (shape[0] != "batch" && shape[0] != "batch_size" && shape[0] != 1) ||
+          (shape[1] != "sequence" && shape[1] != "sequence_length") ||
+          !shape[2].is_number_integer() || shape[2].get<std::int64_t>() <= 0)
+        continue;
+      const auto type = tensorElementTypeFromName(tensor.at("dtype").get<std::string>());
+      const auto bytes = tensorStorageByteSize(type, {shape[2].get<std::int64_t>()});
+      for (auto cut = first + 1; cut <= last; ++cut) {
+        if (bytes > UINT64_MAX - m_boundary[cut])
+          throw std::overflow_error("pipeline cut bytes exceed uint64");
+        m_boundary[cut] += bytes;
+      }
+    }
+    std::uint64_t total = 0;
+    for (const auto& [name, users] : inspection.initializerConsumers) {
+      control.requireActive();
+      if (users.empty()) continue;
+      const auto& size = tensors.at(name).at("sizeBytes");
+      if (!size.is_number_unsigned() || size.get<std::uint64_t>() > UINT64_MAX - total)
+        throw std::invalid_argument("invalid pipeline initializer size");
+      const auto bytes = size.get<std::uint64_t>();
+      total += bytes;
+      std::set<std::uint64_t> used;
+      for (auto node : users)
+        used.insert(owner.at(node));
+      if (used.size() == 1)
+        m_prefix[*used.begin() + 1] += bytes;
+      else
+        m_shared[std::move(used)] += bytes;
+    }
+    for (std::size_t i = 1; i < m_prefix.size(); ++i)
+      m_prefix[i] += m_prefix[i - 1];
+  }
+
+  const std::vector<std::uint64_t>&
+  boundaryBytes() const
+  {
+    return m_boundary;
+  }
+
+  std::uint64_t
+  bytes(std::uint64_t begin, std::uint64_t end) const
+  {
+    if (begin >= end || end >= m_prefix.size())
+      throw std::invalid_argument("invalid pipeline stage interval");
+    auto result = m_prefix[end] - m_prefix[begin];
+    for (const auto& [users, size] : m_shared) {
+      const auto first = users.lower_bound(begin);
+      if (first != users.end() && *first < end)
+        result += size;
+    }
+    return result;
+  }
+
+  std::pair<NativeRoleResourceRequirement, std::uint64_t>
+  requirement(NativeRoleResourceRequirement base, std::uint64_t begin, std::uint64_t end) const
+  {
+    const auto consumed = bytes(begin, end);
+    if (!base.weightBytes || consumed > *base.weightBytes)
+      throw std::invalid_argument("pipeline stage exceeds source weight budget");
+    const auto layers = m_prefix.size() - 1;
+    if (end - begin < layers) {
+      base.weightBytes = std::max<std::uint64_t>(1, consumed);
+      if (base.kvBytes)
+        base.kvBytes = scaleUp(*base.kvBytes, end - begin, layers);
+    }
+    return {std::move(base), consumed};
+  }
+
+  void
+  apply(const NativeJson& layout,
+        std::map<std::string, NativeRoleResourceRequirement>& resources) const
+  {
+    const auto& roles = layout.at("roles");
+    const auto& ranges = layout.at("layer_ranges");
+    if (roles.size() < 2 || hasTensorRanks(layout) || roles.size() != ranges.size() ||
+        ranges.back().at(1) != m_prefix.size() - 1)
+      throw std::invalid_argument("whole-model resources require a pipeline layout");
+    const auto base = resources.at(roles.front().get<std::string>());
+    for (std::size_t i = 0; i < roles.size(); ++i) {
+      auto& stage = resources.at(roles.at(i).get<std::string>());
+      if (stage.canonicalJson() != base.canonicalJson())
+        throw std::invalid_argument("whole-model pipeline budgets disagree");
+      stage = requirement(base, ranges.at(i).at(0), ranges.at(i).at(1)).first;
+    }
+  }
+
+private:
+  std::vector<std::uint64_t> m_boundary;
+  std::vector<std::uint64_t> m_prefix;
+  std::map<std::set<std::uint64_t>, std::uint64_t> m_shared;
+};
+
 void
 buildNativeSourceBlockEntries(NativeSourcePartitionProfile& profile,
                               const NativeJson& attention,
@@ -1123,7 +1265,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   using RankArtifacts = std::map<std::string, std::vector<std::string>>;
   const auto rankArtifacts = sourceDefined && !groupedTransformer
     ? split.value("rank_artifact_digests_by_role", RankArtifacts{}) : RankArtifacts{};
-  const auto resourceProfiles = sourceDefined && !groupedTransformer
+  auto resourceProfiles = sourceDefined && !groupedTransformer
     ? resourceProfilesFromCatalog(split, split.at("roles").get<std::vector<std::string>>(),
                                   model.descriptor.adapter.backends)
     : std::map<std::string, NativeRoleResourceRequirement>{};
@@ -2003,7 +2145,25 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       }
     }
   }
-  const auto adaptiveNodeGroups = adaptiveRequested ? entry.nodes : decltype(entry.nodes){};
+  // Derived layouts carry a copy of the whole-model budget. Hand-authored
+  // layouts retain their explicit per-stage requirements.
+  const auto derivedPipeline = [] (const NativeJson& layout) {
+    return layout.value("resources_from_whole_model", false);
+  };
+  std::shared_ptr<const PipelineWeights> pipeline;
+  const bool derived = groupedTransformer
+    ? std::any_of(alternativeLayouts->begin(), alternativeLayouts->end(), derivedPipeline)
+    : derivedPipeline(split);
+  if (adaptiveRequested || derived) {
+    if (!sourceDefined || !entry.sourceGraphInspection || (derived && adaptiveRequested))
+      throw std::invalid_argument("pipeline accounting requires a transformer source");
+    const auto& layout = groupedTransformer ? alternativeLayouts->front() : split;
+    const auto layers = layout.at("layer_ranges").back().at(1).get<std::uint64_t>();
+    pipeline = std::make_shared<const PipelineWeights>(
+      layers, entry.nodes, *entry.sourceGraphInspection, control);
+    if (derived && !groupedTransformer)
+      pipeline->apply(split, resourceProfiles);
+  }
   entry.source = std::move(source);
   const auto assemblyByteLimit = entry.recipe.maxAssembledBytes;
   std::vector<NativeCanonicalCatalogEntry> entries;
@@ -2088,7 +2248,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
        ownedModel = result.preparation->modelRefFor(result.model.descriptor),
        shape, inspection, contentDigest, artifactProfileDigest, baseRole, prefix, baseArtifact,
        baseWeightBytes, baseResources, baseMapping, totalLayers, roleIdentity, adaptiveFamily,
-       profile, headBytes, tiedHeadBytes, adaptiveNodeGroups]
+       profile, headBytes, tiedHeadBytes, pipeline]
       (const NativeJson& layout, const NativeRequestControl& requestControl)
       -> std::optional<NativeDynamicLayoutResult> {
         requestControl.requireActive();
@@ -2169,103 +2329,38 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
           }
           weightBytes.emplace(role, baseWeightBytes);
           auto stageReq = baseResources;
-          if (!whole && totalLayers > 0) {
+          if (d == 1) {
+            stageReq = pipeline->requirement(baseResources, *begin, *finish).first;
+          }
+          else {
             const std::uint64_t span = *finish - *begin;
-            auto scaleUp = [](std::uint64_t value, std::uint64_t num, std::uint64_t den) {
-              if (value == 0 || den == 0) return value;
-              if (num >= den) return value;
-              const auto q = value / den;
-              const auto r = value % den;
-              const auto scaled = q * num + (r * num + den - 1) / den;
-              return std::max<std::uint64_t>(1, scaled);
-            };
-            if (stageReq.kvBytes && *stageReq.kvBytes > 0) {
-              std::uint64_t scaledKv = scaleUp(*stageReq.kvBytes, span, totalLayers);
-              if (d > 1) {
-                const auto wIt = rankWeights.find(role);
-                if (wIt != rankWeights.end() && !wIt->second.empty()) {
-                  const auto maxW = *std::max_element(wIt->second.begin(), wIt->second.end());
-                  std::uint64_t sumW = 0;
-                  for (const auto w : wIt->second)
-                    sumW += w;
-                  if (sumW > 0)
-                    scaledKv = scaleUp(scaledKv, maxW, sumW);
-                }
-                else {
-                  scaledKv = scaleUp(scaledKv, 1, d);
-                }
-              }
-              stageReq.kvBytes = scaledKv;
+            const auto& weights = rankWeights.at(role);
+            const auto largest = *std::max_element(weights.begin(), weights.end());
+            std::uint64_t sum = 0;
+            for (const auto weight : weights) {
+              if (weight > UINT64_MAX - sum) return std::nullopt;
+              sum += weight;
             }
+            const auto rankBytes = [&] (std::uint64_t value) {
+              return scaleUp(scaleUp(value, span, totalLayers), largest, sum);
+            };
+            if (stageReq.kvBytes)
+              stageReq.kvBytes = rankBytes(*stageReq.kvBytes);
             if (stageReq.weightBytes && *stageReq.weightBytes > 0) {
-              std::uint64_t layerWeight = scaleUp(profile.weightBytes, span, totalLayers);
-              if (d > 1) {
-                const auto wIt = rankWeights.find(role);
-                if (wIt != rankWeights.end() && !wIt->second.empty()) {
-                  const auto maxW = *std::max_element(wIt->second.begin(), wIt->second.end());
-                  std::uint64_t sumW = 0;
-                  for (const auto w : wIt->second)
-                    sumW += w;
-                  if (sumW > 0)
-                    layerWeight = scaleUp(layerWeight, maxW, sumW);
-                }
-                else {
-                  layerWeight = scaleUp(layerWeight, 1, d);
-                }
-              }
-              // Prefer the exact initializer byte sum consumed by this stage's
-              // canonical nodes (including tied embeddings and shared RoPE caches)
-              // so NativeCanonicalRolePreparer never rejects a feasible split.
-              std::uint64_t exactConsumed = 0;
-              if (d == 1 && !adaptiveNodeGroups.empty() &&
-                  !inspection.graphMetadataJson.empty()) {
-                std::set<std::uint64_t> ownedNodes;
-                auto addGroup = [&](const std::string& key) {
-                  const auto it = adaptiveNodeGroups.find(key);
-                  if (it != adaptiveNodeGroups.end())
-                    ownedNodes.insert(it->second.begin(), it->second.end());
-                };
-                if (*begin == 0) addGroup("embedding");
-                if (*finish == totalLayers) addGroup("final-norm-head");
-                for (std::uint64_t layer = *begin; layer < *finish; ++layer) {
-                  char buf[16];
-                  std::snprintf(buf, sizeof(buf), "layer-%02llu",
-                                static_cast<unsigned long long>(layer));
-                  addGroup(buf);
-                }
-                const auto metadata = nativeParseJson(inspection.graphMetadataJson);
-                const auto tensors = metadata.find("tensors");
-                if (tensors != metadata.end() && tensors->is_object()) {
-                  for (const auto& [initName, users] : inspection.initializerConsumers) {
-                    if (users.empty() || !std::any_of(users.begin(), users.end(),
-                          [&](auto node) { return ownedNodes.count(node) > 0; }))
-                      continue;
-                    const auto tIt = tensors->find(initName);
-                    if (tIt == tensors->end() || !tIt->is_object()) continue;
-                    const auto szIt = tIt->find("sizeBytes");
-                    if (szIt == tIt->end() || !szIt->is_number_unsigned()) continue;
-                    const auto bytes = szIt->get<std::uint64_t>();
-                    if (bytes <= std::numeric_limits<std::uint64_t>::max() - exactConsumed)
-                      exactConsumed += bytes;
-                  }
-                }
-              }
-              std::uint64_t stageWeight = exactConsumed;
-              if (stageWeight == 0) {
-                const std::uint64_t embOnly = profile.embeddingBytes >= headBytes
-                  ? (profile.embeddingBytes - headBytes) : profile.embeddingBytes;
-                const std::uint64_t lastFixed =
-                  (*begin != 0) ? (headBytes + tiedHeadBytes) : headBytes;
-                const std::uint64_t fixedBytes =
-                  (*begin == 0 ? embOnly : 0) + (*finish == totalLayers ? lastFixed : 0);
-                const std::uint64_t baseStageWeight =
-                  fixedBytes > std::numeric_limits<std::uint64_t>::max() - layerWeight
-                    ? *baseResources.weightBytes : layerWeight + fixedBytes;
-                const std::uint64_t headroom = layerWeight / 7 + 1;
-                stageWeight =
-                  headroom > std::numeric_limits<std::uint64_t>::max() - baseStageWeight
-                    ? *baseResources.weightBytes : baseStageWeight + headroom;
-              }
+              const auto layerWeight = rankBytes(profile.weightBytes);
+              const std::uint64_t embOnly = profile.embeddingBytes >= headBytes
+                ? (profile.embeddingBytes - headBytes) : profile.embeddingBytes;
+              const std::uint64_t lastFixed =
+                (*begin != 0) ? (headBytes + tiedHeadBytes) : headBytes;
+              const std::uint64_t fixedBytes =
+                (*begin == 0 ? embOnly : 0) + (*finish == totalLayers ? lastFixed : 0);
+              const std::uint64_t baseStageWeight =
+                fixedBytes > std::numeric_limits<std::uint64_t>::max() - layerWeight
+                  ? *baseResources.weightBytes : layerWeight + fixedBytes;
+              const std::uint64_t headroom = layerWeight / 7 + 1;
+              const auto stageWeight =
+                headroom > std::numeric_limits<std::uint64_t>::max() - baseStageWeight
+                  ? *baseResources.weightBytes : baseStageWeight + headroom;
               stageReq.weightBytes = std::min(*baseResources.weightBytes,
                                               std::max<std::uint64_t>(1, stageWeight));
             }
@@ -2359,6 +2454,13 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     result.cooperativeSplitter = adaptiveStrategy;
     result.adaptiveSplitter = true;
     result.jointLayerProfile = profile.toJointProfile();
+    result.jointLayerProfile.pipelineBytesPerToken = pipeline->boundaryBytes();
+    result.jointLayerProfile.pipelineMemory =
+      [pipeline, baseResources] (std::uint64_t begin, std::uint64_t end) {
+        const auto [stage, consumed] = pipeline->requirement(baseResources, begin, end);
+        return NativeJointLayerResourceProfile::PipelineMemory{
+          consumed, stage.estimatedPeakGpuMemoryBytes().value()};
+      };
     result.jointLayerProfile.embeddingBytes -= headBytes;
     result.jointLayerProfile.headBytes = headBytes;
     result.jointLayerProfile.tiedHeadBytes = tiedHeadBytes;
@@ -2501,6 +2603,8 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       NativeStateTensorMapping mapping{
         layout.at("state_inputs").get<NativeStateTensorMapping::Roles>(),
         layout.at("state_outputs").get<NativeStateTensorMapping::Roles>()};
+      if (derivedPipeline(layout))
+        pipeline->apply(layout, resources);
       const auto mode = tensorProjection(layout);
       const bool sharded = hasTensorRanks(layout);
       const auto weights = tensorRankWeights(layout, sharded);
