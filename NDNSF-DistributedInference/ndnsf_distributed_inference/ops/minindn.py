@@ -340,6 +340,8 @@ class MiniNdnFacility:
             if not actor['external']:
                 origins.extend([(actor['node'], actor['identity']),
                                 (actor['node'], actor['identity'] + '/KEY')])
+            elif 'uplink' in self.config['platform']:
+                origins.append((self.config['platform']['uplink']['node'], actor['identity']))
         origins.extend((route['to'], route['prefix']) for route in self.config['network']['routes'])
         origins.extend((node_id, self.config['network']['group']) for node_id in nodes)
         commands = []
@@ -461,6 +463,89 @@ class MiniNdnFacility:
                         if other != leaf:
                             apply(leaf, ['nfdc', 'route', 'add', prefix, face, 'capture'])
         guard()
+
+    def connect_uplink(self, directory, guard, spawn, children):
+        """Connect one isolated gateway to a job-bound host SSH stream."""
+        from .node import _management_rows
+        from .deployment_config import _name, _read_json
+
+        uplink = self.config['platform']['uplink']
+        peer = Path(uplink['directory'])
+        gateway = uplink['node']
+        port = uplink['port']
+        relay = shutil.which('socat')
+        if not relay:
+            raise cluster.ClusterError('MININDN_UPLINK_RELAY_UNAVAILABLE')
+        binding = {key: uplink[key] for key in ('configuration_sha256', 'release_sha256')}
+
+        def wait_receipt(name):
+            target = peer / name
+            while not target.is_file():
+                guard()
+                cluster._check_running(children)
+                time.sleep(0.1)
+            row = _read_json(target)
+            if any(row.get(k) != v for k, v in binding.items()):
+                raise cluster.ClusterError('MININDN_UPLINK_BINDING_MISMATCH')
+            return row
+
+        edge = wait_receipt('requester-edge.json')
+        binding.update(job_id=edge['job_id'], boot_id=edge['boot_id'])
+        endpoint = peer / 'forward.sock'
+        if not stat.S_ISSOCK(endpoint.lstat().st_mode):
+            raise cluster.ClusterError('MININDN_UPLINK_SOCKET_INVALID')
+        node = next(n for n in self.config['nodes'] if n['id'] == gateway)
+        env = cluster._environment(self.root / 'uplink', node['nfd']['socket'], 'uplink', self.state)
+        child, row = spawn('uplink', 'transport', [
+            relay, 'TCP4-LISTEN:%d,bind=127.0.0.1,nodelay' % port,
+            'UNIX-CONNECT:' + str(endpoint)], env, gateway)
+        children.append(({'id': 'uplink', 'kind': 'transport'}, child, row))
+        # Check the listening socket without consuming the single connection.
+        while True:
+            guard()
+            cluster._check_running(children)
+            with open('/proc/%s/net/tcp' % child.pid) as sockets:
+                if any(line.split()[1:2] == ['0100007F:%04X' % port] and line.split()[3] == '0A'
+                       for line in list(sockets)[1:]):
+                    break
+            time.sleep(0.025)
+
+        def run(*args):
+            guard()
+            process, output = self.management(gateway, ['nfdc', *args])
+            if process.returncode:
+                raise cluster.ClusterError('MININDN_UPLINK_MANAGEMENT_FAILED:' + output[:256])
+            return output
+
+        uri = 'tcp4://127.0.0.1:%d' % port
+        run('face', 'create', uri)
+        faces = [item['faceid'] for item in _management_rows(run('face', 'list'))
+                 if item.get('remote') == uri and item.get('faceid', '').isdigit()]
+        if len(faces) != 1:
+            raise cluster.ClusterError('MININDN_UPLINK_FACE_MISSING')
+        group = self.config['network']['group']
+        remote = [a['identity'] for a in self.config['actors'] if a['external']]
+        for prefix in [group, *remote]:
+            run('route', 'add', prefix, faces[0])
+        pending = {_name(p, 'uplink.prefix') for p in [group, *remote]}
+        for _ in range(20):
+            for item in _management_rows(run('route', 'list')):
+                if 'prefix' in item and item.get('nexthop') == faces[0]:
+                    pending.discard(_name(item['prefix'], 'uplink.route'))
+            if not pending:
+                break
+            time.sleep(0.1)
+        if pending:
+            raise cluster.ClusterError('MININDN_UPLINK_ROUTE_MISSING')
+        window = wait_receipt('service-window.json')
+        observed = window['requester_edge']
+        local = {a['identity'] for a in self.config['actors'] if not a['external']}
+        if (observed['local'] != 'tcp4://%s:%s' % (edge['address'], edge['port']) or
+                set(observed['prefixes']) != local | {group} or
+                window['ready_at'] + window['seconds'] <= time.time()):
+            raise cluster.ClusterError('MININDN_UPLINK_WINDOW_MISMATCH')
+        write_json(directory / 'uplink.json', dict(edge=edge, window=window, face=faces[0],
+                                                    prefixes=remote, uri=uri))
 
     def shape(self, directory, guard, phase):
         """Only touch interfaces of this deployment's verified network namespaces."""

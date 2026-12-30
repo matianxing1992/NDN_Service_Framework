@@ -1502,6 +1502,8 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                     facility.routes(directory, guard)
                 if config['platform'].get('egress'):
                     facility.shape(directory, guard, 'initial')
+                if 'uplink' in config['platform']:
+                    facility.connect_uplink(directory, guard, spawn, children)
             # Controller.start() proves its own PUBPARAMS path; NAC clients depend on it.
             for controller_phase in (True, False):
                 pending = []

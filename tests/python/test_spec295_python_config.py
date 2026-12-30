@@ -795,3 +795,35 @@ def test_search_quality_separates_pruning_from_ranking():
     assert stats["regret"]["max"] == pytest.approx(0.32)
     assert stats["coverage_regret"]["max"] == pytest.approx(0.10)
     assert stats["ranking_regret"]["max"] == pytest.approx(0.20)
+
+
+def test_actual_role_ranges_are_bound_to_provider_boot_and_artifact(tmp_path):
+    from run_spec295_hybrid_minindn_tiger import provider_evidence
+
+    path = tmp_path / "provider-0.log"
+    row = ("runtime NDNSF_DI_RUNNER_REUSE_KEY role=/role rank=0 layers=0-14 "
+           "artifact=first provider=/gpu bootId=b1\n")
+    path.write_text(row + row + row.replace("b1", "b2").replace("0-14", "0-28"))
+    assert provider_evidence(tmp_path)[0] == {
+        ("/gpu", "b1", "/role", "first"): (0, 14),
+        ("/gpu", "b2", "/role", "first"): (0, 28),
+    }
+    path.write_text(row + row.replace("0-14", "14-28"))
+    with pytest.raises(ValueError, match="inconsistent role range"):
+        provider_evidence(tmp_path)
+
+
+def test_cross_site_fixed_control_preserves_order_and_rejects_adaptive_catalog():
+    from run_spec295_hybrid_minindn_tiger import fix_placement
+
+    split = {"roles": ["/first", "/last"], "adaptive": True}
+    request = {"placement_strategy": "v4", "placement_calibration": {}, "max_candidates": 8}
+    requester = {"catalog": {"splitter": split}, "request": request}
+    config = {"requester": requester, "actors": [
+        {"id": key, "identity": "/" + key, "kind": "provider"} for key in ("cpu", "gpu")]}
+    with pytest.raises(ValueError, match="concrete layout"):
+        fix_placement(config, ["gpu", "cpu"])
+    split["adaptive"] = False
+    fix_placement(config, ["gpu", "cpu"])
+    assert requester["fixed_placement"]["role_providers"] == {"/first": "/gpu", "/last": "/cpu"}
+    assert request == {"max_candidates": 8}

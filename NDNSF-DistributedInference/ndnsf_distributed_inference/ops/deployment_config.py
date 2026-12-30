@@ -410,7 +410,7 @@ def load_deployment(path, *, prepare_only=False):
     platform = _object(config["platform"], "platform", {
         "kind", "sif", "sif_sha256", "sif_source", "build_record", "apptainer", "slurm",
         "topology", "topology_sha256", "egress", "forwarder", "mtu", "source_cache_payloads", "source_cache_objects",
-        "gguf_shard_source"}, {"kind"})
+        "gguf_shard_source", "uplink"}, {"kind"})
     if not isinstance(platform["kind"], str) or platform["kind"] not in (
             "host", "minindn", "slurm-apptainer"):
         _fail("platform.kind", "unsupported platform")
@@ -433,7 +433,7 @@ def load_deployment(path, *, prepare_only=False):
     if 'mtu' in platform and (
             not namespaced or _integer(platform['mtu'], 'platform.mtu', 68) > 65535):
         _fail('platform.mtu', 'expected a MiniNDN IPv4 interface MTU of 68..65535')
-    if namespaced and platform.keys() - {"egress", "forwarder", "mtu"} != {"kind", "topology", "topology_sha256"}:
+    if namespaced and platform.keys() - {"egress", "forwarder", "mtu", "uplink"} != {"kind", "topology", "topology_sha256"}:
         _fail("platform", "minindn requires kind, topology and topology_sha256")
     if not local and platform.keys() & {"topology", "topology_sha256", "egress"}:
         _fail("platform", "Slurm cannot declare MiniNDN inputs")
@@ -899,6 +899,35 @@ def load_deployment(path, *, prepare_only=False):
                    for a in by_kind["provider"]):
                 _fail("route.prefix", "conflicts with Fast tensor forwarding")
 
+    if 'uplink' in platform:
+        field = 'platform.uplink'
+        spec = _object(platform['uplink'], field,
+                       {'node', 'directory', 'port', 'configuration_sha256', 'release_sha256'},
+                       {'node', 'directory', 'port', 'configuration_sha256', 'release_sha256'})
+        gateway = _identifier(spec['node'], field + '.node')
+        if (not namespaced or fast_nodes or fast or gateway not in nodes or benchmark or
+                any(a.get('node') == gateway for a in actors.values()) or
+                not controller['external'] or not by_kind['artifact-authority'] or
+                not by_kind['artifact-authority'][0]['external'] or
+                by_kind['requester'][0]['external'] or not external_providers or
+                not any(not a['external'] for a in by_kind['provider']) or by_kind['repo'] or
+                model_input.get('mode') != 'source-cache' or 'uplink' in actors):
+            _fail(field, 'requires a MiniNDN source-cache workstation and dedicated NFD gateway')
+        port = _integer(spec['port'], field + '.port', 1024)
+        if port > 65535 or port == nodes[gateway]['nfd']['port']:
+            _fail(field + '.port', 'expected distinct local TCP port')
+        if any(not re.fullmatch('[a-f0-9]{64}', _string(spec[key], field + '.' + key))
+               for key in ('configuration_sha256', 'release_sha256')):
+            _fail(field, 'expected remote configuration and release SHA256')
+        directory = Path(resolve(spec['directory'], field + '.directory', exists=True, directory=True))
+        if (directory.stat().st_uid != os.geteuid() or directory.stat().st_mode & 0o077 or
+                len(os.fsencode(directory / 'forward.sock')) >= 108 or
+                not re.fullmatch(r'[A-Za-z0-9_./-]+', str(directory))):
+            _fail(field, 'expected short private directory owned by the deployment user')
+        spec['directory'] = str(directory)
+        if network['routes']:
+            _fail(field, 'external origins are derived from the actor list')
+
     if 'requester_edge' in config:
         field = 'requester_edge'
         if 'service_window_seconds' not in config:
@@ -1026,7 +1055,7 @@ def _translate_native(config, by_kind, resolve):
         if requester.get('model_input', {}).get('mode') == 'source-cache':
             for provider in by_kind['provider']:
                 if provider['external']:
-                    if split_wan_host:
+                    if split_wan_host or "uplink" in config["platform"]:
                         continue
                     _fail('requester.model_input', 'source-cache requires managed Providers')
                 _bind(provider['parameters'], 'cache-compatibility-source-dir',
@@ -1794,7 +1823,8 @@ def _translate_requester(requester, network, security, controller, requester_ide
         tokenizer_digest = _string(publication['tokenizer_digest'], field)
         if not DIGEST.fullmatch(tokenizer_digest) or request.get('tokenizer_digest') != tokenizer_digest:
             _fail(field, 'must match the request tokenizer sha256 digest')
-        if mode in ('source', 'publish-stored'):
+        if mode in ('source', 'publish-stored', 'source-cache'):
+            _string(request.get('tokenizer_file'), 'requester.request.tokenizer_file')
             paths(request, ('tokenizer_file',), 'requester.request')
     if mode == 'publish-stored':
         # The publish-only path returns before the general offer_admission block,

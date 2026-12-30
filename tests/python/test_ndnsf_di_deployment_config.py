@@ -10629,3 +10629,123 @@ def test_spec295_provider_queue_wait_bound_parameter(ops, minindn_deployment):
     provider["parameters"]["queue-wait-bound-ms-per-item"] = -1
     with pytest.raises(parser.DeploymentConfigError, match="queue-wait-bound-ms-per-item"):
         parser.load_deployment(write_config(root, config))
+
+
+def test_slurm_managed_nfd_checks_both_listeners_and_socket_bytes(ops):
+    import socket
+    container = importlib.import_module('_spec217_ops.container')
+    check = container.check_nfd_listeners
+    with pytest.raises(container.cluster.ClusterError, match='SOCKET_PATH_TOO_LONG'):
+        check(dict(socket='é' * 54, port=0))
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        with socket.socket(socket.AF_INET, kind) as occupied:
+            occupied.bind(('', 0))
+            with pytest.raises(OSError):
+                check(dict(socket='/tmp/n.sock', port=occupied.getsockname()[1]))
+    check(dict(socket='/tmp/n.sock', port=0))
+
+
+@pytest.mark.parametrize('fault', ['old-boot', 'wrong-config', 'wrong-prefix', 'route', 'valid'])
+def test_minindn_uplink_binds_remote_window_and_routes(ops, tmp_path, monkeypatch, fault):
+    module = importlib.import_module('_spec217_ops.minindn')
+    binding = dict(configuration_sha256='a' * 64, release_sha256='b' * 64)
+    (tmp_path / 'requester-edge.json').write_text(json.dumps(
+        dict(binding, boot_id='b1', job_id='123', address='192.0.2.3', port=6363)))
+    window = dict(binding, boot_id='b1', job_id='123', ready_at=time.time(), seconds=120,
+                  requester_edge=dict(local='tcp4://192.0.2.3:6363', prefixes=['/local', '/group']))
+    if fault == 'old-boot':
+        window['boot_id'] = 'b0'
+    elif fault == 'wrong-config':
+        window['configuration_sha256'] = 'c' * 64
+    elif fault == 'wrong-prefix':
+        window['requester_edge']['prefixes'] = ['/other', '/group']
+    (tmp_path / 'service-window.json').write_text(json.dumps(window))
+    with socket.socket() as tcp, socket.socket(socket.AF_UNIX) as stream:
+        stream.bind(str(tmp_path / 'forward.sock'))
+        tcp.bind(('127.0.0.1', 0))
+        tcp.listen()
+        port = tcp.getsockname()[1]
+        config = dict(platform=dict(uplink=dict(binding, directory=str(tmp_path), node='gw', port=port)),
+                      network=dict(group='/group'), actors=[dict(identity='/remote', external=True),
+                                                          dict(identity='/local', external=False)],
+                      nodes=[dict(id='gw', host='gw', nfd=dict(socket='/tmp/test.sock'))])
+        facility = module.MiniNdnFacility(config, tmp_path,
+                                          dict(boot_id='x', configuration_sha256='y'), time.monotonic()+5)
+        monkeypatch.setattr(module.shutil, 'which', lambda name: '/usr/bin/socat')
+        monkeypatch.setattr(module.time, 'sleep', lambda delay: None)
+
+        def manage(gateway, argv):
+            assert gateway == 'gw'
+            output = ''
+            if argv[1:3] == ['face', 'list']:
+                output = 'faceid=299 remote=tcp4://127.0.0.1:%d' % port
+            if argv[1:3] == ['route', 'list']:
+                output = 'prefix=/group nexthop=299\nprefix=/remote nexthop=' + (
+                    '298' if fault == 'route' else '299')
+            return SimpleNamespace(returncode=0), output
+
+        def guard():
+            assert time.monotonic() < facility.deadline
+
+        def spawn(*args):
+            return SimpleNamespace(pid=os.getpid(), poll=lambda: None), {}
+
+        facility.management = manage
+        if fault == 'valid':
+            facility.connect_uplink(tmp_path, guard, spawn, [])
+            assert json.loads((tmp_path / 'uplink.json').read_text())['face'] == '299'
+        else:
+            with pytest.raises(module.cluster.ClusterError, match='MININDN_UPLINK_'):
+                facility.connect_uplink(tmp_path, guard, spawn, [])
+            assert not (tmp_path / 'uplink.json').exists()
+
+
+def test_minindn_source_cache_external_provider_needs_dedicated_gateway(ops, minindn_deployment):
+    parser, _ = ops
+    base, config = minindn_deployment
+    config['actors'] = [actor for actor in config['actors'] if actor['kind'] != 'repo']
+    for actor in config['actors']:
+        if actor['id'] in ('controller', 'authority', 'p1'):
+            for key in ('resources', 'parameters', 'credential_home', 'node'):
+                actor.pop(key, None)
+            actor['external'] = True
+    config['artifact_authority'] = {}
+    config['security'].pop('controller_policy')
+    cache = base / 'source'
+    cache.mkdir(mode=0o700)
+    (cache / 'cache-identity.json').write_text('{}')
+    config['requester']['model_input'] = dict(mode='source-cache', source_directory=str(cache),
+                                             source_namespace='sha256:' + 'c' * 64)
+    with pytest.raises(parser.DeploymentConfigError, match='requires managed Providers'):
+        parser.load_deployment(write_config(base, config))
+    edge = base / 'e'
+    edge.mkdir(mode=0o700)
+    config['platform']['uplink'] = dict(node='a', directory=str(edge), port=16362,
+                                        configuration_sha256='a' * 64, release_sha256='b' * 64)
+    with pytest.raises(parser.DeploymentConfigError, match='dedicated NFD gateway'):
+        parser.load_deployment(write_config(base, config))
+    config['platform']['uplink']['node'] = 'b'
+    loaded = parser.load_deployment(write_config(base, config))
+    assert loaded['platform']['uplink']['node'] == 'b'
+
+
+def test_container_mounts_source_cache_tokenizer_read_only(node_container):
+    config, container, frozen, _, _ = node_container
+    cache = frozen.parent.parent / 'test-cache'
+    container.cluster._private_directory(cache / 'objects')
+    tokenizer = frozen.parent.parent / 'fixture-tokenizer.json'
+    tokenizer.write_text('{}')
+    digest = 'sha256:' + hashlib.sha256(tokenizer.read_bytes()).hexdigest()
+    request = config['requester']
+    request['model_input'] = dict(mode='source-cache', source_directory=str(cache),
+                                  source_namespace='sha256:' + 'c' * 64)
+    request['catalog']['publication'] = dict(tokenizer_digest=digest)
+    request['request'].update(tokenizer_digest=digest, tokenizer_file=str(tokenizer))
+    requester = next(a for a in config['actors'] if a['kind'] == 'requester')
+    container.cluster.write_json(frozen, config)
+    mounts = container.role_mounts(config, frozen, requester)[3]
+    assert mounts[tokenizer] == 'ro'
+    assert mounts[cache / 'objects'] == 'rw'
+    tokenizer.unlink()
+    with pytest.raises(container.cluster.ClusterError, match='INPUT_FILE_MISSING'):
+        container.role_mounts(config, frozen, requester)

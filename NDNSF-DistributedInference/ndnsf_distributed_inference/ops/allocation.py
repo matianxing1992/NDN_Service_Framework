@@ -18,7 +18,7 @@ import tempfile
 import time
 
 from . import cluster
-from .container import (SCRIPTS, gpu_selectors as _gpu_selectors, gpu_slots as _gpu_slots,
+from .container import (SCRIPTS, check_nfd_listeners, gpu_selectors as _gpu_selectors, gpu_slots as _gpu_slots,
                         job_tmp, load_frozen, management_role_id, read_gpu_probe)
 from .deployment_config import _read_json
 from .processes import process_identity, write_json
@@ -58,10 +58,7 @@ def _prepare_benchmark_node(nfd, image_bytes, source, repo_bytes=0):
     if free < required:
         raise cluster.ClusterError('ALLOCATION_BENCHMARK_SCRATCH_TOO_SMALL')
     if nfd['mode'] == 'managed':
-        # These checks are advisory. The managed NFD must still acquire its listeners.
-        for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
-            with socket.socket(socket.AF_INET, kind) as listener:
-                listener.bind(('', nfd['port']))
+        check_nfd_listeners(nfd)
     if source:
         _prepare_benchmark_source(source)
 

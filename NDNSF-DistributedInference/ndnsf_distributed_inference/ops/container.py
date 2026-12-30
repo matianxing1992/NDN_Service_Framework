@@ -128,6 +128,15 @@ def gguf_staging_inputs(config, actor):
     return owner, source, indexes, metadata, roles
 
 
+def check_nfd_listeners(nfd):
+    """Check the actual step namespace. NFD must still bind both ports itself."""
+    if len(os.fsencode(nfd.get('socket', ''))) >= 108:
+        raise cluster.ClusterError('NATIVE_NFD_SOCKET_PATH_TOO_LONG')
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        with socket.socket(socket.AF_INET, kind) as listener:
+            listener.bind(('', nfd['port']))
+
+
 def job_tmp():
     """Record the allocation's separate physical /tmp mount before large writes."""
     try:
@@ -838,6 +847,9 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
         elif model_input.get('mode') in ('source', 'publish-stored'):
             for key in ('preparation_state_file', 'private_handle_file'):
                 output(model_input[key])
+        if (model_input.get('mode') in ('source', 'publish-stored', 'source-cache') and
+                'tokenizer_digest' in requester.get('catalog', {}).get('publication', {})):
+            add(requester['request']['tokenizer_file'])
         if 'options_file' in requester.get('request', {}):
             add(requester['request']['options_file'])
         if config.get('operation') == 'repo-benchmark':
