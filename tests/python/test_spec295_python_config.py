@@ -970,6 +970,45 @@ def test_actual_role_ranges_are_bound_to_provider_boot_and_artifact(tmp_path):
         provider_evidence(tmp_path)
 
 
+@pytest.mark.parametrize("count", [1, 2, 5])
+def test_experiment_turn_count_matches_frozen_deployment(tmp_path, count):
+    from run_spec295_hybrid_minindn_tiger import verify_turns
+
+    cfg = {"requester": {"turns": [{}] * count, "request": {"expected_turns": 6}}}
+    reference = tmp_path / "oracle.log"
+    reference.write_text("SPEC220_CPP_MODEL_REFERENCE_PASS " + json.dumps({
+        "modelReference": {"rounds": [{"tokenIds": [i]} for i in range(count)]}}))
+    (tmp_path / "requester.log").write_text("")
+    requests, roles, logs = [], [], [
+        "runtime NDNSF_DI_RUNNER_REUSE_KEY role=r layers=0-2 artifact=a provider=p bootId=b"]
+    for i in range(count):
+        ids = dict(requestId=str(i), generationId="g" + str(i))
+        requests.append(json.dumps(dict(ids, requestIndex=i + 1, requestCount=count,
+                                        responseStatus=True, leaseDrainConfirmed=True, error="",
+                                        status="executed", planDigest="plan", elapsedMs=1)))
+        (tmp_path / f"turn-{i}-output.json").write_text(json.dumps(
+            dict(ids, generatedTokens=1, tokenIds=[i])))
+        offer = dict(schema="DI_PLACEMENT_V3", request_id=str(i), provider="p",
+                     boot_epoch="b", resources=[])
+        logs.append('runtime NDNSF_DI_NATIVE_PROVIDER_ACK_DECISION payload="' +
+                    json.dumps(offer) + '"')
+        ev = dict(providerBootId="b", providerName="p", roles=["r"], requestId=str(i),
+                  executionCompleted="true", realCompute="true", device={"kind": "cpu"},
+                  runnerKind="onnxruntime-cpu", cpuFallbackUsed="false")
+        roles.append(json.dumps(dict(type="request", requestId=str(i), provider="p", role="r",
+                                     providerBootId="b", planDigest="plan", epochsExecuted=1,
+                                     completionAdmitted=True, failureReason="", admittedArtifactDigest="a",
+                                     startedProcessCpuNs=0, finishedProcessCpuNs=1, finalExecutionEvidence=ev)))
+    (tmp_path / "provider-0.log").write_text("\n".join(logs))
+    (tmp_path / "provider-0-statistics.jsonl").write_text("\n".join(roles))
+    (tmp_path / "requester-statistics.jsonl").write_text("\n".join(requests))
+    assert len(verify_turns(tmp_path, reference, external=True, fixed={"r": "p"},
+                            deployment=cfg)) == count
+    cfg["requester"]["turns"].append({})
+    with pytest.raises(ValueError, match="incomplete or unrelated requests"):
+        verify_turns(tmp_path, reference, external=True, fixed={"r": "p"}, deployment=cfg)
+
+
 def test_cross_site_fixed_and_adaptive_share_assembly_ceiling(tmp_path, monkeypatch):
     import run_qwen06b_spec295_suite as suite
     from run_spec295_hybrid_minindn_tiger import make_adaptive_profile

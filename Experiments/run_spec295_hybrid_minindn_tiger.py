@@ -757,7 +757,9 @@ def verify_turns(folder, reference, *, external, fixed, deployment=None):
     requests = records(folder / "requester-statistics.jsonl")
     roles = [r for path in folder.glob("provider-*-statistics.jsonl")
              for r in records(path) if r["type"] == "request"]
-    require(len(requests) == len(oracle) == 2 and
+    # expected_turns is a planning horizon. The deployment lists the actual calls.
+    expected = len(deployment["requester"]["turns"]) if deployment is not None else 2
+    require(expected > 0 and len(requests) == len(oracle) == expected and
             len({r["requestId"] for r in requests}) == len(requests) and
             {r["requestId"] for r in roles} == {r["requestId"] for r in requests},
             "incomplete or unrelated requests")
