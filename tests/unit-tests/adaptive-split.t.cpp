@@ -221,6 +221,11 @@ BOOST_AUTO_TEST_CASE(WholeModelFallbackKeepsAdaptiveIdentityAndPreparedRole)
   BOOST_REQUIRE(adaptive);
   BOOST_CHECK_EQUAL(adaptive->goodputEdges.size(), 2U);
   BOOST_CHECK_EQUAL(adaptive->rttPairs.size(), 2U);
+  const auto single = buildNativePlacementProbeAllowlistV4(*loaded.planningCache, 8,
+                                                            {"/p/a"}, loaded.adaptiveSplitter);
+  BOOST_REQUIRE(single);
+  BOOST_CHECK(single->rttPairs.empty());
+  BOOST_CHECK(single->goodputEdges.empty());
   const auto& prepared = loaded.planningCache->candidates.front();
   BOOST_CHECK_EQUAL(loaded.jointLayerProfile.sourceLimitBytes, prepared.roles.front().maxSourceBytes);
   BOOST_CHECK_EQUAL(prepared.candidate.splitter.name, "native-qwen-adaptive-split");

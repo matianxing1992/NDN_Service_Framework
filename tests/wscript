@@ -2227,6 +2227,8 @@ def build(bld):
     bld.program(target='../async-ack-lifecycle',
                 name='async-ack-lifecycle',
                 source=[bld.path.find_node('main.cpp'),
+                        bld.path.find_node('unit-tests/invocation-wire.t.cpp'),
+                        bld.path.find_node('unit-tests/generic-dynamic-api-selection.t.cpp'),
                         bld.path.find_node('unit-tests/di-native-provider-host.t.cpp')],
                 includes=['..', '../ndn-service-framework',
                           '../NDNSF-DistributedInference/cpp/adapters/onnx'],

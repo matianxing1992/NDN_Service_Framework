@@ -1319,6 +1319,12 @@ namespace ndn_service_framework{
              * cancellation, not a receipt proving remote execution stopped. */
             bool CancelCollaboration(const RequestId& requestId);
 
+            /** Cancel on the Face and retain its cleanup ticket until uncommitted
+             * offers report release or the bounded observation period expires.
+             * Returns true only if this function takes ownership of the callback.
+             */
+            bool cancelAndDrainOffers(const RequestId& requestId, std::function<void()> settled);
+
             /** Remove local response admission while keeping one already
              * granted scope for a bounded remote cancellation exchange.
              * The exchange owner must clear the scope after use. */
@@ -1676,7 +1682,8 @@ namespace ndn_service_framework{
                                              ndn::Buffer plaintext,
                                              std::function<void(bool, const std::string&)> onPublished,
                                              std::string expectedSelectionContext,
-                                             std::optional<ControllerVersion> expectedControllerVersion);
+                                             std::optional<ControllerVersion> expectedControllerVersion,
+                                             uint64_t releaseUntilUs = 0);
             bool decryptHybridMessage(const ndn::Name& messageName,
                                       const ndn::Block& envelopeBlock,
                                       const ndn::Name& expectedActor,
@@ -1776,6 +1783,10 @@ namespace ndn_service_framework{
 
             void PublishCompactServiceSelectionMessageV2(const std::vector<StoredAck>& selectedAcks);
             void publishSelectionFanout(std::vector<StoredAck> selectedAcks, size_t index);
+            void releaseUnselected(PendingCall& call);
+            void releaseOffer(PendingCall& call, const ndn::Name& requestId,
+                              const ndn::Name& provider, const std::string& token,
+                              std::function<void()> confirmed = {});
             bool usesR1ReservationSelection(const PendingCall& pendingCall) const;
             void PublishR1SelectionDecision(const StoredAck& ack, bool selected);
             void closeR1ReservationDecisions(PendingCall& pendingCall);
@@ -1864,6 +1875,7 @@ namespace ndn_service_framework{
                 size_t ackDecryptsInFlight = 0;
                 size_t ackSelectionDeferrals = 0;
                 size_t learnedAckProviderCountAtPublish = 0;
+                std::set<ndn::Name> releasedOffers;
                 std::vector<StoredAck> requestAcks;
                 std::vector<StoredAck> customSelectedAcks;
                 std::vector<ndn::Name> successfulAckProviders;

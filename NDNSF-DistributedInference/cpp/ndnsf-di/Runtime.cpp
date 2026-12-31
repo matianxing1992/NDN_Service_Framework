@@ -1659,7 +1659,9 @@ std::shared_ptr<NativeInferenceClient> makeRuntimeClient(
     state->coreUser, package->catalog.preparation->adapters(), runtime,
     state->conversations,
     std::move(preparation), registration->second.offerAdmission);
-  client->retainOwner(state->coreOwner);
+  client->retainOwner(state->coreOwner, [owner = state->coreOwner] {
+    return detail::makeCoreIoOperationLifetime(owner);
+  });
   std::weak_ptr<detail::RuntimeState> weakState = state;
   const auto notifier = [weakState] {
     if (const auto state = weakState.lock()) {

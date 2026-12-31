@@ -2003,6 +2003,7 @@ ServiceSelectionMessage::operator=(const ServiceSelectionMessage& other)
         policyEpoch_ = other.policyEpoch_;
         controllerVersion_ = other.controllerVersion_;
         attempt_ = other.attempt_;
+        m_notSelected = other.m_notSelected;
         providerEntries_ = other.providerEntries_;
         deploymentPlan_ = other.deploymentPlan_;
         selectionDecision_ = other.selectionDecision_;
@@ -2204,6 +2205,7 @@ void ServiceSelectionMessage::Clear() {
     policyEpoch_ = 0;
     controllerVersion_.reset();
     attempt_ = 1;
+    m_notSelected = false;
     providerEntries_.clear();
     deploymentPlan_.reset();
     selectionDecision_.reset();
@@ -2219,6 +2221,8 @@ void ServiceSelectionMessage::Clear() {
 }
 
 ndn::Block ServiceSelectionMessage::WireEncode() const {
+    if (m_notSelected)
+        throw std::logic_error("release requires invocation V3");
     if (m_wire.hasWire()) {
         m_wire.reset();
     }

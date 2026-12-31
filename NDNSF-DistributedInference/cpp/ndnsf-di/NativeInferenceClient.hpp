@@ -260,7 +260,8 @@ public:
   std::shared_ptr<NativeConversationCoordinator> conversationCoordinator() const noexcept;
   /** Retain the enclosing transport owner until this client and its
    * operations are fully destroyed. */
-  void retainOwner(std::shared_ptr<void> owner);
+  void retainOwner(std::shared_ptr<void> owner,
+                   std::function<std::shared_ptr<void>()> acquireCleanup = {});
 
 private:
   struct HandoffRegistration

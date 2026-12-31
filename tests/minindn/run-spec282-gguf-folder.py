@@ -147,11 +147,16 @@ def load_cache_entry(path, source_revision, architecture):
 
 
 def prepare_profile(work, env, fixture, cache, tokenizer, reference, backend, options,
-                    *, extra_requesters=None):
+                    *, extra_requesters=None, whole_providers=None):
     roles_by_actor = (SPEC273_MODULE["ROLES"] if options.cut else {"provider": "Whole"})
     roles = list(roles_by_actor.values())
     actors = dict(CONTROL_ACTORS, **{actor: SPEC273_MODULE["ACTORS"][actor]
                                      for actor in roles_by_actor})
+    if whole_providers:
+        if options.cut:
+            raise ValueError("replicas require a whole model")
+        actors = dict(CONTROL_ACTORS, **whole_providers)
+        roles_by_actor = dict.fromkeys(whole_providers, "Whole")
     extra_requesters = extra_requesters or {}
     actors.update(extra_requesters)
     if options.strata_profile:
@@ -393,7 +398,7 @@ def prepare_profile(work, env, fixture, cache, tokenizer, reference, backend, op
                     "task_descriptor_digest": digest("task"),
                     "input_layout_digest": digest("input-layout"),
                     "security_policy_digest": sha(policy.read_bytes()),
-                    "max_candidates": len(roles), "max_policy_ms": 5000,
+                    "max_candidates": len(provider_names), "max_policy_ms": 5000,
                     "provider_names": provider_names, "timeout_ms": options.timeout_ms,
                     "ack_timeout_ms": options.ack_timeout_ms,
                     "no_progress_ms": options.no_progress_ms,

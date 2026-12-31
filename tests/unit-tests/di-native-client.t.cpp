@@ -244,6 +244,17 @@ BOOST_AUTO_TEST_CASE(CoreExplicitDiscoveryKeepsOriginalInputPrivateAndEnforcesLi
   BOOST_CHECK_EQUAL(user->getPendingCallCount(), pending);
 }
 
+static NativeJson
+expectedDiscoveryV2(const NativeJson& envelope, const std::string& digest)
+{
+  return {{"schema", "ndnsf-di-request-discovery-v2"}, {"schema_version", 2},
+          {"request_contract_digest", digest}, {"request_id", envelope.at("request_id")},
+          {"attempt", envelope.at("attempt")}, {"service", envelope.at("service")},
+          {"model_identity_hash", envelope.at("model_identity_hash")},
+          {"plan_deadline_ms", envelope.at("plan_deadline_ms")},
+          {"task", {{"adapter", "client-test"}, {"placement_profile", "DI_PLACEMENT_V3"}}}};
+}
+
 BOOST_AUTO_TEST_CASE(RequestEnvelopeMatchesSdkIdentityAndNativeProviderInput)
 {
   model.modelName = "模型";
@@ -457,9 +468,7 @@ BOOST_AUTO_TEST_CASE(RequestEnvelopeMatchesSdkIdentityAndNativeProviderInput)
   const auto& metadata = *bounded.discoveryPayload;
   ndn_service_framework::RequestMessage request;
   BOOST_CHECK_NO_THROW(request.setDiscoveryPayload(ndn::Buffer(metadata.begin(), metadata.end())));
-  auto expectedDiscovery = boundedWire;
-  expectedDiscovery["input_payload_b64"] = "";
-  expectedDiscovery["options_payload_b64"] = "";
+  const auto expectedDiscovery = expectedDiscoveryV2(boundedWire, bounded.requestContractDigest);
   BOOST_CHECK_EQUAL(std::string(metadata.begin(), metadata.end()),
                     nativeCanonicalJson(expectedDiscovery));
   const auto otherRequester = encodeNativeRequestEnvelope(model, input, contract,
@@ -584,9 +593,7 @@ BOOST_AUTO_TEST_CASE(RequestEnvelopeWorkObservationsPreserveWireAndCountRepresen
       BOOST_CHECK_EQUAL(json.at("options_payload_b64").get<std::string>(),
                         mode == "INLINE" ? "e30=" : "");
       BOOST_REQUIRE(encoded.discoveryPayload);
-      auto expectedDiscovery = json;
-      expectedDiscovery["input_payload_b64"] = "";
-      expectedDiscovery["options_payload_b64"] = "";
+      const auto expectedDiscovery = expectedDiscoveryV2(json, encoded.requestContractDigest);
       const auto& discovery = *encoded.discoveryPayload;
       BOOST_CHECK_EQUAL(std::string(discovery.begin(), discovery.end()),
                         nativeCanonicalJson(expectedDiscovery));
@@ -708,7 +715,7 @@ BOOST_AUTO_TEST_CASE(ConfiguredClientClosesEmptyAckAndCancelsActualCorePendingCa
     NativeDiError,
     [](const auto& error) {
       return error.code() == "INVALID_GENERATION_OPTIONS" &&
-             std::string(error.what()).find("TOKEN_STREAMING runtime contract") != std::string::npos;
+             std::string(error.what()).find("token generation contract") != std::string::npos;
     });
   auto streamingRuntime = runtime;
   streamingRuntime.contract.generationMode = "TOKEN_STREAMING";
@@ -727,7 +734,7 @@ BOOST_AUTO_TEST_CASE(ConfiguredClientClosesEmptyAckAndCancelsActualCorePendingCa
     NativeDiError,
     [](const auto& error) {
       return error.code() == "INVALID_GENERATION_OPTIONS" &&
-             std::string(error.what()).find("stream identity") != std::string::npos;
+             std::string(error.what()).find("generation identity mismatch") != std::string::npos;
     });
   const auto pumpUntil = [&](const std::function<bool()>& done) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
@@ -1170,7 +1177,12 @@ BOOST_AUTO_TEST_CASE(PlacementRosterBoundsAreRejectedBeforeSubmission)
   };
 
   NativeRequestOptions options;
-  options.providerNames = {ndn::Name("/provider/a")};
+  BOOST_CHECK_EXCEPTION(
+    submit(options, std::make_shared<NativeObservationAwarePlacementV4>()),
+    NativeDiError,
+    [](const NativeDiError& error) { return error.code() == "INVALID_REQUEST"; });
+
+  options.providerNames = {ndn::Name("/provider/a"), ndn::Name("/provider/a")};
   BOOST_CHECK_EXCEPTION(
     submit(options, std::make_shared<NativeObservationAwarePlacementV4>()),
     NativeDiError,
@@ -1191,6 +1203,13 @@ BOOST_AUTO_TEST_CASE(PlacementRosterBoundsAreRejectedBeforeSubmission)
     [](const NativeDiError& error) { return error.code() == "INVALID_REQUEST"; });
   BOOST_CHECK(work.empty());
   BOOST_CHECK(timers.empty());
+
+  options.preferredProvidersByRole.clear();
+  options.providerNames = {ndn::Name("/provider/a")};
+  auto single = submit(options, std::make_shared<NativeObservationAwarePlacementV4>());
+  BOOST_CHECK(single.status() == NativeRequestStatus::Pending);
+  BOOST_CHECK(!work.empty());
+  single.cancel();
 }
 
 BOOST_AUTO_TEST_CASE(DispatchExceptionIsContainedAndRemovesTimer)

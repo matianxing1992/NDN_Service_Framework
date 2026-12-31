@@ -21,6 +21,7 @@
 #include "StreamFacade.hpp"
 #include "RevocationState.hpp"
 #include "PolicyRefreshCoordinator.hpp"
+#include "detail/exclusive-ack.hpp"
 #include "detail/policy-status-fetch.hpp"
 #include "RuntimeStatusStore.hpp"
 
@@ -3708,6 +3709,7 @@ namespace ndn_service_framework{
                 m_streamPublishers;
             std::map<ndn::Name, StreamBinding> m_streamBindings;
             std::map<ndn::Name, ReservationLease> pendingReservationLeases;
+            detail::ExclusiveAck m_exclusiveAck;
             std::set<ndn::Name> m_recentProviderRequests;
             std::set<ndn::Name> m_selectedProviderRequests;
             std::set<ndn::Name> m_selectionDecryptsInFlight;

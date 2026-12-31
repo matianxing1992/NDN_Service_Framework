@@ -10410,6 +10410,37 @@ namespace ndn_service_framework
         std::string providerToken;
         if (decision.status) {
             std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
+            if (requestMessage.usesExclusiveAck()) {
+              const auto token = m_pendingRequestTokenHashes.find(pendingKey);
+              if (token == m_pendingRequestTokenHashes.end() ||
+                  token->second != replayTokenHash("REQUEST", requesterIdentity, serviceName,
+                                                   requestMessage.getUserToken()) ||
+                  !m_exclusiveAck.offer(pendingKey, acceptedAt,
+                                        acceptedAt + std::chrono::milliseconds(ttlMs))) {
+                return;
+              }
+              const auto until = m_exclusiveAck.deadline();
+              logScopedInputStage("EXCLUSIVE_ACK_OFFERED", requesterIdentity, identity,
+                                  serviceName, requestId, 1);
+              // Keep the execution and replay deadlines independent of the offer.
+              m_scheduler.schedule(ndn::time::milliseconds(
+                std::chrono::ceil<std::chrono::milliseconds>(until - acceptedAt).count()),
+                [this, pendingKey, until, requesterIdentity, serviceName, requestId] {
+                  std::lock_guard lock(m_pendingRequestMutex);
+                  const auto pending = pendingRequests.find(pendingKey);
+                  if (pending == pendingRequests.end() || !pending->second->usesExclusiveAck() ||
+                      !m_exclusiveAck.expire(pendingKey, until, std::chrono::steady_clock::now())) {
+                    return;
+                  }
+                  logScopedInputStage("EXCLUSIVE_ACK_EXPIRED", requesterIdentity, identity,
+                                      serviceName, requestId, 1);
+                  pendingRequests.erase(pending);
+                  pendingProviderTokens.erase(pendingKey);
+                  m_pendingRegistrationStates.erase(pendingKey);
+                  pendingReservationLeases.erase(pendingKey);
+                  m_selectionDecryptsInFlight.erase(pendingKey);
+                });
+            }
             auto pending = std::make_shared<RequestMessage>(requestMessage);
             if (requestMessage.isInvocationV3() && !decision.payload.empty()) {
                 pending->m_localAckMetaData = std::make_shared<const ndn::Buffer>(decision.payload);
@@ -12815,6 +12846,11 @@ namespace ndn_service_framework
             }
             releaseDataV1Subscriptions(m_svsps || !m_isLocalMock ? pendingKey : requestId);
             retireCollaborationInput(m_svsps || !m_isLocalMock ? pendingKey : requestId);
+            std::lock_guard lock(m_pendingRequestMutex);
+            if (m_exclusiveAck.release(pendingKey)) {
+              logScopedInputStage("EXCLUSIVE_ACK_DONE", requesterName, providerName,
+                                  serviceName, requestId, 1);
+            }
         });
         ResponseMessage response;
         auto releaseR1Reservation = [this, &requesterName, &serviceName,
@@ -21135,6 +21171,16 @@ namespace ndn_service_framework
             m_recentProviderRequestTokenHashes.erase(tokenHashIt->second);
             m_pendingRequestTokenHashes.erase(tokenHashIt);
         }
+        if (m_exclusiveAck.release(pendingKey) && m_selectedProviderTokenHashes.count(pendingKey)) {
+          // A rank that does not send the final response completes here. Its
+          // consumed Selection must remain fenced until the original deadline.
+          preserveReplayTombstone = true;
+          const auto parsed = parseRequestNameV3(pendingKey, pendingKey.getPrefix(-4));
+          if (parsed) {
+            logScopedInputStage("EXCLUSIVE_ACK_DONE", parsed->requesterName, identity,
+                                parsed->serviceName, parsed->requestId, 1);
+          }
+        }
         pendingRequests.erase(pendingKey);
         // spec182: the registration-generation binding shares the pending
         // request's lifetime exactly; release it together.
@@ -21218,6 +21264,7 @@ namespace ndn_service_framework
             m_recentProviderRequestTokenHashes.erase(tokenHashIt->second);
             m_pendingRequestTokenHashes.erase(tokenHashIt);
         }
+        m_exclusiveAck.release(pendingKey);
         pendingRequests.erase(pendingKey);
         // spec182: expire the registration-generation binding with the
         // pending request it mirrors.
@@ -22373,6 +22420,7 @@ void ServiceProvider::finishDecodedRequestOnEventLoop(
                  << requesterIdentity.toUri()
                  << " for " << serviceName.toUri());
     const ndn::Name pendingKey = makeRequestNameV2(requesterIdentity, serviceName, requestId);
+    bool unavailable = false;
     const std::string requestTokenHash =
         m_useTokens ? replayTokenHash("REQUEST", requesterIdentity,
                                       serviceName, requestMessage.getUserToken()) : "";
@@ -22401,6 +22449,13 @@ void ServiceProvider::finishDecodedRequestOnEventLoop(
                       << std::endl;
             return;
         }
+        if (requestMessage.usesExclusiveAck() &&
+            (m_selectedOutstandingRequests.load(std::memory_order_relaxed) != 0 ||
+             !m_exclusiveAck.acquire(pendingKey))) {
+          // Record the replay guard even for a busy Provider. Re-delivery must
+          // not turn a missed request into a new offer when execution completes.
+          unavailable = true;
+        }
         m_recentProviderRequests.insert(pendingKey);
         if (!requestTokenHash.empty()) {
             m_recentProviderRequestTokenHashes.insert(requestTokenHash);
@@ -22408,6 +22463,11 @@ void ServiceProvider::finishDecodedRequestOnEventLoop(
         }
     }
     schedulePendingRequestCleanup(pendingKey);
+    if (unavailable) {
+        logScopedInputStage("EXCLUSIVE_ACK_BUSY", requesterIdentity, identity,
+                            serviceName, requestId, 1);
+        return;
+    }
 
     if (requestMessage.getRequestMode() == tlv::TargetedRequest) {
         if (requestMessage.isInvocationV3()) {
@@ -25685,6 +25745,9 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                 if (pending == pendingRequests.end() || state == m_pendingRegistrationStates.end() ||
                     pending->second->getUserToken() != userToken || pendingProviderTokens.count(key))
                     return;
+                if (pending->second->usesExclusiveAck()) {
+                  publication->workLimit = m_exclusiveAck.deadline();
+                }
                 publication->ackOwner = pending->second;
                 publication->registration = state->second;
                 publication->version = pending->second->getControllerVersion();
@@ -27863,6 +27926,37 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                       message.getAttempt() != 1 || selectedRequest.getTargetProvider() != identity))) {
                     m_selectionDecryptsInFlight.erase(key);
                     return;
+                }
+                if (selectedRequest.usesExclusiveAck()) {
+                  if (message.getAttempt() != 1 ||
+                      !m_exclusiveAck.decide(key, std::chrono::steady_clock::now(),
+                                             !message.isNotSelected())) {
+                    m_selectionDecryptsInFlight.erase(key);
+                    return;
+                  }
+                  logScopedInputStage(message.isNotSelected() ? "EXCLUSIVE_ACK_NOT_SELECTED" :
+                                      "EXCLUSIVE_ACK_SELECTED", requesterName, providerName,
+                                      serviceName, msgId, 1);
+                  if (message.isNotSelected()) {
+                    updateSelectionExecutionStatus(selectionDigest, SelectionExecutionState::Cancelled,
+                                                   providerName, serviceName, msgId, "NOT_SELECTED");
+                    m_scheduler.schedule(ndn::time::seconds(5), [this, selectionDigest] {
+                      std::lock_guard lock(m_selectionExecutionStatusMutex);
+                      m_selectionExecutionStatuses.erase(selectionDigest);
+                    });
+                    // Preserve the Request replay guard until its original expiry.
+                    ++m_tokenConsumeCount;
+                    pendingRequests.erase(it);
+                    pendingProviderTokens.erase(key);
+                    pendingReservationLeases.erase(key);
+                    m_pendingRegistrationStates.erase(key);
+                    m_selectionDecryptsInFlight.erase(key);
+                    return;
+                  }
+                }
+                else if (message.isNotSelected()) {
+                  m_selectionDecryptsInFlight.erase(key);
+                  return;
                 }
                 selectedRequest.m_executionAttempt = message.getAttempt();
             }

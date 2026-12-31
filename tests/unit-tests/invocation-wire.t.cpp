@@ -1,12 +1,47 @@
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
 #include "ndn-service-framework/NDNSFMessages.hpp"
 
+#include "ndn-service-framework/detail/exclusive-ack.hpp"
+
 #include <boost/test/unit_test.hpp>
 
 namespace ndn_service_framework::test {
 
 BOOST_AUTO_TEST_SUITE(GenericDynamicApi)
 BOOST_AUTO_TEST_SUITE(PreparedAndMessages)
+
+BOOST_AUTO_TEST_CASE(ExclusiveAckOwnership)
+{
+  using namespace std::chrono_literals;
+  ndn_service_framework::detail::ExclusiveAck slot;
+  const ndn::Name a("/A/service/r1"), b("/B/service/r1"), next("/A/service/r2");
+  const auto t = std::chrono::steady_clock::now();
+  BOOST_REQUIRE(slot.acquire(a));
+  BOOST_CHECK(!slot.acquire(a));
+  BOOST_CHECK(!slot.acquire(b));
+  BOOST_REQUIRE(slot.offer(a, t, t + 60s));
+  BOOST_CHECK(slot.deadline() == t + 5s);
+  BOOST_CHECK(!slot.offer(a, t + 1s, t + 10s));
+  BOOST_CHECK(!slot.acquire(next));
+  BOOST_CHECK(!slot.decide(b, t + 1s, false));
+  BOOST_REQUIRE(slot.decide(a, t + 2s, false));
+  BOOST_REQUIRE(slot.acquire(b));
+  BOOST_REQUIRE(slot.offer(b, t + 2s, t + 10s));
+  BOOST_CHECK(!slot.expire(a, t + 5s, t + 5s));
+  BOOST_REQUIRE(slot.decide(b, t + 7s - 1ms, true));
+  BOOST_CHECK(!slot.expire(b, t + 7s, t + 15s));
+  BOOST_CHECK(!slot.decide(b, t + 15s, false));
+  slot.release(a);
+  BOOST_CHECK(!slot.acquire(next));
+  slot.release(b);
+  BOOST_REQUIRE(slot.acquire(next));
+  BOOST_REQUIRE(slot.offer(next, t, t + 2s));
+  BOOST_CHECK(!slot.expire(next, t + 2s, t + 1s));
+  BOOST_CHECK(!slot.decide(next, t + 2s, true));
+  BOOST_REQUIRE(slot.expire(next, t + 2s, t + 2s));
+  BOOST_CHECK(!slot.decide(next, t + 3s, true));
+  BOOST_CHECK(slot.acquire(a));
+}
 
 BOOST_AUTO_TEST_CASE(V3InvocationWire)
 {
@@ -40,6 +75,14 @@ BOOST_AUTO_TEST_CASE(V3InvocationWire)
   req.setUserToken(user);
   req.setStrategy(2);
   BOOST_CHECK(req.wireEncodeV3() == packet(128, {u, strategy, version}));
+  RequestCapabilities capabilities;
+  capabilities.setField(RequestCapabilities::EXCLUSIVE_ACK_FIELD, "required");
+  auto exclusive = req;
+  exclusive.setRequestCapabilities(capabilities);
+  RequestMessage decodedOffer;
+  BOOST_REQUIRE(decodedOffer.wireDecodeV3(exclusive.wireEncodeV3()));
+  BOOST_CHECK(decodedOffer.usesExclusiveAck());
+  BOOST_CHECK(!req.usesExclusiveAck());
   BOOST_CHECK(!RequestMessage(req).hasPayload());
   BOOST_CHECK(!RequestMessage(req).hasDiscoveryPayload());
   for (size_t n : {0, 4096, 4097}) {
@@ -111,6 +154,14 @@ BOOST_AUTO_TEST_CASE(V3InvocationWire)
 
   ServiceSelectionMessage selection;
   const auto id = item(154, "/8=id");
+  const auto release = packet(131, {id, p, byte(152, 0), version, attempt});
+  BOOST_REQUIRE(selection.wireDecodeV3(release));
+  BOOST_CHECK(selection.isNotSelected());
+  BOOST_CHECK(ServiceSelectionMessage(selection).wireEncodeV3() == release);
+  BOOST_CHECK_THROW(selection.WireEncode(), std::logic_error);
+  BOOST_CHECK(!selection.wireDecodeV3(packet(131, {id, p, byte(152, 1), version, attempt})));
+  BOOST_CHECK(!selection.wireDecodeV3(packet(131, {id, p, byte(152, 0), name, key, version, attempt})));
+  BOOST_CHECK(!selection.isNotSelected());
   const auto selected = packet(131, {id, p, name, key, version, attempt});
   BOOST_REQUIRE(selection.wireDecodeV3(selected));
   BOOST_CHECK(ServiceSelectionMessage(selection).wireEncodeV3() == selected);

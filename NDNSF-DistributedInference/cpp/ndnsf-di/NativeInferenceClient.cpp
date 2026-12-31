@@ -718,9 +718,9 @@ validateNativePlacementRoster(const NativeRequestOptions& options,
         }))
     throw NativeDiError("INVALID_REQUEST", "local", "placement",
                         "native preferred Provider map is invalid");
-  if (placement.name == "native-observation-aware-v4" && providers.size() < 2)
+  if (placement.name == "native-observation-aware-v4" && providers.empty())
     throw NativeDiError("INVALID_REQUEST", "local", "placement",
-                        "observation-aware placement requires 2-16 providers");
+                        "observation-aware placement requires 1-16 providers");
 }
 
 std::optional<NativeCandidateArtifactInventoryV4>
@@ -828,6 +828,7 @@ enum class DiRequestPhase { New, PreparingInput, Requesting, Planning, Committed
 
 struct NativeIoCleanupState
 {
+  std::function<std::shared_ptr<void>()> acquireCleanup;
   std::atomic<std::size_t> pending{0};
   mutable std::mutex mutex;
   std::condition_variable condition;
@@ -1666,6 +1667,20 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
     operation->trainingProgress.queriesDisabled = true;
     operation->trainingProgress.queriesInFlight.clear();
   }
+  // A result waiter may drop both the model and its client as soon as it sees
+  // the terminal event. Runtime holds clients weakly. Keep the Face serving
+  // outstanding decisions until the cancellation callback settles.
+  const auto cleanupState = operation->ioCleanupState;
+  std::shared_ptr<void> cleanupLease;
+  if (cancelCore && !deferConversationCleanup && cleanupState) {
+    cleanupState->pending.fetch_add(1, std::memory_order_acq_rel);
+    if (cleanupState->acquireCleanup && terminal != NativeRequestStatus::Succeeded) {
+      try { cleanupLease = cleanupState->acquireCleanup(); }
+      catch (...) {
+        // Runtime may already be draining this client under its close fence.
+      }
+    }
+  }
   // Conversation rollback is part of the internal terminal transition. It
   // must finish before either the event reader or result waiter can observe a
   // terminal request; otherwise a caller can submit the next turn while the
@@ -1755,6 +1770,8 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
     catch (...) { won = false; }
   }
   if (!won) {
+    if (cancelCore && !deferConversationCleanup)
+      notifyIoCleanupSettled(cleanupState);
     std::lock_guard<std::mutex> lock(operation->mutex);
     ++operation->staleCallbacks;
     return false;
@@ -1768,11 +1785,8 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
   if (cancelCore && !deferConversationCleanup) {
     const auto user = operation->user;
     const auto id = ndn::Name(operation->coreRequestId);
-    const auto cleanupState = operation->ioCleanupState;
     const auto operationRuntime = operation->operationRuntime;
-    if (cleanupState)
-      cleanupState->pending.fetch_add(1, std::memory_order_acq_rel);
-    const auto settle = [operation, cleanupState, operationRuntime] {
+    const auto settle = [operation, cleanupState, operationRuntime, cleanupLease] {
       notifyIoCleanupSettled(cleanupState);
       if (operationRuntime)
         operationRuntime->notifyWaiters();
@@ -1783,9 +1797,10 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
       operation->cleanupChanged.notify_all();
     };
     auto cleanup = [user, id, scopes = std::move(releaseScopes), cancelledRecovery, settle] {
+      bool pendingReleases = false;
       try {
         publishRecoveryCancellation(user, cancelledRecovery);
-        user->CancelCollaboration(id);
+        pendingReleases = user->cancelAndDrainOffers(id, settle);
         // A conversation commit may still need the request-scope key for
         // ROLLBACK/FINALIZE. The transaction owner clears it after its callback
         // leaves the coordinator; ordinary terminal paths clear immediately.
@@ -1797,7 +1812,7 @@ markTerminal(const std::shared_ptr<NativeInferenceHandle::Operation>& operation,
         // task has finished so Runtime cannot mistake a throwing cleanup for
         // an empty Face queue.
       }
-      settle();
+      if (!pendingReleases) settle();
     };
     if (!cancellationTargets.empty() && !inlineCoreCleanup && operationRuntime) {
       try {
@@ -4100,6 +4115,14 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
       };
       ndn_service_framework::RequestCapabilities capabilities;
       capabilities.setField("NDNSF_DATA_V1", "required");
+      if (operation->user->usesInvocationV3()) {
+        capabilities.setField(ndn_service_framework::RequestCapabilities::EXCLUSIVE_ACK_FIELD,
+                              "required");
+      }
+      else {
+        // Offline V2 transports require an explicit scope for the discovery summary.
+        capabilities.setField("RequestScopedConfidentialityV1", "required");
+      }
       if (operation->options.requireTensorSegmentManifests) {
         capabilities.setField(
           ndn_service_framework::RequestCapabilities::INPUT_MANIFEST_V1_FIELD, "required");
@@ -4783,9 +4806,12 @@ void NativeInferenceHandle::retain(std::shared_ptr<void> owner)
     m_operation->packageLease = std::move(owner);
 }
 
-void NativeInferenceClient::retainOwner(std::shared_ptr<void> owner)
+void
+NativeInferenceClient::retainOwner(std::shared_ptr<void> owner,
+                                  std::function<std::shared_ptr<void>()> acquireCleanup)
 {
   std::lock_guard<std::mutex> lock(m_mutex);
+  m_ioCleanupState->acquireCleanup = std::move(acquireCleanup);
   m_ownerLease = std::move(owner);
 }
 

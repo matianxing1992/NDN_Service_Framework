@@ -4772,6 +4772,10 @@ void runPublicClientScenario(int scenario, bool spoofTargetedSigner,
       const auto bytes = m_pendingCalls.at(id).requestMessage.getPayload();
       return std::string(bytes.begin(), bytes.end());
     }
+    std::string executionInput(const ndn::Name& id) {
+      const auto& bytes = m_pendingCalls.at(id).requestScopedPlaintext.value();
+      return std::string(bytes.begin(), bytes.end());
+    }
     void deliver(const ndn::Name& id, const ndn::Name& provider, const ResponseMessage& response) {
       handleResponse(id, provider, response);
     }
@@ -4973,12 +4977,6 @@ void runPublicClientScenario(int scenario, bool spoofTargetedSigner,
   BOOST_REQUIRE(!weakOwners.expired());
   user->setRequestPublisher([] (const auto&, const auto&, const auto&,
                                const auto&, const auto&, std::size_t) {});
-  // Every public-client scenario reaches Core plan commit and therefore needs
-  // the same existing REQUEST-LARGE wrapped-key and policy state. Without
-  // this test-only bootstrap the production path correctly tries NAC-ABE
-  // wrapping, but the LocalMock fixture has no Controller/AA to answer it.
-  user->prepareHybridSendKeyForTest(ndn::Name("/service"), "REQUEST-LARGE");
-  user->prepareHybridSendKeyForTest(ndn::Name("/service"), "SELECTION");
   if (scenario == 14 || scenario == 15 || scenario == 16) {
     PermissionResponse permissions;
     permissions.setTargetIdentity(ndn::Name("/requester").toUri());
@@ -5022,23 +5020,26 @@ void runPublicClientScenario(int scenario, bool spoofTargetedSigner,
     conversations = std::make_shared<NativeConversationCoordinator>(
       std::move(conversationConfig));
   }
-  // Selection commits require a publisher even when the fixture intercepts
-  // REQUEST dispatch. Keep a real local SVS publisher on the DummyClientFace.
+  // The fixture supplies the authenticated ACKs below. Attaching SVS here
+  // would start a network invocation without a Controller on the dummy Face.
+  test::configureUnitPublication(*user);
   {
-    ndn::svs::SecurityOptions security(keyChain);
-    security.interestSigner = std::make_shared<ndn::svs::BaseSigner>();
-    security.dataSigner->signingInfo = ndn::security::signingByCertificate(requesterCert);
-    security.pubSigner->signingInfo = ndn::security::signingByCertificate(requesterCert);
-    security.validator = std::make_shared<ndn::svs::BaseValidator>();
-    security.encapsulatedDataValidator = std::make_shared<ndn::svs::BaseValidator>();
-    ndn::svs::SVSPubSubOptions svsOptions;
-    svsOptions.useTimestamp = false;
-    auto pubSub = std::make_shared<ndn::svs::SVSPubSub>(
-      ndn::Name("/spec182/public/sync"), ndn::Name("/spec182/public/user/0"), face,
-      [] (const std::vector<ndn::svs::MissingDataInfo>&) {}, svsOptions, security);
-    user->attachLocalMockPubSubForTest(std::move(pubSub));
-  }
-  if ((scenario >= 3 && scenario <= 13) || scenario == 15 || scenario == 16) {
+    const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count());
+    PolicyStatusData status;
+    status.setServiceName(ndn::Name("/service"));
+    status.setControllerVersion(ControllerVersion{now, 1});
+    status.setValidity(now - 1000, now + 120000);
+    status.setPolicyDigest(nativePlanningDigest("policy"));
+    status.setControllerCertificate(authorityCert.getName());
+    BOOST_REQUIRE(user->installControllerStatus(status));
+    if (scenario == 16) {
+      status.setServiceName(ndn::Name(NETWORK_PROBE_SERVICE));
+      BOOST_REQUIRE(user->installControllerStatus(status));
+    }
+    // A new controller version invalidates previously wrapped keys.
+    user->prepareHybridSendKeyForTest(ndn::Name("/service"), "REQUEST-LARGE");
+    user->prepareHybridSendKeyForTest(ndn::Name("/service"), "SELECTION");
     for (const auto& provider : {ndn::Name("/provider/a").toUri(), ndn::Name("/provider/b").toUri()}) {
       const auto cert = keyChain.createIdentity(ndn::Name(provider), ndn::RsaKeyParams(2048))
         .getDefaultKey().getDefaultCertificate();
@@ -5642,6 +5643,20 @@ void runPublicClientScenario(int scenario, bool spoofTargetedSigner,
         user->seedConversationData(std::move(value));
       };
       const ndn::Buffer receiptPayload(receiptWire.begin(), receiptWire.end());
+      // Only the commit exchange needs a real SVS publisher. The offline
+      // request and its Selection have already completed at this point.
+      ndn::svs::SecurityOptions security(keyChain);
+      security.interestSigner = std::make_shared<ndn::svs::BaseSigner>();
+      security.dataSigner->signingInfo = ndn::security::signingByCertificate(requesterCert);
+      security.pubSigner->signingInfo = ndn::security::signingByCertificate(requesterCert);
+      security.validator = std::make_shared<ndn::svs::BaseValidator>();
+      security.encapsulatedDataValidator = std::make_shared<ndn::svs::BaseValidator>();
+      ndn::svs::SVSPubSubOptions svsOptions;
+      svsOptions.useTimestamp = false;
+      auto pubSub = std::make_shared<ndn::svs::SVSPubSub>(
+        ndn::Name("/spec182/public/sync"), ndn::Name("/spec182/public/user/0"), face,
+        [] (const std::vector<ndn::svs::MissingDataInfo>&) {}, svsOptions, security);
+      user->attachLocalMockPubSubForTest(std::move(pubSub));
       user->seedConversationScope(id, "ndnsf-di-conversation-state-v1", ndn::Buffer(32, 0x5a));
       seedRecord(ndn::Name("/ndnsf-di/conversation/receipt").append(role), receiptPayload);
 
@@ -5728,11 +5743,11 @@ void runPublicClientScenario(int scenario, bool spoofTargetedSigner,
           const auto replacement = std::find_if(ids.begin(), ids.end(), [&](const auto& value) { return value != id; });
           BOOST_REQUIRE(replacement != ids.end());
           const auto nextId = *replacement;
-          const auto request = nativeParseJson(user->requestWire(nextId));
+          const auto request = nativeParseJson(user->executionInput(nextId));
           if (const auto path = std::getenv("NDNSF_STREAM_REQUEST_WIRE")) {
             std::ofstream output(path, std::ios::app);
             BOOST_REQUIRE(output.good());
-            output << user->requestWire(nextId) << '\n';
+            output << user->executionInput(nextId) << '\n';
           }
           const auto& recovery = request.at("task").at("generation_recovery");
           BOOST_CHECK_EQUAL(recovery.at("attempt"), 2);
@@ -5759,6 +5774,8 @@ void runPublicClientScenario(int scenario, bool spoofTargetedSigner,
       }
       BOOST_REQUIRE(pumpUntil([&] { return handle.status() != NativeRequestStatus::Pending; }));
       if (scenario == 3 || scenario == 8 || scenario == 9 || scenario == 13) {
+        if (handle.status() == NativeRequestStatus::Failed)
+          handle.result(std::chrono::milliseconds(0));
         BOOST_CHECK(handle.status() == NativeRequestStatus::Succeeded);
         if (scenario == 13) {
           BOOST_REQUIRE(observedDone.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
