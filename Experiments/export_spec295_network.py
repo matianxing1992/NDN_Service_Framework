@@ -198,7 +198,35 @@ def _observations(record, graph, common):
             yield observation(*key, {})
 
 
-def export_rows(entries, *, intervals=False, paths=False, observations=False):
+def _benchmarks(record, common):
+    for i, turn in enumerate(record["turns"], 1):
+        inputs = turn["network_inputs"]
+        now = inputs["captured_at_ms"]
+        selected = {r[0]: r[2] for r in turn["receipt"]["action"][3]}
+        for provider, offer in inputs["offers"].items():
+            rows = {r["device"]: r for r in offer.get("compute_benchmark_v1", [])}
+            devices = [d["device"] for d in (offer.get("devices") or [])]
+            for device in sorted(set(devices + list(rows)) or {selected.get(provider, "cpu")}):
+                score = rows.get(device, {})
+                age = now - score["measured_at_ms"] if score else None
+                reason = ("NOT_REPORTED" if not score else
+                          "FUTURE" if age < 0 else
+                          "EXPIRED" if now >= min(score["expires_at_ms"], offer["expires_at_ms"])
+                          else "")
+                yield dict(**common, environment=record["environment"], split=record["split"],
+                           turn=i, request=turn["request_id"], snapshot=turn["snapshot_digest"],
+                           snapshot_ms=now, provider=provider, boot=offer["boot"],
+                           offer_digest=offer["digest"], device=device,
+                           selected=selected.get(provider) == device,
+                           source="UNKNOWN" if reason else "ACK_MEASURED", reason=reason,
+                           age_ms=age, score_ms=None if reason else score["score_ms"],
+                           parts_ms="" if reason else _encode(score["parts_ms"]),
+                           **{key: score.get(key) for key in ("suite_digest", "measurement_id",
+                              "config_digest", "measured_at_ms", "expires_at_ms", "backend",
+                              "threads", "cpu_millicores")})
+
+
+def export_rows(entries, *, intervals=False, paths=False, observations=False, benchmarks=False):
     seen = set()
     for entry in entries:
         idx, record = entry["index"], entry["record"]
@@ -219,6 +247,9 @@ def export_rows(entries, *, intervals=False, paths=False, observations=False):
                 if not site.get("missing"):
                     for row in direction_rows(site):
                         yield dict(**common, site=name, **row)
+        elif benchmarks:
+            if "network" in record:
+                yield from _benchmarks(record, common)
         elif observations:
             if "network" in record:
                 yield from _observations(record, graph, common)
@@ -236,11 +267,12 @@ if __name__ == "__main__":
     view.add_argument("--paths", action="store_true", help="one row per decision-time direction")
     view.add_argument("--observations", action="store_true", help="individual samples and missing paths")
     view.add_argument("--intervals", action="store_true", help="one row per directed tc interval")
+    view.add_argument("--benchmarks", action="store_true", help="per-offer compute measurements")
     args = parser.parse_args()
     with gzip.open(args.archive) as stream:
         writer = None
         for row in export_rows(map(json.loads, stream), intervals=args.intervals, paths=args.paths,
-                               observations=args.observations):
+                               observations=args.observations, benchmarks=args.benchmarks):
             if writer is None:
                 writer = csv.DictWriter(sys.stdout, fieldnames=list(row))
                 writer.writeheader()

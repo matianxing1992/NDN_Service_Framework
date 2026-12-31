@@ -2823,6 +2823,23 @@ main(int argc, char** argv)
         v4Config.service = nativeOfferConfig->service;
         v4Config.bootEpoch = nativeOfferConfig->bootEpoch;
         v4Config.segmentManifestEnabled = options.segmentManifestEnabled;
+        const auto& benchmark = options.benchmark.result;
+        if (benchmark.contains("score_ms")) {
+          const auto& env = benchmark.at("environment");
+          const bool gpu = env.at("backend") == "onnxruntime-cuda";
+          NativeJson row = {{"device", gpu ? "cuda:0" : "cpu"},
+                            {"backend", env.at("backend")}, {"threads", env.at("threads")},
+                            {"cpu_millicores", env.at("cpu_millicores")}};
+          if (gpu)
+            row["device_digest"] = nativePlanningDigest(
+              "cuda:" + benchmark.at("uuid").get<std::string>());
+          for (const auto* field : {"measurement_id", "config_digest", "suite_digest",
+                                    "measured_at_ms", "expires_at_ms", "score_ms"})
+            row[field] = benchmark.at(field);
+          for (const auto& part : benchmark.at("cases"))
+            row["parts_ms"].push_back(part.at("elapsed_ms"));
+          v4Config.computeBenchmarks.push_back(std::move(row));
+        }
         if (options.queueWaitBoundMsPerItem > 0)
           v4Config.queueWaitBoundMsPerItem =
             static_cast<double>(options.queueWaitBoundMsPerItem);

@@ -337,3 +337,23 @@ def test_bind_deployment_ids_to_distinct_topology_host_names(tmp_path):
     update("egress-final", lambda v: v["interfaces"][0].update(source="b"))
     with pytest.raises(ValueError, match="INTERFACE"):
         network.site_record(tmp_path, topo, boot="boot", config_digest=signature)
+
+
+def test_benchmarks_export_all_acks_and_do_not_impute_old_or_expired_scores():
+    from export_spec295_network import _benchmarks
+
+    score = dict(device="cuda:0", score_ms=20, parts_ms=[4]*5, measured_at_ms=800,
+                 expires_at_ms=1100, measurement_id="mid", suite_digest="suite")
+    offer = dict(boot=1, digest="offer", expires_at_ms=1200)
+    inputs = dict(captured_at_ms=1000, offers={
+        "/a": offer, "/b": dict(offer, compute_benchmark_v1=[score])})
+    turn = dict(request_id="req", snapshot_digest="snap", network_inputs=inputs,
+                receipt=dict(action=["Single", [1], [], [["/a", "onnxruntime-cpu", "cpu"]]]))
+    record = dict(environment="e", split="train", turns=[turn])
+    a, b = _benchmarks(record, {})
+    assert a["selected"] and a["reason"] == "NOT_REPORTED" and a["score_ms"] is None
+    assert not b["selected"] and b["source"] == "ACK_MEASURED" and b["age_ms"] == 200
+    assert b["score_ms"] == 20 and b["device"] == "cuda:0" and b["measurement_id"] == "mid"
+    inputs["captured_at_ms"] = 1100
+    _, b = _benchmarks(record, {})
+    assert b["score_ms"] is None and b["reason"] == "EXPIRED"

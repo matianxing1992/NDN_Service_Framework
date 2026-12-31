@@ -632,6 +632,72 @@ BOOST_AUTO_TEST_CASE(LinuxProviderResourceProbeReportsOptionalCgroupV2Throttling
   BOOST_CHECK(!snapshot.cpuThrottledRatio);
 }
 
+BOOST_AUTO_TEST_CASE(ComputeBenchmarkIsNegotiatedAndBoundToTheSignedOffer)
+{
+  Fixture f;
+  auto config = f.offerConfig();
+  auto telemetry = f.measuredTelemetry(f.roster[0], config.bootEpoch, nativePlanningDigest("cpu"));
+  telemetry.resources.limits.cpuMillicores = 4000;
+  auto row = NativeJson{{"backend", "onnxruntime-cpu"}, {"device", "cpu"},
+    {"threads", 4}, {"cpu_millicores", 4000}, {"measurement_id", nativePlanningDigest("id")},
+    {"config_digest", nativePlanningDigest("config")}, {"suite_digest", nativePlanningDigest("s")},
+    {"measured_at_ms", 2500}, {"expires_at_ms", 5000}, {"score_ms", 15.0},
+    {"parts_ms", {1.0, 2.0, 3.0, 4.0, 5.0}}};
+  config.computeBenchmarks = {row};
+  auto issue = [&] (bool requested) {
+    return issueNativeProviderOfferV4(f.requestPayload(), config, telemetry, 3000, {}, {},
+                                      requested).value();
+  };
+  const auto legacy = issue(false);
+  const auto issued = issue(true);
+  BOOST_REQUIRE(!issued.fallbackCapabilityFieldValues.empty());
+  BOOST_CHECK_EQUAL(legacy.capabilityFieldValue, issued.fallbackCapabilityFieldValues.front());
+  const auto& wire = issued.capabilityFieldValue;
+  const auto decoded = decodeNativeProviderOfferV4(wire);
+  BOOST_CHECK(decoded.values.at("compute_benchmark_v1").front() == row);
+  auto binding = f.binding();
+  auto verifier = f.makeAdmission();
+  BOOST_CHECK_THROW(verifier.verifyV4(f.ackFor(wire), binding, 3100), std::exception);
+  binding.computeBenchmarkRequested = true;
+  BOOST_CHECK_NO_THROW(verifier.verifyV4(f.ackFor(wire), binding, 3100));
+  BOOST_CHECK_NO_THROW(verifier.verifyV4(f.ackFor(legacy.capabilityFieldValue), binding, 3100));
+  const auto ref = makeNativeProviderOfferV4Reference(
+    wire, makeNativeProviderOfferV4ObjectName(config.provider, wire), decoded.bootEpoch,
+    decoded.expiresAtMs);
+  auto refAck = f.ackFor(wire);
+  ndn_service_framework::ProviderCapabilityOffer fields;
+  fields.setField(NATIVE_PROVIDER_OFFER_V4_REF_FIELD, ref);
+  refAck.ack.setProviderCapabilityOffer(fields);
+  binding.placementOfferObjects[parseNativeProviderOfferV4Reference(ref)->digest] = wire;
+  BOOST_CHECK_NO_THROW(verifier.verifyV4(refAck, binding, 3100));
+  for (const auto& bad : {NativeJson(0), NativeJson(-1), NativeJson(12.0),
+                          NativeJson("15"), NativeJson(nullptr)}) {
+    auto copy = decoded.values;
+    copy["compute_benchmark_v1"][0]["score_ms"] = bad;
+    BOOST_CHECK_THROW(decodeNativeProviderOfferV4(nativeCanonicalJson(copy)), std::exception);
+  }
+  auto copy = decoded.values;
+  copy["compute_benchmark_v1"].push_back(row);
+  BOOST_CHECK_THROW(decodeNativeProviderOfferV4(nativeCanonicalJson(copy)), std::exception);
+  copy = decoded.values;
+  copy["compute_benchmark_v1"][0]["config_digest"] = nativePlanningDigest("other");
+  BOOST_CHECK_THROW(verifier.verifyV4(f.ackFor(nativeCanonicalJson(copy)), binding, 3100),
+                    std::exception);
+  config.computeBenchmarks.front()["expires_at_ms"] = 3000;
+  BOOST_CHECK_EQUAL(issue(true).capabilityFieldValue, legacy.capabilityFieldValue);
+  row["device"] = "cuda:0";
+  row["backend"] = "onnxruntime-cuda";
+  row["device_digest"] = nativePlanningDigest("cuda:GPU-A");
+  row["threads"] = 1;
+  config.computeBenchmarks = {row};
+  telemetry.resources.visibleDevices = {"cuda:GPU-B"};
+  BOOST_CHECK(!decodeNativeProviderOfferV4(issue(true).capabilityFieldValue)
+                .values.contains("compute_benchmark_v1"));
+  telemetry.resources.visibleDevices = {"cuda:GPU-A"};
+  BOOST_CHECK(decodeNativeProviderOfferV4(issue(true).capabilityFieldValue)
+                .values.at("compute_benchmark_v1").front() == row);
+}
+
 BOOST_AUTO_TEST_CASE(CpuThrottledRatioRidesTheOfferAsAnOptionalResourceFact)
 {
   Fixture f;

@@ -4883,6 +4883,18 @@ def test_provider_native_launch_passes_cache_and_exact_transport_parameters(
         {'selection-provisioned': False, 'require-execution-lease': True})
     with pytest.raises(parser.DeploymentConfigError, match='selection-provisioned execution'):
         parser.load_deployment(write_config(base, static))
+    (base / 'suite').mkdir()
+    (base / 'suite' / 'suite.json').write_bytes(b'{}')
+    (base / 'measurements').mkdir(mode=0o700)
+    params = provider['parameters']
+    params['compute-benchmark'] = 'suite'
+    with pytest.raises(parser.DeploymentConfigError, match='requires a suite'):
+        parser.load_deployment(write_config(base, config))
+    params['compute-benchmark-store'] = 'measurements'
+    params['compute-benchmark-digest'] = 'sha256:' + '0' * 64
+    with pytest.raises(parser.DeploymentConfigError, match='suite digest mismatch'):
+        parser.load_deployment(write_config(base, config))
+    params['compute-benchmark-digest'] = 'sha256:' + hashlib.sha256(b'{}').hexdigest()
     native = parser.load_deployment(write_config(base, config))
     cluster = importlib.import_module('_spec217_ops.cluster')
     directory = base / 'native-inputs'
@@ -4890,6 +4902,9 @@ def test_provider_native_launch_passes_cache_and_exact_transport_parameters(
     state = {'boot_id': uuid.uuid4().hex, 'configuration_sha256': 'a' * 64}
     argv, _ = cluster._native_launch(native, native['actors'][-1], directory, state)
     assert argv[argv.index('--ack-threads') + 1] == '0'
+    assert argv[argv.index('--compute-benchmark') + 1] == str(base / 'suite')
+    assert argv[argv.index('--compute-benchmark-store') + 1] == str(base / 'measurements')
+    assert argv[argv.index('--compute-benchmark-digest') + 1] == params['compute-benchmark-digest']
     assert argv[argv.index('--artifact-cache-entries') + 1] == '2'
     assert '--tensor-on-demand' in argv
     assert argv[argv.index('--tensor-auth') + 1] == 'ecdsa-manifest'

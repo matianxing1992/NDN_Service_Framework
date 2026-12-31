@@ -226,6 +226,57 @@ resourceValue(const ProviderResourceSnapshot& resources)
   return row;
 }
 
+void
+validateComputeBenchmarks(const NativeJson& rows, const NativeJson& resources)
+{
+  if (!rows.is_array() || rows.empty() || rows.size() > 16 ||
+      !resources.is_object() || !resources.contains("limits"))
+    throw std::invalid_argument("invalid compute benchmark set");
+  std::string previous;
+  for (const auto& row : rows) {
+    requireKeys(row, {"device", "device_digest", "backend", "threads", "cpu_millicores",
+                      "config_digest", "measurement_id", "suite_digest", "measured_at_ms",
+                      "expires_at_ms", "score_ms", "parts_ms"});
+    const auto device = required<std::string>(row, "device");
+    const auto backend = required<std::string>(row, "backend");
+    const auto measured = required<std::uint64_t>(row, "measured_at_ms");
+    const auto expires = required<std::uint64_t>(row, "expires_at_ms");
+    const auto threads = required<std::uint64_t>(row, "threads");
+    const auto cpu = required<std::uint64_t>(row, "cpu_millicores");
+    const auto score = required<double>(row, "score_ms");
+    const auto& parts = row.at("parts_ms");
+    if (device <= previous || !measured || expires <= measured ||
+        expires - measured > 86400000 || !threads || threads > 4096 ||
+        cpu < 1000 * threads || cpu != resources.at("limits").at("cpu_millicores") ||
+        !(score > 0 && score <= 15000) || !parts.is_array() || parts.size() != 5)
+      throw std::invalid_argument("invalid compute benchmark");
+    previous = device;
+    for (const auto* field : {"config_digest", "measurement_id", "suite_digest"}) {
+      if (!isDigest(required<std::string>(row, field)))
+        throw std::invalid_argument("invalid compute benchmark digest");
+    }
+    if (device == "cpu") {
+      if (backend != "onnxruntime-cpu" || row.contains("device_digest"))
+        throw std::invalid_argument("compute benchmark CPU mismatch");
+    }
+    else {
+      const auto id = required<std::string>(row, "device_digest");
+      const auto& devices = resources.at("visible_devices");
+      if (backend != "onnxruntime-cuda" || threads != 1 || devices.size() != 1 ||
+          device != "cuda:0" || id != nativePlanningDigest(devices.front().get<std::string>()))
+        throw std::invalid_argument("compute benchmark GPU mismatch");
+    }
+    double sum = 0;
+    for (const auto& part : parts) {
+      if (!part.is_number() || !(part.get<double>() > 0 && part.get<double>() <= 15000))
+        throw std::invalid_argument("invalid compute benchmark duration");
+      sum += part.get<double>();
+    }
+    if (std::abs(sum - score) > 0.00001)
+      throw std::invalid_argument("compute benchmark total mismatch");
+  }
+}
+
 NativeJson
 capacityValue(const ProviderRoleWorkerSnapshot& capacity)
 {
@@ -1200,7 +1251,9 @@ makeNativeProviderObservationAckHandlerV4(
       }
       phaseStarted = detail::nativePhaseStarted();
       const auto v4 = issueNativeProviderOfferV4(
-        payload, config, telemetry, nowMs, linkRows, residency);
+        payload, config, telemetry, nowMs, linkRows, residency,
+        request.getRequestCapabilities().hasField(NATIVE_COMPUTE_BENCHMARK_V1) &&
+        request.getRequestCapabilities().getField(NATIVE_COMPUTE_BENCHMARK_V1) == "optional");
       detail::logNativeWorkPhase(context.requestId, "ack_offer_issue", phaseStarted);
       if (v4) {
         std::optional<std::string> offerRef;
@@ -1257,7 +1310,8 @@ issueNativeProviderOfferV4(const std::vector<std::uint8_t>& requestPayload,
                            const NativeProviderTelemetrySnapshot& telemetry,
                            std::uint64_t nowMs,
                            const std::vector<NativeJson>& linkObservations,
-                           const NativeProviderResidencySnapshotV4& residency)
+                           const NativeProviderResidencySnapshotV4& residency,
+                           bool benchmarkRequested)
 {
   if (!isCanonicalName(config.provider) || !isCanonicalName(config.service) ||
       config.bootEpoch.empty() || !isDigest(config.signerKeyId) || !config.signDigest ||
@@ -1491,6 +1545,22 @@ issueNativeProviderOfferV4(const std::vector<std::uint8_t>& requestPayload,
   if (haveCapacity)
     validateCapacityValue(offer.at("capacity"));
 
+  if (benchmarkRequested && haveResources && !config.computeBenchmarks.empty()) {
+    NativeJson scores = NativeJson::array();
+    for (const auto& row : config.computeBenchmarks) {
+      if (row.at("measured_at_ms") <= nowMs && row.at("expires_at_ms") > nowMs &&
+          row.at("cpu_millicores") == resources.limits.cpuMillicores &&
+          (row.at("device") == "cpu" ||
+           (resources.visibleDevices.size() == 1 &&
+            row.at("device_digest") == nativePlanningDigest(resources.visibleDevices.front()))))
+        scores.push_back(row);
+    }
+    if (!scores.empty()) {
+      validateComputeBenchmarks(scores, offer.at("resources"));
+      offer["compute_benchmark_v1"] = std::move(scores);
+    }
+  }
+
   std::vector<std::string> wires;
   std::size_t primaryLinkRowCount = 0;
   bool linkRowsTruncated = observationsTruncated;
@@ -1546,6 +1616,8 @@ issueNativeProviderOfferV4(const std::vector<std::uint8_t>& requestPayload,
       }
       wires.push_back(wire);
     }
+    // Preserve the original offer as the first fallback, including all network rows.
+    if (offer.erase("compute_benchmark_v1")) continue;
     if (!rows.empty()) {
       rows.pop_back();
       linkRowsTruncated = true;
@@ -1591,7 +1663,7 @@ decodeNativeProviderOfferV4(const std::string& wire)
     "capacity_state", "capacity", "queue_depth", "estimated_wait_ms",
     "estimated_wait_bound_ms", "residency_state",
     "residency", "observations_truncated", "link_observations", "signer_key_id", "signature",
-    "training"});
+    "training", "compute_benchmark_v1"});
   if (value.contains("training"))
     throw std::invalid_argument("V4 Provider offer cannot carry a training block");
   if (required<std::string>(value, "schema") != "DI_PLACEMENT_V4" ||
@@ -1714,6 +1786,8 @@ decodeNativeProviderOfferV4(const std::string& wire)
     previous = &row;
   }
 
+  if (value.contains("compute_benchmark_v1"))
+    validateComputeBenchmarks(value.at("compute_benchmark_v1"), value.at("resources"));
   result.offerDigest = nativePlanningDigest(canonicalOfferWithoutSignature(wire, result.signature));
   result.values = std::move(value);
   return result;

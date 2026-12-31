@@ -21,6 +21,7 @@ class OnnxRuntimeSessionCache;
 class NativeProtectedPlaintextCache;
 class NativePersistentRecipeResidencyIndex;
 
+inline constexpr char NATIVE_COMPUTE_BENCHMARK_V1[] = "DI_COMPUTE_BENCHMARK_V1";
 inline constexpr char NATIVE_PROVIDER_OFFER_V4_FIELD[] =
   "ndnsf.di.placement.v4";
 /** Optional transport declaration covered by the enclosing Core ACK signature. */
@@ -54,6 +55,8 @@ struct NativeProviderOfferV4Config
   bool segmentManifestEnabled = true;
   /** Optional conservative wait bound per queued item, in milliseconds. */
   double queueWaitBoundMsPerItem = 0.0;
+  /** Immutable local timings. No measurement is performed during ACK processing. */
+  std::vector<NativeJson> computeBenchmarks;
 };
 
 struct NativeProviderOfferV4Decision
@@ -177,6 +180,7 @@ issueNativeProviderOfferV4(const std::vector<std::uint8_t>& requestPayload,
                            const NativeProviderTelemetrySnapshot& telemetry,
                            std::uint64_t nowMs,
                            const std::vector<NativeJson>& linkObservations = {},
-                           const NativeProviderResidencySnapshotV4& residency = {});
+                           const NativeProviderResidencySnapshotV4& residency = {},
+                           bool benchmarkRequested = false);
 
 } // namespace ndnsf::di

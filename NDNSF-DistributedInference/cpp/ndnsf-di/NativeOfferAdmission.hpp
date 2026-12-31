@@ -71,6 +71,8 @@ struct NativeOfferBindingContext {
   std::shared_ptr<const NativeStoredModelAcquisition> storedAcquisition;
   /** Authenticated training request projection and sealed plan for admission. */
   std::optional<NativeTrainingDiscoveryV1> trainingDiscovery;
+  /** Local record of the capability actually sent with this attempt. */
+  bool computeBenchmarkRequested = false;
   std::optional<NativeTrainingPlanV1> trainingPlan;
 };
 /** Only the admission owner constructs verified observations; no lease authority. */

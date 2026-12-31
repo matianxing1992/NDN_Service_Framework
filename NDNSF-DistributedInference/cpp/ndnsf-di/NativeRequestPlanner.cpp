@@ -513,6 +513,7 @@ bool sameOfferBindingContext(const NativeOfferBindingContext& left,
     left.storedAcquisition == right.storedAcquisition &&
     left.candidateArtifacts == right.candidateArtifacts &&
     left.candidateProviders == right.candidateProviders &&
+    left.computeBenchmarkRequested == right.computeBenchmarkRequested &&
     left.probeScopeDigest == right.probeScopeDigest &&
     left.allowedRttPairs == right.allowedRttPairs &&
     left.allowedGoodputEdges == right.allowedGoodputEdges &&
@@ -2144,9 +2145,20 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
         const bool matched = calibration->sourceDigest == model.contentDigest &&
           calibration->precision == model.precision &&
           calibration->quantization == model.quantizationSubtype;
-        const auto compute = timing->computeFor(
-          profile.provider, useCuda ? 1 : threads, request.inputTokens, request.generatedTokens,
-          matched ? snapshot.value("captured_at_ms", 0ULL) : 0);
+        const auto computeAt = [&] (const auto& bucket) {
+          const auto cost = bucket.computeFor(
+            profile.provider, useCuda ? 1 : threads, request.inputTokens, request.generatedTokens,
+            matched ? snapshot.value("captured_at_ms", 0ULL) : 0, &row, profile.deviceId);
+          if (cost.fromBenchmark && isRuntimeEvidenceEnabled()) {
+            logRuntimeEvidence("NDNSF_DI_COMPUTE_SCALE provider=" + profile.provider +
+              " device=" + profile.deviceId + " prefill=" + std::to_string(cost.prefillMultiplier) +
+              " decode=" + std::to_string(cost.decodeMultiplier) +
+              " base_prefill=" + std::to_string(bucket.prefillMsPerLayer) +
+              " base_decode=" + std::to_string(bucket.decodeMsPerLayer));
+          }
+          return cost;
+        };
+        const auto compute = computeAt(*timing);
         profile.prefillMsPerLayer = compute.prefillMsPerLayer * multiplier;
         profile.decodeMsPerLayer = compute.decodeMsPerLayer * multiplier;
         if (compute.observedAtMs && isRuntimeEvidenceEnabled()) {
@@ -2166,8 +2178,9 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
             const double degMult = useCuda ? 1.0 :
               static_cast<double>(degTiming->threads) / scale;
             NativeJointDegreeTiming dt;
-            dt.prefillMsPerLayer = degTiming->prefillMsPerLayer * degMult;
-            dt.decodeMsPerLayer = degTiming->decodeMsPerLayer * degMult;
+            const auto perRank = computeAt(*degTiming);
+            dt.prefillMsPerLayer = perRank.prefillMsPerLayer * degMult;
+            dt.decodeMsPerLayer = perRank.decodeMsPerLayer * degMult;
             dt.coldMs = degTiming->coldMs;
             dt.assembledMs = degTiming->assembledMs;
             dt.warmMs = degTiming->warmMs;
@@ -2456,6 +2469,7 @@ NativePlannedRequest planNativeRequestImpl(
   context.probeScopeDigest = encoded.probeScopeDigest;
   context.requesterIdentity = encoded.requesterIdentity;
   context.trainingDiscovery = encoded.trainingDiscovery;
+  context.computeBenchmarkRequested = encoded.computeBenchmarkRequested;
   context.requireResourceEvidence = runtime.requireResourceEvidence;
   context.allowedRttPairs = encoded.allowedRttPairs;
   context.allowedGoodputEdges = encoded.allowedGoodputEdges;

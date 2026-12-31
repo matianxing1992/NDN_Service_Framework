@@ -1349,6 +1349,7 @@ def _translate_native(config, by_kind, resolve):
                 "tensor-segment-bytes",
                 "statistics-file",
                 "cache-compatibility-source-dir", "experiment-shared-model",
+                "compute-benchmark", "compute-benchmark-digest", "compute-benchmark-store",
                 "gguf-chat-runtime-config",
                 "allow-selection-generation-options", "sample-kv-state-values",
                 "capture-ort-profiles",
@@ -1430,6 +1431,31 @@ def _translate_native(config, by_kind, resolve):
                         or parameters.get("execution-policy") == "LEGACY_READY_SET_V1"):
                     _fail("provider.parameters.selection-provisioned",
                           "requires role-free startup with data-driven execution")
+            compute_keys = {"compute-benchmark", "compute-benchmark-digest", "compute-benchmark-store"}
+            if compute_keys.intersection(parameters):
+                field = "provider.parameters.compute-benchmark"
+                gpu = actor["resources"]["gpu_devices"]
+                backend = parameters.get("offer-backend", "onnxruntime-cpu")
+                if (not compute_keys <= parameters.keys() or not parameters.get("selection-provisioned")
+                        or (backend, len(gpu)) not in (("onnxruntime-cpu", 0),
+                                                       ("onnxruntime-cuda", 1))):
+                    _fail(field, "requires a suite, digest and store for a role-free ONNX device")
+                expected = _string(parameters["compute-benchmark-digest"], field)
+                if not DIGEST.fullmatch(expected):
+                    _fail(field, "invalid benchmark digest")
+                paths(parameters, ("compute-benchmark", "compute-benchmark-store"),
+                      "provider.parameters", directory=True)
+                root = Path(parameters["compute-benchmark"])
+                store = Path(parameters["compute-benchmark-store"])
+                if root == store:
+                    _fail(field, "store must be separate from the suite")
+                if local:
+                    source_file = Path(resolve(str(root / "suite.json"), field, exists=True))
+                    if (source_file.stat().st_size > 8192 or
+                            "sha256:" + _digest_file(source_file) != expected):
+                        _fail(field, "benchmark suite digest mismatch")
+                    if store.stat().st_mode & 0o077 or not os.access(store, os.W_OK):
+                        _fail(field, "benchmark store must be private and writable")
             if "tensor-auth" in parameters:
                 auth = parameters["tensor-auth"]
                 if auth not in ("hmac-salt", "rsa", "ecdsa", "rsa-manifest", "ecdsa-manifest"):

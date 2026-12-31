@@ -4235,6 +4235,8 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           !operation->encodedRequest->candidateArtifactSetDigest.empty() &&
           !operation->encodedRequest->recovery) {
         capabilities.setField("DI_PLACEMENT_V4", "optional");
+        capabilities.setField(NATIVE_COMPUTE_BENCHMARK_V1, "optional");
+        operation->encodedRequest->computeBenchmarkRequested = true;
       }
       const auto streamEvent = [operation, sourceAttempt](const ndn::Buffer& bytes) {
         bool overflow = false;

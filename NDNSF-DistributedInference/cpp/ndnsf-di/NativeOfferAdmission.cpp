@@ -434,6 +434,8 @@ NativeAdmittedOfferV4 NativeOfferAdmission::verifyV4Impl(
   if (decodeCache) decoded = decodeCache->decode(wire);
   else fresh = decodeNativeProviderOfferV4(wire);
   const auto& offer = decoded ? *decoded : *fresh;
+  require(context.computeBenchmarkRequested || !offer.values.contains("compute_benchmark_v1"),
+          "DI_UNREQUESTED_COMPUTE_BENCHMARK");
   if (offerReference) {
     require(offer.bootEpoch == offerReference->bootEpoch,
             "DI_NATIVE_V4_OFFER_REFERENCE_BOOT_MISMATCH");

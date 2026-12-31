@@ -1064,6 +1064,35 @@ BOOST_AUTO_TEST_CASE(CalibrationV2ThreeStateAndV1BackwardCompatibility)
   BOOST_CHECK_EQUAL(bucket->computeFor("/test/a", 4, 4, 8, 101).observedAtMs, 0U);
   BOOST_CHECK_EQUAL(bucket->computeFor("/test/a", 4, 4, 4, 99).observedAtMs, 0U);
   BOOST_CHECK_EQUAL(bucket->computeFor("/test/a", 4, 4, 4, 200).observedAtMs, 0U);
+  auto benchmarkProfile = named;
+  auto& ref = benchmarkProfile["rows"][1]["benchmark_reference_v1"];
+  ref = {{"suite_digest", digest}, {"score_ms", 400.0},
+         {"prefill_beta", 1.0}, {"decode_beta", 0.5}};
+  const auto profile = NativePlacementCalibration::parse(benchmarkProfile);
+  const auto* corrected = profile.timingFor(1, 4);
+  BOOST_REQUIRE(corrected);
+  NativeJson row = {{"device", "cpu"}, {"threads", 4}, {"suite_digest", digest},
+                    {"score_ms", 100.0}, {"measured_at_ms", 90}, {"expires_at_ms", 300}};
+  NativeJson observed = {{"provider", "/test/a"}, {"captured_at_ms", 100},
+                         {"expires_at_ms", 500},
+                         {"values", {{"compute_benchmark_v1", NativeJson::array({row})}}}};
+  const auto predicted = [&] (unsigned at, const std::string& device = "cpu") {
+    return corrected->computeFor("/test/a", 4, 4, 4, at, &observed, device);
+  };
+  BOOST_CHECK(!predicted(100).fromBenchmark);
+  BOOST_CHECK_EQUAL(predicted(100).prefillMsPerLayer, 0.9);
+  BOOST_CHECK(predicted(200).fromBenchmark);
+  BOOST_CHECK_CLOSE(predicted(200).prefillMsPerLayer, 0.3, 0.00001);
+  BOOST_CHECK_CLOSE(predicted(200).decodeMsPerLayer, 0.3, 0.00001);
+  BOOST_CHECK(!predicted(200, "cuda:0").fromBenchmark);
+  BOOST_CHECK(!predicted(300).fromBenchmark);
+  BOOST_CHECK_EQUAL(predicted(300).decodeMsPerLayer, 0.6);
+  BOOST_CHECK_EQUAL(corrected->coldMs, 45.0);
+  BOOST_CHECK(!bucket->computeFor("/test/a", 4, 4, 4, 200, &observed, "cpu").fromBenchmark);
+  observed["values"]["compute_benchmark_v1"][0]["suite_digest"] = nativePlanningDigest("other");
+  BOOST_CHECK(!predicted(200).fromBenchmark);
+  ref["score_ms"] = 0;
+  BOOST_CHECK_THROW(NativePlacementCalibration::parse(benchmarkProfile), std::invalid_argument);
   samples.push_back(samples.front());
   BOOST_CHECK_THROW(NativePlacementCalibration::parse(named), std::invalid_argument);
   samples.erase(1);

@@ -262,6 +262,8 @@ def decision_network(log, turn, *, devices=None, repo=None):
                 resources={p: o["values"]["resources"] for p, o in offers.items()},
                 offers={p: dict(boot=o["boot_epoch"], digest=o.get("offer_digest"),
                                 expires_at_ms=o.get("expires_at_ms"),
+                                **({"compute_benchmark_v1": o["values"]["compute_benchmark_v1"]}
+                                   if "compute_benchmark_v1" in o["values"] else {}),
                                 devices=devices[p]["devices"] if devices is not None else None,
                                 **{k: o["values"].get(k) for k in (
                                     "capacity_state", "capacity", "residency_state", "residency",

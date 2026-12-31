@@ -73,6 +73,9 @@ struct NativePlacementCalibration
     double decodeMsPerLayer = 0;
     std::uint64_t observedAtMs = 0;
     std::uint64_t expiresAtMs = 0;
+    double prefillMultiplier = 1;
+    double decodeMultiplier = 1;
+    bool fromBenchmark = false;
   };
 
   struct Timing
@@ -97,10 +100,17 @@ struct NativePlacementCalibration
     /** Local observations indexed by exact ACK name and generation shape. */
     std::map<std::tuple<std::string, std::uint64_t, std::uint64_t>, Compute> providerCompute;
 
+    /** Validated, backend- and degree-specific reference. Absent means shadow only. */
+    std::string benchmarkSuite;
+    double referenceScoreMs = 0;
+    double prefillExponent = 0;
+    double decodeExponent = 0;
+
     Compute
     computeFor(const std::string& provider, std::uint64_t providerThreads,
                std::uint64_t inputTokens, std::uint64_t generatedTokens,
-               std::uint64_t atMs) const;
+               std::uint64_t atMs, const NativeJson* offer = nullptr,
+               const std::string& device = {}) const;
   };
 
   std::string schema;

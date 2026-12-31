@@ -3034,7 +3034,9 @@ NativePlacementCalibration::Timing::computeFor(const std::string& provider,
                                                std::uint64_t providerThreads,
                                                std::uint64_t inputTokens,
                                                std::uint64_t generatedTokens,
-                                               std::uint64_t atMs) const
+                                               std::uint64_t atMs,
+                                               const NativeJson* offer,
+                                               const std::string& device) const
 {
   if (threads == providerThreads && !providerCompute.empty()) {
     const auto it = providerCompute.find({provider, inputTokens, generatedTokens});
@@ -3042,7 +3044,27 @@ NativePlacementCalibration::Timing::computeFor(const std::string& provider,
         atMs < it->second.expiresAtMs)
       return it->second;
   }
-  return {prefillMsPerLayer, decodeMsPerLayer};
+  Compute base{prefillMsPerLayer, decodeMsPerLayer};
+  if (!offer || benchmarkSuite.empty() || !atMs || threads != providerThreads ||
+      offer->value("provider", std::string{}) != provider ||
+      offer->value("captured_at_ms", 0ULL) > atMs || offer->value("expires_at_ms", 0ULL) <= atMs ||
+      !offer->contains("values") || !offer->at("values").contains("compute_benchmark_v1"))
+    return base;
+  for (const auto& row : offer->at("values").at("compute_benchmark_v1")) {
+    if (row.at("device") != device || row.at("threads") != threads ||
+        row.at("suite_digest") != benchmarkSuite || row.at("measured_at_ms") > atMs ||
+        row.at("expires_at_ms") <= atMs)
+      continue;
+    const auto ratio = row.at("score_ms").get<double>() / referenceScoreMs;
+    const auto prefill = std::pow(ratio, prefillExponent);
+    const auto decode = std::pow(ratio, decodeExponent);
+    if (!(prefill > 0 && decode > 0) || !std::isfinite(prefill * prefillMsPerLayer) ||
+        !std::isfinite(decode * decodeMsPerLayer))
+      return base;
+    return {prefillMsPerLayer * prefill, decodeMsPerLayer * decode, 0, 0,
+            prefill, decode, true};
+  }
+  return base;
 }
 
 const NativePlacementCalibration::Timing*
@@ -3117,7 +3139,8 @@ NativePlacementCalibration::parse(const NativeJson& value)
       static const std::set<std::string> required{"degree", "threads", "samples", "cold_ms",
         "assembled_ms", "warm_ms", "prefill_ms_per_layer", "decode_ms_per_layer"};
       static const std::set<std::string> optional{
-        "embedding_ms", "head_ms", "tp_sync_ms", "pipeline_cold_ms", "provider_compute"};
+        "embedding_ms", "head_ms", "tp_sync_ms", "pipeline_cold_ms", "provider_compute",
+        "benchmark_reference_v1"};
       if (row.size() < required.size() || row.size() > required.size() + optional.size())
         throw std::invalid_argument("invalid or duplicate placement calibration row");
       for (auto it = row.begin(); it != row.end(); ++it)
@@ -3138,6 +3161,21 @@ NativePlacementCalibration::parse(const NativeJson& value)
       timing.prefillMsPerLayer = time(row.at("prefill_ms_per_layer"));
       timing.decodeMsPerLayer = time(row.at("decode_ms_per_layer"));
       timing.threads = threads;
+      if (row.contains("benchmark_reference_v1")) {
+        const auto& ref = row.at("benchmark_reference_v1");
+        if (!ref.is_object() || ref.size() != 4 ||
+            (rowBackend != "onnxruntime-cpu" && rowBackend != "onnxruntime-cuda") ||
+            !ref.contains("suite_digest") || !ref.at("suite_digest").is_string() ||
+            !digest(ref.at("suite_digest").get<std::string>()) || !ref.contains("score_ms") ||
+            !ref.contains("prefill_beta") || !ref.contains("decode_beta"))
+          throw std::invalid_argument("invalid compute benchmark reference");
+        timing.benchmarkSuite = ref.at("suite_digest").get<std::string>();
+        timing.referenceScoreMs = time(ref.at("score_ms"));
+        timing.prefillExponent = time(ref.at("prefill_beta"));
+        timing.decodeExponent = time(ref.at("decode_beta"));
+        if (!(timing.referenceScoreMs > 0 && timing.referenceScoreMs <= 15000))
+          throw std::invalid_argument("invalid compute benchmark reference duration");
+      }
       if (row.contains("provider_compute")) {
         const auto& samples = row.at("provider_compute");
         const bool backendAllowed = allowHeteroCompute
@@ -3832,7 +3870,8 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
               v2Role.timing = v2Timing;
               v2Role.compute = v2Timing->computeFor(
                 choice.provider, providerThreads, control->costInput->inputTokens,
-                control->costInput->generatedTokens, snapshot.value("captured_at_ms", 0ULL));
+                control->costInput->generatedTokens, snapshot.value("captured_at_ms", 0ULL),
+                offerIt->second, choice.device);
               v2Role.prepareMs = tierPrepare + acquisitionMs.value_or(0.0);
               v2Role.cpuMultiplier = isCudaChoice ? 1.0 :
                 static_cast<double>(v2Timing->threads) / quotaScale;
@@ -3919,7 +3958,14 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         costRow["effective_cpu_scale"] = v2Role.providerThreads != 0 ?
           NativeJson(v2Role.quotaScale) : NativeJson(nullptr);
         costRow["cpu_time_multiplier"] = NativeJson(v2Role.cpuMultiplier);
-        if (v2Role.compute.observedAtMs) {
+        if (v2Role.compute.fromBenchmark) {
+          costRow["compute_source"] = "ACK_MEASURED";
+          costRow["prefill_multiplier"] = v2Role.compute.prefillMultiplier;
+          costRow["decode_multiplier"] = v2Role.compute.decodeMultiplier;
+          costRow["base_prefill_ms_per_layer"] = v2Timing->prefillMsPerLayer;
+          costRow["base_decode_ms_per_layer"] = v2Timing->decodeMsPerLayer;
+        }
+        if (v2Role.compute.observedAtMs || v2Role.compute.fromBenchmark) {
           costRow["compute_observed_at_ms"] = v2Role.compute.observedAtMs;
           costRow["prefill_ms_per_layer"] = v2Role.compute.prefillMsPerLayer;
           costRow["decode_ms_per_layer"] = v2Role.compute.decodeMsPerLayer;

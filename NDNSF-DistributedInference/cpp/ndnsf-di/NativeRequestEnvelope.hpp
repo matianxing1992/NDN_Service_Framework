@@ -88,6 +88,8 @@ struct NativeEncodedRequest
   std::optional<std::vector<std::uint8_t>> discoveryPayload;
   std::optional<NativeTrainingRequestBinding> training;
   std::optional<NativeTrainingDiscoveryV1> trainingDiscovery;
+  /** Local record of the capability actually sent with this attempt. */
+  bool computeBenchmarkRequested = false;
   /** Encoded training program material of a training request. It is protected
    *  request input: it is never projected into a discovery summary or an ACK. */
   std::optional<std::string> trainingProgramMaterial;
