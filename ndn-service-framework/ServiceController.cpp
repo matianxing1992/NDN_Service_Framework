@@ -7,7 +7,12 @@
 #include "HybridMessageCrypto.hpp"
 #include "ProducerDataNaming.hpp"
 #include "ProducerSignerPolicy.hpp"
-#include "CertificateBootstrap.hpp"
+#include "detail/enrollment.hpp"
+
+#ifdef NDNSF_WITH_LP_BOOTSTRAP
+#include <lp-bootstrap/certificate-bootstrap.hpp>
+#include <lp-bootstrap/issuer.hpp>
+#endif
 #include "detail/controller-version-floor.hpp"
 #include "utils.hpp"
 
@@ -200,6 +205,7 @@ sha256FileDigest(const std::string& path)
   return "sha256:" + digest.toString();
 }
 
+#ifdef NDNSF_WITH_LP_BOOTSTRAP
 std::string
 makeBootstrapToken(size_t length)
 {
@@ -215,6 +221,7 @@ makeBootstrapToken(size_t length)
   }
   return token;
 }
+#endif
 
 ndn::Block
 encryptWireBytesWithContentKeyForCertificate(const ndn::security::Certificate& cert,
@@ -254,23 +261,6 @@ stripTrailingParametersDigest(ndn::Name name)
     name = name.getPrefix(-1);
   }
   return name;
-}
-
-ndn::Block
-makeCertificateBootstrapProofData(const CertificateBootstrapRequest& request)
-{
-  ndn::Block block(bootstrap_tlv::CertificateBootstrapProofData);
-  block.push_back(request.identity.wireEncode());
-  block.push_back(ndn::makeStringBlock(tlv::TokenType, request.token));
-  ndn::Block certBlock(bootstrap_tlv::CertificateRequest);
-  certBlock.push_back(request.certificateRequest.wireEncode());
-  certBlock.encode();
-  block.push_back(certBlock);
-  block.push_back(ndn::makeBinaryBlock(bootstrap_tlv::ProofNonce,
-                                       request.proofNonce.begin(),
-                                       request.proofNonce.end()));
-  block.encode();
-  return block;
 }
 
 std::string
@@ -2024,12 +2014,54 @@ void ServiceController::setControllerPrefix(const ndn::Name& prefix)
 }
 
 void
+detail::checkEnrollmentOption(const std::string& value)
+{
+#ifndef NDNSF_WITH_LP_BOOTSTRAP
+  if (!value.empty()) {
+    throw std::invalid_argument("Use a provisioned identity or build with --with-lp-bootstrap");
+  }
+#endif
+}
+
+ndn::security::Certificate
+detail::enroll(ndn::Face& face, ndn::KeyChain& keys, const ndn::Name& authority,
+               const ndn::Name& identity, const ndn::Name& subject, const std::string& token)
+{
+#ifdef NDNSF_WITH_LP_BOOTSTRAP
+  return lp_bootstrap::ensureControllerSignedCertificate(face, keys, authority, identity,
+                                                        subject, token);
+#else
+  throw std::invalid_argument("Token enrollment requires --with-lp-bootstrap");
+#endif
+}
+
+#ifdef NDNSF_WITH_LP_BOOTSTRAP
+struct ServiceController::Enrollment
+{
+  struct Entry
+  {
+    std::string token;
+    std::string role;
+  };
+
+  std::map<std::string, Entry> tokens;
+  std::map<std::string, ndn::security::Certificate> issued;
+};
+#endif
+
+void
 ServiceController::setBootstrapTokenFile(const std::string& path)
 {
   if (m_isRegistered) {
     throw std::logic_error("Cannot change bootstrap token file after start()");
   }
-  loadBootstrapTokenFile(path);
+  detail::checkEnrollmentOption(path);
+#ifdef NDNSF_WITH_LP_BOOTSTRAP
+  if (!path.empty()) {
+    m_enrollment = std::make_shared<Enrollment>();
+    loadBootstrapTokenFile(path);
+  }
+#endif
 }
 
 void
@@ -2355,7 +2387,7 @@ bool ServiceController::extractEntityAfterPrefix(const ndn::Name& interestName,
 
 bool ServiceController::admitControlQuery(const ndn::Interest& interest, const std::string& operation)
 {
-  if (m_abeRotationPending && operation != "CERTBOOTSTRAP")
+  if (m_abeRotationPending && !(m_enrollment && operation == "CERTBOOTSTRAP"))
     return false;
   if (!parseControlRpcName(interest, m_controllerPrefix, operation) ||
       !controlNonceExpiry(m_controllerPrefix, interest) ||
@@ -2665,9 +2697,6 @@ void ServiceController::registerInterestHandlers()
   m_prefixPolicyStatus = m_controllerPrefix;
   m_prefixPolicyStatus.append("NDNSF").append("RPC").append("POLICY-STATUS");
 
-  m_prefixCertificateBootstrap = m_controllerPrefix;
-  m_prefixCertificateBootstrap.append("NDNSF").append("RPC").append("CERTBOOTSTRAP");
-
   m_registrationState = std::make_shared<RegistrationState>();
   const auto onRegistered = [state = m_registrationState](const ndn::Name&) {
     --state->pending;
@@ -2733,11 +2762,14 @@ void ServiceController::registerInterestHandlers()
       this->onPolicyStatusInterest(f, i);
     });
 
-  registerFilter(
-    m_prefixCertificateBootstrap,
-    [this](const ndn::InterestFilter& f, const ndn::Interest& i) {
-      this->onCertificateBootstrapInterest(f, i);
-    });
+#ifdef NDNSF_WITH_LP_BOOTSTRAP
+  if (m_enrollment) {
+    registerFilter(ndn::Name(m_controllerPrefix).append("NDNSF").append("RPC").append("CERTBOOTSTRAP"),
+      [this](const ndn::InterestFilter& f, const ndn::Interest& i) {
+        this->onCertificateBootstrapInterest(f, i);
+      });
+  }
+#endif
 
   NDN_LOG_INFO("ServiceController listening on:\n"
             << "  " << m_prefixServiceAccess 
@@ -2745,8 +2777,7 @@ void ServiceController::registerInterestHandlers()
             << "  " << m_prefixUserPermissions 
             << "  " << m_prefixProviderPermissions
             << "  " << m_prefixPolicyManifest
-            << "  " << m_prefixPolicyStatus
-            << "  " << m_prefixCertificateBootstrap);
+            << "  " << m_prefixPolicyStatus);
 
   m_isRegistered = true;
 }
@@ -2881,13 +2912,14 @@ ServiceController::buildPolicyManifest() const
 ndn::security::Certificate
 ServiceController::getTargetIdentityCertificate(const ndn::Name& targetIdentity)
 {
-  if (auto issued = m_bootstrapIssuedCertificates.find(targetIdentity.toUri(ndn::name::UriFormat::CANONICAL));
-      issued != m_bootstrapIssuedCertificates.end()) {
-    // Permission responses are encrypted with the identity's RSA key even
-    // when the runtime uses a separate ECDSA signing certificate.  Bootstrap
-    // may have issued either certificate type, so normalize it to RSA here.
-    return getRsaEncryptionCertificateOrThrow(m_keyChain, issued->second);
+#ifdef NDNSF_WITH_LP_BOOTSTRAP
+  if (m_enrollment) {
+    auto issued = m_enrollment->issued.find(targetIdentity.toUri(ndn::name::UriFormat::CANONICAL));
+    if (issued != m_enrollment->issued.end()) {
+      return getRsaEncryptionCertificateOrThrow(m_keyChain, issued->second);
+    }
   }
+#endif
 
   ndn::security::Certificate cert;
   try {
@@ -2914,6 +2946,7 @@ ServiceController::getTargetIdentityCertificate(const ndn::Name& targetIdentity)
   return getRsaEncryptionCertificateOrThrow(m_keyChain, cert);
 }
 
+#ifdef NDNSF_WITH_LP_BOOTSTRAP
 void
 ServiceController::generateBootstrapTokenFile(const std::string& path) const
 {
@@ -2998,7 +3031,7 @@ ServiceController::loadBootstrapTokenFile(const std::string& path)
       if (identityName.empty() || token.empty()) {
         throw std::runtime_error("empty identity or token");
       }
-      m_bootstrapTokens[identityName.toUri(ndn::name::UriFormat::CANONICAL)] = BootstrapTokenEntry{token, role};
+      m_enrollment->tokens[identityName.toUri(ndn::name::UriFormat::CANONICAL)] = Enrollment::Entry{token, role};
     }
     catch (const std::exception& e) {
       throw std::runtime_error("Invalid bootstrap token file entry " + path +
@@ -3007,34 +3040,9 @@ ServiceController::loadBootstrapTokenFile(const std::string& path)
   }
 
   NDN_LOG_INFO("NDNSF_CERT_BOOTSTRAP_TOKEN_FILE path=" << path
-               << " entries=" << m_bootstrapTokens.size());
+               << " entries=" << m_enrollment->tokens.size());
 }
-
-void
-ServiceController::sendCertificateBootstrapResponse(const ndn::Interest& interest,
-                                                    bool status,
-                                                    const std::string& message,
-                                                    const ndn::security::Certificate* issuedCertificate)
-{
-  try {
-  CertificateBootstrapResponse response;
-  response.status = status;
-  response.message = message;
-  if (issuedCertificate != nullptr) {
-    response.issuedCertificate = *issuedCertificate;
-    response.hasIssuedCertificate = true;
-  }
-
-  ndn::Data data(interest.getName());
-  data.setFreshnessPeriod(ndn::time::milliseconds(0));
-  data.setContent(response.wireEncode());
-  m_keyChain.sign(data, ndn::security::signingByCertificate(m_aaCert));
-  publishOriginalControlReply(interest, data);
-  }
-  catch (const std::exception& error) {
-    NDN_LOG_ERROR("Certificate bootstrap reply failed: " << error.what());
-  }
-}
+#endif
 
 // ===================== Signer cert extraction =====================
 
@@ -3504,87 +3512,50 @@ ServiceController::onPolicyStatusInterest(const ndn::InterestFilter&,
   }
 }
 
+#ifdef NDNSF_WITH_LP_BOOTSTRAP
 void
 ServiceController::onCertificateBootstrapInterest(const ndn::InterestFilter&,
                                                   const ndn::Interest& interest)
 {
-  if (!hasGenerationWriter()) return;
-  if (!admitControlQuery(interest, "CERTBOOTSTRAP")) return;
-  if (serveOriginalControlReply(interest)) return;
-  std::string targetUri;
-  try {
-    const auto params = interest.getApplicationParameters();
-    EncryptedCertificateBootstrapRequest encrypted;
-    if (!params.isValid() || !encrypted.wireDecode(params)) {
-      sendCertificateBootstrapResponse(interest, false, "encrypted bootstrap request required", nullptr);
-      return;
-    }
-    const auto request = decryptCertificateBootstrapRequestWithKeyChain(encrypted, m_keyChain);
-    const auto targetIdentity = request.identity;
-    if (targetIdentity.empty()) {
-      sendCertificateBootstrapResponse(interest, false, "empty bootstrap subject", nullptr); return;
-    }
-    targetUri = targetIdentity.toUri(ndn::name::UriFormat::CANONICAL);
-    const auto tokenIt = m_bootstrapTokens.find(targetUri);
-    if (tokenIt == m_bootstrapTokens.end()) {
-      sendCertificateBootstrapResponse(interest, false, "no bootstrap token configured for subject", nullptr);
-      return;
-    }
-    const auto& tokenEntry = tokenIt->second;
-    const bool encryptedRequest = true;
-
-    if (request.token != tokenEntry.token) {
-      NDN_LOG_WARN("NDNSF_CERT_BOOTSTRAP_REFUSED identity=" << targetUri
-                   << " reason=token-mismatch");
-      sendCertificateBootstrapResponse(interest, false, "bootstrap token mismatch", nullptr);
-      return;
-    }
-
-    if (request.certificateRequest.getIdentity() != targetIdentity) {
-      NDN_LOG_WARN("NDNSF_CERT_BOOTSTRAP_REFUSED identity=" << targetUri
-                   << " reason=request-identity-mismatch"
-                   << " certIdentity=" << request.certificateRequest.getIdentity());
-      sendCertificateBootstrapResponse(interest, false, "certificate request identity mismatch", nullptr);
-      return;
-    }
-
-    if (request.proofNonce.empty() || request.proofSignature.empty()) {
-      NDN_LOG_WARN("NDNSF_CERT_BOOTSTRAP_REFUSED identity=" << targetUri
-                   << " reason=missing-proof");
-      sendCertificateBootstrapResponse(interest, false, "certificate bootstrap proof missing", nullptr);
-      return;
-    }
-
-    auto proofData = makeCertificateBootstrapProofData(request);
-    proofData.encode();
-    if (!ndn::security::verifySignature(
-          ndn::InputBuffers{ndn::span<const uint8_t>(proofData.data(), proofData.size())},
-          bufferToSpan(request.proofSignature),
-          request.certificateRequest.getPublicKey())) {
-      NDN_LOG_WARN("NDNSF_CERT_BOOTSTRAP_REFUSED identity=" << targetUri
-                   << " reason=request-proof-invalid");
-      sendCertificateBootstrapResponse(interest, false, "certificate bootstrap proof invalid", nullptr);
-      return;
-    }
-
-    auto issued = m_keyChain.makeCertificate(
-      request.certificateRequest,
-      ndn::security::SigningInfo(ndn::security::SigningInfo::SIGNER_TYPE_ID,
-                                 m_controllerPrefix));
-    m_bootstrapIssuedCertificates[targetUri] = issued;
-
-    NDN_LOG_INFO("NDNSF_CERT_BOOTSTRAP_ISSUED identity=" << targetUri
-                 << " cert=" << issued.getName().toUri(ndn::name::UriFormat::CANONICAL)
-                 << " role=" << tokenEntry.role
-                 << " encryptedRequest=" << (encryptedRequest ? "true" : "false")
-                 << " requesterProof=true");
-    sendCertificateBootstrapResponse(interest, true, "issued", &issued);
+  if (!hasGenerationWriter() || !m_enrollment ||
+      !admitControlQuery(interest, "CERTBOOTSTRAP") || serveOriginalControlReply(interest)) {
+    return;
   }
-  catch (const std::exception& e) {
-    NDN_LOG_ERROR("NDNSF_CERT_BOOTSTRAP_REFUSED identity=" << targetUri
-                  << " reason=exception error=" << e.what());
-    sendCertificateBootstrapResponse(interest, false, e.what(), nullptr);
+  try {
+    std::string requested;
+    lp_bootstrap::Issuer issuer(m_keyChain, m_aaCert,
+      [this, &requested] (const ndn::Name& subject) -> std::optional<lp_bootstrap::Issuer::Credential> {
+        requested = subject.toUri(ndn::name::UriFormat::CANONICAL);
+        auto it = m_enrollment->tokens.find(requested);
+        if (it == m_enrollment->tokens.end()) {
+          return std::nullopt;
+        }
+        return lp_bootstrap::Issuer::Credential{it->second.token, {}};
+      });
+    const auto data = issuer.issue(interest);
+    lp_bootstrap::CertificateBootstrapResponse result;
+    if (!result.wireDecode(data.getContent())) {
+      throw std::runtime_error("invalid issuer response");
+    }
+    publishOriginalControlReply(interest, data);
+    if (result.status) {
+      const auto& cert = result.issuedCertificate;
+      const auto uri = cert.getIdentity().toUri(ndn::name::UriFormat::CANONICAL);
+      m_enrollment->issued[uri] = cert;
+      NDN_LOG_INFO("NDNSF_CERT_BOOTSTRAP_ISSUED identity=" << uri
+                   << " cert=" << cert.getName().toUri()
+                   << " role=" << m_enrollment->tokens.at(uri).role
+                   << " encryptedRequest=true requesterProof=true");
+    }
+    else {
+      NDN_LOG_WARN("NDNSF_CERT_BOOTSTRAP_REFUSED identity=" << requested
+                   << " reason=" << result.message);
+    }
+  }
+  catch (const std::exception& error) {
+    NDN_LOG_ERROR("Certificate bootstrap reply failed: " << error.what());
   }
 }
+#endif
 
 } // namespace ndn_service_framework

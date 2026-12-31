@@ -1,5 +1,5 @@
 #include "ServiceUser.hpp"
-#include "CertificateBootstrap.hpp"
+#include "controller-signer.hpp"
 #include "detail/controller-lease-budget.hpp"
 #include "detail/controller-version-floor.hpp"
 #include "detail/TargetedRequestRouting.hpp"

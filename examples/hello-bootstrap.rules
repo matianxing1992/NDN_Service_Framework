@@ -1,0 +1,21 @@
+; Only this compatibility fixture lets the pinned Controller certify HELLO peers.
+rule
+{
+  id "Controller-issued HELLO actor certificates"
+  for data
+  filter
+  {
+    type name
+    regex "^<example><hello><provider|user><KEY><><><>$"
+  }
+  checker
+  {
+    type customized
+    sig-type rsa-sha256
+    key-locator
+    {
+      type name
+      regex "^<example><hello><controller><KEY><>{1,3}$"
+    }
+  }
+}

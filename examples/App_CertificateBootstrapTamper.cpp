@@ -1,5 +1,7 @@
 #include "ndn-service-framework/CertificateBootstrap.hpp"
 #include "ndn-service-framework/NDNSFMessages.hpp"
+#include "ndn-service-framework/utils.hpp"
+#include <ndn-cxx/security/verification-helpers.hpp>
 
 #include <ndn-cxx/encoding/block-helpers.hpp>
 #include <ndn-cxx/face.hpp>
@@ -133,12 +135,16 @@ main(int argc, char** argv)
     auto controllerCert = getControllerCertificate(keyChain, controllerPrefix);
     auto encryptedRequest = encryptCertificateBootstrapRequestForCertificate(request, controllerCert);
 
-    ndn::Interest interest(makeCertificateBootstrapName(controllerPrefix, identity));
+    const auto parameters = encryptedRequest.wireEncode();
+    ndn::Interest interest(makeControlRpcName(controllerPrefix, "CERTBOOTSTRAP", parameters,
+                                              makeControlQueryNonce()));
     interest.setMustBeFresh(true);
     interest.setCanBePrefix(false);
     interest.setInterestLifetime(ndn::time::milliseconds(5000));
-    interest.setApplicationParameters(encryptedRequest.wireEncode());
-    keyChain.sign(interest, ndn::security::signingByIdentity(identity));
+    interest.setApplicationParameters(parameters);
+    auto signing = ndn::security::signingByIdentity(identity);
+    signing.setSignedInterestFormat(ndn::security::SignedInterestFormat::V03);
+    keyChain.sign(interest, signing);
 
     bool done = false;
     bool matched = false;
@@ -148,7 +154,9 @@ main(int argc, char** argv)
       interest,
       [&] (const ndn::Interest&, const ndn::Data& data) {
         CertificateBootstrapResponse response;
-        if (response.wireDecode(data.getContent())) {
+        if (data.getName() == interest.getName() &&
+            ndn::security::verifySignature(data, controllerCert) &&
+            response.wireDecode(data.getContent())) {
           message = response.message;
           matched = (response.status == validRequest) &&
                     message.find(expected) != std::string::npos;

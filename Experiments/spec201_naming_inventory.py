@@ -132,10 +132,10 @@ def naming_inventory(root: Path):
         "Repo packet index/backend/catalog operation state", "naming-transparent-repo", repository,
         "original-and-embedded", "Stored wire unchanged; management payloads use Repo-owned paper RESPONSE.")
     add("C10", ["Certificates / NAC", "Local IDs/cache keys", "ndn-svs Sync/StateVector"],
-        "CertificatePublisher/CertificateBootstrap/Controller; standard library; N/A local IDs",
+        "CertificatePublisher/Controller; standard library; N/A local IDs",
         "standard credential/protocol consumer", "issuer/subject delegated namespace authorization",
         "original certificate/NAC/library owner", "naming-control-authorization",
-        [core + "CertificatePublisher.cpp", core + "CertificateBootstrap.cpp", core + "ServiceController.cpp"],
+        [core + "CertificatePublisher.cpp", core + "ServiceController.cpp"],
         "standard-or-local", "Preserve library grammar; no blanket namespace exemption.")
     add("C12", ["Sync multicast / producer Data best-route"],
         "both actual model launcher prefix-role wiring", "NFD strategy/FIB readback",

@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -u
+umask 077
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 tmpdir="$(mktemp -d /tmp/ndnsf-python-token-cert-bootstrap.XXXXXX)"
-nfd_started="false"
+source "${repo_root}/examples/common_regression.sh"
 controller_pid=""
 provider_pid=""
 
@@ -16,51 +17,32 @@ cleanup() {
     kill "${controller_pid}" 2>/dev/null || true
     wait "${controller_pid}" 2>/dev/null || true
   fi
-  if [[ "${nfd_started}" == "true" ]]; then
-    nfd-stop >/dev/null 2>&1 || true
-  fi
+  ndnsf_stop_nfd_if_started
 }
 trap cleanup EXIT
 
 cd "${repo_root}"
-export LD_LIBRARY_PATH="${repo_root}/build:${LD_LIBRARY_PATH:-}"
-export PYTHONPATH="${repo_root}/pythonWrapper:${repo_root}:${PYTHONPATH:-}"
 export PYTHONDONTWRITEBYTECODE=1
 export HOME="${tmpdir}/home"
 export NDNSF_CONFIG="${tmpdir}/ndnsf.conf"
 export NDNSF_SESSION_BASE="$(( $(date +%s) + $$ ))"
-export NDN_LOG="${NDN_LOG:-ndn_service_framework.*=INFO}"
+export NDN_LOG="${NDN_LOG:-ndn_service_framework.*=INFO:lp_bootstrap.*=INFO}"
 mkdir -p "${HOME}"
 
-if ! pgrep -x nfd >/dev/null 2>&1; then
-  nfd-start >"${tmpdir}/nfd.log" 2>&1
-  nfd_started="true"
-  sleep 2
-fi
+ndnsf_prepare_hello_bootstrap "$tmpdir" || exit 1
+ndnsf_start_nfd_if_needed "${tmpdir}/nfd.log" || exit 1
 
 python3 examples/python_token_certificate_bootstrap_smoke.py --role controller \
   >"${tmpdir}/controller.log" 2>&1 &
 controller_pid=$!
 
-deadline=$((SECONDS + 15))
-while (( SECONDS < deadline )); do
-  if grep -q "ServiceController listening on:" "${tmpdir}/controller.log" 2>/dev/null; then
-    break
-  fi
-  sleep 0.1
-done
+ndnsf_wait_for_log "${tmpdir}/controller.log" "PYTHON_CONTROLLER_READY" 20 || exit 1
 
 python3 examples/python_token_certificate_bootstrap_smoke.py --role provider \
   >"${tmpdir}/provider.log" 2>&1 &
 provider_pid=$!
 
-deadline=$((SECONDS + 20))
-while (( SECONDS < deadline )); do
-  if grep -q "Provider .* registered service /HELLO" "${tmpdir}/provider.log" 2>/dev/null; then
-    break
-  fi
-  sleep 0.1
-done
+ndnsf_wait_for_log "${tmpdir}/provider.log" "PYTHON_PROVIDER_READY" 20 || exit 1
 
 timeout 30s python3 examples/python_token_certificate_bootstrap_smoke.py \
   --role user --label PYTHON_TOKEN_BOOTSTRAP_FIRST_REQUEST \
@@ -73,7 +55,7 @@ timeout 30s python3 examples/python_token_certificate_bootstrap_smoke.py \
 reuse_status=$?
 sleep 1
 
-user_issued_count=$(grep -c "NDNSF_CERT_BOOTSTRAP_ISSUED identity=/example/hello/user" \
+user_issued_count=$(grep -c "NDNSF_CERT_BOOTSTRAP_ISSUED identity=/8=example/8=hello/8=user" \
   "${tmpdir}/controller.log" || true)
 
 echo "tmpdir=${tmpdir}"
@@ -101,8 +83,8 @@ fi
 if [[ "${first_status}" -eq 0 ]] &&
    [[ "${reuse_status}" -eq 0 ]] &&
    [[ "${user_issued_count}" -eq 1 ]] &&
-   grep -q "NDNSF_CERT_BOOTSTRAP_ISSUED identity=/example/hello/provider" "${tmpdir}/controller.log" &&
-   grep -q "NDNSF_CERT_BOOTSTRAP_ISSUED identity=/example/hello/user" "${tmpdir}/controller.log" &&
+   grep -q "NDNSF_CERT_BOOTSTRAP_ISSUED identity=/8=example/8=hello/8=provider" "${tmpdir}/controller.log" &&
+   grep -q "NDNSF_CERT_BOOTSTRAP_ISSUED identity=/8=example/8=hello/8=user" "${tmpdir}/controller.log" &&
    grep -q "NDNSF_CERT_BOOTSTRAP_INSTALLED identity=/example/hello/provider" "${tmpdir}/provider.log" &&
    grep -q "NDNSF_CERT_BOOTSTRAP_INSTALLED identity=/example/hello/user" "${tmpdir}/user.log" &&
    grep -q "NDNSF_CERT_BOOTSTRAP_REUSED identity=/example/hello/user" "${tmpdir}/user-reuse.log" &&
