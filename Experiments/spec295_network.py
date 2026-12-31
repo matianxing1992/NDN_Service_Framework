@@ -117,6 +117,31 @@ def site_record(folder, topology, *, boot, config_digest):
                 directions=directions)
 
 
+def direction_rows(site):
+    """Flatten a verified site without combining opposite directions or counter epochs."""
+    for edge in site["directions"]:
+        target = edge["target"]
+        for interval in edge["intervals"]:
+            before = edge["observations"][interval["start"]]
+            after = edge["observations"][interval["end"]]
+            opts = before["options"]
+            delay = opts.get("delay", {})
+            switched = interval["start"] == "switch"
+            yield dict(
+                boot=site["boot_id"], topology_digest=site["topology_digest"],
+                src=target["from"], dst=target["to"], device=before["dev"],
+                src_address=edge["interfaces"][0], dst_address=edge["interfaces"][1],
+                start_ns=before["observed_ns"], end_ns=after["observed_ns"],
+                target_mbps=target.get("next_mbps", target["mbps"]) if switched else target["mbps"],
+                target_delay_us=target["delay_us"], target_jitter_us=target.get("jitter_us", 0),
+                target_loss_pct=target.get("loss_percent", 0),
+                tc_mbps=opts["rate"]["rate"] / 125000, tc_limit_packets=opts["limit"],
+                tc_delay_us=delay.get("delay", 0) * 1e6, tc_jitter_us=delay.get("jitter", 0) * 1e6,
+                tc_loss_pct=opts.get("loss-random", {}).get("loss", 0) * 100,
+                qlen_start=before["qlen"], qlen_end=after["qlen"],
+                backlog_start=before["backlog"], backlog_end=after["backlog"], **interval)
+
+
 def decision_network(log, turn, *, devices=None):
     """Read only the exact pre-draw snapshot, never the experiment's hidden topology."""
     rid = turn["request_id"]

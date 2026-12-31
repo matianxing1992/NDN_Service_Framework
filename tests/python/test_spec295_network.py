@@ -134,3 +134,20 @@ def test_counters_use_one_stable_gateway_face_and_allow_peer_shutdown():
     sites["local"]["forwarding"]["after"] = frame(1)
     with pytest.raises(ValueError, match="GATEWAY_RESET"):
         network.gateway_record(sites, uplink)
+
+
+def test_direction_rows_keep_tc_rounding_and_switch_epochs(tmp_path):
+    topo, signature = fixture(tmp_path)
+    site = network.site_record(tmp_path, topo, boot="boot", config_digest=signature)
+    rows = list(network.direction_rows(site))
+    assert [(r["src"], r["dst"], r["bytes"]) for r in rows] == [("a", "b", 6), ("b", "a", 6)]
+    assert rows[0]["target_delay_us"] == 50 and rows[0]["tc_delay_us"] == pytest.approx(49)
+    assert rows[0]["tc_loss_pct"] == 1 and rows[0]["tc_mbps"] == 1000
+    edge = site["directions"][0]
+    edge["target"]["next_mbps"] = 100
+    edge["observations"]["switch"] = dict(edge["observations"]["initial"], options={
+        "rate": {"rate": 12500000}, "limit": 4096})
+    edge["intervals"][0]["start"] = "switch"
+    rows = list(network.direction_rows(site))
+    assert [r["target_mbps"] for r in rows] == [100, 1000]
+    assert [r["tc_mbps"] for r in rows] == [100, 1000]
