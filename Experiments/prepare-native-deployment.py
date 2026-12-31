@@ -263,14 +263,15 @@ def policy_text(identities, network, provider_roles, *, selection_providers=()):
                      if "repo" in identities else [])
     def rule(kind, identity, services):
         return "{}-policy {{ for {} allow {{ {} }} }}".format(kind, identity, "\n".join(services))
-    providers = [rule("provider", identities["repo"], repo_services)] if repo_services else []
+    probe = ["/NDNSF/Network/Probe/v1"]
+    providers = [rule("provider", identities["repo"], repo_services + probe)] if repo_services else []
     providers.append(rule("provider", identities["authority"], [network["artifact_service"]]))
     lease_services = ["/Inference/Control/Lease"]
     for actor in provider_roles:
         providers.append(rule("provider", identities[actor], [network["service"]] +
-            ["/NDNSF/Network/Probe/v1"] + (lease_services if actor in selection_providers else [])))
+            probe + (lease_services if actor in selection_providers else [])))
     users = [rule("user", identities["requester"], repo_services + [
-        network["service"], network["artifact_service"], "/NDNSF/Network/Probe/v1"] +
+        network["service"], network["artifact_service"]] + probe +
         (lease_services if selection_providers else []))]
     if repo_services:
         users += [rule("user", identities[actor], repo_services) for actor in provider_roles]

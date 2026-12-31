@@ -698,7 +698,25 @@ BOOST_AUTO_TEST_CASE(TargetedPlacementMeasurementUsesOnlyRequestedProviderEdge)
   auto probeRegistration = observerProvider.addScopedTargetedService(
     probeService, std::move(handler));
   auto targetMeasurementHandler =
-    ndnsf::di::makeNativePlacementMeasurementTargetedHandler(targetProvider);
+    ndnsf::di::makeNativePlacementMeasurementSourceHandler(targetProvider);
+  // The source may authorize the observer below but cannot initiate outbound
+  // measurements or expose its history as an observer.
+  const auto reverse = makePlacementProbeCall(requester, target, observer, service, roster);
+  for (const auto* action : {"measure", "cache"}) {
+    const auto bytes = reverse.request.getPayload();
+    auto json = ndnsf::di::nativeParseJson(std::string(bytes.begin(), bytes.end()));
+    json["action"] = action;
+    const auto wire = ndnsf::di::nativeCanonicalJson(json);
+    auto request = reverse.request;
+    ndn::Buffer payload(reinterpret_cast<const uint8_t*>(wire.data()), wire.size());
+    request.setPayload(payload, payload.size());
+    std::optional<ResponseMessage> denied;
+    targetMeasurementHandler(requester, target, probeService, ndn::Name("/probe/source-only"),
+                             request, [&](ResponseMessage value) { denied = std::move(value); });
+    BOOST_REQUIRE(denied);
+    BOOST_CHECK(!denied->getStatus());
+    BOOST_CHECK_EQUAL(denied->getErrorInfo(), "measurement source accepts authorization only");
+  }
   std::atomic<std::size_t> targetTargetedHandlerCallCount{0};
   ServiceProvider::AsyncTargetedRequestHandler targetHandler =
     [measurementHandler = std::move(targetMeasurementHandler),

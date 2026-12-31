@@ -2637,12 +2637,12 @@ makeLeaseRouter(const std::shared_ptr<HostState>& host)
 
 } // namespace
 
-ServiceProvider::AsyncTargetedRequestHandler
-makeNativePlacementMeasurementTargetedHandler(ServiceProvider& provider)
+static ServiceProvider::AsyncTargetedRequestHandler
+makePlacementMeasurementHandler(ServiceProvider& provider, bool sourceOnly)
 {
   // Shared across all requesters of this registration, never across Provider boots.
   auto budget = std::make_shared<detail::PlacementRefreshBudget>();
-  return [&provider, budget](const ndn::Name& requesterIdentity,
+  return [&provider, budget, sourceOnly](const ndn::Name& requesterIdentity,
                      const ndn::Name& providerName,
                      const ndn::Name& serviceName,
                      const ndn::Name&,
@@ -2677,6 +2677,10 @@ makeNativePlacementMeasurementTargetedHandler(ServiceProvider& provider)
         "rtt_pairs", "goodput_edges", "measurement_kinds", "deadline_ms",
         "intent_nonce", "scope_digest"});
       const auto action = readPlacementProbeString(decoded, "action");
+      if (sourceOnly && action != "authorize") {
+        fail("measurement source accepts authorization only");
+        return;
+      }
       if (action != "authorize" && action != "measure" && action != "cache") {
         throw std::invalid_argument("unsupported placement probe action");
       }
@@ -2980,6 +2984,18 @@ makeNativePlacementMeasurementTargetedHandler(ServiceProvider& provider)
       fail("invalid placement probe request");
     }
   };
+}
+
+ServiceProvider::AsyncTargetedRequestHandler
+makeNativePlacementMeasurementTargetedHandler(ServiceProvider& provider)
+{
+  return makePlacementMeasurementHandler(provider, false);
+}
+
+ServiceProvider::AsyncTargetedRequestHandler
+makeNativePlacementMeasurementSourceHandler(ServiceProvider& provider)
+{
+  return makePlacementMeasurementHandler(provider, true);
 }
 
 NativeServiceRegistration::NativeServiceRegistration(std::shared_ptr<State> state,

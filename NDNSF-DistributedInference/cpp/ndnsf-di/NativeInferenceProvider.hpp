@@ -153,6 +153,11 @@ ndn_service_framework::ServiceProvider::AsyncTargetedRequestHandler
 makeNativePlacementMeasurementTargetedHandler(
   ndn_service_framework::ServiceProvider& provider);
 
+/** Register a measurement source that can authorize incoming probes only. */
+ndn_service_framework::ServiceProvider::AsyncTargetedRequestHandler
+makeNativePlacementMeasurementSourceHandler(
+  ndn_service_framework::ServiceProvider& provider);
+
 // Move-only per-service registration handle. close() is idempotent: it first
 // raises the target's draining fence (the fixed lease entry rejects new
 // Prepare/Commit/Renew while Abort/Release keep routing), then closes the
