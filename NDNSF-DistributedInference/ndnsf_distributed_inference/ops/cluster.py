@@ -328,6 +328,8 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
             argv += ['--' + option, str(value)]
     elif kind in ('requester', 'artifact-authority'):
         native = dict(config['requester' if kind == 'requester' else 'artifact_authority'])
+        if kind == 'requester' and 'large_data_ims_limit' in native.get('limits', {}):
+            env['NDNSF_REQUEST_LARGE_IMS_LIMIT'] = str(native['limits']['large_data_ims_limit'])
         # The native applications require their schema marker in the written config.
         native.setdefault('schema', 'ndnsf-di-native-requester-v1'
                           if kind == 'requester' else 'ndnsf-di-native-authority-v1')

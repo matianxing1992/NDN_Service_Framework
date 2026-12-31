@@ -1769,6 +1769,10 @@ def _translate_requester(requester, network, security, controller, requester_ide
     if mode not in ('source', 'publish-stored', 'stored', 'source-cache'):
         _fail('requester.model_input.mode', 'expected source, publish-stored, stored or source-cache')
     limits = _object(requester.get('limits', {}), 'requester.limits')
+    if 'large_data_ims_limit' in limits:
+        field = 'requester.limits.large_data_ims_limit'
+        if _integer(limits['large_data_ims_limit'], field) > 1000000:
+            _fail(field, 'exceeds 1000000 packets')
     if 'publication_ms' in limits:
         field = 'requester.limits.publication_ms'
         if _integer(limits['publication_ms'], field) > 86400000:

@@ -5225,6 +5225,42 @@ def test_cluster_native_launch_uses_isolated_env_and_only_this_providers_key(
         assert '--core-work-timeout-ms' not in other_argv
 
 
+@pytest.mark.parametrize('limit', [None, 1, 141893, 1000000])
+def test_requester_large_data_ims_limit_is_scoped(ops, deployment, monkeypatch, limit):
+    parser, _ = ops
+    root, config = deployment
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({'/test/p0': 'key.pem', '/test/p1': 'key.pem'}))
+    for actor in config['actors']:
+        if actor['kind'] == 'provider':
+            actor['parameters'] = {
+                'grant-authority-public-key': 'key.pem', 'recipient-key-map': 'recipients.json'}
+    if limit is not None:
+        config['requester'].setdefault('limits', {})['large_data_ims_limit'] = limit
+    native = parser.load_deployment(write_config(root, config))
+    directory = root / 'native-inputs'
+    directory.mkdir()
+    state = {'boot_id': uuid.uuid4().hex, 'configuration_sha256': 'a' * 64}
+    key = 'NDNSF_REQUEST_LARGE_IMS_LIMIT'
+    monkeypatch.setenv(key, '123')
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    for actor in native['actors']:
+        _, env = cluster._native_launch(native, actor, directory, state)
+        if actor['kind'] == 'requester' and limit is not None:
+            assert env[key] == str(limit)
+        else:
+            assert key not in env
+
+
+@pytest.mark.parametrize('limit', [0, -1, True, 1.0, '141893', None, 1000001])
+def test_requester_large_data_ims_limit_rejects_invalid_values(ops, deployment, limit):
+    parser, _ = ops
+    root, config = deployment
+    config['requester'].setdefault('limits', {})['large_data_ims_limit'] = limit
+    with pytest.raises(parser.DeploymentConfigError, match=r'requester\.limits\.large_data_ims_limit'):
+        parser.load_deployment(write_config(root, config))
+
+
 @pytest.mark.parametrize('budget', [100, 30000, 600000])
 def test_provider_core_work_timeout_validation_is_read_only(ops, deployment, budget):
     parser, _ = ops
