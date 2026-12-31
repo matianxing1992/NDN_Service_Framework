@@ -117,7 +117,7 @@ def site_record(folder, topology, *, boot, config_digest):
                 directions=directions)
 
 
-def decision_network(log, turn):
+def decision_network(log, turn, *, devices=None):
     """Read only the exact pre-draw snapshot, never the experiment's hidden topology."""
     rid = turn["request_id"]
     lines = [line for line in log.splitlines()
@@ -129,6 +129,9 @@ def decision_network(log, turn):
            "sha256:" + hashlib.sha256(wire[:end].encode()).hexdigest() == turn["snapshot_digest"],
            "INPUT_DIGEST")
     offers = {o["provider"]: o for o in snap["provider_offers"]}
+    if devices is not None:
+        _check(all(p in devices and str(devices[p]["boot"]) == str(o["boot_epoch"])
+                   for p, o in offers.items()), "DEVICE_BOOT")
     paths = {(a, b): dict(src=a, dst=b, rtt=[], goodput=[]) for a in offers for b in offers if a != b}
     for observation in snap["eligible_link_observations"]:
         row = observation["row"]
@@ -146,6 +149,13 @@ def decision_network(log, turn):
     return dict(request_id=rid, snapshot_digest=turn["snapshot_digest"],
                 captured_at_ms=snap["captured_at_ms"], roster=snap["provider_roster"],
                 resources={p: o["values"]["resources"] for p, o in offers.items()},
+                offers={p: dict(boot=o["boot_epoch"], digest=o.get("offer_digest"),
+                                expires_at_ms=o.get("expires_at_ms"),
+                                devices=devices[p]["devices"] if devices is not None else None,
+                                **{k: o["values"].get(k) for k in (
+                                    "capacity_state", "capacity", "residency_state", "residency",
+                                    "queue_depth", "estimated_wait_ms", "observations_truncated")})
+                        for p, o in offers.items()},
                 requester_samples=snap["requester_provider_samples"],
                 paths=list(paths.values()), observations=snap["eligible_link_observations"],
                 excluded=snap["ineligible_link_observation_count"])
@@ -180,7 +190,7 @@ def gateway_record(sites, uplink):
                 physical_capacity_mbps=None, scope="NFD_FORWARDING_SNAPSHOTS")
 
 
-def bind_network(record, sites, log, *, uplink=None):
+def bind_network(record, sites, log, *, uplink=None, verified=None):
     """Bind each outcome to its own network, even when successive runs share a design."""
     _check(sites.keys() == record["boots"].keys() == record["config"].keys()
            and all(site["boot_id"] == record["boots"][key] and
@@ -197,8 +207,18 @@ def bind_network(record, sites, log, *, uplink=None):
         graph["gateway"] = gateway_record(sites, uplink)
     graph["request_inputs"] = {}
     turns = []
-    for turn in record["turns"]:
-        inputs = decision_network(log, turn)
+    if verified is not None:
+        _check(len(verified) == len(record["turns"]), "VERIFIED_COUNT")
+    for index, turn in enumerate(record["turns"]):
+        devices = None
+        if verified is not None:
+            result = verified[index]
+            _check(result["requestId"] == turn["request_id"] and
+                   result["planDigest"] == turn["plan"] and result["elapsedMs"] == turn["elapsed_ms"]
+                   and result["sample"]["snapshot_digest"] == turn["snapshot_digest"], "VERIFIED")
+            devices = result["offers"]
+            turn = dict(turn, execution=result["roles"])
+        inputs = decision_network(log, turn, devices=devices)
         providers = {a["identity"] for site in sites.values() for a in site["actors"]
                      if a["kind"] == "provider"}
         _check(set(inputs["roster"]) == providers, "PROVIDERS")
@@ -248,7 +268,7 @@ def joined_attempt(folder, local_evidence, peer_evidence, local_topology):
         sites[name] = site_record(directory, topo, boot=up["boot_id"],
                                   config_digest=check["configuration_digest"])
     outcome = bind_network(record, sites, (folder / "requester.log").read_text(),
-                           uplink=read("uplink"))
+                           uplink=read("uplink"), verified=read("verified")["turns"])
     verify_network(outcome)
     return outcome
 

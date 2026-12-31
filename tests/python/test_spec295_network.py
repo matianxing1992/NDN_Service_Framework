@@ -94,6 +94,13 @@ def test_bind_each_snapshot_and_separate_missing_from_zero(tmp_path):
                    turns=[turn])
     with pytest.raises(ValueError, match="DIGEST"):
         network.verify_network(attempt)
+    devices = {p: dict(boot=1, devices=[]) for p in ("/a", "/b")}
+    devices["/b"]["devices"] = [{"device": "cuda:0", "free_memory_mb": 8192}]
+    inputs = network.decision_network(log, turn, devices=devices)
+    assert inputs["offers"]["/b"]["devices"][0]["free_memory_mb"] == 8192
+    devices["/a"]["boot"] = 2
+    with pytest.raises(ValueError, match="DEVICE_BOOT"):
+        network.decision_network(log, turn, devices=devices)
     result = network.bind_network(attempt, {"local": site}, log)
     network.verify_network(result)
     inputs = result["turns"][0]["network_inputs"]
