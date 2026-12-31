@@ -487,3 +487,44 @@ def test_paired_refresh_on_installed_deployment() -> None:
             if len(providers) <= 2:
                 assert 2.4 <= period <= 3.6
     print("dispatches", len(sent), "complete pairs", len(completed))
+
+
+def test_stored_model_after_provider_restart() -> None:
+    """Check the predicted cold/warm distinction against actual material access."""
+    previous = os.environ.get("NDNSF_DI_STORED_COLD_EVIDENCE")
+    restart = os.environ.get("NDNSF_DI_STORED_RESTART_EVIDENCE")
+    if not previous or not restart:
+        pytest.skip("set the stored cold and restart evidence directories")
+    first_boot, next_boot = Path(previous), Path(restart)
+    config = json.loads((first_boot / "configuration.json").read_bytes())
+    assert config == json.loads((next_boot / "configuration.json").read_bytes())
+    repo = config["requester"]["model_input"]["repo_target"]["provider_identity"]
+    provider, = [a["identity"] for a in config["actors"] if a["kind"] == "provider"]
+    baseline, _ = _rows(first_boot, "provider-0-statistics.jsonl")
+    loaded, reused = _rows(next_boot, "provider-0-statistics.jsonl")
+    assert baseline["providerBootId"] != loaded["providerBootId"] == reused["providerBootId"]
+    assert baseline["role"] == loaded["role"] == reused["role"]
+    assert all(row["provider"] == provider and row["completionAdmitted"]
+               for row in (baseline, loaded, reused))
+    log = (next_boot / "provider-0.log").read_text()
+    assert " NDNSF_VERIFIED_FETCH " in (first_boot / "provider-0.log").read_text()
+    assert " NDNSF_VERIFIED_FETCH " not in log
+    assert any(" phase=CACHE_HIT " in line and f"requestId={loaded['requestId']} " in line
+               for line in log.splitlines())
+    actual = []
+    for line in log.splitlines():
+        if " NDNSF_NETWORK_TELEMETRY event=large_data_fetch " in line:
+            fields = dict(v.split("=", 1) for v in line.split() if "=" in v)
+            if fields.get("forwardingHint") == repo:
+                actual.append(fields["dataName"].split("/object/")[1].split("/")[0])
+    assert actual == ["business-manifest", "tokenizer"] * 2
+    lines = (next_boot / "requester.log").read_text().splitlines()
+    for row, tier in ((loaded, "ASSEMBLED"), (reused, "EXACT_LOADED")):
+        records = [l for l in lines if f"requestId={row['requestId']} " in l]
+        placement, = (l for l in records if "PLACEMENT_DECISION " in l)
+        decision = json.loads(placement.split("decisionJson=", 1)[1])
+        assert decision["status"] == "SCORED"
+        cost, = decision["role_costs"]
+        assert cost["provider"] == provider and cost["residency_tier"] == tier
+        assert not cost.get("missing_verified_bytes") and cost.get("repo_read_ms") is None
+        assert not any(f"target={repo} " in l and "PROBE_GRANT_DISPATCH " in l for l in records)

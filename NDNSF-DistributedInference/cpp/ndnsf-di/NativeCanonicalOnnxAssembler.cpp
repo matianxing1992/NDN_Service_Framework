@@ -1356,7 +1356,20 @@ NativePersistentRecipeResidencyIndex::queryPlacementResidencyV4(
   if (!m_state->complete || m_state->pendingUpdates != 0)
     return result;
   result.complete = true;
-  for (const auto& candidate : candidateArtifacts) {
+  // record() writes the concrete seven-field identity. A transfer size
+  // is a planning input, and a portable ORT request can use either variant.
+  std::vector<NativeJson> lookups;
+  for (auto candidate : candidateArtifacts) {
+    candidate.erase("verified_bytes");
+    lookups.push_back(candidate);
+    if (candidate.at("backend") == "onnxruntime") {
+      for (const auto* variant : {"onnxruntime-cpu", "onnxruntime-cuda"}) {
+        candidate["backend"] = variant;
+        lookups.push_back(candidate);
+      }
+    }
+  }
+  for (const auto& candidate : lookups) {
     const auto indexPath = persistentResidencyIndexPath(m_state->indexRoot, candidate);
     std::error_code error;
     if (!std::filesystem::exists(indexPath, error)) {

@@ -9309,6 +9309,27 @@ BOOST_AUTO_TEST_CASE(RequestCostV2StepScheduleScoresTp4DagFast)
     BOOST_CHECK_EQUAL(role.at("repo_rate_source").get<std::string>(), "UNKNOWN");
     BOOST_CHECK(role.at("repo_read_ms").is_null());
   }
+
+  // A generic negative row must not hide a concrete resident copy.
+  paths.back()["row"]["expires_at_ms"] = 300U;
+  for (auto& offer : snapshot["provider_offers"]) {
+    auto& entries = offer["values"]["residency"];
+    auto concrete = entries;
+    for (auto& entry : entries)
+      entry["backend"] = "onnxruntime";
+    for (auto& hit : concrete) {
+      hit.erase("acquirable");
+      hit["state"] = "ASSEMBLED";
+      hit["missing_verified_bytes"] = 0U;
+      entries.push_back(hit);
+    }
+  }
+  const auto restored = decision();
+  BOOST_CHECK_CLOSE(restored.at("provider_prepare_ms").get<double>(), 50.0, 0.001);
+  for (const auto& role : restored.at("role_costs")) {
+    BOOST_CHECK_EQUAL(role.at("residency_tier").get<std::string>(), "ASSEMBLED");
+    BOOST_CHECK(!role.contains("repo_read_ms"));
+  }
 }
 
 BOOST_AUTO_TEST_CASE(MergeProbeRoundRebuildsConservativeBoundAndAdjustsBarrierRttP90)

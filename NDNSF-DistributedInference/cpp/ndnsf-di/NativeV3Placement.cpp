@@ -2605,6 +2605,8 @@ residencyPreparationMs(const NativeJson& providerOffer, const NativeSelectionRol
     return std::nullopt;
   const auto expectedDevices = choice.device == "cpu" ?
     std::vector<std::string>{} : std::vector<std::string>{choice.device};
+  // A portable cold offer may precede a hit on the chosen concrete backend.
+  const NativeJson* best = nullptr;
   for (const auto& row : values.at("residency")) {
     if (!row.is_object() || row.value("artifact_digest", std::string{}) != role.artifactDigest ||
         row.value("role", std::string{}) != role.role ||
@@ -2627,34 +2629,34 @@ residencyPreparationMs(const NativeJson& providerOffer, const NativeSelectionRol
     // The absence of a portable artifact is not tied to an execution device.
     if (devices != expectedDevices && !(acquirable && devices.empty()))
       continue;
-    if (missingBytes && acquirable && row.contains("missing_verified_bytes"))
-      *missingBytes = jsonUnsigned(row.at("missing_verified_bytes"));
     if (state == "EXACT_LOADED") {
       exactLoaded = true;
       if (tier)
         *tier = RoleResidencyTier::EXACT_LOADED;
       return 0.0;
     }
-    const auto assembly = row.contains("estimated_assembly_ms") ?
-      jsonNonnegativeNumber(row.at("estimated_assembly_ms")) : std::nullopt;
-    const auto load = row.contains("estimated_load_ms") ?
-      jsonNonnegativeNumber(row.at("estimated_load_ms")) : std::nullopt;
-    if (state == "ASSEMBLED") {
-      if (tier)
-        *tier = RoleResidencyTier::ASSEMBLED;
-      return load;
-    }
-    if (state == "CANONICAL_ONLY" || state == "KNOWN_MISS" ||
-        (state == "ABSENT_ACQUIRABLE" && row.value("acquirable", false))) {
-      if (tier)
-        *tier = RoleResidencyTier::COLD;
-      if (!assembly || !load)
-        return std::nullopt;
-      const auto sum = *assembly + *load;
-      return std::isfinite(sum) ? std::optional<double>(sum) : std::nullopt;
-    }
+    if (state == "ASSEMBLED" || (!best && (acquirable || state == "CANONICAL_ONLY" ||
+                                          state == "KNOWN_MISS")))
+      best = &row;
   }
-  return std::nullopt;
+  if (!best)
+    return std::nullopt;
+  const auto load = best->contains("estimated_load_ms") ?
+    jsonNonnegativeNumber(best->at("estimated_load_ms")) : std::nullopt;
+  if (best->at("state") == "ASSEMBLED") {
+    if (tier)
+      *tier = RoleResidencyTier::ASSEMBLED;
+    return load;
+  }
+  if (missingBytes && best->at("state") == "ABSENT_ACQUIRABLE" &&
+      best->contains("missing_verified_bytes"))
+    *missingBytes = jsonUnsigned(best->at("missing_verified_bytes"));
+  const auto assembly = best->contains("estimated_assembly_ms") ?
+    jsonNonnegativeNumber(best->at("estimated_assembly_ms")) : std::nullopt;
+  if (!assembly || !load)
+    return std::nullopt;
+  const auto sum = *assembly + *load;
+  return std::isfinite(sum) ? std::optional<double>(sum) : std::nullopt;
 }
 
 NativeJson assignmentRows(const V4BeamState& state,

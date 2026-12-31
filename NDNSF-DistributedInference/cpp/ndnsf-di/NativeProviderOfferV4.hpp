@@ -79,7 +79,9 @@ NativeProviderResidencySnapshotV4 queryNativeProviderResidencyOwnersV4(
   const NativeProviderRunnerReuseCache* runnerCache,
   const OnnxRuntimeSessionCache* sessionCache,
   const NativeProtectedPlaintextCache* protectedPlaintextCache,
-  const NativePersistentRecipeResidencyIndex* persistentRecipeIndex);
+  const NativePersistentRecipeResidencyIndex* persistentRecipeIndex,
+  const std::string& offeredBackend = {},
+  const std::vector<std::string>& offeredDevices = {});
 
 using NativeProviderResidencyQueryV4 = std::function<NativeProviderResidencySnapshotV4(
   const std::vector<NativeJson>& candidateArtifacts,

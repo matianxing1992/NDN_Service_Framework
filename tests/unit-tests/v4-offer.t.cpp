@@ -2368,6 +2368,31 @@ BOOST_AUTO_TEST_CASE(PersistentRecipeResidencyIndexUsesExactCandidatePaths)
   BOOST_CHECK_EQUAL(observed.rows.front().at("state").get<std::string>(), "ASSEMBLED");
   BOOST_CHECK_EQUAL(observed.rows.front().at("device_set")[0].get<std::string>(), "cpu");
 
+  NativePersistentRecipeResidencyIndex restarted(root);
+  auto portable = candidate;
+  portable["verified_bytes"] = 1000U;
+  for (const auto* backend : {"onnxruntime-cpu", "onnxruntime"}) {
+    portable["backend"] = backend;
+    const auto saved = restarted.queryPlacementResidencyV4({portable}, "boot-b", 6000, 7000);
+    BOOST_REQUIRE(saved.complete);
+    BOOST_REQUIRE_EQUAL(saved.rows.size(), 1U);
+    const auto& hit = saved.rows.front();
+    BOOST_CHECK_EQUAL(hit.at("backend").get<std::string>(), "onnxruntime-cpu");
+    BOOST_CHECK_EQUAL(hit.at("process_epoch").get<std::string>(), "boot-b");
+    BOOST_CHECK_EQUAL(hit.at("missing_verified_bytes").get<std::uint64_t>(), 0U);
+    BOOST_CHECK(!hit.contains("verified_bytes"));
+  }
+  for (const auto* field : {"backend", "model_manifest_digest", "protection_epoch"}) {
+    auto other = portable;
+    other[field] = std::string(field) == "backend" ? "onnxruntime-cuda" :
+      "sha256:" + std::string(64, 'e');
+    const auto miss = restarted.queryPlacementResidencyV4({other}, "boot-b", 6000, 7000);
+    BOOST_CHECK(miss.complete);
+    BOOST_CHECK(miss.rows.empty());
+  }
+  portable["verified_bytes"] = -1;
+  BOOST_CHECK(!restarted.queryPlacementResidencyV4({portable}, "boot-b", 6000, 7000).complete);
+
   std::filesystem::remove(directory / "model.onnx");
   const auto stale = index.queryPlacementResidencyV4({candidate}, "boot-a", 1000, 5000);
   BOOST_CHECK(stale.complete);
@@ -2451,6 +2476,28 @@ BOOST_AUTO_TEST_CASE(ProductionResidencyQueryRequiresEveryLiveOwner)
     &artifactCache, &runnerCache, &sessionCache, &plaintextCache, &persistentIndex);
   BOOST_CHECK(empty.known);
   BOOST_CHECK(empty.rows.empty());
+
+  auto portable = identity.candidateArtifact();
+  portable["backend"] = "onnxruntime";
+  portable["verified_bytes"] = 4096U;
+  const auto cold = [&](const std::string& backend, std::vector<std::string> devices) {
+    const auto observed = queryNativeProviderResidencyOwnersV4(
+      {portable}, "boot-a", 1000, 5000,
+      &artifactCache, &runnerCache, &sessionCache, &plaintextCache, &persistentIndex,
+      backend, devices);
+    BOOST_REQUIRE(observed.known);
+    BOOST_REQUIRE_EQUAL(observed.rows.size(), 1U);
+    return observed.rows.front();
+  };
+  const auto cpu = cold("onnxruntime-cpu", {});
+  BOOST_CHECK_EQUAL(cpu.at("backend").get<std::string>(), "onnxruntime-cpu");
+  BOOST_CHECK(cpu.at("device_set").empty());
+  const auto gpu = cold("onnxruntime-cuda", {"gpu-a"});
+  BOOST_CHECK_EQUAL(gpu.at("backend").get<std::string>(), "onnxruntime-cuda");
+  BOOST_CHECK_EQUAL(gpu.at("device_set").at(0).get<std::string>(), "gpu-a");
+  const auto multi = cold("onnxruntime-cuda", {"gpu-a", "gpu-b"});
+  BOOST_CHECK_EQUAL(multi.at("backend").get<std::string>(), "onnxruntime");
+  BOOST_CHECK(multi.at("device_set").empty());
 
   const auto unavailable = queryNativeProviderResidencyOwnersV4(
     {identity.candidateArtifact()}, "boot-a", 1000, 5000,

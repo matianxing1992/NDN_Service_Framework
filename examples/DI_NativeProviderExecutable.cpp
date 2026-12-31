@@ -2792,7 +2792,8 @@ main(int argc, char** argv)
               charge.deductFrom(sample.resources);
             return sample;
           },
-          [weakArtifactCache = std::weak_ptr<ProviderArtifactCache>(artifactCache),
+          [offeredBackend = options.offerBackend, offeredDevices = options.offerDevices,
+           weakArtifactCache = std::weak_ptr<ProviderArtifactCache>(artifactCache),
            weakRunnerCache = std::weak_ptr<NativeProviderRunnerReuseCache>(runnerReuseCache),
            weakSessionCache = std::weak_ptr<OnnxRuntimeSessionCache>(sessionCache),
            weakPlaintextCache = std::weak_ptr<NativeProtectedPlaintextCache>(
@@ -2812,7 +2813,7 @@ main(int argc, char** argv)
             return queryNativeProviderResidencyOwnersV4(
               candidateArtifacts, processEpoch, capturedAtMs, expiresAtMs,
               artifactCache.get(), runnerCache.get(), sessionCache.get(),
-              plaintextCache.get(), persistentIndex.get());
+              plaintextCache.get(), persistentIndex.get(), offeredBackend, offeredDevices);
           },
           [weakProvider = std::weak_ptr<ndn_service_framework::ServiceProvider>(provider),
            localProvider = options.providerName, providerBootId](

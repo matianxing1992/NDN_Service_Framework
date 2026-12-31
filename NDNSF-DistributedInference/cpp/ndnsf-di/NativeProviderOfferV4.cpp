@@ -832,15 +832,30 @@ queryNativeProviderResidencyOwnersV4(
   const NativeProviderRunnerReuseCache* runnerCache,
   const OnnxRuntimeSessionCache* sessionCache,
   const NativeProtectedPlaintextCache* protectedPlaintextCache,
-  const NativePersistentRecipeResidencyIndex* persistentRecipeIndex)
+  const NativePersistentRecipeResidencyIndex* persistentRecipeIndex,
+  const std::string& offeredBackend,
+  const std::vector<std::string>& offeredDevices)
 {
   std::vector<NativeProviderResidencyOwnerResultV4> owners;
   owners.reserve(5);
   if (artifactCache) {
-    const auto query = artifactCache->queryPlacementResidencyV4(
+    auto query = artifactCache->queryPlacementResidencyV4(
       candidateArtifacts, processEpoch, capturedAtMs, expiresAtMs);
+    // A portable miss and a concrete recipe hit refer to the same choice
+    // when this Provider offers one execution target. Merge on that identity.
+    if (offeredBackend == "onnxruntime-cpu" ||
+        (offeredBackend == "onnxruntime-cuda" && offeredDevices.size() == 1)) {
+      for (auto& row : query.rows) {
+        if (row.at("state") != "ABSENT_ACQUIRABLE" ||
+            !matchesNativeBackendVariant(row.at("backend").get<std::string>(), offeredBackend))
+          continue;
+        row["backend"] = offeredBackend;
+        if (offeredBackend == "onnxruntime-cuda")
+          row["device_set"] = offeredDevices;
+      }
+    }
     owners.push_back({NativeProviderResidencyOwnerV4::ProviderArtifactCache,
-                      query.complete, query.rows});
+                      query.complete, std::move(query.rows)});
   }
   else {
     owners.push_back({NativeProviderResidencyOwnerV4::ProviderArtifactCache, false, {}});
