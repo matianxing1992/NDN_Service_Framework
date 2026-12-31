@@ -53,7 +53,7 @@ struct NativeRequestRuntime
   std::shared_ptr<const NativePlacementCalibration> placementCalibration;
   NativePlacementAdvisorMode advisor = NativePlacementAdvisorMode::Off;
   std::shared_ptr<NativePlacementAdviceState> advice;
-  enum class ProbeRefresh { Off, Periodic, ShortPeriod };
+  enum class ProbeRefresh { Off, Periodic, ShortPeriod, PairedShort };
   ProbeRefresh probeRefresh = ProbeRefresh::Off;
   std::shared_ptr<const NativeAuthenticatedGrantClient> grants;
   std::shared_ptr<const detail::ConflictAdmissionConfig> conflictAdmission;
@@ -134,6 +134,14 @@ struct NativePlannedRequest
   ndn_service_framework::CollaborationPlan corePlan;
   std::string terminalProvider;
   std::map<std::string, std::string> executionLeaseBootByProvider;
+  // Only verified acquisition paths for selected cold roles. Never a lease participant.
+  struct RepoRefresh
+  {
+    std::string observer;
+    std::string source;
+    std::string sourceBoot;
+  };
+  std::vector<RepoRefresh> repoRefresh;
   std::map<std::string, std::uint32_t> onnxCpuThreadsByProvider;
   std::optional<NativeGrantLease> grantLease;
   /** Set on the first pass to suspend planning before artifact publication. */

@@ -1769,6 +1769,8 @@ NativeRequestRuntime nativeRequestRuntimeFromJson(
     runtime.probeRefresh = NativeRequestRuntime::ProbeRefresh::Periodic;
   else if (refresh == "short-period")
     runtime.probeRefresh = NativeRequestRuntime::ProbeRefresh::ShortPeriod;
+  else if (refresh == "paired-short")
+    runtime.probeRefresh = NativeRequestRuntime::ProbeRefresh::PairedShort;
   else if (refresh != "off")
     throw std::invalid_argument("unsupported placement probe refresh policy");
   runtime.contract.serviceName = readString(contract.at("service_name"), "runtime.contract.service_name");
@@ -4018,6 +4020,29 @@ NativePlannedRequest planNativeRequestImpl(
                     NATIVE_EXECUTION_LEASE_CAPABILITY) != row.capabilities.end()) {
         result.executionLeaseBootByProvider.emplace(row.provider, row.bootEpoch);
         result.onnxCpuThreadsByProvider.emplace(row.provider, row.onnxCpuThreads);
+      }
+    }
+    if (runtime.probeRefresh == NativeRequestRuntime::ProbeRefresh::PairedShort &&
+        context.placementObservationSnapshot.contains("repo_path_observations") &&
+        proposal.placementDecisionV4 && proposal.placementDecisionV4->contains("role_costs")) {
+      const auto& costs = proposal.placementDecisionV4->at("role_costs");
+      for (const auto& entry : context.placementObservationSnapshot.at("repo_path_observations")) {
+        const auto& row = entry.at("row");
+        if (row.at("kind") != "ACTIVE_PROBE_RTT")
+          continue;
+        const auto observer = row.at("src_peer").get<std::string>();
+        const auto boot = result.executionLeaseBootByProvider.find(observer);
+        if (boot == result.executionLeaseBootByProvider.end() || boot->second != row.at("src_boot_epoch"))
+          continue;
+        if (std::any_of(costs.begin(), costs.end(), [&](const NativeJson& role) {
+              return role.contains("provider") && role.at("provider") == observer &&
+                     role.contains("missing_verified_bytes") &&
+                     role.at("missing_verified_bytes").is_number_unsigned() &&
+                     role.at("missing_verified_bytes").get<std::uint64_t>() > 0;
+            })) {
+          result.repoRefresh.push_back({observer, row.at("dst_peer").get<std::string>(),
+                                       row.at("dst_boot_epoch").get<std::string>()});
+        }
       }
     }
     if (dynamicCandidates && !conversationTurn) {

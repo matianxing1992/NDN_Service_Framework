@@ -2847,12 +2847,18 @@ makePlacementMeasurementHandler(ServiceProvider& provider, bool sourceOnly)
       if (intentNonce.rfind(detail::PlacementRefreshScope::TAG, 0) == 0) {
         // The nonce in the authenticated scope commits to both selected boots.
         // A restarted endpoint must not refresh a prior operation's edge.
-        if (action == "cache" || roster.size() != 2 ||
-            rttPairs.size() + goodputEdges.size() != 1 ||
+        const bool paired = train == ndn_service_framework::NetworkProbeTrain::SHORT;
+        const bool validEdges = paired ?
+          rttPairs.size() == 1 && goodputEdges.size() == 1 &&
+          rttPairs.front().first == goodputEdges.front().second &&
+          rttPairs.front().second == goodputEdges.front().first :
+          rttPairs.size() + goodputEdges.size() == 1;
+        if (action == "cache" || roster.size() != 2 || !validEdges ||
             !detail::PlacementRefreshScope::matches(intentNonce, provider.getProviderBootEpoch(),
                                                     action == "authorize") ||
             remaining > std::chrono::milliseconds(2000) ||
-            !budget->admit(!goodputEdges.empty(), collectionStart, probeDeadline)) {
+            !(paired ? budget->admitPair(collectionStart, probeDeadline) :
+                       budget->admit(!goodputEdges.empty(), collectionStart, probeDeadline))) {
           fail("placement refresh unavailable");
           return;
         }
@@ -2962,6 +2968,7 @@ makePlacementMeasurementHandler(ServiceProvider& provider, bool sourceOnly)
       const auto providerBootEpoch = provider.getProviderBootEpoch();
       NativeJson verifiedFetch = nullptr;
       if (train == ndn_service_framework::NetworkProbeTrain::SHORT &&
+          intentNonce.rfind(detail::PlacementRefreshScope::TAG, 0) != 0 &&
           goodputEdges.size() == 1 && goodputEdges.front().second == observer) {
         const ndn::Name source(goodputEdges.front().first);
         const auto sample = provider.getVerifiedFetch(requesterIdentity, source);

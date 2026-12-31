@@ -282,7 +282,7 @@ if __name__ == '__main__':
     parser.add_argument('--fixed', type=int, nargs='+', help='Provider indices in role order')
     parser.add_argument('--rates', type=int, nargs=2, metavar=('AB', 'AC'))
     parser.add_argument('--swap', action='store_true')
-    parser.add_argument('--refresh', choices=['off', 'short-period', 'periodic'], default='off')
+    parser.add_argument('--refresh', choices=['off', 'short-period', 'periodic', 'paired-short'], default='off')
     parser.add_argument('--score', choices=['network-only', 'preparation-and-network', 'request-cost',
                                            'request-cost-v2', 'learned-cost', 'linear-rank'],
                         default=None,

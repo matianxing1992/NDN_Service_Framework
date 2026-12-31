@@ -4966,6 +4966,7 @@ def test_gguf_chat_uses_role_free_native_launch_and_local_source(ops, deployment
     ('placement_calibration', {}),
     ('require_resource_evidence', 'false'),
     ('probe_refresh', 'always'),
+    ('probe_refresh', 'paired-short'),
     ('probe_refresh', 'short-period'),  # The default fixture is a host deployment.
 ])
 def test_reject_invalid_resource_or_refresh_policy(ops, deployment, field, value):
@@ -4974,6 +4975,13 @@ def test_reject_invalid_resource_or_refresh_policy(ops, deployment, field, value
     config['requester'].setdefault('request', {})[field] = value
     with pytest.raises(parser.DeploymentConfigError, match=field):
         parser.load_deployment(write_config(root, config))
+
+
+def test_paired_refresh_on_minindn(ops, minindn_deployment):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config['requester'].setdefault('request', {})['probe_refresh'] = 'paired-short'
+    parser.load_deployment(write_config(root, config))
 
 
 @pytest.mark.parametrize('constraint', [None, 'fixed_placement', 'roles'])

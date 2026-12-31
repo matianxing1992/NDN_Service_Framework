@@ -1087,7 +1087,7 @@ def _translate_native(config, by_kind, resolve):
             _fail("requester.request.require_resource_evidence", "expected boolean")
         if "probe_refresh" in request and (
                 config["platform"]["kind"] != "minindn" or
-                request["probe_refresh"] not in ("off", "periodic", "short-period")):
+                request["probe_refresh"] not in ("off", "periodic", "short-period", "paired-short")):
             _fail("requester.request.probe_refresh", "invalid MiniNDN refresh policy")
         catalog_config = requester.get("catalog")
         splitter_config = (catalog_config.get("splitter")

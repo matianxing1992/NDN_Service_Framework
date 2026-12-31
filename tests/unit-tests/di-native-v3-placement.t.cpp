@@ -7546,6 +7546,58 @@ BOOST_AUTO_TEST_CASE(RefreshLeavesRoomForAnOverlappingTrain)
   }
 }
 
+BOOST_AUTO_TEST_CASE(PairedRefreshRequiresBothDirectionsAndBoundsTheGrantRate)
+{
+  using namespace std::chrono_literals;
+  using Queue = detail::PlacementProbeRefresh;
+  const auto start = Queue::Clock::time_point{};
+  const std::map<std::string, std::string> boots{{"/a", "1"}, {"/b", "2"}};
+  const NativeJson ab = {{"src_provider", "/a"}, {"dst_provider", "/b"}};
+  const NativeJson ba = {{"src_provider", "/b"}, {"dst_provider", "/a"}};
+  const NativeJson ac = {{"src_provider", "/a"}, {"dst_provider", "/c"}};
+  const NativeJson ca = {{"src_provider", "/c"}, {"dst_provider", "/a"}};
+  Queue queue(17);
+  queue.addInferencePairs(boots, {ab, ca}, {ab, ac}, start);
+  BOOST_CHECK(!queue.next());
+  queue.addInferencePairs(boots, {ba}, {ab}, start);
+  auto* pair = queue.next();
+  BOOST_REQUIRE(pair);
+  BOOST_CHECK_EQUAL(pair->pairedPeerBoot, "1");
+  BOOST_CHECK_EQUAL(pair->observer.observerProvider, "/b");
+  BOOST_CHECK_EQUAL(pair->observer.rttPairs.front().destinationProvider, "/a");
+  BOOST_CHECK_EQUAL(pair->observer.goodputEdges.front().sourceProvider, "/a");
+  BOOST_CHECK(pair->due >= start && pair->due <= start + 3s);
+  queue.finish(*pair, start, true);
+  BOOST_CHECK(pair->due >= start + 2400ms && pair->due <= start + 3600ms);
+  queue.finish(*pair, start, false);
+  BOOST_CHECK(pair->due >= start + 4800ms && pair->due <= start + 7200ms);
+  queue.addPair("/repo", "/b", "3", start);
+  BOOST_REQUIRE(queue.next());
+  BOOST_CHECK_EQUAL(queue.next()->pairedPeerBoot, "3");
+  Queue shared(23);
+  for (int i = 0; i < 8; ++i)
+    shared.addPair("/repo", "/p" + std::to_string(i), "3", start);
+  std::set<std::string> served;
+  auto now = start + 5s;
+  for (int i = 0; i < 8; ++i) {
+    auto* due = shared.next();
+    BOOST_REQUIRE(due);
+    if (i > 0)
+      BOOST_CHECK(due->dispatchAt() == now + 500ms);
+    now = std::max(due->dispatchAt(), now);
+    served.insert(due->observer.observerProvider);
+    shared.finish(*due, now, true);
+  }
+  BOOST_CHECK_EQUAL(served.size(), 8U);
+  detail::PlacementRefreshBudget budget;
+  BOOST_CHECK(!budget.admitPair(start, start));
+  BOOST_REQUIRE(budget.admitPair(start, start + 10ms));
+  BOOST_CHECK(!budget.admitPair(start + 499ms, start + 1s));
+  BOOST_CHECK(!budget.admit(false, start + 499ms, start + 1s));
+  BOOST_CHECK(budget.admitPair(start + 500ms, start + 2s));
+  BOOST_CHECK(!budget.admitPair(start + 1s, start + 2s));
+}
+
 BOOST_AUTO_TEST_CASE(RefreshNonceFencesBothBoots)
 {
   using Scope = detail::PlacementRefreshScope;

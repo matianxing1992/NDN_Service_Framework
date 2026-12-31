@@ -2261,7 +2261,7 @@ void dispatchPlacementProbeIntentOnce(
     const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
       std::chrono::system_clock::now().time_since_epoch()).count();
     deadlineMs = std::min<std::uint64_t>(deadlineMs,
-      nowMs + detail::PlacementRefreshScope::WINDOW.count());
+      nowMs + refresh.window.count());
   }
   const auto service = runtime->contract.serviceName;
   const auto requester = runtime->requesterIdentity;
@@ -2377,7 +2377,8 @@ void dispatchPlacementProbeIntentOnce(
             {"roster_digest", rosterDigest}, {"rtt_pairs", rttPairs},
             {"goodput_edges", goodputEdges}, {"deadline_ms", deadlineMs},
             {"intent_nonce", nonce}};
-          if (!intent.repoSource.empty())
+          if (!intent.repoSource.empty() ||
+              (!boots.empty() && !requested.rttPairs.empty() && !requested.goodputEdges.empty()))
             scope["train_profile_digest"] = ndn_service_framework::NETWORK_PROBE_SHORT_PROFILE_DIGEST;
           const auto scopeDigest = nativePlanningDigest(nativeCanonicalJson(scope));
           NativeJson kinds = NativeJson::array();
@@ -2834,6 +2835,49 @@ void dispatchPlacementProbeIntentOnce(
   }
 }
 
+// This diagnostic is post-Selection. Record both timings even when dispersion
+// rules reject the rate. Never feed the current request's score from here.
+NativeJson
+pairedRefreshEvidence(const NativeJson& reply, const detail::PlacementProbeRefresh::Item& item,
+                      const std::string& boot)
+{
+  try {
+    const auto& rows = reply.at("observations");
+    if (reply.at("observer_boot_epoch") != boot || !rows.is_array() || rows.size() != 2)
+      return nullptr;
+    const auto& peer = item.observer.goodputEdges.front().sourceProvider;
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+    NativeJson evidence;
+    for (const auto& row : rows) {
+      if (row.at("observer") != item.observer.observerProvider || row.at("target") != peer ||
+          row.at("peer_boot_epoch") != item.pairedPeerBoot ||
+          !row.value("target_signature_validated", false) ||
+          row.at("observed_at_ms").get<std::int64_t>() > now ||
+          row.at("expires_at_ms").get<std::int64_t>() <= now ||
+          row.at("expires_at_ms") > reply.at("deadline_ms"))
+        return nullptr;
+      if (row.at("kind") == "active_probe_rtt") {
+        evidence["rtt_ms"] = row.at("value");
+      }
+      else if (row.at("kind") == "active_probe_goodput" &&
+               row.at("profile_digest") == ndn_service_framework::NETWORK_PROBE_SHORT_PROFILE_DIGEST &&
+               row.value("train_complete", false) && row.value("probe_profile_validated", false) &&
+               row.at("received_segments") == 4 && row.at("sent_segments") == 4) {
+        for (const auto* key : {"probe_train_goodput_mbps", "probe_rate_reason",
+                               "probe_rate_status", "wire_bytes", "probe_data_arrival_gaps_ms",
+                               "probe_source_timing_validated", "probe_source_send_gaps_ms"})
+          evidence[key] = row.at(key);
+      }
+    }
+    if (evidence.contains("rtt_ms") && evidence.contains("probe_rate_status"))
+      return evidence;
+  }
+  catch (const std::exception&) {
+  }
+  return nullptr;
+}
+
 // Maintenance never resumes the planner. Each tick has its own nonce, signed
 // authorization and deadline, and only updates the Provider's dedicated cache.
 void
@@ -2851,30 +2895,39 @@ scheduleProbeRefresh(const std::shared_ptr<NativeInferenceHandle::Operation>& op
         !operation->encodedRequest)
       return;
     const auto& boots = operation->planned->executionLeaseBootByProvider;
-    if (boots.size() < 2)
-      return;
     if (!queue) {
       const auto& input = *operation->encodedRequest;
-      queue = std::make_shared<detail::PlacementProbeRefresh>(
-        boots, input.allowedRttPairs, input.allowedGoodputEdges,
-        operation->runtime->probeRefresh == Mode::ShortPeriod,
-        Clock::now(), std::random_device{}());
+      const auto mode = operation->runtime->probeRefresh;
+      const auto now = Clock::now();
+      const auto seed = std::random_device{}();
+      if (mode == Mode::PairedShort) {
+        queue = std::make_shared<detail::PlacementProbeRefresh>(seed);
+        queue->addInferencePairs(boots, input.allowedRttPairs, input.allowedGoodputEdges, now);
+        for (const auto& path : operation->planned->repoRefresh)
+          queue->addPair(path.source, path.observer, path.sourceBoot, now);
+      }
+      else {
+        queue = std::make_shared<detail::PlacementProbeRefresh>(
+          boots, input.allowedRttPairs, input.allowedGoodputEdges, mode == Mode::ShortPeriod,
+          now, seed);
+      }
     }
     auto* item = queue->next();
-    if (!item || item->due >= operation->deadline)
+    if (!item || item->dispatchAt() >= operation->deadline)
       return;
     const auto& observer = item->observer;
     const auto& peer = observer.rttPairs.empty() ? observer.goodputEdges.front().sourceProvider
                                                 : observer.rttPairs.front().destinationProvider;
     using Scope = detail::PlacementRefreshScope;
     const auto& localBoot = boots.at(observer.observerProvider);
-    const auto& peerBoot = boots.at(peer);
+    const auto& peerBoot = item->pairedPeerBoot.empty() ? boots.at(peer) : item->pairedPeerBoot;
     const Scope scope{{{observer.observerProvider, localBoot}, {peer, peerBoot}},
-                      Scope::TAG + Scope::bootTag(localBoot) + Scope::bootTag(peerBoot)};
+                      Scope::TAG + Scope::bootTag(localBoot) + Scope::bootTag(peerBoot),
+                      item->pairedPeerBoot.empty() ? Scope::WINDOW : Scope::PAIR_WINDOW};
     auto ticket = operation->operationRuntime->acquire();
     const auto weak = std::weak_ptr<NativeInferenceHandle::Operation>(operation);
     operation->cancelProbeRefresh = operation->operationRuntime->scheduleAt(
-      ticket, item->due, [weak, attempt, queue, item, scope] {
+      ticket, item->dispatchAt(), [weak, attempt, queue, item, scope] {
         auto current = weak.lock();
         if (!current)
           return;
@@ -2886,20 +2939,30 @@ scheduleProbeRefresh(const std::shared_ptr<NativeInferenceHandle::Operation>& op
           current->cancelProbeRefresh = {};
         }
         const auto until = std::min(current->deadline,
-                                    Clock::now() + Scope::WINDOW);
+                                    Clock::now() + scope.window);
         dispatchPlacementProbeIntentOnce(current, {{item->observer}}, nullptr, until,
-          attempt, false, [weak, attempt, queue, item](NativePlacementProbeRoundV1 result) {
+          attempt, false, [weak, attempt, queue, item, scope](NativePlacementProbeRoundV1 result) {
             const auto active = weak.lock();
             if (!active)
               return;
             const auto row = result.responseByObserver.find(item->observer.observerProvider);
-            const bool ok = row != result.responseByObserver.end() &&
-              row->second.contains("observations") && row->second.at("observations").is_array() &&
-              row->second.at("observations").size() == 1;
+            const auto& observer = item->observer.observerProvider;
+            const bool paired = !item->pairedPeerBoot.empty();
+            const auto nonce = result.intentNonceByObserver.find(observer);
+            NativeJson evidence;
+            if (paired && row != result.responseByObserver.end())
+              evidence = pairedRefreshEvidence(row->second, *item, scope.boots.at(observer));
+            const bool ok = paired ? !evidence.is_null() :
+              row != result.responseByObserver.end() && row->second.contains("observations") &&
+              row->second.at("observations").is_array() && row->second.at("observations").size() == 1;
             queue->finish(*item, Clock::now(), ok);
-            logRuntimeEvidence("NDNSF_DI_PROBE_REFRESH observer=" + item->observer.observerProvider +
-              " kind=" + (item->observer.rttPairs.empty() ? "goodput" : "rtt") +
-              " status=" + (ok ? "observed" : "unavailable"));
+            logRuntimeEvidence("NDNSF_DI_PROBE_REFRESH observer=" + observer +
+              " kind=" + (paired ? "paired-short" : item->observer.rttPairs.empty() ? "goodput" : "rtt") +
+              " status=" + (ok ? "observed" : "unavailable") +
+              (paired ? " peer=" + item->observer.goodputEdges.front().sourceProvider +
+                " attempt=" + std::to_string(attempt) +
+                " nonce=" + (nonce == result.intentNonceByObserver.end() ? "-" : nonce->second) +
+                " sample=" + nativeCanonicalJson(evidence) : ""));
             scheduleProbeRefresh(active, attempt, queue);
           }, scope);
       });

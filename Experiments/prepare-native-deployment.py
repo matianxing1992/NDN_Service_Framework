@@ -703,7 +703,7 @@ def load_local_profile(path):
         placement_options["require_resource_evidence"] = profile["requireResourceEvidence"]
     if "probeRefresh" in profile:
         refresh = profile["probeRefresh"]
-        if kind != "minindn" or refresh not in ("off", "periodic", "short-period"):
+        if kind != "minindn" or refresh not in ("off", "periodic", "short-period", "paired-short"):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROBE_REFRESH_INVALID")
         placement_options["probe_refresh"] = refresh
     if "placementScoreMode" in profile:

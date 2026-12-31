@@ -412,3 +412,78 @@ def test_stored_model_verified_read_history() -> None:
             assert observer not in matched
             matched.add(observer)
     assert matched == providers, "incomplete verified read coverage"
+
+
+def test_paired_refresh_on_installed_deployment() -> None:
+    """Bind maintenance telemetry to authorized edges of the executed request."""
+    location = os.environ.get("NDNSF_DI_PAIRED_REFRESH_EVIDENCE")
+    if not location:
+        pytest.skip("set NDNSF_DI_PAIRED_REFRESH_EVIDENCE to the cluster boot directory")
+    folder = Path(location)
+    config = json.loads((folder / "configuration.json").read_bytes())
+    assert config["requester"]["request"]["probe_refresh"] == "paired-short"
+    repo = config["requester"]["model_input"]["repo_target"]["provider_identity"]
+    providers = {a["identity"] for a in config["actors"] if a["kind"] == "provider"}
+    first, second = _rows(folder, "requester-statistics.jsonl")
+    assert all(r["status"] == "executed" and r["leaseDrainConfirmed"] for r in (first, second))
+    grants, sent, completed, samples = set(), {}, set(), {}
+    active = None
+    drained = set()
+    for line in (folder / "requester.log").read_text().splitlines():
+        if "NDNSF_DI_" not in line:
+            continue
+        fields = dict(v.split("=", 1) for v in line.split() if "=" in v)
+        if " NDNSF_DI_NATIVE_CORE_TIMER " in line:
+            active = fields["requestId"]
+        elif " NDNSF_DI_EXECUTION_LEASE_DRAINED " in line:
+            drained.add(fields["requestId"])
+        elif " NDNSF_DI_NATIVE_PLACEMENT_PROBE_GRANT " in line:
+            if fields["status"] == "accepted":
+                grants.add((fields["requestId"], fields["observer"], fields["target"], fields["scope"]))
+        elif " NDNSF_DI_NATIVE_PLACEMENT_REFRESH_DISPATCH " in line:
+            request, observer = fields["requestId"], fields["observer"]
+            assert request == active and observer in providers and request not in drained
+            edge, = json.loads(fields["goodputEdges"])
+            peer = edge["src_provider"]
+            assert edge["dst_provider"] == observer
+            assert json.loads(fields["rttPairs"]) == [
+                {"src_provider": observer, "dst_provider": peer}]
+            assert peer in providers - {observer} or (peer == repo and request == first["requestId"])
+            assert (request, observer, peer, fields["scopeDigest"]) in grants
+            nonce = fields["intentNonce"]
+            assert nonce not in sent and nonce.startswith("refresh1.")
+            sent[nonce] = (request, observer, peer, float(line.split()[0]))
+        elif " NDNSF_DI_PROBE_REFRESH " in line and fields.get("kind") == "paired-short":
+            nonce = fields["nonce"]
+            if fields["status"] == "unavailable":
+                continue
+            request, observer, peer, started = sent[nonce]
+            assert nonce not in completed
+            completed.add(nonce)
+            assert fields["observer"] == observer and fields["peer"] == peer
+            sample = json.loads(fields["sample"])
+            assert sample["rtt_ms"] > 0 and sample["wire_bytes"] > 0
+            gaps = sample["probe_data_arrival_gaps_ms"]
+            sends = sample["probe_source_send_gaps_ms"]
+            assert len(gaps) == 3 and len(sends) == 2
+            rate = sample["probe_train_goodput_mbps"]
+            if sample["probe_rate_status"] == "UNKNOWN":
+                assert rate is None and sample["probe_rate_reason"]
+            else:
+                assert sample["probe_rate_status"] == "MEASURED_GOODPUT"
+                assert sample["probe_source_timing_validated"]
+                assert min(gaps[:2]) >= 0.01 and max(gaps[:2]) <= 2 * min(gaps[:2])
+                assert sum(sends) <= 0.2 * sum(gaps[:2])
+                assert math.isclose(rate, 32.768 / sum(gaps[:2]), rel_tol=1e-6)
+            samples.setdefault((request, observer, peer), []).append(started)
+    assert drained == {first["requestId"], second["requestId"]}
+    for observer in providers:
+        for peer in (providers | {repo}) - {observer}:
+            times = samples.get((first["requestId"], observer, peer), [])
+            assert len(times) >= 2, (observer, peer, times)
+            period = median(b - a for a, b in zip(times, times[1:]))
+            print(observer, peer, len(times), period)
+            # This gate is for the 1 Gbps reference star with one or two receivers.
+            if len(providers) <= 2:
+                assert 2.4 <= period <= 3.6
+    print("dispatches", len(sent), "complete pairs", len(completed))
