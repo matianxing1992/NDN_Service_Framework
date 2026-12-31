@@ -10993,3 +10993,25 @@ def test_slurm_nfd_report_uses_current_image_and_node_socket(node_container, mon
     wire = b'<nfdStatus><faces/></nfdStatus>'
     with pytest.raises(module.cluster.ClusterError, match='INCOMPLETE'):
         module._forwarding_report(config, node, 10)
+
+
+def test_minindn_egress_covers_ten_providers_plus_requester_and_repo(ops, minindn_deployment):
+    parser, _ = ops
+    base, raw = minindn_deployment
+    leaves = ['b', 'repo'] + ['provider' + str(i) for i in range(10)]
+    for host in leaves[1:]:
+        node = copy.deepcopy(raw['nodes'][0])
+        node.update(id=host, host=host)
+        node['nfd']['socket'] = host + '.sock'
+        raw['nodes'].append(node)
+    topology = base / 'topology.conf'
+    topology.write_text('[nodes]\na: _\n' + ''.join(h + ': _\n' for h in leaves) +
+                        '[links]\n' + ''.join(h + ':a delay=0.05ms\n' for h in leaves))
+    rows = [{'from': src, 'to': dst, 'mbps': 1000, 'delay_us': 50, 'queue_packets': 4096}
+            for h in leaves for src, dst in ((h, 'a'), ('a', h))]
+    raw['platform'].update(egress=rows, topology_sha256='sha256:' +
+                           hashlib.sha256(topology.read_bytes()).hexdigest())
+    assert len(parser.load_deployment(write_config(base, raw))['platform']['egress']) == 24
+    rows[-1]['from'] = 'b'
+    with pytest.raises(parser.DeploymentConfigError, match='unique direct link'):
+        parser.load_deployment(write_config(base, raw))

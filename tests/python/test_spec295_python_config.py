@@ -1253,3 +1253,25 @@ def test_complete_simulation_graph_is_distinct_from_probed_edges(fault):
         scene['resources'].reverse()
     with pytest.raises(ValueError, match='simulated'):
         analysis._check_training_network(scene)
+
+
+def test_ten_provider_star_profile_preserves_all_egress_directions():
+    import run_qwen06b_spec295_suite as suite
+    from types import SimpleNamespace
+
+    base, _, catalog, options, recipe = suite.model_inputs(SimpleNamespace(model_dir=None))
+    provider = dict(cpu_threads=1, cpu_millicores=1000, host_memory_gib=8,
+                    staging_gib=16, worker_count=1, disk_media="nvme")
+    link = dict(bandwidth_mbps=1000, delay_us=50, jitter_us=0, loss_percent=0)
+    scenario = dict(scenario_id="ten", suite="R14", providers=[provider] * 10,
+                    topology=dict(link=link, providers=10, kind="star"),
+                    workload=dict(input_tokens=16, generated_tokens=16, expected_turns=2),
+                    placement=dict(expected_turns=2, queue_wait_bound_ms_per_item=200))
+    profile, _, _ = suite.build_profile(
+        scenario, "spec295-joint", "ten", base_profile=base, full_catalog=catalog,
+        generation_options=options, recipe=recipe, calibration_bytes=b"", score_mode="network-only")
+    edges = profile["platform"]["egress"]
+    leaves = ["requester"] + [f"provider{i}" for i in range(10)]
+    assert len(edges) == 22
+    assert {(e["from"], e["to"]) for e in edges} == {
+        pair for leaf in leaves for pair in [(leaf, "router"), ("router", leaf)]}

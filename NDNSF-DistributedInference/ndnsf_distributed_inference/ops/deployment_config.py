@@ -120,8 +120,9 @@ def _identifier(value, field):
 
 def _validate_egress(rows, topology, requester):
     field = "platform.egress"
-    if not isinstance(rows, list) or not 1 <= len(rows) <= 12:
-        _fail(field, "expected one to twelve directed links")
+    # Each physical link can contribute at most two distinct directions.
+    if not isinstance(rows, list) or not rows:
+        _fail(field, "expected a non-empty list of directed links")
     links = {frozenset(key.split(':')) for key in topology.options('links')}
     seen = set()
     for row in rows:

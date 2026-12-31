@@ -309,3 +309,31 @@ def test_export_distinguishes_probe_direction_missing_and_rejected_rate():
     assert train["status"] == "UNKNOWN" and train["train_mbps"] is None
     assert train["reason"] == "CLOCK_RESOLUTION" and train["expires_ms"] == 7
     assert fetch["prior_fetch_mbps"] == 20 and fetch["train_mbps"] is None
+
+
+def test_bind_deployment_ids_to_distinct_topology_host_names(tmp_path):
+    topo, _ = fixture(tmp_path)
+
+    def update(name, edit):
+        path = tmp_path / (name + ".json")
+        value = json.loads(path.read_text())
+        edit(value)
+        path.write_text(json.dumps(value))
+        return network.digest(value)
+
+    def rename(config):
+        config["nodes"][0]["id"] = "worker"
+        config["actors"][0]["node"] = "worker"
+
+    signature = update("configuration", rename)
+    update("operation", lambda op: op.update(configuration_sha256=signature[7:]))
+    for phase in ("before", "after"):
+        update("forwarding-" + phase, lambda f: f.update(worker=f.pop("a")))
+    for phase in ("initial", "final"):
+        update("egress-" + phase, lambda v: v["interfaces"][0].update(source="worker"))
+    site = network.site_record(tmp_path, topo, boot="boot", config_digest=signature)
+    assert site["nodes"]["a"]["id"] == "worker"
+    assert next(network.direction_rows(site))["src"] == "a"
+    update("egress-final", lambda v: v["interfaces"][0].update(source="b"))
+    with pytest.raises(ValueError, match="INTERFACE"):
+        network.site_record(tmp_path, topo, boot="boot", config_digest=signature)

@@ -1086,7 +1086,7 @@ def validate_profile_structure(profile: dict, artifacts: dict) -> None:
         errors.append("platform.mtu")
     if "egress" in platform:
         egress = platform["egress"]
-        if not isinstance(egress, list) or not 1 <= len(egress) <= 12:
+        if not isinstance(egress, list) or not egress:
             errors.append("platform.egress")
         else:
             seen = set()

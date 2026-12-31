@@ -20,7 +20,7 @@ def _key(target):
     return target["from"], target["to"]
 
 
-def _interfaces(rows, expected, links, phase):
+def _interfaces(rows, expected, links, phase, nodes):
     result = {}
     devices = set()
     for row in rows:
@@ -29,7 +29,7 @@ def _interfaces(rows, expected, links, phase):
         route = row["route"]
         device = (source, row["dev"])
         _check(key in expected and key not in result and device not in devices
-               and expected[key] == row["target"] and row["source"] == source
+               and expected[key] == row["target"] and row["source"] == nodes[source]["id"]
                and route["dev"] == row["dev"] and row["peer"] == route["dst"]
                and (route["prefsrc"], row["peer"]) == links[key], "INTERFACE")
         devices.add(device)
@@ -87,10 +87,12 @@ def site_record(folder, topology, *, boot, config_digest):
     expected = {_key(row): row for row in platform["egress"]}
     _check(expected and len(expected) == len(platform["egress"]), "EGRESS")
     links = {}
+    hosts = {node["id"]: host for host, node in nodes.items()}
     for frame in (before, after):
-        _check(nodes.keys() == frame.keys(), "NFD_ROSTER")
+        _check(hosts.keys() == frame.keys(), "NFD_ROSTER")
         edges = {}
-        for host, info in frame.items():
+        for node_id, info in frame.items():
+            host = hosts[node_id]
             _check(host == info["host"] and info["cs"] and info["face"] and info["fib"], "NFD")
             for link in info["links"]:
                 key = host, link["peer"]
@@ -102,7 +104,7 @@ def site_record(folder, topology, *, boot, config_digest):
     phases = ["initial", "final"]
     if any("next_mbps" in row for row in expected.values()):
         phases[1:1] = ["before-switch", "switch"]
-    samples = {phase: _interfaces(read("egress-" + phase)["interfaces"], expected, links, phase)
+    samples = {phase: _interfaces(read("egress-" + phase)["interfaces"], expected, links, phase, nodes)
                for phase in phases}
     directions = []
     for key, target in expected.items():
