@@ -43,6 +43,7 @@
 #include "tests/fixtures/spec182/native-model-fixture.hpp"
 #include "tests/unit-tests/generic-dynamic-api-fixture.hpp"
 
+#include <boost/asio/post.hpp>
 #include <boost/test/unit_test.hpp>
 #include <boost/property_tree/json_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
@@ -3180,7 +3181,7 @@ runServedProvider(bool full, bool split = false, bool stored = false, bool stale
         environment->keyChain().sign(data, ndn::security::signingByCertificate(
           authorityCertificate.getName()));
         grantDataFetches->fetch_add(1, std::memory_order_relaxed);
-        environment->providerFace(i).getIoContext().post(
+        boost::asio::post(environment->providerFace(i).getIoContext(),
           [environment, i, data = std::move(data)] {
             environment->providerFace(i).receive(data);
           });
@@ -3202,7 +3203,7 @@ runServedProvider(bool full, bool split = false, bool stored = false, bool stale
       const auto deadline = std::chrono::steady_clock::now() +
         std::chrono::milliseconds(std::max(1, timeoutMs));
       grantFetchDispatches->fetch_add(1, std::memory_order_relaxed);
-      face->getIoContext().post([state, face, name] {
+      boost::asio::post(face->getIoContext(), [state, face, name] {
         ndn::Interest interest{ndn::Name(name)};
         interest.setCanBePrefix(false);
         interest.setMustBeFresh(false);
@@ -3232,14 +3233,14 @@ runServedProvider(bool full, bool split = false, bool stored = false, bool stale
       std::unique_lock<std::mutex> lock(state->mutex);
       while (!state->done) {
         if (cancelled && cancelled()) {
-          face->getIoContext().post([state] { state->pending.cancel(); });
+          boost::asio::post(face->getIoContext(), [state] { state->pending.cancel(); });
           throw std::runtime_error("Di served Provider grant fetch cancelled");
         }
         if (state->condition.wait_until(lock, deadline) == std::cv_status::timeout)
           break;
       }
       if (!state->done || !state->received) {
-        face->getIoContext().post([state] { state->pending.cancel(); });
+        boost::asio::post(face->getIoContext(), [state] { state->pending.cancel(); });
         throw std::runtime_error(
           "Di served Provider exact grant Data fetch failed" +
           std::string(" publications=") + std::to_string(
