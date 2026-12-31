@@ -207,3 +207,43 @@ def test_slurm_forwarding_bound_to_owner_and_gateway(tmp_path):
     path.write_text(json.dumps(audit))
     with pytest.raises(ValueError, match="SLURM_NFD_RESTART"):
         network.slurm_site_record(tmp_path, job)
+
+
+def test_repo_observations_bind_both_endpoints_and_keep_missing_distinct():
+    offers = {"/a": dict(boot_epoch=1), "/b": dict(boot_epoch=2)}
+    src = dict(src_peer="/repo", dst_peer="/a", src_boot_epoch=9, dst_boot_epoch=1,
+               captured_at_ms=4, expires_at_ms=7)
+    rtt = dict(src, src_peer="/a", dst_peer="/repo", src_boot_epoch=1, dst_boot_epoch=9,
+               kind="ACTIVE_PROBE_RTT", rtt_ms=3)
+    train = dict(src, kind="ACTIVE_PROBE_GOODPUT", probe_rate_status="UNKNOWN",
+                 probe_train_goodput_mbps=20)
+    read = dict(src, kind="DATA_FETCH", goodput_mbps=40, encoded_bytes=12345, tail_bytes=12000)
+    snap = dict(captured_at_ms=5, repo_path_observations=[
+        dict(row=row, reported_by="/a", source_kind="TARGETED_RESPONSE")
+        for row in (rtt, train, read)])
+    result = network._repo_paths(snap, offers, "/repo")["repo_paths"]
+    assert result["/a"]["missing"] == ["train"]
+    assert result["/b"]["missing"] == ["rtt", "train", "prior_read"]
+    assert result["/a"]["observations"][2]["row"]["goodput_mbps"] == 40
+    for bad in (dict(src_boot_epoch=10), dict(dst_boot_epoch=2), dict(dst_peer="/b"),
+                dict(expires_at_ms=5), dict(captured_at_ms=6), dict(src_peer="/other")):
+        original = dict(train)
+        train.update(bad)
+        with pytest.raises(ValueError, match="REPO_PATH"):
+            network._repo_paths(snap, offers, "/repo")
+        train.update(original)
+    with pytest.raises(ValueError, match="REPO_OWNER"):
+        network._repo_paths(snap, offers, None)
+
+
+def test_shared_downloads_match_role_and_request():
+    verified = "NDNSF_DI_SHARED_MODEL_VERIFIED session=r digest=a bytes=77\n"
+    ready = "NDNSF_DI_SHARED_MODEL_READY requestId=r role=/s verifiedBytes=77 acquisitionUs=340\n"
+    warm = "NDNSF_DI_SHARED_MODEL_READY requestId=w role=/s verifiedBytes=0 acquisitionUs=12\n"
+    log = verified + ready + warm
+    assert network.shared_transfers(log, "r", ["/s"])["/s"]["verified_bytes"] == 77
+    assert network.shared_transfers(log, "w", ["/s"])["/s"]["verified_bytes"] == 0
+    assert network.shared_transfers(log, "other", []) == {}
+    for invalid in (verified + log, ready, verified, log.replace("role=/s", "role=/t")):
+        with pytest.raises(ValueError, match="REPO_"):
+            network.shared_transfers(invalid, "r", ["/s"])

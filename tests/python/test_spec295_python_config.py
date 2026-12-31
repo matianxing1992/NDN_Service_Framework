@@ -1178,3 +1178,27 @@ def test_spec295_native_rank_bounds_are_measured_by_provider():
     execution[1]["layers"] = [0, 3]
     with pytest.raises(ValueError, match="RUNNER_LAYERS"):
         collection.check_executed_layers(action, execution)
+
+
+@pytest.mark.parametrize('fault', ['missing', 'duplicate', 'site', 'rate', 'provider'])
+def test_complete_simulation_graph_is_distinct_from_probed_edges(fault):
+    import analyze_qwen06b_spec295 as analysis
+    import generate_qwen06b_spec295_dataset as generator
+
+    for count in (1, 2, 10):
+        scene = generator._training_scene(295, count, count > 1, 'coverage', None, None)
+        generator._training_conditions(scene, False)
+        analysis._check_training_network(scene)
+    assert len(scene['paths']) == 90
+    if fault == 'missing':
+        scene['paths'].pop()
+    elif fault == 'duplicate':
+        scene['paths'][0] = scene['paths'][1]
+    elif fault == 'site':
+        scene['network']['repo_site'] = 2
+    elif fault == 'rate':
+        scene['paths'][0]['goodput_mbps'] = 0
+    else:
+        scene['resources'].reverse()
+    with pytest.raises(ValueError, match='simulated'):
+        analysis._check_training_network(scene)

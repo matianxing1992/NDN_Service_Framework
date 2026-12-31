@@ -151,7 +151,72 @@ def direction_rows(site):
                 backlog_start=before["backlog"], backlog_end=after["backlog"], **interval)
 
 
-def decision_network(log, turn, *, devices=None):
+def _repo_paths(snap, offers, repo):
+    """Keep short trains and previous verified transfers distinct from this run's outcomes."""
+    rows = snap.get("repo_path_observations", [])
+    _check(repo or not rows, "REPO_OWNER")
+    if not repo:
+        return {}
+    result = {p: dict(repo=repo, provider=p, observations=[], missing=[])
+              for p in offers}
+    available = set()
+    boot = None
+    for item in rows:
+        provider, row = item["reported_by"], item["row"]
+        rtt = row["kind"] == "ACTIVE_PROBE_RTT"
+        sender, receiver = ("src", "dst") if rtt else ("dst", "src")
+        epoch = row[receiver + "_boot_epoch"]
+        _check(provider in offers and item["source_kind"] == "TARGETED_RESPONSE" and
+               row[sender + "_peer"] == provider and row[receiver + "_peer"] == repo and
+               str(row[sender + "_boot_epoch"]) == str(offers[provider]["boot_epoch"]) and
+               epoch and (boot is None or boot == epoch) and
+               row["captured_at_ms"] <= snap["captured_at_ms"] < row["expires_at_ms"],
+               "REPO_PATH")
+        boot = epoch
+        result[provider]["observations"].append(item)
+        if rtt:
+            if (row["rtt_ms"] or 0) > 0:
+                available.add((provider, "rtt"))
+        elif row["kind"] == "ACTIVE_PROBE_GOODPUT":
+            if (row["probe_rate_status"] in ("MEASURED_GOODPUT", "CONSERVATIVE_BOUND")
+                    and (row["probe_train_goodput_mbps"] or 0) > 0):
+                available.add((provider, "train"))
+        else:
+            _check(row["kind"] == "DATA_FETCH" and row["goodput_mbps"] > 0 and
+                   row["encoded_bytes"] > row["tail_bytes"] > 0, "REPO_READ")
+            available.add((provider, "prior_read"))
+    for p, path in result.items():
+        path["missing"] = [k for k in ("rtt", "train", "prior_read") if (p, k) not in available]
+    return dict(repo_paths=result)
+
+
+def shared_transfers(log, request, roles):
+    """Check per-role verified ciphertext against the Provider admission event."""
+    records = {}
+    pending = {}
+    for line in log.splitlines():
+        if "NDNSF_DI_SHARED_MODEL_" not in line:
+            continue
+        fields = dict(re.findall(r"(\w+)=([^ ]+)", line))
+        if fields.get("session", fields.get("requestId")) != request:
+            continue
+        if "NDNSF_DI_SHARED_MODEL_VERIFIED " in line:
+            key = fields["digest"]
+            _check(key not in pending, "REPO_DUPLICATE")
+            pending[key] = int(fields["bytes"])
+        elif "NDNSF_DI_SHARED_MODEL_READY " in line:
+            role = fields["role"]
+            count = int(fields["verifiedBytes"])
+            _check(role in roles and role not in records and sum(pending.values()) == count,
+                   "REPO_BYTES")
+            records[role] = dict(verified_bytes=count, acquisition_us=int(fields["acquisitionUs"]),
+                                 objects=pending)
+            pending = {}
+    _check(not pending and records.keys() == set(roles), "REPO_ROLES")
+    return records
+
+
+def decision_network(log, turn, *, devices=None, repo=None):
     """Read only the exact pre-draw snapshot, never the experiment's hidden topology."""
     rid = turn["request_id"]
     lines = [line for line in log.splitlines()
@@ -202,7 +267,8 @@ def decision_network(log, turn, *, devices=None):
                         for p, o in offers.items()},
                 requester_samples=snap["requester_provider_samples"],
                 paths=list(paths.values()), observations=snap["eligible_link_observations"],
-                excluded=snap["ineligible_link_observation_count"])
+                excluded=snap["ineligible_link_observation_count"],
+                **_repo_paths(snap, offers, repo))
 
 
 def slurm_site_record(folder, job):
@@ -296,7 +362,7 @@ def gateway_record(sites, uplink):
                 physical_capacity_mbps=None, scope="NFD_FORWARDING_SNAPSHOTS")
 
 
-def bind_network(record, sites, log, *, uplink=None, verified=None):
+def bind_network(record, sites, log, *, uplink=None, verified=None, shared_logs=None):
     """Bind each outcome to its own network, even when successive runs share a design."""
     _check(sites.keys() == record["boots"].keys() == record["config"].keys()
            and all(site["boot_id"] == record["boots"][key] and
@@ -315,6 +381,9 @@ def bind_network(record, sites, log, *, uplink=None, verified=None):
                  uplink=uplink, counter_scope="site_deployment")
     if uplink:
         graph["gateway"] = gateway_record(sites, uplink)
+    repos = [a["identity"] for site in sites.values() for a in site["actors"]
+             if a["kind"] == "repo"]
+    _check(len(repos) <= 1 and (shared_logs is None or repos), "REPO_OWNER")
     graph["request_inputs"] = {}
     turns = []
     if verified is not None:
@@ -328,7 +397,15 @@ def bind_network(record, sites, log, *, uplink=None, verified=None):
                    and result["sample"]["snapshot_digest"] == turn["snapshot_digest"], "VERIFIED")
             devices = result["offers"]
             turn = dict(turn, execution=result["roles"])
-        inputs = decision_network(log, turn, devices=devices)
+        inputs = decision_network(log, turn, devices=devices, repo=repos[0] if repos else None)
+        if shared_logs is not None:
+            rid = turn["request_id"]
+            transfers = {}
+            for provider, trace in shared_logs.items():
+                roles = {role for role, actor in turn["roles"].items() if actor == provider}
+                transfers[provider] = shared_transfers(trace, rid, roles)
+            _check(set(turn["roles"].values()) <= shared_logs.keys(), "REPO_LOG")
+            graph.setdefault("shared_transfers", {})[rid] = transfers
         providers = {a["identity"] for site in sites.values() for a in site["actors"]
                      if a["kind"] == "provider"}
         _check(set(inputs["roster"]) == providers, "PROVIDERS")
@@ -382,7 +459,15 @@ def joined_attempt(folder, local_evidence, peer_evidence, local_topology):
         else:
             sites[name] = site_record(directory, topo, boot=up["boot_id"],
                                       config_digest=check["configuration_digest"])
+    traces = {}
+    for directory in (local_evidence, peer_evidence):
+        config = json.loads((directory / "configuration.json").read_text())
+        for actor in config["actors"]:
+            if not actor["external"] and "experiment-shared-model" in actor.get("parameters", {}):
+                path = folder / (actor["id"] + ".log")
+                traces[actor["identity"]] = path.read_text()
     outcome = bind_network(record, sites, (folder / "requester.log").read_text(),
+                           shared_logs=traces or None,
                            uplink=read("uplink"), verified=read("verified")["turns"])
     verify_network(outcome)
     return outcome

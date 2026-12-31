@@ -1486,6 +1486,37 @@ def _training_mode(action):
     return "Hybrid" if max(d) > 1 else f"PP-{len(d)}"
 
 
+def _check_training_network(scene):
+    """Verify the complete simulated environment independently of its probe budget."""
+    net = scene["network"]
+    count = scene["provider_count"]
+    sites = net["sites"]
+    allowed = {0} if scene["topology"] == "star" else {0, 1}
+    if (scene["topology"] not in ("star", "shared-bridge", "aggregation") or
+            len(sites) != count or set(sites) != allowed or
+            net["user_site"] not in allowed or net["repo_site"] not in allowed or
+            len(net["branches"]) != count or not set(net["branches"]) <= {0, 1} or
+            len(scene["execution_factors"]) != count or
+            any(not math.isfinite(net[k]) or net[k] <= 0 for k in
+                ("local_ms", "bridge_ms", "bridge_mbps", "repo_mbps", "asymmetry")) or
+            not 0 <= net["background"] < 1 or not 0 <= net["loss_percent"] <= 100 or
+            not 0 <= net["jitter_ms"] < math.inf or net["slow_side"] not in (0, 1)):
+        raise ValueError("invalid simulated network")
+    if [p["provider"] for p in scene["resources"]] != [f"/p/{i}" for i in range(count)]:
+        raise ValueError("simulated network provider order mismatch")
+    edges = {(i, j) for i in range(count) for j in range(count) if i != j}
+    for path in scene["paths"]:
+        edge = path["src"], path["dst"]
+        if (edge not in edges or not path["method"] or
+                path["state"] not in ("fresh", "expired", "unstable", "unreachable") or
+                not 0 <= path["age_ms"] < path["period_ms"] or
+                any(not 0 < path[k] < math.inf for k in ("factor", "rtt_ms", "goodput_mbps"))):
+            raise ValueError("invalid simulated path")
+        edges.remove(edge)
+    if edges:
+        raise ValueError("missing simulated path")
+
+
 def export_training(scenes, outcomes, calibration, directory):
     """Export one observation and many counterfactuals, isolated from hidden conditions."""
     import sqlite3
@@ -1539,6 +1570,7 @@ def export_training(scenes, outcomes, calibration, directory):
             if (s["schema"] != "ndnsf-spec295-training-v3" or t["scenario_id"] != key or
                     t["source"] != "SIM" or n != len(peers) or not 1 <= n <= 10):
                 raise ValueError("scene/label mismatch")
+            _check_training_network(s)
             job = (s["network"]["trace"] or {}).get("job")
             if job and jobs.setdefault(job, split) != split:
                 raise ValueError("trace leakage")
