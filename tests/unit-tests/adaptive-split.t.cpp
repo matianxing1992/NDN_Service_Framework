@@ -366,6 +366,15 @@ BOOST_AUTO_TEST_CASE(MaterializesTensorParallelRanksWithDistinctArtifacts)
   BOOST_CHECK_EQUAL(candidate.graphDigest, loaded.model.graph.graphDigest);
   BOOST_REQUIRE_EQUAL(candidate.executionPlan.roles.size(), 2U);
   BOOST_REQUIRE_EQUAL(materialized->roles.size(), 2U);
+  const auto& profile = loaded.jointLayerProfile;
+  const auto stage = profile.pipelineMemory(0, 4);
+  const auto rank = profile.tensorMemory(0, 4, {1, 1});
+  BOOST_CHECK_EQUAL(rank.initializerBytes, stage.initializerBytes);
+  // The four-layer fixture has 92,160 bytes of packed projections and scales.
+  // The embedding, norms, constants and head stay whole on both ranks.
+  BOOST_CHECK_EQUAL(stage.initializerBytes, 129444U);
+  BOOST_CHECK_EQUAL(rank.peakBytes, 129444U - 92160U / 2);
+  BOOST_CHECK_LT(rank.peakBytes, stage.peakBytes);
   std::set<std::string> artifacts;
   for (const auto& role : materialized->roles) {
     BOOST_CHECK(role.selectedRole.find("/Tensor/Rank/") != std::string::npos);
@@ -373,9 +382,62 @@ BOOST_AUTO_TEST_CASE(MaterializesTensorParallelRanksWithDistinctArtifacts)
     BOOST_CHECK_EQUAL(role.layerBegin, 0U);
     BOOST_CHECK_EQUAL(role.layerEnd, 4U);
     BOOST_CHECK_EQUAL(role.tensorParallelDegree, 2U);
+    BOOST_CHECK_EQUAL(role.requiredDeviceMemoryMb, (rank.peakBytes + 1048575) / 1048576);
+    BOOST_CHECK_EQUAL(role.maxAssembledBytes, detail::roleMaxAssembledBytes(
+      stage.initializerBytes, rank.peakBytes, profile.assemblyLimitBytes));
     artifacts.insert(role.artifactDigest);
   }
   BOOST_CHECK_EQUAL(artifacts.size(), 2U);
+}
+
+BOOST_AUTO_TEST_CASE(TensorSearchAndAdmissionReserveTheStageBeforeSlicing)
+{
+  constexpr auto mib = 1ULL << 20;
+  NativeJointSplitPlacementRequest req;
+  auto& profile = req.layerProfile;
+  profile.totalLayers = 4;
+  profile.hiddenBytes = 256;
+  profile.weightBytesPerLayer = 64 * mib;
+  profile.sourceLimitBytes = 260 * mib;
+  profile.assemblyLimitBytes = 512 * mib;
+  profile.tensorMemory = [] (auto, auto, const auto&) {
+    return NativeJointLayerResourceProfile::PipelineMemory{256ULL << 20, 160ULL << 20};
+  };
+  // 256 MiB of stage initializers, 45% headroom rounded up, 32 MiB graph margin.
+  const auto staging = (256 * mib * 145 + 99) / 100 + 32 * mib;
+  req.generatedTokens = 2;
+  req.skeletons = {{NativeJointSkeletonMode::TENSOR_PARALLEL, 1, {2}, {{1, 1}}}};
+  for (const auto* name : {"/a", "/b"}) {
+    NativeJointProviderProfile peer;
+    peer.provider = name;
+    peer.prefillMsPerLayer = peer.decodeMsPerLayer = 1;
+    peer.cpuMillicores = 1000;
+    peer.hostMemoryBytes = profile.sourceLimitBytes + staging;
+    peer.stagingBytes = staging;
+    req.providers.push_back(peer);
+  }
+  req.edges[{"/a", "/b"}] = req.edges[{"/b", "/a"}] = {1000, 1, 0, 1, 4096, true};
+  const NativeJointSplitPlacementCoordinator coordinator;
+  const auto check = [&] (bool fits) {
+    const auto admitted = coordinator.admit(req, req.skeletons.front(), {4}, {0, 1});
+    const auto ranked = coordinator.run(req);
+    BOOST_CHECK_EQUAL(admitted.has_value(), fits);
+    BOOST_CHECK_EQUAL(!ranked.candidates.empty(), fits);
+    if (fits && admitted && !ranked.candidates.empty()) {
+      for (const auto& role : admitted->roles)
+        BOOST_CHECK_EQUAL(role.stagingBytes, staging);
+      for (const auto& role : ranked.candidates.front().roles)
+        BOOST_CHECK_EQUAL(role.stagingBytes, staging);
+    }
+  };
+  check(true);
+  --req.providers.front().stagingBytes;
+  check(false);
+  ++req.providers.front().stagingBytes;
+  --req.providers.back().hostMemoryBytes;
+  check(false);
+  ++req.providers.back().hostMemoryBytes;
+  check(true);
 }
 
 BOOST_AUTO_TEST_CASE(MaterializesHybridLayoutAndRejectsIncompleteLayouts)
@@ -393,6 +455,11 @@ BOOST_AUTO_TEST_CASE(MaterializesHybridLayoutAndRejectsIncompleteLayouts)
   BOOST_CHECK_EQUAL(candidate.graphDigest, loaded.model.graph.graphDigest);
   BOOST_REQUIRE_EQUAL(candidate.executionPlan.roles.size(), 3U);
   BOOST_REQUIRE_EQUAL(materialized->roles.size(), 3U);
+  const auto& profile = loaded.jointLayerProfile;
+  const auto first = profile.pipelineMemory(0, 2);
+  const auto rank = profile.tensorMemory(0, 2, {1, 2});
+  BOOST_CHECK_EQUAL(rank.initializerBytes, first.initializerBytes);
+  BOOST_CHECK_LT(rank.initializerBytes, profile.pipelineMemory(0, 4).initializerBytes);
   for (const auto& role : materialized->roles)
     BOOST_CHECK_EQUAL(role.graphDigest, loaded.model.canonicalGraphDigest);
 
@@ -1732,6 +1799,7 @@ BOOST_AUTO_TEST_CASE(AdaptiveLlamaOnnxDynamicLayoutsAndCoordinator)
   req.layerProfile = loaded.jointLayerProfile;
   // This capacity test substitutes a synthetic 1 GiB/layer model for the tiny graph.
   req.layerProfile.pipelineMemory = {};
+  req.layerProfile.tensorMemory = {};
   req.layerProfile.pipelineBytesPerToken.clear();
   req.layerProfile.weightBytesPerLayer = 1ULL << 30;
   req.layerProfile.hiddenBytes = 4096 * sizeof(float);

@@ -23,6 +23,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-state-role-mapping.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-step-template-json.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-manifest.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-source-transform.hpp"
 
 #include <onnx/onnx_pb.h>
 
@@ -404,7 +405,8 @@ class PipelineWeights
 {
 public:
   PipelineWeights(std::uint64_t layers, const NativeCanonicalRolePreparer::NodeMap& groups,
-                  const NativeOnnxGraphInspection& inspection, const NativeAssemblyControl& control)
+                  const NativeOnnxGraphInspection& inspection, const NativeAssemblyControl& control,
+                  const qwen::QwenTpShape* shape)
   {
     if (!layers || layers > 4096)
       throw std::invalid_argument("invalid pipeline layer count");
@@ -469,6 +471,29 @@ public:
     }
     for (std::size_t i = 1; i < m_prefix.size(); ++i)
       m_prefix[i] += m_prefix[i - 1];
+    if (shape) {
+      // Only the packed projections and their scales shrink. Shared tables,
+      // norms and other initializers remain in the stage total on every rank.
+      const qwen::QwenTpRankRange whole{0, shape->kvHeads, 0, shape->ffn,
+                                        0, shape->linear.keyHeads};
+      m_sliced.resize(layers + 1);
+      for (const auto& layer : qwen::planQwenTensorSlices(*shape, whole, 0, layers)) {
+        control.requireActive();
+        auto& sums = m_sliced[layer.layer + 1];
+        sums = m_sliced[layer.layer];
+        for (const auto& slice : layer.initializers) {
+          auto& group = slice.name.find(".attn.") == std::string::npos ? sums.ffn :
+                        layer.linear ? sums.linear : sums.kv;
+          for (const auto* suffix : {"_Q4", "_scales"}) {
+            const auto name = slice.name + suffix;
+            const auto& users = inspection.initializerConsumers.at(name);
+            if (!users.empty() && std::all_of(users.begin(), users.end(),
+                [&](auto node) { return owner.at(node) == layer.layer; }))
+              group += tensors.at(name).at("sizeBytes").get<std::uint64_t>();
+          }
+        }
+      }
+    }
   }
 
   const std::vector<std::uint64_t>&
@@ -489,6 +514,29 @@ public:
         result += size;
     }
     return result;
+  }
+
+  /** All units of the stage advertise the largest resolved rank requirement. */
+  std::uint64_t
+  rankBytes(const qwen::QwenTpShape& shape, std::uint64_t begin, std::uint64_t end,
+            const std::vector<std::uint64_t>& weights) const
+  {
+    const auto stage = bytes(begin, end);
+    if (m_sliced.empty()) return stage;
+    const auto kv = m_sliced[end].kv - m_sliced[begin].kv;
+    const auto linear = m_sliced[end].linear - m_sliced[begin].linear;
+    const auto ffn = m_sliced[end].ffn - m_sliced[begin].ffn;
+    const auto fixed = stage - kv - linear - ffn;
+    std::uint64_t largest = 0;
+    for (const auto& r : qwen::resolveQwenTpRankRanges(shape, weights, !shape.linear.layers.empty())) {
+      auto rank = fixed + nativeFfnSliceBytes(ffn, shape.ffn, r.ffnEnd - r.ffnBegin);
+      if (kv)
+        rank += nativeFfnSliceBytes(kv, shape.kvHeads, r.kvEnd - r.kvBegin);
+      if (linear)
+        rank += nativeFfnSliceBytes(linear, shape.linear.keyHeads, r.linearEnd - r.linearBegin);
+      largest = std::max(largest, rank);
+    }
+    return largest;
   }
 
   std::pair<NativeRoleResourceRequirement, std::uint64_t>
@@ -525,6 +573,14 @@ public:
   }
 
 private:
+  struct ProjectionBytes
+  {
+    std::uint64_t kv = 0;
+    std::uint64_t linear = 0;
+    std::uint64_t ffn = 0;
+  };
+
+  std::vector<ProjectionBytes> m_sliced;
   std::vector<std::uint64_t> m_boundary;
   std::vector<std::uint64_t> m_prefix;
   std::map<std::set<std::uint64_t>, std::uint64_t> m_shared;
@@ -2160,7 +2216,8 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     const auto& layout = groupedTransformer ? alternativeLayouts->front() : split;
     const auto layers = layout.at("layer_ranges").back().at(1).get<std::uint64_t>();
     pipeline = std::make_shared<const PipelineWeights>(
-      layers, entry.nodes, *entry.sourceGraphInspection, control);
+      layers, entry.nodes, *entry.sourceGraphInspection, control,
+      adaptiveRequested && model.descriptor.adapterId == "qwen" ? &tensorShape.value() : nullptr);
     if (derived && !groupedTransformer)
       pipeline->apply(split, resourceProfiles);
   }
@@ -2244,7 +2301,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     auto roleIdentity = std::make_shared<NativeStrategyIdentity>();
     const auto adaptiveFamily = std::string(route == CatalogRoute::LLAMA ? "llama" : "qwen");
     const auto tensorRequirement =
-      [baseResources, totalLayers, profile, headBytes, tiedHeadBytes]
+      [baseResources, totalLayers, pipeline, shape]
       (std::uint64_t begin, std::uint64_t finish, const std::vector<std::uint64_t>& weights)
       -> std::optional<NativeRoleResourceRequirement> {
         auto stageReq = baseResources;
@@ -2255,28 +2312,12 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
           if (weight > UINT64_MAX - sum) return std::nullopt;
           sum += weight;
         }
-        const auto rankBytes = [&] (std::uint64_t value) {
-          return scaleUp(scaleUp(value, span, totalLayers), largest, sum);
-        };
         if (stageReq.kvBytes)
-          stageReq.kvBytes = rankBytes(*stageReq.kvBytes);
+          stageReq.kvBytes = scaleUp(scaleUp(*stageReq.kvBytes, span, totalLayers), largest, sum);
         if (stageReq.weightBytes && *stageReq.weightBytes > 0) {
-          const auto layerWeight = rankBytes(profile.weightBytes);
-          const std::uint64_t embOnly = profile.embeddingBytes >= headBytes
-            ? (profile.embeddingBytes - headBytes) : profile.embeddingBytes;
-          const std::uint64_t lastFixed =
-            (begin != 0) ? (headBytes + tiedHeadBytes) : headBytes;
-          const std::uint64_t fixedBytes =
-            (begin == 0 ? embOnly : 0) + (finish == totalLayers ? lastFixed : 0);
-          const std::uint64_t baseStageWeight =
-            fixedBytes > std::numeric_limits<std::uint64_t>::max() - layerWeight
-              ? *baseResources.weightBytes : layerWeight + fixedBytes;
-          const std::uint64_t headroom = layerWeight / 7 + 1;
-          const auto stageWeight =
-            headroom > std::numeric_limits<std::uint64_t>::max() - baseStageWeight
-              ? *baseResources.weightBytes : baseStageWeight + headroom;
-          stageReq.weightBytes = std::min(*baseResources.weightBytes,
-                                          std::max<std::uint64_t>(1, stageWeight));
+          const auto rank = pipeline->rankBytes(shape, begin, finish, weights);
+          if (rank > *stageReq.weightBytes) return std::nullopt;
+          stageReq.weightBytes = std::max<std::uint64_t>(1, rank);
         }
         return stageReq;
       };
@@ -2473,7 +2514,8 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       return cuts;
     };
     result.jointLayerProfile.tensorMemory =
-      [tensorRequirement, linear = shape.linear.layers](auto begin, auto end, const auto& weights) {
+      [pipeline, tensorRequirement, linear = shape.linear.layers](
+        auto begin, auto end, const auto& weights) {
         if (!linear.empty()) {
           const auto count = std::distance(linear.lower_bound(begin), linear.lower_bound(end));
           if (!count || static_cast<std::uint64_t>(count) == end - begin)
@@ -2482,7 +2524,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
         const auto stage = tensorRequirement(begin, end, weights);
         if (!stage) throw std::invalid_argument("invalid rank weights");
         return NativeJointLayerResourceProfile::PipelineMemory{
-          stage->weightBytes.value(), stage->estimatedPeakGpuMemoryBytes().value()};
+          pipeline->bytes(begin, end), stage->estimatedPeakGpuMemoryBytes().value()};
       };
     result.jointLayerProfile.pipelineBytesPerToken = pipeline->boundaryBytes();
     result.jointLayerProfile.pipelineMemory =

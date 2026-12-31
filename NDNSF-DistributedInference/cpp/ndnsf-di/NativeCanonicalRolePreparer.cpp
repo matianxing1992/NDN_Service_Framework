@@ -975,8 +975,8 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
       std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> slices;
       if (shardDegree > 1 && model.descriptor.adapterId == "qwen") {
         // One Provider hosts this preexpanded rank, so its placement degree is one.
-        // Assembly still narrows every packed projection to the sealed shard, so
-        // charging the full model weight would reject an otherwise feasible rank.
+        // The assembler first opens the stage's source tensors. Only the runtime
+        // weight check uses the narrower projections of the sealed rank.
         const auto& shape = qwenTpShape();
         expandedSlice = tensorIdentity->second.tensorShardV1.empty()
           ? qwen::resolveQwenTpRankRanges(shape,
@@ -1013,6 +1013,7 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
           }
         }
       }
+      std::uint64_t stageBytes = 0;
       std::uint64_t consumedBytes = 0;
       for (const auto& initializer : initializers) {
         const auto& initializerConsumers = m_sourceGraph.initializerConsumers;
@@ -1028,6 +1029,9 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         if (!bytes.is_number_unsigned())
           throw std::invalid_argument("native role initializer memory is unknown");
         auto count = bytes.get<std::uint64_t>();
+        if (count > std::numeric_limits<std::uint64_t>::max() - stageBytes)
+          throw std::overflow_error("native role source initializers exceed uint64");
+        stageBytes += count;
         if (const auto slice = slices.find(initializer); slice != slices.end()) {
           const auto& [extent, width] = slice->second;
           count = nativeFfnSliceBytes(count, extent, width);
@@ -1041,8 +1045,8 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         throw std::invalid_argument("Qwen tensor rank recipe omits a sliced initializer");
       if (!requirement.weightBytes || *requirement.weightBytes < consumedBytes)
         throw std::invalid_argument("native role weight budget is below its consumed initializers");
-      if (consumedBytes != 0)
-        assembledConsumedBytes = consumedBytes;
+      if (stageBytes != 0)
+        assembledConsumedBytes = stageBytes;
     }
     const auto peak = requirement.estimatedPeakGpuMemoryBytes();
     if (!peak) throw std::invalid_argument("native role requires a known runtime memory bound");

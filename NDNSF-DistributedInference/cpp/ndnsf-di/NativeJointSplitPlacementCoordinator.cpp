@@ -494,6 +494,20 @@ struct Solver
           return false;
       }
     }
+    // Use the same source interval and rank peak in search and post-ACK admission.
+    std::optional<NativeJointLayerResourceProfile::PipelineMemory> exact;
+    if (stageProviders.size() == 1 && layerProfile.pipelineMemory) {
+      exact = layerProfile.pipelineMemory(begin, end);
+    }
+    else if (stageProviders.size() > 1 && layerProfile.tensorMemory) {
+      try {
+        exact = layerProfile.tensorMemory(begin, end, weights);
+      }
+      catch (const std::invalid_argument&) {
+        // A mixed-attention cut may lack one of the required tensor axes.
+        return false;
+      }
+    }
     for (std::size_t rank = 0; rank < stageProviders.size(); ++rank) {
       const auto provider = stageProviders[rank];
       if (provider >= providers.size()) return false;
@@ -535,13 +549,9 @@ struct Solver
         base);
       auto consumed = checkedAdd(weightBytes, fixed, "joint rank source bytes");
       auto peak = layerProfile.runtimePeakBytes;
-      const bool tensor = admissionOnly && stageProviders.size() > 1 && layerProfile.tensorMemory;
-      const bool exact = tensor || (stageProviders.size() == 1 && layerProfile.pipelineMemory);
       if (exact) {
-        const auto memory = tensor ? layerProfile.tensorMemory(begin, end, weights)
-                                   : layerProfile.pipelineMemory(begin, end);
-        consumed = memory.initializerBytes;
-        peak = memory.peakBytes;
+        consumed = exact->initializerBytes;
+        peak = exact->peakBytes;
       }
       out.materialBytes = std::max(out.materialBytes, consumed);
       auto source = consumed;
