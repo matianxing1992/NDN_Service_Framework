@@ -8,6 +8,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-backend-variant.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanSealer.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-plan.hpp"
 #include "ndn-service-framework/NetworkProbeRate.hpp"
@@ -30,6 +31,62 @@
 #include <unordered_map>
 
 namespace ndnsf::di {
+
+double
+NativeRepoReadRate::estimateMs(std::uint64_t missingBytes) const
+{
+  if (missingBytes == 0)
+    return 0;
+  const auto tail = missingBytes - std::min(missingBytes, firstBytes);
+  return firstMs + 8.0 * static_cast<double>(tail) / (1000.0 * tailMbps);
+}
+
+std::map<std::string, NativeRepoReadRate>
+nativeRepoReadRates(const NativeOfferBindingContext& context, std::uint64_t nowMs)
+{
+  const auto& snapshot = context.placementObservationSnapshot;
+  if (!context.storedAcquisition || !snapshot.contains("repo_path_observations") ||
+      !snapshot.contains("provider_offers"))
+    return {};
+  const auto source = ndn::Name(context.storedAcquisition->repoProvider).toUri();
+  std::map<std::string, NativeRepoReadRate> rates;
+  for (const auto& offer : snapshot.at("provider_offers")) {
+    const auto& values = offer.at("values");
+    if (!values.contains("residency") || !values.at("residency").is_array())
+      continue;
+    const auto& entries = values.at("residency");
+    const bool missing = std::any_of(entries.begin(), entries.end(), [] (const NativeJson& entry) {
+      return entry.value("state", std::string{}) == "ABSENT_ACQUIRABLE" &&
+             entry.value("acquirable", false) &&
+             entry.value("missing_verified_bytes", std::uint64_t{0}) > 0;
+    });
+    if (!missing)
+      continue;
+    const auto peer = offer.at("provider").get<std::string>();
+    for (const auto& wrapper : snapshot.at("repo_path_observations")) {
+      const auto& row = wrapper.at("row");
+      if (row.at("kind") != "DATA_FETCH" || wrapper.at("reported_by") != peer ||
+          wrapper.at("source_kind") != "TARGETED_RESPONSE" || row.at("src_peer") != source ||
+          row.at("dst_peer") != peer || row.at("dst_boot_epoch") != offer.at("boot_epoch") ||
+          row.at("captured_at_ms").get<std::uint64_t>() > nowMs ||
+          row.at("expires_at_ms").get<std::uint64_t>() <= nowMs)
+        continue;
+      const auto first = row.at("first_byte_ms").get<double>();
+      const auto rate = row.at("goodput_mbps").get<double>();
+      const auto bytes = row.at("encoded_bytes").get<std::uint64_t>();
+      const auto tail = row.at("tail_bytes").get<std::uint64_t>();
+      if (bytes > tail && tail > 0 && first > 0 && std::isfinite(first) &&
+          rate > 0 && std::isfinite(rate))
+        rates.emplace(peer, NativeRepoReadRate{first, rate, bytes - tail});
+    }
+    // Charging only the measured receivers would make an unknown path cheaper.
+    // Incomplete groups retain the local-only baseline for all assignments.
+    if (!rates.count(peer))
+      return {};
+  }
+  return rates;
+}
+
 namespace {
 using detail::RoleResidencyTier;
 
@@ -2537,7 +2594,8 @@ estimateRequestCost(const NativePlacementCostInput& input, const V4BeamState& st
 std::optional<double>
 residencyPreparationMs(const NativeJson& providerOffer, const NativeSelectionRoleV3& role,
                        const V4RoleChoice& choice, const std::string& manifest,
-                       bool& exactLoaded, RoleResidencyTier* tier = nullptr)
+                       bool& exactLoaded, RoleResidencyTier* tier = nullptr,
+                       std::optional<std::uint64_t>* missingBytes = nullptr)
 {
   exactLoaded = false;
   if (tier)
@@ -2564,9 +2622,13 @@ residencyPreparationMs(const NativeJson& providerOffer, const NativeSelectionRol
       if (!device.is_string()) return std::nullopt;
       devices.push_back(device.get<std::string>());
     }
-    if (devices != expectedDevices)
-      continue;
     const auto state = row.value("state", std::string{});
+    const bool acquirable = state == "ABSENT_ACQUIRABLE" && row.value("acquirable", false);
+    // The absence of a portable artifact is not tied to an execution device.
+    if (devices != expectedDevices && !(acquirable && devices.empty()))
+      continue;
+    if (missingBytes && acquirable && row.contains("missing_verified_bytes"))
+      *missingBytes = jsonUnsigned(row.at("missing_verified_bytes"));
     if (state == "EXACT_LOADED") {
       exactLoaded = true;
       if (tier)
@@ -3550,6 +3612,7 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
   // request-cost-v2 is a strictly additive scoring mode. Legacy modes never
   // read these values, so their numeric output stays byte-identical.
   const bool v2Cost = m_scoreMode == "request-cost-v2";
+  const auto repoRates = nativeRepoReadRates(context, nowMs);
   std::map<std::string, std::uint64_t> threadsByProvider;
   if (v2Cost) {
     for (const auto& admitted : offers)
@@ -3629,8 +3692,12 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
       auto residencyTier = RoleResidencyTier::COLD;
       const auto& manifest = context.residencyManifestDigest.empty() ?
         role.modelManifestDigest : context.residencyManifestDigest;
+      std::optional<std::uint64_t> missingBytes;
       const auto prep = residencyPreparationMs(*offerIt->second, role, choice, manifest,
-                                                exactLoaded, &residencyTier);
+                                               exactLoaded, &residencyTier, &missingBytes);
+      std::optional<double> acquisitionMs;
+      if (missingBytes && repoRates.count(choice.provider))
+        acquisitionMs = repoRates.at(choice.provider).estimateMs(*missingBytes);
       if (!prep && m_scoreMode == "preparation-and-network")
         makeUnscoreable(result, "PREPARATION_COST_UNKNOWN");
       std::optional<std::uint64_t> observedQueueDepth;
@@ -3750,7 +3817,7 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
               v2Role.compute = v2Timing->computeFor(
                 choice.provider, providerThreads, control->costInput->inputTokens,
                 control->costInput->generatedTokens, snapshot.value("captured_at_ms", 0ULL));
-              v2Role.prepareMs = tierPrepare;
+              v2Role.prepareMs = tierPrepare + acquisitionMs.value_or(0.0);
               v2Role.cpuMultiplier = isCudaChoice ? 1.0 :
                 static_cast<double>(v2Timing->threads) / quotaScale;
               v2Role.embeddingMs = v2Timing->embeddingMs;
@@ -3821,6 +3888,11 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         const auto threadCount = threadsByProvider.find(choice.provider);
         costRow["prepare_ms"] = v2RoleValid || v2Timing ? NativeJson(v2Role.prepareMs)
                                                         : NativeJson(nullptr);
+        if (missingBytes) {
+          costRow["missing_verified_bytes"] = *missingBytes;
+          costRow["repo_read_ms"] = acquisitionMs ? NativeJson(*acquisitionMs) : NativeJson(nullptr);
+          costRow["repo_rate_source"] = acquisitionMs ? "DATA_FETCH" : "UNKNOWN";
+        }
         costRow["wait_ms"] = waitValue;
         costRow["wait_source"] = waitSource.empty() ? NativeJson(nullptr)
                                                     : NativeJson(waitSource);

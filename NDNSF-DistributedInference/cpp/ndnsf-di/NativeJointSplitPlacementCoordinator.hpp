@@ -238,6 +238,8 @@ struct NativeJointAnchor
   std::string provider;
   detail::RoleResidencyTier tier = detail::RoleResidencyTier::EXACT_LOADED;
   std::uint64_t degree = 1;
+  /** Additional verified-path cost for an exact cold interval. */
+  double acquisitionMs = 0;
 };
 
 /** Inputs to one joint coordinator run.

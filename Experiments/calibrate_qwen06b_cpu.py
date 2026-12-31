@@ -55,8 +55,8 @@ without ``--synthetic-dry-run``)
          Spec 295 suite runner) with a fixed layout for the probe degree:
          ``--degrees`` are pipeline cut counts (default 1,2,4,7,14,28):
          degree 1 = single role on one Provider, degree d = d equal pipeline
-         stages over 28 layers; tensor degrees are 1 (TP calibration is
-         represented by ``tp_sync_ms``, not by a different split);
+         stages over 28 layers. Use ``--tp-pilot`` with a measured symmetric
+         tensor-parallel run to calibrate an additional tensor degree;
       2. runs ``prepare-native-deployment.py``, ``ndnsf-di cluster check``,
          ``ndnsf-di cluster up --timing`` and the installed
          ``multiturn-oracle --deployment-state ... --require-multi-token
@@ -740,6 +740,36 @@ def calibration_from_pilot(attempt: Path) -> dict:
     return calibration
 
 
+def _verified_pilot_role(result, turn, log, pid, provider, role, begin, end, rank,
+                         degrees, tokens, boot):
+    rid = turn["requestId"]
+    records = [x for x in result["provider_statistics"][pid]
+               if x.get("type") == "request" and x["requestId"] == rid and x["role"] == role]
+    selections = [line for line in log if "NDNSF_DI_NATIVE_SELECTION_ACCEPTED " in line
+                  and f"requestId={rid} " in line and f"role={role} " in line]
+    if len(records) != 1 or len(selections) != 1:
+        raise CalibrationError("need one admitted selection and work record per pilot role")
+    record = records[0]
+    selected = dict(re.findall(r"([a-zA-Z]+)=(\S+)", selections[0]))
+    work = record["workStatistics"]
+    if boot is None:
+        boot = record["providerBootId"]
+    if (not record["completionAdmitted"] or record.get("failureReason")
+            or record["provider"] != provider or selected["provider"] != provider
+            or record["providerBootId"] != boot or selected["providerBootId"] != boot
+            or record["attemptEpoch"] != int(selected["attemptEpoch"])
+            or record["admittedModelDigest"] != selected["manifestDigest"]
+            or record["planDigest"] != turn["planDigest"]
+            or selected["planDigest"] != turn["planDigest"]
+            or record["admittedArtifactDigest"] != selected["artifactDigest"]
+            or (int(selected["layerBegin"]), int(selected["layerEnd"])) != (begin, end)
+            or int(selected["tensorRank"]) != rank or int(selected["tensorDegree"]) not in degrees
+            or record["epochsExecuted"] != tokens or not work["phaseComplete"]
+            or not work["complete"] or not work["epochProfiling"]):
+        raise CalibrationError("provider pilot execution identity or statistics mismatch")
+    return record, selected, boot
+
+
 def add_provider_pilot(calibration, attempt):
     """Fit ONNX execution time only. Keep preparation and transfer costs separate."""
     from statistics import median
@@ -783,31 +813,9 @@ def add_provider_pilot(calibration, attempt):
         prefill, decode, stamps = [], [], []
         boot = None
         for turn in turns:
-            rid = turn["requestId"]
-            records = [x for x in result["provider_statistics"][pid]
-                       if x.get("type") == "request" and x["requestId"] == rid and x["role"] == role]
-            selections = [line for line in log if "NDNSF_DI_NATIVE_SELECTION_ACCEPTED " in line
-                          and f"requestId={rid} " in line and f"role={role} " in line]
-            if len(records) != 1 or len(selections) != 1:
-                raise CalibrationError("need one admitted selection and work record per pilot role")
-            record = records[0]
-            selected = dict(re.findall(r"([a-zA-Z]+)=(\S+)", selections[0]))
+            record, selected, boot = _verified_pilot_role(
+                result, turn, log, pid, provider, role, begin, end, rank, (0, 1), tokens, boot)
             work = record["workStatistics"]
-            if boot is None:
-                boot = record["providerBootId"]
-            if (not record["completionAdmitted"] or record.get("failureReason")
-                    or record["provider"] != provider or selected["provider"] != provider
-                    or record["providerBootId"] != boot or selected["providerBootId"] != boot
-                    or record["attemptEpoch"] != int(selected["attemptEpoch"])
-                    or record["admittedModelDigest"] != selected["manifestDigest"]
-                    or record["planDigest"] != turn["planDigest"]
-                    or selected["planDigest"] != turn["planDigest"]
-                    or record["admittedArtifactDigest"] != selected["artifactDigest"]
-                    or (int(selected["layerBegin"]), int(selected["layerEnd"])) != (begin, end)
-                    or int(selected["tensorRank"]) != rank or int(selected["tensorDegree"]) not in (0, 1)
-                    or record["epochsExecuted"] != tokens or not work["phaseComplete"]
-                    or not work["complete"] or not work["epochProfiling"]):
-                raise CalibrationError("provider pilot execution identity or statistics mismatch")
             stamps.append(int(selected["epochMs"]))
             epochs = work["epochs"]
             # An upstream PP role can receive one final stop without an ONNX call.
@@ -880,6 +888,18 @@ def add_pipeline_pilot(calibration, attempt):
     validate_calibration(calibration)
 
 
+def _tp_epoch_ms(phases, expected_calls):
+    # exclusiveWallNs is already the sum of the rank's backend executions.
+    phase = phases.get("onnx-run-envelope", {})
+    calls = phase.get("calls")
+    if (phase.get("kind") != "backend" or type(calls) is not int or calls != expected_calls
+            or phases.get("onnx-adapter", {}).get("calls", calls) != calls):
+        raise CalibrationError("incomplete TP backend execution count")
+    ms = phase["exclusiveWallNs"] / 1e6
+    _time_ms(ms, "TP epoch", strictly_positive=True)
+    return ms
+
+
 def add_tp_pilot(calibration, attempt):
     """Add one measured symmetric tensor-parallel (degree >= 2) row from a qualified attempt."""
     from statistics import median
@@ -893,13 +913,25 @@ def add_tp_pilot(calibration, attempt):
             or assertions.get("LEASE_BINDING_MISMATCH", 0) != 0):
         raise CalibrationError("requires a qualified TP pilot")
     config = json.loads(raw)
-    if config["requester"]["catalog"]["model"]["content_digest"] != calibration["source_digest"]:
-        raise CalibrationError("TP pilot uses another source")
-    providers = {a["id"]: a["parameters"] for a in config["actors"] if a["kind"] == "provider"}
+    model = config["requester"]["catalog"]["model"]
+    if (model["content_digest"] != calibration["source_digest"]
+            or model["precision"] != calibration["precision"]
+            or model["quantization_subtype"] != calibration["quantization"]):
+        raise CalibrationError("TP pilot uses another model or encoding")
+    providers = {a["id"]: a for a in config["actors"] if a["kind"] == "provider"}
     layouts = result["physical_layouts"]
     if len(layouts) != 2 or layouts[0] != layouts[1] or len(layouts[0]) < 2:
         raise CalibrationError("expected two matching TP placements")
     degree = len(layouts[0])
+    if (sorted(r[4] for r in layouts[0]) != list(range(degree))
+            or len({r[0] for r in layouts[0]}) != degree
+            or len({r[1] for r in layouts[0]}) != degree):
+        raise CalibrationError("duplicate or missing tensor ranks")
+    splitter = config["requester"]["catalog"].get("splitter", {})
+    qwen = splitter.get("kind") == "QWEN" and splitter.get("tensor_degrees") == [degree]
+    egress = splitter.get("result_egress_role")
+    if egress not in {r[1] for r in layouts[0]}:
+        egress = next(r[1] for r in layouts[0] if r[4] == degree - 1)
     cold, warm = result["turns"]
     if cold["requestId"] == warm["requestId"] or not cold["completed"] or not warm["completed"]:
         raise CalibrationError("TP pilot needs two completed independent requests")
@@ -912,7 +944,12 @@ def add_tp_pilot(calibration, attempt):
     for pid, role, begin, end, rank in layouts[0]:
         if begin != 0 or end != calibration["total_layers"]:
             raise CalibrationError("expected whole-model TP ranks")
-        threads_set.add(providers[pid]["onnx-cpu-threads"])
+        provider = providers[pid]
+        params = provider["parameters"]
+        if (params["offer-backend"] != "onnxruntime-cpu" or
+                params["limit-cpu-millicores"] < params["onnx-cpu-threads"] * 1000):
+            raise CalibrationError("need an unthrottled CPU pilot for each TP rank")
+        threads_set.add(params["onnx-cpu-threads"])
         lines = (attempt / (pid + ".log")).read_text().splitlines()
         cold_lines = [line for line in lines if f"requestId={cold['requestId']} " in line
                       and f"role={role} " in line]
@@ -924,28 +961,25 @@ def add_tp_pilot(calibration, attempt):
             raise CalibrationError("missing TP cold/warm preparation evidence")
         cold_preps.append(cold_ev["cold_intervals_ms"][0])
         warm_preps.append(warm_ev["warm_intervals_ms"][0] if warm_ev["warm_intervals_ms"] else 0.0)
+        boot = None
         for turn in (cold, warm):
-            rid = turn["requestId"]
-            recs = [x for x in result["provider_statistics"][pid]
-                    if x.get("type") == "request" and x["requestId"] == rid and x["role"] == role]
-            if len(recs) != 1:
-                raise CalibrationError("missing TP provider statistics record")
-            epochs = recs[0]["workStatistics"]["epochs"]
+            record, _, boot = _verified_pilot_role(
+                result, turn, lines, pid, provider["identity"], role, begin, end, rank,
+                (degree,), tokens, boot)
+            epochs = record["workStatistics"]["epochs"]
             # A TP rank can receive one final stop epoch without an ONNX call.
             if (len(epochs) == tokens + 1 and epochs[-1]["inferenceEpoch"] == tokens
                     and "onnx-run-envelope" not in epochs[-1].get("phases", {})):
                 epochs = epochs[:-1]
             if [e["inferenceEpoch"] for e in epochs] != list(range(tokens)):
                 raise CalibrationError("incomplete TP inference epochs")
+            # Qwen TP runs INIT, one ATTN and one MLP per layer, plus HEAD
+            # only on the egress rank. SUM steps are outside the ONNX runner.
+            expected = 1 + 2 * (end - begin) + int(role == egress) if qwen else 1
             for epoch in epochs:
-                phase = epoch["phases"].get("onnx-run-envelope", {})
-                if phase.get("kind") != "backend" or phase.get("calls") != 1:
-                    raise CalibrationError("need one measured backend execution per epoch")
-                ms = phase["exclusiveWallNs"] / 1e6
-                _time_ms(ms, "TP epoch", strictly_positive=True)
-                (decode_list := decodes if epoch["inferenceEpoch"] else prefills).append(
-                    ms / (end - begin)
-                )
+                ms = _tp_epoch_ms(epoch["phases"], expected)
+                bucket = decodes if epoch["inferenceEpoch"] else prefills
+                bucket.append(ms / (end - begin))
     if len(threads_set) != 1:
         raise CalibrationError("TP pilot ranks must share one thread bucket")
     threads = next(iter(threads_set))

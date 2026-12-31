@@ -11,6 +11,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeConversationCoordinator.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
@@ -3301,6 +3302,40 @@ BOOST_AUTO_TEST_CASE(RepoProbeOnlyMeasuresAcquirableMissAndChecksIndependentBoot
   const auto& row = result.at("repo_path_observations").back().at("row");
   BOOST_CHECK_EQUAL(row.at("src_peer").get<std::string>(), "/repo");
   BOOST_CHECK_CLOSE(row.at("probe_train_goodput_mbps").get<double>(), 8.192, 0.01);
+  auto& previous = round.responseByObserver[observer]["verified_fetch"];
+  previous = {{"source", "/repo"}, {"source_boot", "source-1"}, {"captured_at_ms", 3100U},
+              {"object_count", 2U}, {"encoded_bytes", 101000U}, {"tail_bytes", 100000U},
+              {"first_byte_ms", 2.0}, {"tail_ms", 10.0}};
+  const auto withRead = merge();
+  BOOST_REQUIRE_EQUAL(withRead.at("repo_path_observations").size(), 3U);
+  const auto& read = withRead.at("repo_path_observations").back().at("row");
+  BOOST_CHECK_EQUAL(read.at("kind").get<std::string>(), "DATA_FETCH");
+  BOOST_CHECK_CLOSE(read.at("goodput_mbps").get<double>(), 80.0, 0.001);
+  BOOST_CHECK(withRead.at("eligible_link_observations").empty());
+  auto priced = binding;
+  priced.placementObservationSnapshot = withRead;
+  const auto rates = nativeRepoReadRates(priced, 3300);
+  BOOST_REQUIRE_EQUAL(rates.size(), 1U);
+  BOOST_CHECK_EQUAL(rates.at(observer).estimateMs(0), 0.0);
+  BOOST_CHECK_CLOSE(rates.at(observer).estimateMs(101000), 12.0, 0.001);
+  BOOST_CHECK_CLOSE(rates.at(observer).estimateMs(100), 2.0, 0.001);
+  BOOST_CHECK(nativeRepoReadRates(priced, 33100).empty());
+  auto& offers = priced.placementObservationSnapshot["provider_offers"];
+  offers[0]["boot_epoch"] = "other-boot";
+  BOOST_CHECK(nativeRepoReadRates(priced, 3300).empty());
+  offers[0]["boot_epoch"] = "worker-1";
+  offers.push_back(NativeJson{{"provider", "/unmeasured"}, {"boot_epoch", "another"},
+                              {"values", {{"residency", residency}}}});
+  BOOST_CHECK(nativeRepoReadRates(priced, 3300).empty());
+  for (const auto& mutation : std::vector<NativeJson>{
+       {{"source", "/other"}}, {{"source_boot", "old"}}, {{"captured_at_ms", 3301U}},
+       {{"object_count", 0U}}, {{"encoded_bytes", 100000U}}, {{"tail_ms", 0}},
+       {{"tail_bytes", -2}}}) {
+    const auto saved = previous;
+    previous.update(mutation);
+    BOOST_CHECK_EQUAL(merge().at("repo_path_observations").size(), 2U);
+    previous = saved;
+  }
   round.repoBootByObserver[observer] = "source-2";
   BOOST_CHECK(merge().at("repo_path_observations").empty());
   round.repoBootByObserver[observer] = "source-1";

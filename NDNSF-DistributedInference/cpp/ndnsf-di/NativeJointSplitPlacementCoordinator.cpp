@@ -394,19 +394,19 @@ struct Solver
     return std::isfinite(total) && total >= 0.0 ? total : INF;
   }
 
-  std::optional<detail::RoleResidencyTier>
-  anchorTier(std::size_t provider, std::uint64_t begin, std::uint64_t end,
+  const NativeJointAnchor*
+  findAnchor(std::size_t provider, std::uint64_t begin, std::uint64_t end,
              std::uint64_t rank, std::size_t degree) const
   {
     const auto& providerName = providers[provider].profile->provider;
-    std::optional<detail::RoleResidencyTier> best;
+    const NativeJointAnchor* best = nullptr;
     for (const auto& anchor : request.anchors) {
       if (!anchor.provider.empty() && anchor.provider != providerName) continue;
       if (anchor.degree != degree) continue;
       if (anchor.layerBegin != begin || anchor.layerEnd != end || anchor.rank != rank)
         continue;
-      if (!best || static_cast<int>(anchor.tier) > static_cast<int>(*best))
-        best = anchor.tier;
+      if (!best || static_cast<int>(anchor.tier) > static_cast<int>(best->tier))
+        best = &anchor;
     }
     return best;
   }
@@ -425,23 +425,27 @@ struct Solver
       degIt->second.assembledMs : profile.assembledMs;
     const double warm = hasDeg && degIt->second.warmMs > 0.0 ?
       degIt->second.warmMs : profile.warmMs;
-    if (const auto tier = anchorTier(provider, begin, end, rank, degree)) {
-      if (*tier == detail::RoleResidencyTier::EXACT_LOADED) {
+    double acquisition = 0;
+    if (const auto* anchor = findAnchor(provider, begin, end, rank, degree)) {
+      if (anchor->tier == detail::RoleResidencyTier::EXACT_LOADED) {
         if (warm > 0.0) return warm;
         if (assembled > 0.0) return assembled;
       }
-      else if (*tier == detail::RoleResidencyTier::ASSEMBLED) {
+      else if (anchor->tier == detail::RoleResidencyTier::ASSEMBLED) {
         if (assembled > 0.0) return assembled;
+      }
+      else {
+        acquisition = anchor->acquisitionMs;
       }
     }
     if (degree == 1) {
       const auto fit = profile.pipelineColdMs.find({begin, end});
       if (fit != profile.pipelineColdMs.end())
-        return fit->second;
+        return acquisition + fit->second;
     }
-    if (cold > 0.0) return cold;
-    if (assembled > 0.0) return assembled;
-    return warm > 0.0 ? warm : 0.0;
+    if (cold > 0.0) return acquisition + cold;
+    if (assembled > 0.0) return acquisition + assembled;
+    return acquisition + std::max(0.0, warm);
   }
 
   double

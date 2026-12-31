@@ -900,6 +900,24 @@ BOOST_AUTO_TEST_CASE(ProviderScopedResidencyAnchorPricesWarmWithoutRelaxingColdC
   BOOST_CHECK_EQUAL(pickA->stageProviders.front(), "/p/a");
   BOOST_CHECK_CLOSE(pickA->estimatedPrepareMs, 300.0, 1e-6);
 
+  // Same workers and bytes. Only A's measured rate changes.
+  const auto choose = [&](double aMbps) {
+    const NativeRepoReadRate a{2.0, aMbps, 1000};
+    const NativeRepoReadRate b{2.0, 80.0, 1000};
+    return coordinator.solve(req, req.skeletons.front(), {
+      {"/LLM/Pipeline/Stage/0", 0, 4, 0, "/p/a", detail::RoleResidencyTier::COLD,
+       1, a.estimateMs(1001000)},
+      {"/LLM/Pipeline/Stage/0", 0, 4, 0, "/p/b", detail::RoleResidencyTier::COLD,
+       1, b.estimateMs(1001000)}});
+  };
+  const auto slow = choose(10.0);
+  const auto fast = choose(400.0);
+  BOOST_REQUIRE(slow && fast);
+  BOOST_CHECK_EQUAL(slow->stageProviders.front(), "/p/b");
+  BOOST_CHECK_CLOSE(slow->estimatedPrepareMs, 1102.0, 1e-6);
+  BOOST_CHECK_EQUAL(fast->stageProviders.front(), "/p/a");
+  BOOST_CHECK_CLOSE(fast->estimatedPrepareMs, 1022.0, 1e-6);
+
   // Warm anchor never relaxes cold capacity: shrink /p/b below cold hostBytes.
   req.providers[1].hostMemoryBytes = 256ULL << 20;
   const auto rejected = coordinator.solve(req, req.skeletons.front(), loadedB);

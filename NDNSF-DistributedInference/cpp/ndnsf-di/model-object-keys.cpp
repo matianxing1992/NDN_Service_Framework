@@ -204,9 +204,10 @@ NativeStoredModelObjectKeyLease::Entry::~Entry() noexcept
 }
 
 NativeStoredModelObjectKeyLease::NativeStoredModelObjectKeyLease(
-  NativeStoredModelReference publication, ndn::Name forwardingHint)
+  NativeStoredModelReference publication, ndn::Name forwardingHint, std::string observedSourceBoot)
   : m_publication(std::move(publication))
   , m_forwardingHint(std::move(forwardingHint))
+  , m_observedSourceBoot(std::move(observedSourceBoot))
 {
   m_publication.validate();
   (void) storedRetrievalJson(m_forwardingHint);
@@ -939,7 +940,8 @@ nativeInstallModelObjectKeys(ndn_service_framework::ServiceProvider::Collaborati
     const ndn::Name forwardingHint(hintText);
     require(table.at("retrieval") == storedRetrievalJson(forwardingHint));
     auto publication = storedPublicationFromJson(table.at("publication"));
-    auto lease = std::make_shared<NativeStoredModelObjectKeyLease>(publication, forwardingHint);
+    auto lease = std::make_shared<NativeStoredModelObjectKeyLease>(
+      publication, forwardingHint, context.observedPeerBoot(forwardingHint));
     std::set<ndn::Name> names;
     std::optional<ndn::Name> previousName;
     NativeWorkScope import(workStatistics, "stored-model-object-key-import",
@@ -1035,7 +1037,7 @@ std::optional<ndn::Buffer>
 nativeFetchAndOpenStoredModelObjectCurrent(
   ndn_service_framework::ServiceProvider::CollaborationContext& context,
   const NativeStoredModelObjectKeyLease& lease, const ndn::Name& name,
-  std::chrono::steady_clock::time_point deadline)
+  std::chrono::steady_clock::time_point deadline, bool assemblyRead)
 {
   require(lease.contains(name));
   const auto& object = lease.object(name);
@@ -1044,14 +1046,22 @@ nativeFetchAndOpenStoredModelObjectCurrent(
     object.ciphertextBytes <= (1ULL << 30) + 28);
   const auto expectedSegments = (object.ciphertextBytes + segmentBytes - 1) / segmentBytes;
   require(expectedSegments > 0 && expectedSegments <= (1U << 18));
+  ndn_service_framework::CollaborationTransferMetrics metrics;
+  // A first-window burst is not a sustained object transfer. Exclude per-request
+  // decoder reads even when the tokenizer itself spans multiple windows.
+  const bool measure = assemblyRead && !lease.observedSourceBoot().empty();
   const auto ciphertext = context.fetchDigestLargeDataCurrent(name, lease.publication().producer,
     static_cast<std::size_t>(expectedSegments), segmentBytes, object.ciphertextBytes, deadline,
-    lease.forwardingHint());
+    lease.forwardingHint(), measure ? &metrics : nullptr);
   if (!ciphertext || ciphertext->size() != object.ciphertextBytes ||
       nativePlanningDigest(ciphertext->data(), ciphertext->size()) != object.ciphertextDigest)
     return std::nullopt;
   const auto plaintext = lease.open(name,
     std::vector<std::uint8_t>(ciphertext->begin(), ciphertext->end()));
+  if (measure) {
+    context.recordVerifiedFetch(lease.forwardingHint(), lease.observedSourceBoot(),
+                                ciphertext->size(), segmentBytes, metrics);
+  }
   return ndn::Buffer(plaintext.begin(), plaintext.end());
 }
 

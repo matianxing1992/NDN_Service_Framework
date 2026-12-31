@@ -712,6 +712,55 @@ NativeJson targetedProbeScopeJson(
     {"deadline_ms", context.deadlineMs}, {"intent_nonce", nonce}};
 }
 
+// A short train confirms the current peer. Its dispersion estimate is never
+// substituted for a verified object rate, even when the estimate looks stable.
+std::optional<NativeJson>
+verifiedRepoRead(const NativeJson& response, const std::string& source,
+                 const std::string& sourceBoot, std::uint64_t nowMs)
+{
+  if (!response.contains("verified_fetch"))
+    return std::nullopt;
+  const auto& fetch = response.at("verified_fetch");
+  if (!fetch.is_object() || fetch.size() != 8 ||
+      !fetch.contains("source") || fetch.at("source") != source ||
+      !fetch.contains("source_boot") || fetch.at("source_boot") != sourceBoot)
+    return std::nullopt;
+  for (const auto* key : {"encoded_bytes", "tail_bytes", "captured_at_ms", "object_count"}) {
+    if (!fetch.contains(key) || !fetch.at(key).is_number_unsigned())
+      return std::nullopt;
+  }
+  for (const auto* key : {"first_byte_ms", "tail_ms"}) {
+    if (!fetch.contains(key) || !fetch.at(key).is_number() ||
+        !std::isfinite(fetch.at(key).get<double>()) || fetch.at(key).get<double>() <= 0)
+      return std::nullopt;
+  }
+  const auto captured = fetch.at("captured_at_ms").get<std::uint64_t>();
+  const auto bytes = fetch.at("encoded_bytes").get<std::uint64_t>();
+  const auto tail = fetch.at("tail_bytes").get<std::uint64_t>();
+  const auto elapsed = fetch.at("tail_ms").get<double>();
+  const auto count = fetch.at("object_count").get<std::uint64_t>();
+  constexpr std::uint64_t TTL_MS = 30000;
+  if (captured == 0 || captured > nowMs || nowMs - captured >= TTL_MS ||
+      captured >= response.at("completed_at_ms").get<std::uint64_t>() ||
+      count == 0 || count > 4096 || bytes > count * ((1ULL << 30) + 28) ||
+      tail == 0 || bytes <= tail ||
+      bytes - tail > ndn::MAX_NDN_PACKET_SIZE || bytes <= 16 * (bytes - tail))
+    return std::nullopt;
+  const double rate = ndn_service_framework::networkTelemetryGoodputMbps(tail, elapsed);
+  if (!std::isfinite(rate) || rate <= 0)
+    return std::nullopt;
+  NativeJson row{
+    {"kind", "DATA_FETCH"}, {"direction_semantics", "PAYLOAD_SOURCE_TO_RECEIVER"},
+    {"src_peer", source}, {"src_boot_epoch", sourceBoot},
+    {"dst_peer", response.at("observer_provider")},
+    {"dst_boot_epoch", response.at("observer_boot_epoch")},
+    {"captured_at_ms", captured}, {"expires_at_ms", captured + TTL_MS},
+    {"first_byte_ms", fetch.at("first_byte_ms")}, {"encoded_bytes", bytes},
+    {"object_count", count}, {"tail_bytes", tail}, {"tail_ms", elapsed}, {"goodput_mbps", rate}};
+  row["source_digest"] = nativePlanningDigest(nativeCanonicalJson(row));
+  return row;
+}
+
 void mergeTargetedPlacementProbeRound(
   NativePlacementObservationSnapshotV4& snapshot,
   const NativePlacementProbeRoundV1& round,
@@ -1100,6 +1149,15 @@ void mergeTargetedPlacementProbeRound(
       if (seenRtt.size() + omittedRtt > requested.rttPairs.size() ||
           seenGoodput.size() + omittedGoodput > requested.goodputEdges.size())
         continue;
+      if (acquisition && !seenRtt.empty()) {
+        const auto read = verifiedRepoRead(response, round.intent.repoSource,
+          round.repoBootByObserver.at(requested.observerProvider), nowMs);
+        if (read) {
+          rowExpiry = std::min(rowExpiry, read->at("expires_at_ms").get<std::uint64_t>());
+          acceptedRows.push_back({{"reported_by", requested.observerProvider},
+                                  {"source_kind", "TARGETED_RESPONSE"}, {"row", *read}});
+        }
+      }
       for (const auto& row : acceptedRows)
         eligible.push_back(row);
       snapshot.expiresAtMs = rowExpiry;
@@ -1450,7 +1508,7 @@ logPlacementObservationSnapshot(const std::string& requestId,
              << " ineligibleLinkObservations=" << ineligibleCount;
       if (snapshot.contains("repo_path_observations"))
         record << " repoPathRows=" << boundedJsonSummary(
-          snapshot.at("repo_path_observations"), MAX_PLACEMENT_PROBE_EDGES);
+          snapshot.at("repo_path_observations"), 3 * MAX_PLACEMENT_PROBE_EDGES / 2);
       if (snapshot.contains("request_transfer_profile")) {
         const auto profile = nativeCanonicalJson(snapshot.at("request_transfer_profile"));
         record << " requestTransferProfileDigest=" << nativePlanningDigest(profile)
@@ -1978,6 +2036,7 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
   if (!snapshot.is_object() || !snapshot.contains("provider_offers") ||
       !snapshot.at("provider_offers").is_array())
     return request;
+  const auto repoRates = nativeRepoReadRates(context, epochMs());
   std::map<std::uint64_t, std::size_t> cpuPeersByDegree;
   std::map<std::uint64_t, std::size_t> cudaPeersByDegree;
   for (const auto& row : snapshot.at("provider_offers")) {
@@ -2115,10 +2174,19 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
         if (!entry.is_object()) continue;
         const auto state = entry.value("state", std::string{});
         detail::RoleResidencyTier tier;
+        double acquisitionMs = 0;
         if (state == "EXACT_LOADED")
           tier = detail::RoleResidencyTier::EXACT_LOADED;
         else if (state == "ASSEMBLED")
           tier = detail::RoleResidencyTier::ASSEMBLED;
+        else if (state == "ABSENT_ACQUIRABLE" && entry.value("acquirable", false) &&
+                 repoRates.count(profile.provider)) {
+          const auto bytes = jointUnsigned(entry.value("missing_verified_bytes", NativeJson{}));
+          if (!bytes || *bytes == 0)
+            continue;
+          tier = detail::RoleResidencyTier::COLD;
+          acquisitionMs = repoRates.at(profile.provider).estimateMs(*bytes);
+        }
         else
           continue;
         if (!entry.contains("device_set") || !entry.at("device_set").is_array())
@@ -2126,8 +2194,9 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
         const auto& devArr = entry.at("device_set");
         const auto backend = entry.value("backend", std::string{});
         if (useCuda) {
-          if (devArr.size() != 1 || !devArr.at(0).is_string() ||
-              devArr.at(0).get<std::string>() != selectedDevice)
+          if (!(tier == detail::RoleResidencyTier::COLD && devArr.empty()) &&
+              (devArr.size() != 1 || !devArr.at(0).is_string() ||
+               devArr.at(0).get<std::string>() != selectedDevice))
             continue;
           if (backend != "onnxruntime" && backend != "onnxruntime-cuda")
             continue;
@@ -2159,7 +2228,8 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
               continue;
             request.anchors.push_back(NativeJointAnchor{
               known.role, known.layerBegin, known.layerEnd, known.rank,
-              profile.provider, tier, std::max<std::uint64_t>(1, known.tensorParallelDegree)});
+              profile.provider, tier, std::max<std::uint64_t>(1, known.tensorParallelDegree),
+              acquisitionMs});
           }
         }
       }

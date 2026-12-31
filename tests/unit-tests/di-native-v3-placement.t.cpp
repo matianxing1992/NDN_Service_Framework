@@ -9214,6 +9214,49 @@ BOOST_AUTO_TEST_CASE(RequestCostV2StepScheduleScoresTp4DagFast)
     BOOST_CHECK_GT(edge.at("estimated_bytes").get<std::uint64_t>(), 0U);
     BOOST_CHECK_GT(edge.at("transfer_ms").get<double>(), 0.0);
   }
+
+  // Reuse the same TP plan. Parallel preparation charges the slowest receiver
+  // once and amortizes it over ten turns; local compute and tensor costs stay fixed.
+  auto acquisition = std::make_shared<NativeStoredModelAcquisition>();
+  acquisition->repoProvider = "/repo";
+  input.context.storedAcquisition = acquisition;
+  auto& snapshot = input.context.placementObservationSnapshot;
+  auto& paths = snapshot["repo_path_observations"] = NativeJson::array();
+  for (auto& offer : snapshot["provider_offers"]) {
+    for (auto& entry : offer["values"]["residency"]) {
+      entry["state"] = "ABSENT_ACQUIRABLE";
+      entry["acquirable"] = true;
+      entry["missing_verified_bytes"] = 1001000U;
+      entry["runtime_generation"] = nullptr;
+    }
+    const auto& peer = offer.at("provider");
+    paths.push_back({{"reported_by", peer}, {"source_kind", "TARGETED_RESPONSE"},
+      {"row", {{"kind", "DATA_FETCH"}, {"src_peer", "/repo"}, {"dst_peer", peer},
+               {"src_boot_epoch", "repo-boot"}, {"dst_boot_epoch", offer.at("boot_epoch")},
+               {"captured_at_ms", 190U}, {"expires_at_ms", 300U}, {"first_byte_ms", 2.0},
+               {"encoded_bytes", 1001000U}, {"tail_bytes", 1000000U}, {"goodput_mbps", 80.0}}}});
+  }
+  const auto decision = [&] {
+    input.context.placementObservationSnapshotDigest =
+      nativePlanningDigest(nativeCanonicalJson(snapshot));
+    const auto priced = strategy.proposeRoles(
+      input.context, input.ackDigest, input.roles, input.offers, 200, control);
+    BOOST_REQUIRE(priced.placementDecisionV4);
+    return *priced.placementDecisionV4;
+  };
+  const auto normal = decision();
+  BOOST_CHECK_CLOSE(normal.at("provider_prepare_ms").get<double>(), 202.0, 0.001);
+  paths.back()["row"]["goodput_mbps"] = 10.0;
+  const auto slower = decision();
+  BOOST_CHECK_CLOSE(slower.at("provider_prepare_ms").get<double>(), 902.0, 0.001);
+  BOOST_CHECK_CLOSE(slower.at("score_ms").get<double>() -
+                    normal.at("score_ms").get<double>(), 70.0, 0.001);
+  paths.back()["row"]["expires_at_ms"] = 200U;
+  const auto incomplete = decision();
+  for (const auto& role : incomplete.at("role_costs")) {
+    BOOST_CHECK_EQUAL(role.at("repo_rate_source").get<std::string>(), "UNKNOWN");
+    BOOST_CHECK(role.at("repo_read_ms").is_null());
+  }
 }
 
 BOOST_AUTO_TEST_CASE(MergeProbeRoundRebuildsConservativeBoundAndAdjustsBarrierRttP90)

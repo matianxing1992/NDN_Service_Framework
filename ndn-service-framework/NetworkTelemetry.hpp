@@ -65,6 +65,7 @@ struct NetworkTelemetrySample
   size_t nackCount = 0;
   std::string peerBootEpoch;
   ndn::Name dataName;
+  ndn::Name fetchRequestId;
 };
 
 struct NetworkTelemetrySnapshot
@@ -101,6 +102,7 @@ struct NetworkTelemetrySnapshot
   bool stale = false;
   std::string peerBootEpoch;
   ndn::Name dataName;
+  ndn::Name fetchRequestId;
 };
 
 struct NetworkTelemetryKey
@@ -132,6 +134,17 @@ public:
 
   std::optional<NetworkTelemetrySnapshot>
   get(const NetworkTelemetryKey& key) const;
+
+  /** Accumulate verified reads in one request, isolated from raw transport.
+   *  payloadBytes and elapsedMs exclude the first segment of the first read. */
+  void recordVerifiedFetch(const ndn::Name& receiver, const ndn::Name& requester,
+                           const ndn::Name& source, const std::string& sourceBoot,
+                           const ndn::Name& requestId, size_t bytes, size_t firstBytes,
+                           double firstMs, double totalMs);
+
+  std::optional<NetworkTelemetrySnapshot>
+  getVerifiedFetch(const ndn::Name& receiver, const ndn::Name& requester,
+                   const ndn::Name& source) const;
 
   void updateAckRtt(const ndn::Name& providerName,
                     const ndn::Name& serviceName,

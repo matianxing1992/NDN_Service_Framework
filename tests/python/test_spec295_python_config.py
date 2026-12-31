@@ -589,6 +589,22 @@ def test_capacity_comparison_checks_model_and_each_provider(tmp_path):
     assert not matched(b)
 
 
+@pytest.mark.parametrize("expected", [1, 57, 58])
+def test_tensor_pilot_counts_whole_epoch_once(expected):
+    import calibrate_qwen06b_cpu as calibration
+
+    phases = {"onnx-adapter": {"calls": expected},
+              "onnx-run-envelope": {"calls": expected, "kind": "backend",
+                                    "exclusiveWallNs": 28_000_000}}
+    assert calibration._tp_epoch_ms(phases, expected) == 28.0
+    for delta in (-1, 1):
+        with pytest.raises(calibration.CalibrationError):
+            calibration._tp_epoch_ms(phases, expected + delta)
+    phases["onnx-adapter"]["calls"] += 1
+    with pytest.raises(calibration.CalibrationError):
+        calibration._tp_epoch_ms(phases, expected)
+
+
 def test_provider_pilot_uses_qualified_backend_epochs(tmp_path):
     import calibrate_qwen06b_cpu as calibration
 

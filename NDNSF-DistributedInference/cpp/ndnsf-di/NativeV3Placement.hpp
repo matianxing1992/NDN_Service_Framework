@@ -17,6 +17,21 @@ namespace ndnsf::di {
 struct NativeRolePlacementProposalV3;
 struct NativeJointSplitPlacementRequest;
 
+/** Tail rate from a verified stored-object read. The local cold calibration
+ * excludes remote acquisition. Charge the first segment only once. */
+struct NativeRepoReadRate
+{
+  double firstMs;
+  double tailMbps;
+  std::uint64_t firstBytes;
+
+  double estimateMs(std::uint64_t missingBytes) const;
+};
+
+/** Return comparable rates only when every reported cold receiver has one. */
+std::map<std::string, NativeRepoReadRate>
+nativeRepoReadRates(const NativeOfferBindingContext& context, std::uint64_t nowMs);
+
 /** Maximum age accepted for one-shot requester ACK_RTT/telemetry samples
  * during an invocation's ACK and probe collection window. Bounded to stay
  * within the 30 s provider observation budget while tolerating high-RTT WANs. */

@@ -7032,7 +7032,7 @@ namespace ndn_service_framework
         const ndn::Name& dataPrefix, const ndn::Name& expectedProducer,
         std::size_t expectedSegments, std::uint32_t segmentBytes,
         std::uint64_t expectedBytes, std::chrono::steady_clock::time_point deadline,
-        const ndn::Name& forwardingHint)
+        const ndn::Name& forwardingHint, CollaborationTransferMetrics* metrics)
     {
         constexpr std::size_t MAX_DIGEST_OBJECT_SEGMENTS = 1U << 18;
         const auto expectedSegmentCount = segmentBytes == 0 ? 0 :
@@ -7053,12 +7053,49 @@ namespace ndn_service_framework
         const auto current = currentWorkPredicate(deadline);
         if (!current())
             return std::nullopt;
+        // Concurrent cold roles may pull the same large objects from one service.
+        // Share the initial burst budget even when this read is not being sampled.
+        CollaborationTransferMetrics local;
+        if (!metrics)
+            metrics = &local;
+        const auto roles = std::max<std::size_t>(1, m_assignment.roleProviders.size());
+        metrics->deliveryWindow = forwardingHint.empty() ? 64 : std::max<std::size_t>(1, 16 / roles);
         auto result = m_provider.fetchCollaborationLargeData(
-            collaborationKey(), {}, dataPrefix, timeoutMs, expectedSegments, nullptr,
+            collaborationKey(), {}, dataPrefix, timeoutMs, expectedSegments, metrics,
             expectedProducer, current, true, segmentBytes, expectedBytes, forwardingHint);
         if (!result || !current())
             return std::nullopt;
         return result;
+    }
+
+    std::string
+    ServiceProvider::CollaborationContext::observedPeerBoot(const ndn::Name& peer) const
+    {
+        for (const auto& entry : m_provider.getCachedPeerProbeSamples({peer})) {
+            if (entry.first.kind == NetworkTelemetrySampleKind::ActiveProbeRtt)
+                return entry.first.peerBootEpoch;
+        }
+        return {};
+    }
+
+    void
+    ServiceProvider::CollaborationContext::recordVerifiedFetch(
+        const ndn::Name& source, const std::string& sourceBoot,
+        size_t bytes, size_t firstBytes, const CollaborationTransferMetrics& metrics)
+    {
+        if (metrics.transportPayloadBytes != bytes || bytes == 0 || firstBytes == 0 ||
+            metrics.deliveryWindow == 0 || (bytes - 1) / firstBytes < metrics.deliveryWindow)
+            return;
+        m_provider.m_networkTelemetry.recordVerifiedFetch(
+            m_provider.identity, m_requesterName, source, sourceBoot, m_requestId, bytes, firstBytes,
+            metrics.firstSegmentMs, metrics.deliveryMs);
+        if (isTruthyEnv("NDNSF_PHASE_TIMING")) {
+            NDN_LOG_WARN("NDNSF_VERIFIED_FETCH requestId=" << m_requestId
+                         << " receiver=" << m_provider.identity << " source=" << source
+                         << " sourceBoot=" << sourceBoot << " encoded_bytes=" << bytes
+                         << " first_bytes=" << firstBytes << " first_ms=" << metrics.firstSegmentMs
+                         << " delivery_ms=" << metrics.deliveryMs);
+        }
     }
 
     LargeDataFetchResult
@@ -18741,9 +18778,8 @@ namespace ndn_service_framework
                                       5000)));
         const double fetchInitCwnd = static_cast<double>(
             std::max(1, intEnvOrDefault("NDNSF_COLLAB_LARGE_FETCH_INIT_CWND", 8)));
-        // Stored objects can return a full window of large Data packets at once.
-        // Limit that burst separately from collaboration dependencies.
-        const int defaultWindow = allowDigestSha256Segments && !forwardingHint.empty() ? 16 : 64;
+        const int defaultWindow = allowDigestSha256Segments && metrics && metrics->deliveryWindow
+            ? static_cast<int>(metrics->deliveryWindow) : 64;
         const size_t exactSegmentWindow = static_cast<size_t>(
             std::max(1, intEnvOrDefault("NDNSF_COLLAB_LARGE_EXACT_SEGMENT_WINDOW", defaultWindow)));
         const bool fetchTimingEnabled = isTruthyEnv("NDNSF_COLLAB_LARGE_FETCH_TIMING");
@@ -19625,6 +19661,11 @@ namespace ndn_service_framework
         const double elapsedMs = elapsedMsSince(fetchStart, fetchComplete);
         const double firstSegmentMs = fetchStats->receivedSegments == 0 ? 0.0 :
             elapsedMsSince(fetchStart, fetchStats->firstSegmentReceived);
+        if (metrics && allowDigestSha256Segments) {
+            metrics->firstSegmentMs = firstSegmentMs;
+            metrics->deliveryMs = elapsedMs;
+            metrics->deliveryWindow = exactSegmentWindow;
+        }
         ndn::Name producerProvider;
         if (allowDigestSha256Segments) {
             producerProvider = expectedProducer;

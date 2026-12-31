@@ -139,6 +139,24 @@ NetworkTelemetryStore::update(const NetworkTelemetryKey& key,
   }
 
   auto& snapshot = it->second;
+  // An assembly reads many sequential objects. Charge the first segment once,
+  // then sum delivery time including retries, excluding local validation gaps.
+  if (sample.kind == NetworkTelemetrySampleKind::LargeDataFetch &&
+      !sample.fetchRequestId.empty()) {
+    if (snapshot.fetchRequestId != sample.fetchRequestId ||
+        snapshot.peerBootEpoch != sample.peerBootEpoch ||
+        sample.encodedBytes > std::numeric_limits<size_t>::max() - snapshot.encodedBytes) {
+      snapshot = makeSnapshot(typedKey, sample);
+      return;
+    }
+    snapshot.encodedBytes += sample.encodedBytes;
+    snapshot.payloadBytes += sample.encodedBytes;
+    snapshot.elapsedMs += sample.firstByteMs + sample.elapsedMs;
+    snapshot.lastUpdatedMs = nowMs();
+    ++snapshot.sampleCount;
+    refreshDerivedFields(snapshot);
+    return;
+  }
   if ((sample.kind == NetworkTelemetrySampleKind::ActiveProbeRtt ||
        sample.kind == NetworkTelemetrySampleKind::ActiveProbeGoodput) &&
       snapshot.peerBootEpoch != sample.peerBootEpoch) {
@@ -212,6 +230,42 @@ NetworkTelemetryStore::get(const NetworkTelemetryKey& key) const
   }
   auto snapshot = it->second;
   refreshDerivedFields(snapshot);
+  return snapshot;
+}
+
+void
+NetworkTelemetryStore::recordVerifiedFetch(const ndn::Name& receiver,
+                                           const ndn::Name& requester,
+                                           const ndn::Name& source,
+                                           const std::string& sourceBoot,
+                                           const ndn::Name& requestId,
+                                           size_t bytes, size_t firstBytes,
+                                           double firstMs, double totalMs)
+{
+  if (receiver.empty() || requester.empty() || requestId.empty() ||
+      source.empty() || source == receiver ||
+      sourceBoot.empty() || sourceBoot.size() > 128 || firstBytes == 0 || bytes <= firstBytes ||
+      !std::isfinite(firstMs) || !std::isfinite(totalMs) || firstMs <= 0 || totalMs <= firstMs)
+    return;
+  NetworkTelemetrySample sample;
+  sample.kind = NetworkTelemetrySampleKind::LargeDataFetch;
+  sample.firstByteMs = firstMs;
+  sample.elapsedMs = totalMs - firstMs;
+  sample.encodedBytes = bytes;
+  sample.payloadBytes = bytes - firstBytes;
+  sample.peerBootEpoch = sourceBoot;
+  sample.fetchRequestId = requestId;
+  update({receiver, requester, source, "verified-digest-v1"}, sample);
+}
+
+std::optional<NetworkTelemetrySnapshot>
+NetworkTelemetryStore::getVerifiedFetch(const ndn::Name& receiver, const ndn::Name& requester,
+                                        const ndn::Name& source) const
+{
+  auto snapshot = get({receiver, requester, source, "verified-digest-v1",
+                       NetworkTelemetrySampleKind::LargeDataFetch});
+  if (!snapshot || snapshot->stale || snapshot->peerBootEpoch.empty())
+    return std::nullopt;
   return snapshot;
 }
 
@@ -904,6 +958,7 @@ NetworkTelemetryStore::makeSnapshot(const NetworkTelemetryKey& key,
   snapshot.probeSignatureValid = sample.probeSignatureValid;
   snapshot.timeoutCount = sample.timeoutCount;
   snapshot.nackCount = sample.nackCount;
+  snapshot.fetchRequestId = sample.fetchRequestId;
   snapshot.sampleCount = 1;
   snapshot.lastUpdatedMs = nowMs();
   snapshot.peerBootEpoch = sample.peerBootEpoch;

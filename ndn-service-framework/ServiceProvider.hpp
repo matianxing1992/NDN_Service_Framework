@@ -232,6 +232,9 @@ namespace ndn_service_framework{
         std::vector<CollaborationRecoveryMetric> recovery;
         /** Optional request-owned observer supplied before an exact Data fetch. */
         CollaborationLocalWorkObserver localWorkObserver;
+        double firstSegmentMs = 0;
+        double deliveryMs = 0;
+        std::size_t deliveryWindow = 0;
     };
 
     struct LargeDataResponsePublishResult
@@ -830,7 +833,17 @@ namespace ndn_service_framework{
                     std::size_t expectedSegments, std::uint32_t segmentBytes,
                     std::uint64_t expectedBytes,
                     std::chrono::steady_clock::time_point deadline,
-                    const ndn::Name& forwardingHint = {});
+                    const ndn::Name& forwardingHint = {},
+                    CollaborationTransferMetrics* metrics = nullptr);
+
+                /** Capture a recent signed observation when admitting a retrieval lease. */
+                std::string observedPeerBoot(const ndn::Name& peer) const;
+
+                /** Call only after checking the object digest and opening its envelope. */
+                void recordVerifiedFetch(const ndn::Name& source, const std::string& sourceBoot,
+                                         size_t bytes, size_t firstBytes,
+                                         const CollaborationTransferMetrics& metrics);
+
                 /** Publish/reuse a static fact under the actual provider prefix.
                  * Core appends a typed version and retains original protected
                  * packets for the actor lifetime. Same-revision changed bytes
@@ -2338,6 +2351,12 @@ namespace ndn_service_framework{
             std::string getProviderBootEpoch() const
             {
                 return std::to_string(m_processStartedAtUs);
+            }
+
+            std::optional<NetworkTelemetrySnapshot>
+            getVerifiedFetch(const ndn::Name& requester, const ndn::Name& source) const
+            {
+                return m_networkTelemetry.getVerifiedFetch(identity, requester, source);
             }
 
             /** Read historical dedicated-probe facts without probing peers or

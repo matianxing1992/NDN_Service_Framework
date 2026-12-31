@@ -1992,7 +1992,7 @@ canonicalOnnxFetchersFor(ndn_service_framework::ServiceProvider::CollaborationCo
         throw std::runtime_error("DI_STORED_MODEL_OBJECT_KEY_MISSING");
       return nativeFetchAndOpenStoredModelObjectCurrent(
         ctx, *storedObjectKeys, name,
-        ctx.assignment().workDeadline);
+        ctx.assignment().workDeadline, true);
     }
     return ctx.fetchEncryptedLargeDataCurrent(name, ctx.assignment().workDeadline);
   };

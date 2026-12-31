@@ -11,6 +11,9 @@ For the six-rate probe comparison, NDNSF_PROBE_REPO_CALIBRATION points to
 a JSON file with "short-train", "warmed-train" and "write" evidence directories
 and a "reads" map from decimal Mbps strings to independent read directories.
 Use pytest -s to see payload rates, sample coverage and signed relative errors.
+
+For an installed two-turn TP-2 cold/warm run set NDNSF_DI_STORED_READ_EVIDENCE
+to the timed boot directory. Both ranks must offer the alternate cold role.
 """
 
 from __future__ import annotations
@@ -313,3 +316,99 @@ def test_probe_estimates_against_restarted_repo() -> None:
             print(json.dumps({"profile": mode, "configured_mbps": rate, "read_mbps": measured,
                               "valid": len(valid), "attempts": 5, "median_mbps": estimate,
                               "relative_error": estimate / measured - 1 if valid else None}))
+
+
+def test_stored_model_verified_read_history() -> None:
+    """Check a timed cold run and its next selection against the receiver logs."""
+    location = os.environ.get("NDNSF_DI_STORED_READ_EVIDENCE")
+    if not location:
+        pytest.skip("set NDNSF_DI_STORED_READ_EVIDENCE to the cluster boot directory")
+    folder = Path(location)
+    config = json.loads((folder / "configuration.json").read_bytes())
+    source = config["requester"]["model_input"]["repo_target"]["provider_identity"]
+    providers = {a["identity"] for a in config["actors"] if a["kind"] == "provider"}
+    assert source not in providers
+    first, second = _rows(folder, "requester-statistics.jsonl")
+    assert first["requestId"] != second["requestId"]
+    user_log = (folder / "requester.log").read_text().splitlines()
+    reads = []
+    cold_objects = {provider: {} for provider in providers}
+    for log in folder.glob("provider-*.log"):
+        selected = None
+        for line in log.read_text().splitlines():
+            if " event=EXCLUSIVE_ACK_SELECTED " in line:
+                selected = line.split(" requestId=", 1)[1].split()[0]
+            if (selected == first["requestId"] and
+                    " NDNSF_NETWORK_TELEMETRY event=large_data_fetch " in line):
+                fields = dict(v.split("=", 1) for v in line.split() if "=" in v)
+                if fields.get("forwardingHint") == source:
+                    objects = cold_objects[fields["consumerProvider"]]
+                    name, size = fields["dataName"], int(fields["encoded_bytes"])
+                    assert size > 0 and objects.setdefault(name, size) == size
+            if " NDNSF_VERIFIED_FETCH " in line:
+                fields = dict(v.split("=", 1) for v in line.split() if "=" in v)
+                assert fields["source"] == source and fields["receiver"] in providers
+                if fields["requestId"] == first["requestId"]:
+                    reads.append(fields)
+    assert reads, "first request did not confirm any assembly reads"
+    matched = set()
+    for request in (first, second):
+        assert request["status"] == "executed" and request["leaseDrainConfirmed"]
+        lines = [line for line in user_log if "requestId=" + request["requestId"] + " " in line]
+        snap, = (line for line in lines if "PLACEMENT_OBSERVATION_SNAPSHOT " in line)
+        assert "status=accepted" in snap
+        decision_line, = (line for line in lines if "PLACEMENT_DECISION " in line)
+        decision = json.loads(decision_line.split("decisionJson=", 1)[1])
+        assert decision["status"] == "SCORED", decision["fallback_reason"]
+        assert decision["score_mode"] == "request-cost-v2"
+        assert "snapshotDigest=" + decision["snapshot_digest"] + " " in snap
+        costs = decision["role_costs"]
+        assert len(costs) == 2 and {r["provider"] for r in costs} == providers
+        if request is first:
+            assert all(r["residency_tier"] == "COLD" and r["missing_verified_bytes"] > 0
+                       and r["repo_rate_source"] == "UNKNOWN" and r["repo_read_ms"] is None
+                       for r in costs)
+            # The offer counts each immutable object once, even if the
+            # deployment reads the same business manifest repeatedly.
+            for role in costs:
+                assert role["missing_verified_bytes"] == sum(
+                    cold_objects[role["provider"]].values())
+        else:
+            assert all(r["residency_tier"] == "EXACT_LOADED" and r.get("repo_read_ms") is None
+                       for r in costs)
+
+        def field(name):
+            return json.JSONDecoder().raw_decode(snap.split(" " + name + "=", 1)[1])[0]
+
+        assert set(field("providerRoster")) == providers
+        entries = field("repoPathRows")
+        assert entries
+        for wrapper in entries:
+            row = wrapper["row"]
+            observer = wrapper["reported_by"]
+            assert observer in providers and wrapper["source_kind"] == "TARGETED_RESPONSE"
+            assert any("PLACEMENT_PROBE_GRANT " in line and "status=accepted" in line and
+                       f"observer={observer} target={source} " in line for line in lines)
+            if row["kind"] == "ACTIVE_PROBE_RTT":
+                assert row["src_peer"] == observer and row["dst_peer"] == source
+                continue
+            assert row["src_peer"] == source and row["dst_peer"] == observer
+            if row["kind"] == "ACTIVE_PROBE_GOODPUT":
+                assert row["probe_complete"] and row["probe_profile_validated"]
+                assert row["probe_signature_valid"] and len(row["probe_rtt_ms"]) == 4
+                continue
+            assert row["kind"] == "DATA_FETCH" and request is second
+            prior = [r for r in reads if r["receiver"] == observer]
+            assert prior and row["object_count"] == len(prior)
+            assert {r["sourceBoot"] for r in prior} == {row["src_boot_epoch"]}
+            assert field("checkedAtMs") - 30000 < row["captured_at_ms"] <= field("checkedAtMs")
+            total = sum(int(r["encoded_bytes"]) for r in prior)
+            assert row["encoded_bytes"] == total
+            tail = total - int(prior[0]["first_bytes"])
+            span = sum(float(r["delivery_ms"]) for r in prior) - float(prior[0]["first_ms"])
+            assert row["tail_bytes"] == tail and span > 0
+            assert math.isclose(row["tail_ms"], span, rel_tol=1e-4, abs_tol=0.01)
+            assert math.isclose(row["goodput_mbps"], 0.008 * tail / span, rel_tol=1e-3)
+            assert observer not in matched
+            matched.add(observer)
+    assert matched == providers, "incomplete verified read coverage"

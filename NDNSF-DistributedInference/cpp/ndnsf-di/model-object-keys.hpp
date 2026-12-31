@@ -57,7 +57,8 @@ class NativeStoredModelObjectKeyLease
 {
 public:
   NativeStoredModelObjectKeyLease(NativeStoredModelReference publication,
-                                  ndn::Name forwardingHint);
+                                  ndn::Name forwardingHint,
+                                  std::string observedSourceBoot = {});
   ~NativeStoredModelObjectKeyLease() noexcept;
   NativeStoredModelObjectKeyLease(const NativeStoredModelObjectKeyLease&) = delete;
   NativeStoredModelObjectKeyLease& operator=(const NativeStoredModelObjectKeyLease&) = delete;
@@ -73,6 +74,7 @@ public:
   void finalize();
   const NativeStoredModelReference& publication() const noexcept { return m_publication; }
   const ndn::Name& forwardingHint() const noexcept { return m_forwardingHint; }
+  const std::string& observedSourceBoot() const noexcept { return m_observedSourceBoot; }
   const std::string& cacheIdentity() const noexcept { return m_cacheIdentity; }
   bool contains(const ndn::Name& name) const;
   const NativeStoredModelObject& object(const ndn::Name& name) const;
@@ -100,6 +102,7 @@ private:
   const Entry& find(const ndn::Name& name) const;
   NativeStoredModelReference m_publication;
   ndn::Name m_forwardingHint;
+  std::string m_observedSourceBoot;
   std::map<std::string, Entry> m_entries;
   std::map<std::string, NativeModelObjectPartBinding> m_parts;
   std::set<ndn::Name> m_partRoots;
@@ -250,7 +253,7 @@ std::optional<ndn::Buffer>
 nativeFetchAndOpenStoredModelObjectCurrent(
   ndn_service_framework::ServiceProvider::CollaborationContext& context,
   const NativeStoredModelObjectKeyLease& lease, const ndn::Name& name,
-  std::chrono::steady_clock::time_point deadline);
+  std::chrono::steady_clock::time_point deadline, bool assemblyRead = false);
 
 } // namespace ndnsf::di
 

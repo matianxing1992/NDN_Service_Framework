@@ -2232,7 +2232,7 @@ encodePlacementProbeCollection(
   const NativeJson& request, const std::string& providerBootEpoch,
   ndnsf::di::ServiceProvider::PeerProbeCollection collection,
   const std::map<ndn::Name, std::uint64_t>& originalExpiries = {},
-  bool cacheOnly = false)
+  bool cacheOnly = false, NativeJson verifiedFetch = nullptr)
 {
   ndn_service_framework::ResponseMessage response;
   try {
@@ -2263,7 +2263,7 @@ encodePlacementProbeCollection(
     while (collection.observations.size() > MAX_PLACEMENT_PROBE_RESPONSE_ROWS)
       dropLast();
     const auto encode = [&] {
-      return nativeCanonicalJson(placementProbeResponseJson(
+      auto reply = placementProbeResponseJson(
         request.at("request_id").get<std::string>(),
         request.at("attempt").get<std::uint64_t>(),
         request.at("requester_identity").get<std::string>(),
@@ -2271,9 +2271,16 @@ encodePlacementProbeCollection(
         request.at("service").get<std::string>(), providerBootEpoch,
         request.at("scope_digest").get<std::string>(),
         request.at("intent_nonce").get<std::string>(), deadlineMs, completedAtMs,
-        collection, originalExpiries, cacheOnly));
+        collection, originalExpiries, cacheOnly);
+      if (!verifiedFetch.is_null())
+        reply["verified_fetch"] = verifiedFetch;
+      return nativeCanonicalJson(reply);
     };
     auto encoded = encode();
+    if (encoded.size() > MAX_PLACEMENT_PROBE_RESPONSE_BYTES && !verifiedFetch.is_null()) {
+      verifiedFetch = nullptr;
+      encoded = encode();
+    }
     while (encoded.size() > MAX_PLACEMENT_PROBE_RESPONSE_BYTES &&
            !collection.observations.empty()) {
       dropLast();
@@ -2953,6 +2960,19 @@ makePlacementMeasurementHandler(ServiceProvider& provider, bool sourceOnly)
       }
 
       const auto providerBootEpoch = provider.getProviderBootEpoch();
+      NativeJson verifiedFetch = nullptr;
+      if (train == ndn_service_framework::NetworkProbeTrain::SHORT &&
+          goodputEdges.size() == 1 && goodputEdges.front().second == observer) {
+        const ndn::Name source(goodputEdges.front().first);
+        const auto sample = provider.getVerifiedFetch(requesterIdentity, source);
+        if (sample) {
+          verifiedFetch = {{"source", source.toUri()}, {"source_boot", sample->peerBootEpoch},
+            {"captured_at_ms", sample->lastUpdatedMs}, {"object_count", sample->sampleCount},
+            {"encoded_bytes", sample->encodedBytes},
+            {"tail_bytes", sample->payloadBytes}, {"first_byte_ms", sample->firstByteMs},
+            {"tail_ms", sample->elapsedMs}};
+        }
+      }
       provider.collectCandidatePeerObservations(
         [&] {
           std::vector<ndn::Name> names;
@@ -2974,10 +2994,12 @@ makePlacementMeasurementHandler(ServiceProvider& provider, bool sourceOnly)
           }
           return edges;
         }(), scopeDigest, probeDeadline, {},
-        [probeRequest = decoded, providerBootEpoch, complete = std::move(complete)]
+        [probeRequest = decoded, providerBootEpoch, complete = std::move(complete),
+         verifiedFetch = std::move(verifiedFetch)]
         (ServiceProvider::PeerProbeCollection collection) mutable {
           complete(encodePlacementProbeCollection(
-            probeRequest, providerBootEpoch, std::move(collection)));
+            probeRequest, providerBootEpoch, std::move(collection), {}, false,
+            std::move(verifiedFetch)));
         }, true, peerBootEpochHints);
     }
     catch (const std::exception&) {

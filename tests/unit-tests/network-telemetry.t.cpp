@@ -21,6 +21,43 @@ namespace ndn_service_framework::test {
 
 BOOST_AUTO_TEST_SUITE(NetworkTelemetry)
 
+BOOST_AUTO_TEST_CASE(VerifiedFetchAccumulatesOnlyOneRequestAndNeverUsesRawTransport)
+{
+  NetworkTelemetryStore store;
+  const ndn::Name dst("/worker"), requester("/user"), src("/repo");
+  store.updateLargeDataFetch(dst, src, "verified-digest-v1", ndn::Name("/user/data"),
+                             4, 2, 20000, 20000, 22000, 20, 0, 0);
+  const auto read = [&] { return store.getVerifiedFetch(dst, requester, src); };
+  const ndn::Name request("/r1");
+  store.recordVerifiedFetch(dst, requester, src, "", request, 20000, 1000, 2, 4);
+  store.recordVerifiedFetch(dst, requester, src, "boot1", request, 1000, 1000, 2, 4);
+  store.recordVerifiedFetch(dst, requester, src, "boot1", request, 20000, 1000, 4, 4);
+  BOOST_CHECK(!read());
+  store.recordVerifiedFetch(dst, requester, src, "boot1", request, 20000, 1000, 2, 4);
+  BOOST_REQUIRE(read());
+  BOOST_CHECK_CLOSE(read()->goodputMbps, 76.0, 0.001);
+  store.recordVerifiedFetch(dst, requester, src, "boot1", request, 21000, 1000, 1, 6);
+  const auto batch = read();
+  BOOST_REQUIRE(batch);
+  BOOST_CHECK_EQUAL(batch->sampleCount, 2U);
+  BOOST_CHECK_EQUAL(batch->payloadBytes, 40000U);
+  BOOST_CHECK_CLOSE(batch->goodputMbps, 40.0, 0.001);
+  store.recordVerifiedFetch(dst, requester, src, "boot1", ndn::Name("/r2"), 9000, 1000, 1, 2);
+  BOOST_REQUIRE(read());
+  BOOST_CHECK_EQUAL(read()->sampleCount, 1U);
+  BOOST_CHECK_CLOSE(read()->goodputMbps, 64.0, 0.001);
+  BOOST_CHECK(!store.getVerifiedFetch(dst, ndn::Name("/someone"), src));
+  BOOST_CHECK(!store.getVerifiedFetch(src, requester, dst));
+  store.recordVerifiedFetch(dst, requester, src, "boot2", request, 51000, 1000, 3, 13);
+  const auto sample = read();
+  BOOST_REQUIRE(sample);
+  BOOST_CHECK_EQUAL(sample->encodedBytes, 51000U);
+  BOOST_CHECK_EQUAL(sample->peerBootEpoch, "boot2");
+  BOOST_CHECK_CLOSE(sample->goodputMbps, 40.0, 0.001);
+  NetworkTelemetryStoreTestAccess::ageCaptures(store, 30001);
+  BOOST_CHECK(!read());
+}
+
 BOOST_AUTO_TEST_CASE(ProbeReuseKeepsOriginalExpiryWithPlanningHeadroom)
 {
   const ndn::Name observer("/provider/observer"), peer("/provider/peer");
