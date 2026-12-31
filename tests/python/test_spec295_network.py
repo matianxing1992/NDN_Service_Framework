@@ -1,0 +1,124 @@
+"""Host-only joins of native manager records and decision-time observations."""
+import hashlib
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "Experiments"))
+import spec295_network as network
+
+
+def fixture(folder):
+    def put(name, data):
+        (folder / (name + ".json")).write_text(json.dumps(data))
+
+    topology = folder / "topology.conf"
+    topology.write_text("[nodes]\na: _\nb: _\n[links]\na:b\n")
+    edges = []
+    frame = {}
+    interfaces = []
+    for src, dst in (("a", "b"), ("b", "a")):
+        edge = {"from": src, "to": dst, "delay_us": 50, "mbps": 1000,
+                "loss_percent": 1, "queue_packets": 4096}
+        edges.append(edge)
+        frame[src] = dict(host=src, cs="capacity=0", face="udp", fib="/",
+                          links=[dict(peer=dst, ip=src, peer_ip=dst)])
+        qdisc = dict(root=True, kind="netem", handle="7:", bytes=2, packets=1, drops=0,
+                     overlimits=0, requeues=0, backlog=0, qlen=0, options={
+                         "rate": {"rate": 125000000}, "limit": 4096,
+                         "delay": {"delay": 0.000049}, "loss-random": {"loss": 0.01}})
+        interfaces.append(dict(source=src, dev=src, peer=dst, observed_ns=1, target=edge,
+                               route=dict(prefsrc=src, dev=src, dst=dst), qdiscs=[qdisc]))
+    platform = dict(kind="minindn", egress=edges,
+                    topology_sha256="sha256:" + hashlib.sha256(topology.read_bytes()).hexdigest())
+    config = dict(deployment_id="test", platform=platform,
+                  nodes=[dict(host=h, id=h, cpus=1, gpu_devices=[]) for h in frame],
+                  actors=[dict(external=False, identity="/" + h, kind="provider", node=h,
+                               parameters={}, resources={}) for h in frame])
+    signature = network.digest(config)
+    put("configuration", config)
+    put("operation", dict(boot_id="boot", deployment_id="test", configuration_sha256=signature[7:]))
+    put("routes", dict(commands=[dict(exit_code=0)]))
+    for phase in ("before", "after"):
+        put("forwarding-" + phase, frame)
+    put("egress-initial", dict(interfaces=interfaces))
+    for interface in interfaces:
+        interface["observed_ns"] += 1
+        interface["qdiscs"][0]["bytes"] += 6
+    put("egress-final", dict(interfaces=interfaces))
+    return topology, signature
+
+
+@pytest.mark.parametrize("fault", ["missing", "route", "rate", "loss", "reset", "topology", "boot"])
+def test_invalid_site(tmp_path, fault):
+    topo, signature = fixture(tmp_path)
+    path = tmp_path / "egress-final.json"
+    data = json.loads(path.read_text())
+    rows = data["interfaces"]
+    q = rows[0]["qdiscs"][0]
+    if fault == "missing":
+        rows.pop()
+    if fault == "route":
+        rows[0]["route"]["dev"] = "other"
+    if fault == "rate":
+        q["options"]["rate"]["rate"] = 100
+    if fault == "loss":
+        q["options"].pop("loss-random")
+    if fault == "reset":
+        q["bytes"] = 0
+    if fault == "topology":
+        topo.write_text("other")
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError, match="SPEC295_NETWORK"):
+        network.site_record(tmp_path, topo, boot="bad" if fault == "boot" else "boot",
+                            config_digest=signature)
+
+
+def test_bind_each_snapshot_and_separate_missing_from_zero(tmp_path):
+    topo, signature = fixture(tmp_path)
+    site = network.site_record(tmp_path, topo, boot="boot", config_digest=signature)
+    assert site["directions"][0]["intervals"][0]["bytes"] == 6
+    snap = dict(request_id="r", captured_at_ms=3, provider_roster=["/a", "/b"],
+                provider_offers=[dict(provider=p, boot_epoch=1, values={"resources": {}})
+                                 for p in ("/a", "/b")], requester_provider_samples=[],
+                ineligible_link_observation_count=0, eligible_link_observations=[
+                    {"row": dict(kind="ACTIVE_PROBE_RTT", src_peer="/a", dst_peer="/b",
+                                 src_boot_epoch=1, dst_boot_epoch=1, captured_at_ms=2,
+                                 expires_at_ms=5, rtt_ms=3, source_digest="id")}])
+    wire = json.dumps(snap)
+    turn = dict(request_id="r", snapshot_digest="sha256:" + hashlib.sha256(wire.encode()).hexdigest())
+    log = "NDNSF_DI_SAMPLING_INPUT requestId=r snapshotJson=" + wire
+    attempt = dict(attempt_id="run", config={"local": signature}, boots={"local": "boot"},
+                   turns=[turn])
+    with pytest.raises(ValueError, match="DIGEST"):
+        network.verify_network(attempt)
+    result = network.bind_network(attempt, {"local": site}, log)
+    network.verify_network(result)
+    inputs = result["turns"][0]["network_inputs"]
+    assert "topology" not in inputs
+    assert [p["missing"] for p in inputs["paths"]] == [["goodput"], ["rtt", "goodput"]]
+    inputs["observations"][0]["row"]["rtt_ms"] = 0
+    with pytest.raises(ValueError, match="TURN"):
+        network.verify_network(result)
+    with pytest.raises(ValueError, match="INPUT_DIGEST"):
+        network.bind_network(attempt, {"local": site}, log.replace("3", "9"))
+
+
+def test_counters_use_one_stable_gateway_face_and_allow_peer_shutdown():
+    def frame(value):
+        line = (f"faceid=3 remote=target counters={{in={{1i 1d 0n {value}B}} "
+                f"out={{1i 1d 0n {2 * value}B}}}}") if value else ""
+        return {"gateway": {"face": line}}
+
+    sites = {"local": dict(forwarding=dict(before=frame(10), after=frame(30))),
+             "peer": dict(forwarding=dict(before=frame(2), after=frame(None)))}
+    uplink = dict(face=3, uri="target", window=dict(
+        requester_edge=dict(face_id=3, remote="target", node="gateway")))
+    endpoints = network.gateway_record(sites, uplink)["endpoints"]
+    assert endpoints["local"]["delta"] == {"rx_bytes": 20, "tx_bytes": 40}
+    assert endpoints["peer"]["delta"] is None
+    sites["local"]["forwarding"]["after"] = frame(1)
+    with pytest.raises(ValueError, match="GATEWAY_RESET"):
+        network.gateway_record(sites, uplink)

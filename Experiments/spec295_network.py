@@ -1,0 +1,267 @@
+"""Preserve the network ground truth separately from decision-time measurements."""
+
+import hashlib
+import json
+import re
+
+
+def _check(condition, label):
+    if not condition:
+        raise ValueError("SPEC295_NETWORK_" + label)
+
+
+def digest(value):
+    wire = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return "sha256:" + hashlib.sha256(wire).hexdigest()
+
+
+def _key(target):
+    return target["from"], target["to"]
+
+
+def _interfaces(rows, expected, links, phase):
+    result = {}
+    devices = set()
+    for row in rows:
+        key = _key(row["target"])
+        source = key[0]
+        route = row["route"]
+        device = (source, row["dev"])
+        _check(key in expected and key not in result and device not in devices
+               and expected[key] == row["target"] and row["source"] == source
+               and route["dev"] == row["dev"] and row["peer"] == route["dst"]
+               and (route["prefsrc"], row["peer"]) == links[key], "INTERFACE")
+        devices.add(device)
+        roots = [q for q in row["qdiscs"] if q.get("root") and q["kind"] == "netem"
+                 and q["handle"] == "7:"]
+        _check(len(roots) == 1, "QDISC")
+        q = roots[0]
+        opts = q["options"]
+        plan = expected[key]
+        rate = plan.get("next_mbps", plan["mbps"]) if phase in ("switch", "final") else plan["mbps"]
+        delay = opts.get("delay", {})
+        # iproute2 converts seconds to ticks and can print 49 us for a 50 us target.
+        _check(opts["rate"]["rate"] == rate * 125000 and opts["limit"] == plan["queue_packets"]
+               and abs(delay.get("delay", 0) * 1e6 - plan["delay_us"]) <= 1.001
+               and abs(delay.get("jitter", 0) * 1e6 - plan.get("jitter_us", 0)) <= 1.001
+               and abs(opts.get("loss-random", {}).get("loss", 0) * 100 -
+                       plan.get("loss_percent", 0)) <= 0.00005,
+               "SHAPING")
+        result[key] = dict(dev=row["dev"], observed_ns=row["observed_ns"], options=opts,
+                           **{k: q[k] for k in ("bytes", "packets", "drops", "overlimits",
+                                                "requeues", "backlog", "qlen")})
+    _check(result.keys() == expected.keys(), "MISSING_DIRECTION")
+    return result
+
+
+def site_record(folder, topology, *, boot, config_digest):
+    """Read the installed manager's normalized configuration and both sets of counters."""
+    def read(name):
+        return json.loads((folder / (name + ".json")).read_text())
+
+    op = read("operation")
+    config = read("configuration")
+    platform = config["platform"]
+    _check(op["boot_id"] == boot and op["deployment_id"] == config["deployment_id"]
+           and "sha256:" + op["configuration_sha256"] == digest(config) == config_digest
+           and platform["kind"] == "minindn", "SITE")
+    wire = topology.read_bytes()
+    _check("sha256:" + hashlib.sha256(wire).hexdigest() == platform["topology_sha256"], "TOPOLOGY")
+    nodes = {node["host"]: {k: node[k] for k in ("id", "cpus", "gpu_devices")}
+             for node in config["nodes"]}
+    actors = [{**{k: actor[k] for k in ("identity", "kind", "node", "resources")},
+               "limits": {k: v for k, v in actor["parameters"].items() if k.startswith("limit-")}}
+              for actor in config["actors"] if not actor["external"]]
+    routes = read("routes")["commands"]
+    _check(routes and all(cmd["exit_code"] == 0 for cmd in routes), "ROUTES")
+    before, after = read("forwarding-before"), read("forwarding-after")
+    expected = {_key(row): row for row in platform["egress"]}
+    _check(expected and len(expected) == len(platform["egress"]), "EGRESS")
+    links = {}
+    for frame in (before, after):
+        _check(nodes.keys() == frame.keys(), "NFD_ROSTER")
+        edges = {}
+        for host, info in frame.items():
+            _check(host == info["host"] and info["cs"] and info["face"] and info["fib"], "NFD")
+            for link in info["links"]:
+                key = host, link["peer"]
+                _check(key not in edges, "DUPLICATE_LINK")
+                edges[key] = link["ip"], link["peer_ip"]
+        _check(edges.keys() == expected.keys() and (not links or links == edges)
+               and all(edges.get((b, a)) == addr[::-1] for (a, b), addr in edges.items()), "GRAPH")
+        links = edges
+    phases = ["initial", "final"]
+    if any("next_mbps" in row for row in expected.values()):
+        phases[1:1] = ["before-switch", "switch"]
+    samples = {phase: _interfaces(read("egress-" + phase)["interfaces"], expected, links, phase)
+               for phase in phases}
+    directions = []
+    for key, target in expected.items():
+        observations = {phase: samples[phase][key] for phase in phases}
+        intervals = []
+        for left, right in zip(phases, phases[1:]):
+            start, end = observations[left], observations[right]
+            _check(start["dev"] == end["dev"] and end["observed_ns"] > start["observed_ns"],
+                   "INTERVAL")
+            if right == "switch" and "next_mbps" in target:
+                continue  # Replacing a qdisc resets its cumulative counters.
+            delta = {k: end[k] - start[k] for k in ("bytes", "packets", "drops",
+                                                      "overlimits", "requeues")}
+            _check(min(delta.values()) >= 0, "COUNTER_RESET")
+            intervals.append(dict(start=left, end=right, **delta))
+        directions.append(dict(target=target, interfaces=links[key], observations=observations,
+                               intervals=intervals))
+    return dict(boot_id=boot, deployment_id=config["deployment_id"], config_digest=config_digest,
+                topology=wire.decode(), topology_digest=platform["topology_sha256"], nodes=nodes,
+                actors=actors, routes=routes, forwarding=dict(before=before, after=after),
+                directions=directions)
+
+
+def decision_network(log, turn):
+    """Read only the exact pre-draw snapshot, never the experiment's hidden topology."""
+    rid = turn["request_id"]
+    lines = [line for line in log.splitlines()
+             if "NDNSF_DI_SAMPLING_INPUT requestId=" + rid + " " in line]
+    _check(len(lines) == 1, "INPUT")
+    wire = lines[0].split(" snapshotJson=", 1)[1]
+    snap, end = json.JSONDecoder().raw_decode(wire)
+    _check(snap["request_id"] == rid and
+           "sha256:" + hashlib.sha256(wire[:end].encode()).hexdigest() == turn["snapshot_digest"],
+           "INPUT_DIGEST")
+    offers = {o["provider"]: o for o in snap["provider_offers"]}
+    paths = {(a, b): dict(src=a, dst=b, rtt=[], goodput=[]) for a in offers for b in offers if a != b}
+    for observation in snap["eligible_link_observations"]:
+        row = observation["row"]
+        if row["kind"] not in ("ACTIVE_PROBE_RTT", "ACTIVE_PROBE_GOODPUT"):
+            continue
+        src, dst = row["src_peer"], row["dst_peer"]
+        _check((src, dst) in paths and
+               all(str(row[side + "_boot_epoch"]) == str(offers[p]["boot_epoch"])
+                   for side, p in (("src", src), ("dst", dst))) and
+               row["captured_at_ms"] <= snap["captured_at_ms"] < row["expires_at_ms"], "PATH")
+        kind = "rtt" if row["kind"] == "ACTIVE_PROBE_RTT" else "goodput"
+        paths[src, dst][kind].append(row["source_digest"])
+    for path in paths.values():
+        path["missing"] = [key for key in ("rtt", "goodput") if not path[key]]
+    return dict(request_id=rid, snapshot_digest=turn["snapshot_digest"],
+                captured_at_ms=snap["captured_at_ms"], roster=snap["provider_roster"],
+                resources={p: o["values"]["resources"] for p, o in offers.items()},
+                requester_samples=snap["requester_provider_samples"],
+                paths=list(paths.values()), observations=snap["eligible_link_observations"],
+                excluded=snap["ineligible_link_observation_count"])
+
+
+def gateway_record(sites, uplink):
+    """One intact NFD face measures both directions without summing the two endpoints."""
+    peer = uplink["window"]["requester_edge"]
+    faces = {"local": ("gateway", uplink["face"], uplink["uri"]),
+             "peer": (peer["node"], peer["face_id"], peer["remote"])}
+    records = {}
+    for key, (node, face, remote) in faces.items():
+        frames = sites[key]["forwarding"]
+        counts = {}
+        for when in ("before", "after"):
+            lines = [line for line in frames[when][node]["face"].splitlines()
+                     if line.startswith(f"faceid={face} ")]
+            if not lines and when == "after" and key == "peer":
+                continue  # The on-demand face may disappear when the initiator exits.
+            _check(len(lines) == 1 and f"remote={remote} " in lines[0], "GATEWAY_FACE")
+            match = re.search(r"in=\{[^}]* (\d+)B\} out=\{[^}]* (\d+)B\}", lines[0])
+            _check(match, "GATEWAY_BYTES")
+            counts[when] = tuple(map(int, match.groups()))
+        delta = None
+        if "after" in counts:
+            rx, tx = (a - b for a, b in zip(counts["after"], counts["before"]))
+            _check(min(rx, tx) >= 0, "GATEWAY_RESET")
+            delta = dict(rx_bytes=rx, tx_bytes=tx)
+        records[key] = dict(node=node, face_id=face, delta=delta,
+                            missing=None if delta else "FACE_ABSENT_AFTER")
+    return dict(endpoints=records, transport="NFD_TCP", physical_path="UNKNOWN",
+                physical_capacity_mbps=None, scope="NFD_FORWARDING_SNAPSHOTS")
+
+
+def bind_network(record, sites, log, *, uplink=None):
+    """Bind each outcome to its own network, even when successive runs share a design."""
+    _check(sites.keys() == record["boots"].keys() == record["config"].keys()
+           and all(site["boot_id"] == record["boots"][key] and
+                   site["config_digest"] == record["config"][key] for key, site in sites.items()),
+           "ATTEMPT")
+    _check((len(sites) == 1 and uplink is None) or
+           (set(sites) == {"local", "peer"} and uplink and
+            uplink["edge"]["boot_id"] == sites["peer"]["boot_id"] and
+            "sha256:" + uplink["edge"]["configuration_sha256"] == sites["peer"]["config_digest"]),
+           "UPLINK")
+    graph = dict(schema="spec295-network-v1", attempt_id=record["attempt_id"], sites=sites,
+                 uplink=uplink, counter_scope="site_deployment")
+    if uplink:
+        graph["gateway"] = gateway_record(sites, uplink)
+    graph["request_inputs"] = {}
+    turns = []
+    for turn in record["turns"]:
+        inputs = decision_network(log, turn)
+        providers = {a["identity"] for site in sites.values() for a in site["actors"]
+                     if a["kind"] == "provider"}
+        _check(set(inputs["roster"]) == providers, "PROVIDERS")
+        graph["request_inputs"][turn["request_id"]] = digest(inputs)
+        turns.append(dict(turn, network_inputs=inputs))
+    graph_id = digest(graph)
+    for turn in turns:
+        turn["network_digest"] = graph_id
+    return dict(record, network_digest=graph_id, network=graph, turns=turns)
+
+
+def verify_network(record):
+    """Reject missing or substituted run evidence before exporting any training rows."""
+    graph = record.get("network")
+    _check(graph and graph["schema"] == "spec295-network-v1" and
+           graph["attempt_id"] == record["attempt_id"] and
+           digest(graph) == record["network_digest"], "DIGEST")
+    _check(graph["sites"] and graph["sites"].keys() == record["boots"].keys()
+           == record["config"].keys(), "SITES")
+    for key, site in graph["sites"].items():
+        _check(site["boot_id"] == record["boots"][key] and
+               site["config_digest"] == record["config"][key] and
+               site["directions"] and site["topology"], "SITE")
+    _check(len(graph["request_inputs"]) == len(record["turns"]), "TURN_COUNT")
+    for turn in record["turns"]:
+        inputs = turn["network_inputs"]
+        _check(turn["network_digest"] == record["network_digest"] and
+               graph["request_inputs"].get(turn["request_id"]) == digest(inputs) and
+               inputs["request_id"] == turn["request_id"] and
+               inputs["snapshot_digest"] == turn["snapshot_digest"], "TURN")
+
+
+def joined_attempt(folder, local_evidence, peer_evidence, local_topology):
+    """Recheck a field attempt from the two manager directories, including resolved defaults."""
+    def read(name):
+        return json.loads((folder / (name + ".json")).read_text())
+
+    record = read("attempt")
+    sites = {}
+    for name, directory, topo in (("local", local_evidence, local_topology),
+                                  ("peer", peer_evidence, peer_evidence / "topology.conf")):
+        up = read(name + "-up")
+        check = read(name + "-check")
+        _check(up["boot_id"] == record["boots"][name] and
+               up["deployment_id"] == check["deployment_id"] == record["attempt_id"] and
+               check["configuration_digest"] == record["config"][name], "OWNER")
+        sites[name] = site_record(directory, topo, boot=up["boot_id"],
+                                  config_digest=check["configuration_digest"])
+    outcome = bind_network(record, sites, (folder / "requester.log").read_text(),
+                           uplink=read("uplink"))
+    verify_network(outcome)
+    return outcome
+
+
+if __name__ == "__main__":
+    import argparse
+    from pathlib import Path
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("joined", type=Path, help="verified attempt and both owner receipts")
+    parser.add_argument("local", type=Path, help="local manager evidence for this boot")
+    parser.add_argument("peer", type=Path, help="peer evidence including topology.conf")
+    parser.add_argument("topology", type=Path, help="local topology.conf")
+    args = parser.parse_args()
+    print(json.dumps(joined_attempt(args.joined, args.local, args.peer, args.topology),
+                     sort_keys=True, allow_nan=False))
