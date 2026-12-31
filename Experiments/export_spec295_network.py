@@ -1,0 +1,183 @@
+"""Export the Spec 295 network archive without treating repeated deployments as new traffic."""
+
+import argparse
+import csv
+import gzip
+import json
+from pathlib import Path
+import sys
+
+from spec295_network import digest, direction_rows, verify_network
+
+
+def _encode(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")) if value else ""
+
+
+def _sites(graph, key):
+    return _encode({name: site.get(key) for name, site in graph["sites"].items()})
+
+
+def _links(graph):
+    for key, site in graph["sites"].items():
+        edges = site.get("egress") or [e["target"] for e in site.get("directions", [])]
+        pairs = [f"{e['from']}>{e['to']}={e['mbps']}/{e['delay_us']}" for e in edges]
+        yield key + " " + (",".join(pairs) or "UNKNOWN")
+
+
+def _downloads(graph, turn, rid):
+    transfers = graph.get("shared_transfers", {}).get(rid)
+    if transfers is not None:
+        return {p: sum(r["verified_bytes"] for r in stages.values())
+                for p, stages in transfers.items() if stages}
+    if isinstance(turn.get("roles"), list):
+        totals = {}
+        for role in turn["roles"]:
+            if "verifiedBytes" in role:
+                provider = role["provider"]
+                totals[provider] = totals.get(provider, 0) + role["verifiedBytes"]
+        return totals
+
+
+def _results(record, graph, common):
+    gateway = graph.get("gateway") or {}
+    traffic = gateway.get("endpoints", {}).get("local", {}).get("delta") or {}
+    rows = (record.get("turns") or record.get("requests") or
+            record.get("measurement", {}).get("turns") or [])
+    for i, turn in enumerate(rows or [{}], 1):
+        rid = turn.get("request_id") or turn.get("requestId")
+        inputs = turn.get("network_inputs") or {}
+        action = turn.get("receipt", {}).get("action")
+        repo = {p: path["observations"] for p, path in inputs.get("repo_paths", {}).items()}
+        for obs in record.get("observations") or []:
+            if rid and obs["request_id"] == rid:
+                for row in obs.get("repoPathRows", []):
+                    repo.setdefault(row["reported_by"], []).append(row)
+        samples = inputs.get("requester_samples", [])
+        yield dict(
+            **common, environment=record.get("environment", record.get("scenario_id")),
+            scope=record["scope"], purpose=record.get("purpose"), turn=i if rows else "",
+            request=rid, mode=action[0] if action else record.get("layout"),
+            assignment=_encode(action or turn.get("roles")), execution=_encode(turn.get("execution")),
+            model=(record.get("initial") or {}).get("model"),
+            workload=_encode((record.get("initial") or {}).get("workload")),
+            elapsed_ms=turn.get("elapsed_ms", turn.get("elapsedMs", turn.get("wall_ms"))),
+            status=turn.get("status", record.get("status") or
+                            ("VERIFIED" if inputs and not record.get("failure") else None)),
+            failure=turn.get("error") or record.get("failure"),
+            directed_links_mbps_delay_us=" | ".join(_links(graph)),
+            deployment_gateway_rx_bytes=traffic.get("rx_bytes"),
+            deployment_gateway_tx_bytes=traffic.get("tx_bytes"),
+            gateway_transport=record.get("network_transport_context") or gateway.get("transport"),
+            physical_path=gateway.get("physical_path", "UNKNOWN" if len(graph["sites"]) > 1 else ""),
+            ack_rtt_ms=_encode({a["provider"]: (a["sample"] or {}).get("rtt_ms") for a in samples}),
+            path_missing=_encode([p for p in inputs.get("paths", []) if p["missing"]]),
+            repo_observations=_encode(repo), verified_download_bytes=_encode(_downloads(graph, turn, rid)),
+            participants=_sites(graph, "actors"), hosts=_sites(graph, "nodes"),
+            provider_resources=_encode(inputs.get("resources")), boots=_sites(graph, "boot_id"),
+            topology_digests=_sites(graph, "topology_digest"))
+
+
+def _mbps(value):
+    return value / 125000 if value else None
+
+
+def _paths(record, graph, common):
+    sites = graph["sites"]
+
+    def setting(name, key):
+        rows = sites.get(name, {}).get("directions", [])
+        return "|".join(map(str, sorted({e["target"][key] for e in rows})))
+
+    peers = {p["site"] for p in (record.get("initial") or {}).get("providers", [])
+             if p.get("site") and p["site"] != "LOCAL"}
+    for i, turn in enumerate(record["turns"], 1):
+        inputs = turn["network_inputs"]
+        observations = {u["row"]["source_digest"]: u["row"] for u in inputs["observations"]}
+        action = turn["receipt"]["action"]
+        ends, weights = action[2]
+        counts = [end - start for start, end in zip([0] + ends, ends)]
+        paths = inputs["paths"]
+        if not paths:
+            src, = inputs["resources"]
+            paths = [dict(src=src, dst=None, rtt=[], goodput=[])]
+        for path in paths:
+            def values(kind, field):
+                rows = [observations[k] for k in path[kind]]
+                return "|".join(str(row[field]) for row in rows if row.get(field) is not None)
+
+            src = path["src"]
+            resources = inputs["resources"][src] or {}
+            limits = resources.get("limits", {})
+            nic = resources.get("network_interface") or {}
+            devices = inputs["offers"][src].get("devices") or []
+            yield dict(
+                **common, environment=record["environment"], purpose=record["purpose"],
+                turn=i, request=turn["request_id"], mode=action[0], end_layers="/".join(map(str, ends)),
+                layer_counts="/".join(map(str, counts)), stage_degrees="/".join(map(str, action[1])),
+                tp_splits=_encode(weights), ordered_placement=",".join(p[0]+" "+p[1] for p in action[3]),
+                gateway_host="|".join(sorted(peers)) if graph.get("gateway") else "",
+                local_topology=sites.get("local", {}).get("topology_digest"),
+                peer_topology=sites.get("peer", {}).get("topology_digest"),
+                local_directions=len(sites.get("local", {}).get("directions", [])),
+                peer_directions=len(sites.get("peer", {}).get("directions", [])),
+                local_delay_us=setting("local", "delay_us"), peer_delay_us=setting("peer", "delay_us"),
+                local_limit_mbps=setting("local", "mbps"), peer_limit_mbps=setting("peer", "mbps"),
+                physical_capacity_mbps="UNKNOWN" if graph.get("gateway") else "",
+                requester_elapsed_ms=turn["elapsed_ms"],
+                selection_to_terminal_ms=turn["selection_to_terminal_ms"],
+                src=src, dst=path["dst"], rtt_ms=values("rtt", "rtt_ms"),
+                data_mbps=values("goodput", "probe_train_goodput_mbps"),
+                rate_status=values("goodput", "probe_rate_status") or
+                ("UNKNOWN" if path["dst"] else "NOT_APPLICABLE"),
+                reason=values("goodput", "probe_rate_reason"),
+                source_nic_limit_mbps=_mbps(limits.get("nic_bytes_per_second")),
+                source_nic_link_mbps=_mbps(nic.get("link_bytes_per_second")),
+                source_cpu_millicores=limits.get("cpu_millicores"),
+                source_memory_limit_bytes=limits.get("host_memory_bytes"),
+                source_gpu_free_MiB="|".join(str(d["free_memory_mb"]) for d in devices),
+                source_disk_limit_bytes=limits.get("disk_bytes"), snapshot=turn["snapshot_digest"])
+
+
+def export_rows(entries, *, intervals=False, paths=False):
+    seen = set()
+    for entry in entries:
+        idx, record = entry["index"], entry["record"]
+        key = record["attempt_id"]
+        if (key in seen or key != idx["attempt"] or record["scope"] != idx["scope"] or
+                digest(record) != idx["sha256"] or record.get("network_digest") != idx["network_digest"]
+                or bool(idx.get("diagnostic_only")) != ("network" not in record)):
+            raise ValueError("inconsistent network index for " + key)
+        seen.add(key)
+        graph = record.get("network", record)
+        if "network" in record:
+            verify_network(record)
+        common = dict(attempt=key, evidence=idx["path"], record_digest=idx["sha256"],
+                      network_evidence=idx["network_digest"], missing_evidence=_encode(idx["missing"]),
+                      diagnostic_only=bool(idx.get("diagnostic_only")))
+        if intervals:
+            for name, site in graph["sites"].items():
+                if not site.get("missing"):
+                    for row in direction_rows(site):
+                        yield dict(**common, site=name, **row)
+        elif paths:
+            if "network" in record:
+                yield from _paths(record, graph, common)
+        else:
+            yield from _results(record, graph, common)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("archive", type=Path, help="network-evidence.jsonl.gz")
+    view = parser.add_mutually_exclusive_group()
+    view.add_argument("--paths", action="store_true", help="one row per decision-time direction")
+    view.add_argument("--intervals", action="store_true", help="one row per directed tc interval")
+    args = parser.parse_args()
+    with gzip.open(args.archive) as stream:
+        writer = None
+        for row in export_rows(map(json.loads, stream), intervals=args.intervals, paths=args.paths):
+            if writer is None:
+                writer = csv.DictWriter(sys.stdout, fieldnames=list(row))
+                writer.writeheader()
+            writer.writerow(row)

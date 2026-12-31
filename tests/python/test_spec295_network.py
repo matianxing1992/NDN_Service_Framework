@@ -247,3 +247,30 @@ def test_shared_downloads_match_role_and_request():
     for invalid in (verified + log, ready, verified, log.replace("role=/s", "role=/t")):
         with pytest.raises(ValueError, match="REPO_"):
             network.shared_transfers(invalid, "r", ["/s"])
+
+
+def test_export_preserves_failed_attempt_and_does_not_split_gateway_totals():
+    from export_spec295_network import export_rows
+
+    diagnostic = dict(attempt_id="x", scope="manager-only", sites={"local": dict(
+        boot_id="boot", missing="NO_COUNTERS", egress=[
+            {"from": "a", "to": "b", "mbps": 50, "delay_us": 25}])},
+        failure="lost", gateway={"endpoints": {"local": {"delta": {"rx_bytes": 11}}}})
+    index = dict(attempt="x", scope="manager-only", sha256=network.digest(diagnostic),
+                 network_digest=None, diagnostic_only=True, path="x.json",
+                 missing={"local": "NO_COUNTERS"})
+    item = dict(index=index, record=diagnostic)
+    row, = export_rows([item])
+    assert row["failure"] == "lost" and row["request"] is None and row["diagnostic_only"]
+    assert row["directed_links_mbps_delay_us"] == "local a>b=50/25"
+    assert not list(export_rows([item], intervals=True))
+    assert not list(export_rows([item], paths=True))
+    diagnostic["requests"] = [dict(requestId=r) for r in ("r1", "r2")]
+    with pytest.raises(ValueError, match="inconsistent"):
+        list(export_rows([item]))
+    index["sha256"] = network.digest(diagnostic)
+    rows = list(export_rows([item]))
+    assert [(r["request"], r["deployment_gateway_rx_bytes"]) for r in rows] == [
+        ("r1", 11), ("r2", 11)]
+    with pytest.raises(ValueError, match="inconsistent"):
+        list(export_rows([item, item]))
