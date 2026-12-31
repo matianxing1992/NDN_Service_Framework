@@ -375,7 +375,16 @@ def project_tiger(base, bundle, remote, node, address, port, gpu_type, budgets, 
         raise ValueError("expected a short execution identifier")
     tmp = Path("/tmp") / ("di-" + remote.name)
     if not peer:
-        fix_placement(config, list(budgets))
+        request = config["requester"]["request"]
+        if "sampling" in request:
+            # The native sampler binds roles after ACK. Its feasible pool does
+            # not use the workstation's MiniNDN-only ranking calibration.
+            require(request["sampling"].get("use_policy_scores") is False,
+                    "sampling cannot use policy scores")
+            request.pop("placement_score_mode", None)
+            request.pop("placement_calibration", None)
+        else:
+            fix_placement(config, list(budgets))
         # The container grants writes to the entire parent. Keep the frozen
         # evidence and credentials outside every turn output mount.
         for index, turn in enumerate(config["requester"]["turns"]):

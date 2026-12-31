@@ -1275,3 +1275,31 @@ def test_ten_provider_star_profile_preserves_all_egress_directions():
     assert len(edges) == 22
     assert {(e["from"], e["to"]) for e in edges} == {
         pair for leaf in leaves for pair in [(leaf, "router"), ("router", leaf)]}
+
+
+def test_tiger_requester_keeps_native_sampling_without_local_cpu_calibration(tmp_path):
+    import run_spec295_hybrid_minindn_tiger as hybrid
+    base = tmp_path / "base"
+    home = base / "gpu"
+    home.mkdir(parents=True)
+    (base / "inputs").mkdir()
+    (base / "inputs/trust-schema.conf").write_text("trust")
+    mapping = home / "map.json"
+    hybrid.write_json(mapping, {})
+    sampling = {"mode": "RANDOM_FEASIBLE", "use_policy_scores": False}
+    request = dict(placement_strategy="native-observation-aware-v4", sampling=sampling,
+                   placement_score_mode="request-cost-v2", placement_calibration={"path": "local"})
+    requester = dict(model_input=dict(mode="source-cache", source_directory="/local/cache/ns",
+                                      source_namespace="sha256:ns"), request=request,
+                     catalog={"splitter": dict(adaptive=True, roles=["one"])}, turns=[{}])
+    provider = dict(id="gpu", kind="provider", credential_home=str(home), resources={},
+                    parameters={"recipient-key-map": str(mapping)})
+    hybrid.write_json(base / "deployment.json", dict(requester=requester, storage={}, actors=[provider]))
+    result = hybrid.project_tiger(base, tmp_path / "bundle", "/project/demo/test", "compute",
+                                  "192.0.2.1", 6444, "rtx_6000", {"gpu": 8192},
+                                  cache="/project/demo/cache/ns")
+    assert "fixed_placement" not in result["requester"]
+    assert result["requester"]["request"] == dict(
+        placement_strategy="native-observation-aware-v4", sampling=sampling)
+    assert result["requester"]["turns"][0]["output_file"] == "/project/demo/test/outputs/turn-0-output.json"
+    assert result["actors"][0]["resources"]["gpu_devices"] == ["allocated:0"]
