@@ -241,7 +241,20 @@ def copy_published_cache(source_dir, bundle):
     shutil.copytree(packs, snapshot / "objects" / "packs")
 
 
-def project_minindn_peer(base, bundle, remote, prefix, edge, publication, *, tokenizer, window=300):
+def bind_qwen_cuda(actor, node, device, memory_mib):
+    """Keep host quotas and model identity when assigning a CUDA execution device."""
+    require(actor["kind"] == "provider" and actor["node"] == node["id"] and
+            device in node["gpu_devices"] and type(memory_mib) is int and memory_mib > 0,
+            "invalid CUDA assignment")
+    params = actor["parameters"]
+    params.pop("onnx-cpu-threads", None)
+    params.update({"offer-backend": "onnxruntime-cuda", "declared-cpu-ops": "GroupQueryAttention",
+                   "limit-device-memory-mib": memory_mib})
+    actor["resources"]["gpu_devices"] = [device]
+
+
+def project_minindn_peer(base, bundle, remote, prefix, edge, publication, *,
+                          tokenizer, window=300, cuda=None):
     """Project a prepared star onto the peer. Never transfer the local actors' keys."""
     config = load_json(base / "deployment.json")
     source = config["requester"]["model_input"]
@@ -262,6 +275,7 @@ def project_minindn_peer(base, bundle, remote, prefix, edge, publication, *, tok
         node["nfd"] = dict(node["nfd"], socket=str(remote / "sockets" / (name + ".sock")))
         config["nodes"].append(node)
 
+    cuda = dict(cuda or {})
     leaf("provider0", "gateway")
     for actor in config["actors"]:
         if actor["kind"] == "requester" or actor["id"] == "provider-0":
@@ -269,6 +283,11 @@ def project_minindn_peer(base, bundle, remote, prefix, edge, publication, *, tok
             continue
         if actor["kind"] == "provider":
             leaf(actor["node"], actor["node"])
+            if actor["id"] in cuda:
+                device, memory_mib = cuda.pop(actor["id"])
+                node = config["nodes"][-1]
+                node["gpu_devices"] = [device]
+                bind_qwen_cuda(actor, node, device, memory_mib)
         else:
             require(actor["kind"] in ("controller", "artifact-authority"), "unexpected peer actor")
             leaf(actor["node"], actor["id"])
@@ -281,6 +300,7 @@ def project_minindn_peer(base, bundle, remote, prefix, edge, publication, *, tok
         if actor["kind"] == "provider":
             path = bundle / Path(actor["parameters"]["recipient-key-map"]).relative_to(base)
             write_json(path, rewrite_paths(load_json(path), replacements), 0o600)
+    require(not cuda, "CUDA assignment outside peer")
     trust = bundle / "inputs/trust-schema.conf"
     trust.write_text(rewrite_paths(trust.read_text(), replacements))
     config.update(requester={}, service_window_seconds=window,
@@ -379,11 +399,10 @@ def project_tiger(base, bundle, remote, node, address, port, gpu_type, budgets, 
         if kind == "provider":
             params = actor["parameters"]
             params.pop("nic-interface", None)
-            params.pop("onnx-cpu-threads", None)
-            params.update({"offer-backend": "onnxruntime-cuda", "declared-cpu-ops": "GroupQueryAttention",
-                           "limit-memory-mib": 16384, "limit-device-memory-mib": budgets[name],
-                           "limit-nic-mbps": 10000, "limit-cpu-millicores": 4000})
-            actor["resources"].update(gpu_devices=[devices[name]], cpus=4)
+            params.update({"limit-memory-mib": 16384, "limit-nic-mbps": 10000,
+                           "limit-cpu-millicores": 4000})
+            actor["resources"]["cpus"] = 4
+            bind_qwen_cuda(actor, config["nodes"][0], devices[name], budgets[name])
             path = bundle / Path(params["recipient-key-map"]).relative_to(base)
             write_json(path, rewrite_paths(load_json(path), substitutions), 0o600)
     trust = bundle / "inputs/trust-schema.conf"

@@ -1117,3 +1117,21 @@ def test_join_two_minindn_owners(tmp_path, monkeypatch, fault):
     else:
         with pytest.raises(ValueError):
             hybrid.verify_minindn_pair(tmp_path, None)
+
+
+def test_qwen_cuda_assignment_is_bound_to_node_and_preserves_host_limits():
+    from run_spec295_hybrid_minindn_tiger import bind_qwen_cuda
+
+    node = dict(id="p1", gpu_devices=["GPU-1"])
+    actor = dict(kind="provider", node="p1", resources={"cpus": 2},
+                 parameters={"limit-memory-mib": 16384, "onnx-cpu-threads": 2,
+                             "limit-nic-mbps": 1000})
+    for device, size in [("GPU-0", 8192), ("GPU-1", 0), ("GPU-1", True)]:
+        with pytest.raises(ValueError, match="CUDA assignment"):
+            bind_qwen_cuda(actor, node, device, size)
+    bind_qwen_cuda(actor, node, "GPU-1", 3072)
+    assert actor["resources"] == {"cpus": 2, "gpu_devices": ["GPU-1"]}
+    assert actor["parameters"] == {
+        "limit-nic-mbps": 1000, "limit-memory-mib": 16384,
+        "offer-backend": "onnxruntime-cuda", "limit-device-memory-mib": 3072,
+        "declared-cpu-ops": "GroupQueryAttention"}
