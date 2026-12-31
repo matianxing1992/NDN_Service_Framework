@@ -218,6 +218,42 @@ def shared_transfers(log, request, roles):
     return records
 
 
+def native_bundle_bytes(log, turn, provider):
+    """Count decrypted material bundles once. Unpacked slices share their bytes."""
+    roles = {role for role, actor in turn["roles"].items() if actor == provider}
+    hits = set()
+    objects = {}
+    epochs = set()
+    for line in log.splitlines():
+        fetch = "NDNSF_DI_PROVIDER_MATERIAL_FETCH " in line and " kind=material-bundle " in line
+        if not fetch and "NDNSF_DI_PROVIDER_PREPARATION phase=RUNNER_REUSE_HIT " not in line:
+            continue
+        row = dict(re.findall(r"(\w+)=([^ ]+)", line))
+        if row.get("requestId") != turn["request_id"]:
+            continue
+        role = row["role"]
+        _check(role in roles and row["provider"] == provider and row["planDigest"] == turn["plan"],
+               "REPO_BINDING")
+        epochs.add(row["attemptEpoch"])
+        if not fetch:
+            hits.add(role)
+            continue
+        parts = objects.setdefault((role, row["name"]), [])
+        _check(len(parts) < 3 and row["status"] == ("begin", "returned", "verified")[len(parts)],
+               "REPO_SEQUENCE")
+        if parts:
+            _check(row["digest"] == row["expectedDigest"] == parts[0]["expectedDigest"]
+                   and int(row["bytes"]) > 0, "REPO_DIGEST")
+        parts.append(row)
+    fetched = {role for role, _ in objects}
+    _check(len(epochs) <= 1 and not hits & fetched, "REPO_CONFLICT")
+    _check(all(len(parts) == 3 and parts[1]["bytes"] == parts[2]["bytes"]
+               for parts in objects.values()), "REPO_BYTES")
+    if not roles or hits | fetched != roles:
+        return None
+    return sum(int(parts[2]["bytes"]) for parts in objects.values())
+
+
 def decision_network(log, turn, *, devices=None, repo=None):
     """Read only the exact pre-draw snapshot, never the experiment's hidden topology."""
     rid = turn["request_id"]
@@ -366,7 +402,8 @@ def gateway_record(sites, uplink):
                 physical_capacity_mbps=None, scope="NFD_FORWARDING_SNAPSHOTS")
 
 
-def bind_network(record, sites, log, *, uplink=None, verified=None, shared_logs=None):
+def bind_network(record, sites, log, *, uplink=None, verified=None, shared_logs=None,
+                 native_logs=None):
     """Bind each outcome to its own network, even when successive runs share a design."""
     _check(sites.keys() == record["boots"].keys() == record["config"].keys()
            and all(site["boot_id"] == record["boots"][key] and
@@ -387,7 +424,9 @@ def bind_network(record, sites, log, *, uplink=None, verified=None, shared_logs=
         graph["gateway"] = gateway_record(sites, uplink)
     repos = [a["identity"] for site in sites.values() for a in site["actors"]
              if a["kind"] == "repo"]
-    _check(len(repos) <= 1 and (shared_logs is None or repos), "REPO_OWNER")
+    sources = set(shared_logs or {}) | set(native_logs or {})
+    _check(len(repos) <= 1 and (not sources or repos) and
+           not set(shared_logs or {}).intersection(native_logs or {}), "REPO_OWNER")
     graph["request_inputs"] = {}
     turns = []
     if verified is not None:
@@ -402,14 +441,19 @@ def bind_network(record, sites, log, *, uplink=None, verified=None, shared_logs=
             devices = result["offers"]
             turn = dict(turn, execution=result["roles"])
         inputs = decision_network(log, turn, devices=devices, repo=repos[0] if repos else None)
-        if shared_logs is not None:
-            rid = turn["request_id"]
+        rid = turn["request_id"]
+        if shared_logs is not None or native_logs is not None:
+            _check(set(turn["roles"].values()) <= sources, "REPO_LOG")
+        if shared_logs:
             transfers = {}
             for provider, trace in shared_logs.items():
                 roles = {role for role, actor in turn["roles"].items() if actor == provider}
                 transfers[provider] = shared_transfers(trace, rid, roles)
-            _check(set(turn["roles"].values()) <= shared_logs.keys(), "REPO_LOG")
             graph.setdefault("shared_transfers", {})[rid] = transfers
+        if native_logs:
+            counts = {p: native_bundle_bytes(trace, turn, p) for p, trace in native_logs.items()}
+            graph.setdefault("native_bundle_bytes", {})[rid] = {
+                p: count for p, count in counts.items() if count is not None}
         providers = {a["identity"] for site in sites.values() for a in site["actors"]
                      if a["kind"] == "provider"}
         _check(set(inputs["roster"]) == providers, "PROVIDERS")
@@ -443,6 +487,23 @@ def verify_network(record):
                inputs["snapshot_digest"] == turn["snapshot_digest"], "TURN")
 
 
+def repo_logs(folder, configs):
+    """Resolve each Repo consumer from the site that actually ran it."""
+    if not any(a["kind"] == "repo" for cfg in configs for a in cfg["actors"]):
+        return {}
+    logs = {}
+    for config in configs:
+        for actor in config["actors"]:
+            if actor["external"] or actor["kind"] != "provider":
+                continue
+            shared = "experiment-shared-model" in actor.get("parameters", {})
+            group = logs.setdefault("shared_logs" if shared else "native_logs", {})
+            provider = actor["identity"]
+            _check(provider not in group, "REPO_OWNER")
+            group[provider] = (folder / (actor["id"] + ".log")).read_text()
+    return logs
+
+
 def joined_attempt(folder, local_evidence, peer_evidence, local_topology):
     """Recheck a field attempt from the two manager directories, including resolved defaults."""
     def read(name):
@@ -463,15 +524,10 @@ def joined_attempt(folder, local_evidence, peer_evidence, local_topology):
         else:
             sites[name] = site_record(directory, topo, boot=up["boot_id"],
                                       config_digest=check["configuration_digest"])
-    traces = {}
-    for directory in (local_evidence, peer_evidence):
-        config = json.loads((directory / "configuration.json").read_text())
-        for actor in config["actors"]:
-            if not actor["external"] and "experiment-shared-model" in actor.get("parameters", {}):
-                path = folder / (actor["id"] + ".log")
-                traces[actor["identity"]] = path.read_text()
+    configs = [json.loads((directory / "configuration.json").read_text())
+               for directory in (local_evidence, peer_evidence)]
     outcome = bind_network(record, sites, (folder / "requester.log").read_text(),
-                           shared_logs=traces or None,
+                           **repo_logs(folder, configs),
                            uplink=read("uplink"), verified=read("verified")["turns"])
     verify_network(outcome)
     return outcome

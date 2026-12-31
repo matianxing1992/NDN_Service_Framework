@@ -78,6 +78,7 @@ def _results(record, graph, common):
             repo_missing=_encode({p: path["missing"] for p, path in inputs.get("repo_paths", {}).items()}),
             planned_network=_encode((record.get("initial") or {}).get("network")),
             repo_observations=_encode(repo), verified_download_bytes=_encode(_downloads(graph, turn, rid)),
+            native_bundle_plaintext_bytes=_encode(graph.get("native_bundle_bytes", {}).get(rid)),
             participants=_sites(graph, "actors"), hosts=_sites(graph, "nodes"),
             provider_resources=_encode(inputs.get("resources")), boots=_sites(graph, "boot_id"),
             topology_digests=_sites(graph, "topology_digest"))

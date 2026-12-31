@@ -249,6 +249,48 @@ def test_shared_downloads_match_role_and_request():
             network.shared_transfers(invalid, "r", ["/s"])
 
 
+def test_mixed_repo_paths_separate_plaintext_from_shared_ciphertext(tmp_path):
+    from export_spec295_network import _results
+
+    turn = dict(request_id="r", plan="p", roles={"/gpu": "/b", "/cpu": "/a"})
+    binding = "requestId=r provider=/b role=/gpu planDigest=p attemptEpoch=1"
+    fetch = f"NDNSF_DI_PROVIDER_MATERIAL_FETCH {binding} kind=material-bundle name=/obj"
+    trace = "".join(f"{fetch} status={status} expectedDigest=h{data}\n"
+                    for status, data in (("begin", ""), ("returned", " digest=h bytes=64"),
+                                         ("verified", " digest=h bytes=64")))
+    unpack = trace.replace("material-bundle", "material-payload")
+    reuse = f"NDNSF_DI_PROVIDER_PREPARATION phase=RUNNER_REUSE_HIT {binding}\n"
+
+    def read(log):
+        return network.native_bundle_bytes(log, turn, "/b")
+
+    cpu = dict(kind="provider", external=False, id="cpu", identity="/a",
+               parameters={"experiment-shared-model": "local"})
+    gpu = dict(kind="provider", external=False, id="gpu", identity="/b")
+    local = dict(actors=[dict(kind="repo", external=False), cpu, dict(gpu, external=True)])
+    peer = dict(actors=[gpu, dict(cpu, external=True)])
+    (tmp_path / "gpu.log").write_text(trace)
+    (tmp_path / "cpu.log").write_text("shared")
+    assert network.repo_logs(tmp_path, [local, peer]) == {
+        "native_logs": {"/b": trace}, "shared_logs": {"/a": "shared"}}
+    assert network.repo_logs(tmp_path, [peer]) == {}
+    assert read(trace + unpack) == 64
+    assert read(reuse) == 0
+    assert read(unpack) is None
+    assert read(trace.replace("requestId=r", "requestId=x")) is None
+    for invalid in (trace + trace, trace + reuse, trace.splitlines()[0],
+                    trace.replace("planDigest=p", "planDigest=q"),
+                    trace.replace("provider=/b", "provider=/a"),
+                    trace.replace("digest=h", "digest=x"), trace.replace("role=/gpu", "role=/cpu")):
+        with pytest.raises(ValueError, match="REPO_"):
+            read(invalid)
+    graph = dict(sites={}, shared_transfers={"r": {"/a": {"/cpu": dict(verified_bytes=0)}}},
+                 native_bundle_bytes={"r": {"/b": read(trace)}})
+    row, = _results(dict(turns=[turn], scope="mechanism"), graph, {})
+    assert json.loads(row["verified_download_bytes"]) == {"/a": 0}
+    assert json.loads(row["native_bundle_plaintext_bytes"]) == {"/b": 64}
+
+
 def test_export_preserves_failed_attempt_and_does_not_split_gateway_totals():
     from export_spec295_network import export_rows
 
