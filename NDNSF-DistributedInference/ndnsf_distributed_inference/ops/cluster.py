@@ -1018,7 +1018,9 @@ def _check_budget(config):
             continue
 
         def failed(error):
-            raise error
+            # An assembly directory can be retired after its parent was scanned.
+            if not isinstance(error, FileNotFoundError):
+                raise error
 
         for parent, _, files in os.walk(root, followlinks=False, onerror=failed):
             for name in files:

@@ -312,6 +312,38 @@ def test_minindn_warns_on_unreserved_space_and_enforces_actual_usage(ops, monkey
         cluster._check_budget(config)
 
 
+def test_budget_scan_during_assembly_cleanup(ops, tmp_path, monkeypatch):
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    staging = tmp_path / '.staging' / 'assembly-1'
+    staging.mkdir(parents=True)
+    (tmp_path / 'resident').write_bytes(b'x' * 101)
+    config = {'storage': {'cache_root': str(tmp_path), 'max_bytes': 100}}
+    scan = os.scandir
+
+    def racing_scan(path):
+        if Path(path) == staging:
+            staging.rmdir()
+        return scan(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cluster.os, 'scandir', racing_scan)
+        with pytest.raises(cluster.ClusterError, match='STORAGE_BUDGET_EXCEEDED:101'):
+            cluster._check_budget(config)
+    assert not staging.exists()
+    config['storage']['max_bytes'] = 101
+    assert cluster._check_budget(config) == 101
+
+    def denied_scan(path):
+        if Path(path) == staging.parent:
+            raise PermissionError(str(path))
+        return scan(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cluster.os, 'scandir', denied_scan)
+        with pytest.raises(PermissionError):
+            cluster._check_budget(config)
+
+
 @pytest.mark.parametrize('cleanup', [[], [dict(status='ZERO', forced=True)],
     [dict(status='UNKNOWN', forced=False)], [dict(status='ZERO')]])
 def test_repo_file_benchmark_rejects_unqualified_cleanup(ops, monkeypatch, cleanup):
