@@ -797,6 +797,11 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
             writable=True, directory=True)
         if 'cache-compatibility-source-dir' in params:
             add(params['cache-compatibility-source-dir'], directory=True)
+        if 'compute-benchmark' in params:
+            # Key the local measurement to the compute host, not the SIF builder.
+            add('/etc/machine-id')
+            add(params['compute-benchmark'], directory=True)
+            add(params['compute-benchmark-store'], writable=True, directory=True)
         if 'statistics-file' in params:
             output(params['statistics-file'])
         if 'selection-offer-key-file' in params:

@@ -1447,7 +1447,7 @@ def _translate_native(config, by_kind, resolve):
                       "provider.parameters", directory=True)
                 root = Path(parameters["compute-benchmark"])
                 store = Path(parameters["compute-benchmark-store"])
-                if root == store:
+                if root == store or root in store.parents or store in root.parents:
                     _fail(field, "store must be separate from the suite")
                 if local:
                     source_file = Path(resolve(str(root / "suite.json"), field, exists=True))

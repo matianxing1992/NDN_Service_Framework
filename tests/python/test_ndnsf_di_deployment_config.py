@@ -4927,6 +4927,11 @@ def test_provider_native_launch_passes_cache_and_exact_transport_parameters(
     with pytest.raises(parser.DeploymentConfigError, match='suite digest mismatch'):
         parser.load_deployment(write_config(base, config))
     params['compute-benchmark-digest'] = 'sha256:' + hashlib.sha256(b'{}').hexdigest()
+    (base / 'suite' / 'store').mkdir(mode=0o700)
+    params['compute-benchmark-store'] = 'suite/store'
+    with pytest.raises(parser.DeploymentConfigError, match='separate from the suite'):
+        parser.load_deployment(write_config(base, config))
+    params['compute-benchmark-store'] = 'measurements'
     native = parser.load_deployment(write_config(base, config))
     cluster = importlib.import_module('_spec217_ops.cluster')
     directory = base / 'native-inputs'
@@ -6463,6 +6468,33 @@ def test_provider_cache_launch_and_mount_agree_after_actor_rename(node_container
     assert old_actor_directory not in mounts
     if explicit:
         assert expected == actor['parameters']['artifact-cache-dir']
+
+
+def test_slurm_benchmark_mounts_follow_provider_launch(node_container):
+    config, container, frozen, _, _ = node_container
+    actor = next(a for a in config['actors'] if a['kind'] == 'provider')
+    requester = next(a for a in config['actors'] if a['kind'] == 'requester')
+    suite = frozen.parent.parent / 'compute-suite'
+    store = frozen.parent.parent / 'compute-store'
+    suite.mkdir()
+    store.mkdir(mode=0o700)
+    (suite / 'suite.json').write_bytes(b'{}')
+    actor['parameters'].update({
+        'selection-provisioned': True,
+        'compute-benchmark': str(suite),
+        'compute-benchmark-store': str(store),
+        'compute-benchmark-digest': 'sha256:' + hashlib.sha256(b'{}').hexdigest()})
+    container.cluster.write_json(frozen, config)
+    mounts = container.role_mounts(config, frozen, actor)[3]
+    assert mounts[suite] == 'ro'
+    assert mounts[store] == 'rw'
+    assert mounts[Path('/etc/machine-id')] == 'ro'
+    others = container.role_mounts(config, frozen, requester)[3]
+    assert {suite, store, Path('/etc/machine-id')}.isdisjoint(others)
+    (suite / 'suite.json').unlink()
+    suite.rmdir()
+    with pytest.raises(container.cluster.ClusterError, match='INPUT_DIRECTORY_MISSING'):
+        container.role_mounts(config, frozen, actor)
 
 
 @pytest.mark.parametrize('selection_provisioned', [False, True])
