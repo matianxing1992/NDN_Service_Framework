@@ -6,6 +6,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program-material.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
+#include "model-object-keys.hpp"
 #include "ndn-service-framework/NDNSFMessages.hpp"
 #include <openssl/evp.h>
 #include <ndn-cxx/name.hpp>
@@ -660,7 +661,7 @@ NativeGenerationExecutionContractV1 nativeGenerationFromOptions(
 std::optional<NativeCandidateArtifactInventoryV4>
 buildNativeCandidateArtifactInventoryV4(
   const NativePreparedPlanningCache& planningCache, std::size_t maxCandidates,
-  const std::string& residencyManifestDigest)
+  const std::string& residencyManifestDigest, const NativeStoredModelAcquisition* acquisition)
 {
   if (maxCandidates == 0 || planningCache.candidates.empty() ||
       (!residencyManifestDigest.empty() && !digest(residencyManifestDigest)))
@@ -679,8 +680,11 @@ buildNativeCandidateArtifactInventoryV4(
         {"graph_digest", role.graphDigest}, {"role", role.role},
         {"rank", role.rank}, {"backend", role.backend},
         {"protection_epoch", role.protectionEpoch}};
-      if (role.maxAssembledBytes > 0)
-        identity["verified_bytes"] = role.maxAssembledBytes;
+      if (acquisition) {
+        const auto size = acquisition->bytesByNodes.find(role.nodeIndices);
+        if (size != acquisition->bytesByNodes.end())
+          identity["verified_bytes"] = size->second;
+      }
       identities.push_back(std::move(identity));
     }
   }

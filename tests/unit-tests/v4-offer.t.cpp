@@ -11,6 +11,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeConversationCoordinator.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanSealer.hpp"
@@ -1561,6 +1562,83 @@ BOOST_AUTO_TEST_CASE(ProbeScopeBindsRequesterIdentityAndOriginalDeadline)
                  original.probeScopeDigest);
   BOOST_CHECK_THROW(encodeNativeRequestEnvelope(model, input, contract, f.requestId, 1,
     10000, std::nullopt, f.roster, inventory, allowlist), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(ColdInventoryCountsSelectedObjectsOnceAndExcludesAssemblyHeadroom)
+{
+  Fixture f;
+  NativeModelObjectKeyIndexV1 index;
+  index.storedPublication = NativeStoredModelReference{
+    ndn::Name("/owner"), ndn::Name("/repository"), ndn::Name("/owner/root"),
+    nativePlanningDigest("root")};
+  const auto add = [&](const char* suffix, std::uint64_t size) {
+    const auto name = ndn::Name("/owner").append(suffix);
+    const auto key = name.toUri(ndn::name::UriFormat::CANONICAL);
+    auto& object = index.storedObjectsByName[key].object;
+    object.name = name;
+    object.plaintextBytes = size;
+    object.ciphertextBytes = size + 28;
+    return key;
+  };
+  index.providerAssemblyMetadataNames = {add("root", 10), add("manifest", 20), add("graph", 30)};
+  index.templatePayloadIds = {"base"};
+  index.payloadIdsByDataName[add("base", 40)] = {"base"};
+  const auto shared = add("weights", 100);
+  index.payloadIdsByDataName[shared] = {"a", "b"};
+  index.payloadIdsByDataName[add("other", 500)] = {"c"};
+  index.payloadIdsByNode[1] = {"a", "b"};
+  index.payloadIdsByNode[2] = {"b"};
+  index.payloadIdsByNode[3] = {"c"};
+
+  NativePreparedPlanningCache cache;
+  NativeSelectionRoleV3 role;
+  role.role = "encoder";
+  role.backend = "onnxruntime";
+  role.artifactDigest = nativePlanningDigest("artifact");
+  role.modelManifestDigest = nativePlanningDigest("manifest");
+  role.graphDigest = f.candidateGraphDigest;
+  role.protectionEpoch = "epoch-1";
+  role.maxAssembledBytes = 1ULL << 32;
+  role.nodeIndices = {1, 2};
+  cache.candidates.resize(3);
+  cache.candidates[0].roles = {role};
+  role.nodeIndices = {2};
+  cache.candidates[1].roles = {role};
+  role.nodeIndices = {3};
+  cache.candidates[2].roles = {role};
+  const auto local = buildNativeCandidateArtifactInventoryV4(cache, 1);
+  BOOST_REQUIRE(local);
+  BOOST_CHECK(!local->identities.front().contains("verified_bytes"));
+
+  const ndn::Name provider("/storage/node");
+  const auto facts = nativeStoredModelAcquisition(index, {}, provider, cache, 3);
+  BOOST_CHECK(ndn::Name(facts->repoProvider) == provider);
+  BOOST_CHECK_EQUAL(facts->bytesByNodes.count({2}), 0U); // bundle crosses the assignment
+  BOOST_CHECK_EQUAL(facts->bytesByNodes.at({3}), 600 + 5 * 28);
+  const auto cold = buildNativeCandidateArtifactInventoryV4(cache, 1, {}, facts.get());
+  BOOST_REQUIRE(cold);
+  BOOST_CHECK_NE(cold->digest, local->digest);
+  BOOST_CHECK_EQUAL(cold->identities.front().at("verified_bytes").get<std::uint64_t>(),
+                    200 + 5 * 28);
+  ProviderArtifactCache artifacts(ProviderArtifactCacheConfig{
+    1024, 1, std::chrono::milliseconds(2000)});
+  const auto miss = artifacts.queryPlacementResidencyV4(cold->identities, "boot", 1000, 2000);
+  BOOST_REQUIRE(miss.complete);
+  BOOST_REQUIRE_EQUAL(miss.rows.size(), 1U);
+  BOOST_CHECK(miss.rows.front().at("acquirable").get<bool>());
+  BOOST_CHECK_EQUAL(miss.rows.front().at("missing_verified_bytes").get<std::uint64_t>(), 340U);
+  const auto unknown = artifacts.queryPlacementResidencyV4(local->identities, "boot", 1000, 2000);
+  BOOST_REQUIRE(unknown.complete);
+  BOOST_CHECK(unknown.rows.empty());
+
+  index.deferredStoredBundles = true;
+  index.storedObjectsByName.erase(shared);
+  BOOST_CHECK_THROW(nativeStoredModelAcquisition(index, {}, provider, cache, 1),
+                    std::invalid_argument);
+  NativeStoredModelBundleReceipts receipts{{shared, {"01", nativePlanningDigest("weights"), 100}}};
+  const auto deferred = nativeStoredModelAcquisition(index, receipts, provider, cache, 1);
+  BOOST_CHECK_EQUAL(deferred->bytesByNodes.size(), 1U);
+  BOOST_CHECK_EQUAL(deferred->bytesByNodes.at({1, 2}), 200 + 5 * 28);
 }
 
 BOOST_AUTO_TEST_CASE(CandidateInventoryUsesPreparedPrefixAndRejectsIncompleteOrOversizedSet)

@@ -509,6 +509,7 @@ bool sameOfferBindingContext(const NativeOfferBindingContext& left,
     left.candidateArtifactSetDigest == right.candidateArtifactSetDigest &&
     left.requesterIdentity == right.requesterIdentity &&
     left.residencyManifestDigest == right.residencyManifestDigest &&
+    left.storedAcquisition == right.storedAcquisition &&
     left.candidateArtifacts == right.candidateArtifacts &&
     left.candidateProviders == right.candidateProviders &&
     left.probeScopeDigest == right.probeScopeDigest &&
@@ -2330,6 +2331,7 @@ NativePlannedRequest planNativeRequestImpl(
   context.graphDigest = model.graph.graphDigest;
   context.deadlineMs = wireDeadlineMs;
   context.residencyManifestDigest = runtime.residencyManifestDigest;
+  context.storedAcquisition = runtime.storedAcquisition;
   context.candidateArtifacts = encoded.candidateArtifacts;
   context.candidateArtifactSetDigest = encoded.candidateArtifactSetDigest;
   context.candidateProviders = encoded.candidateProviders;
@@ -4539,7 +4541,8 @@ buildNativePlacementObservationSnapshotV4(
     throw std::invalid_argument("V4 tensor byte source has a foreign graph digest");
 
   const auto preparedInventory = buildNativeCandidateArtifactInventoryV4(
-    planningCache, maxCandidates, context.residencyManifestDigest);
+    planningCache, maxCandidates, context.residencyManifestDigest,
+    context.storedAcquisition.get());
   if (!preparedInventory || preparedInventory->digest != context.candidateArtifactSetDigest)
     throw std::invalid_argument("V4 prepared graph differs from the advertised inventory");
 

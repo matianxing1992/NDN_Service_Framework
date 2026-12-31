@@ -15,6 +15,7 @@
 namespace ndn_service_framework { struct AckSelectionCandidate; }
 namespace ndnsf::di {
 class NativePreparedPlanningTemplate;
+struct NativeStoredModelAcquisition;
 inline constexpr const char* NATIVE_RESIDENT_CONVERSATION_CUDA_V1 =
   "native-resident-conversation-cuda-v1";
 
@@ -67,6 +68,7 @@ struct NativeOfferBindingContext {
   bool requireTensorRecipient = false;
   /** Trusted publication receipt for residency only. Prepared roles retain package identity. */
   std::string residencyManifestDigest;
+  std::shared_ptr<const NativeStoredModelAcquisition> storedAcquisition;
   /** Authenticated training request projection and sealed plan for admission. */
   std::optional<NativeTrainingDiscoveryV1> trainingDiscovery;
   std::optional<NativeTrainingPlanV1> trainingPlan;

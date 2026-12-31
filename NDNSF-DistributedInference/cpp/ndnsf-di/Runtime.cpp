@@ -1629,6 +1629,12 @@ std::shared_ptr<NativeInferenceClient> makeRuntimeClient(
     modelObjectKeyIndex = gguf ? nativeBuildStoredGgufObjectKeyIndex(storedModel->objects) :
       nativeBuildStoredModelObjectKeyIndex(storedModel->objects.publication(),
         storedModel->objects, *package->preparedPublication, multipart);
+    if (runtime.planningCache) {
+      runtime.storedAcquisition = nativeStoredModelAcquisition(
+        *modelObjectKeyIndex, storedModel->bundleReceipts,
+        ndn::Name(storedModel->repositoryTarget->providerIdentity),
+        *runtime.planningCache, runtime.budget.maxCandidates);
+    }
     runtime.modelObjectKeyPublisher = [user = state->coreUser,
       service = runtime.contract.serviceName, storedModel, multipart,
       owner = std::weak_ptr<detail::CoreRuntimeOwner>(state->coreOwner)](

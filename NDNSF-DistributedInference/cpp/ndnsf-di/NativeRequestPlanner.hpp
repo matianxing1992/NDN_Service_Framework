@@ -98,6 +98,7 @@ struct NativeRequestRuntime
     const NativeRequestControl&)> automaticShapeSeedFactory;
   /** Trusted publication receipt for residency only. Prepared roles retain package identity. */
   std::string residencyManifestDigest;
+  std::shared_ptr<const NativeStoredModelAcquisition> storedAcquisition;
   /** Operator-owned training request binding. When set, the bound request must
    * carry exactly this binding and be planned by the training replica strategy. */
   std::shared_ptr<const NativeTrainingRequestBinding> training;

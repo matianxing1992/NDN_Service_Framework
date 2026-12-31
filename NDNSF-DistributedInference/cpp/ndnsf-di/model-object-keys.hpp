@@ -27,6 +27,15 @@ struct NativeModelObjectPartBinding
   ndn::Name partRootName;
 };
 
+struct NativePreparedPlanningCache;
+
+/** Requester-local cold acquisition facts. No object keys or storage handles cross discovery. */
+struct NativeStoredModelAcquisition
+{
+  std::string repoProvider;
+  std::map<std::vector<std::uint64_t>, std::uint64_t> bytesByNodes;
+};
+
 struct NativeModelObjectKeyIndexV1
 {
   std::optional<NativeStoredModelReference> storedPublication;
@@ -183,6 +192,13 @@ nativeSelectModelObjectPartsForAssignment(const NativeModelObjectKeyIndexV2& ind
 std::set<std::string>
 nativeSelectModelObjectKeyDataNames(const NativeModelObjectKeyIndexV1& index,
                                     const std::vector<std::uint64_t>& nodeIndices);
+
+/** Account for complete encrypted objects selected by each prepared role. */
+std::shared_ptr<const NativeStoredModelAcquisition>
+nativeStoredModelAcquisition(const NativeModelObjectKeyIndexV1& index,
+                             const NativeStoredModelBundleReceipts& receipts,
+                             const ndn::Name& repoProvider,
+                             const NativePreparedPlanningCache& cache, std::size_t limit);
 
 std::shared_ptr<const NativeModelObjectKeyIndexV1>
 nativeBuildStoredModelObjectKeyIndex(const NativeStoredModelReference& publication,

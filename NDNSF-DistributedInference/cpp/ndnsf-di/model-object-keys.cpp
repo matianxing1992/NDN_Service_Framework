@@ -1,5 +1,8 @@
 #include "model-object-keys.hpp"
 
+#include "NativeRequestCatalog.hpp"
+#include "NativeProviderResidencyV4.hpp"
+
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalArtifactPublisher.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-capability.hpp"
@@ -450,6 +453,55 @@ nativeSelectModelObjectKeyDataNames(const NativeModelObjectKeyIndexV1& index,
   if (index.storedPublication && !index.deferredStoredBundles) {
     for (const auto& name : result)
       require(index.storedObjectsByName.count(name) == 1);
+  }
+  return result;
+}
+
+std::shared_ptr<const NativeStoredModelAcquisition>
+nativeStoredModelAcquisition(const NativeModelObjectKeyIndexV1& index,
+                             const NativeStoredModelBundleReceipts& receipts,
+                             const ndn::Name& repoProvider,
+                             const NativePreparedPlanningCache& cache, std::size_t limit)
+{
+  require(index.storedPublication && !repoProvider.empty());
+  auto result = std::make_shared<NativeStoredModelAcquisition>();
+  result->repoProvider = repoProvider.toUri(ndn::name::UriFormat::CANONICAL);
+  for (std::size_t i = 0; i < std::min(cache.candidates.size(), limit); ++i) {
+    for (const auto& role : cache.candidates[i].roles) {
+      if (result->bytesByNodes.count(role.nodeIndices))
+        continue;
+      if (result->bytesByNodes.size() >= MAX_NATIVE_PLACEMENT_CANDIDATE_ARTIFACTS)
+        return result;
+      // Use exactly the same bundle boundaries as the assignment key publisher.
+      // A partial bundle cannot be priced or granted independently.
+      std::set<std::string> names;
+      try {
+        names = nativeSelectModelObjectKeyDataNames(index, role.nodeIndices);
+      }
+      catch (const std::invalid_argument&) {
+        continue;
+      }
+      if (names.empty() || names.size() > 4096)
+        continue;
+      std::uint64_t bytes = 0;
+      for (const auto& name : names) {
+        const auto object = index.storedObjectsByName.find(name);
+        if (object != index.storedObjectsByName.end()) {
+          const auto size = object->second.object.ciphertextBytes;
+          require(size > 0 && size <= (1ULL << 30) + 28);
+          bytes += size;
+        }
+        else {
+          // Multipart weights have authenticated receipts before their part
+          // catalogs are opened. The stored format adds one nonce and tag.
+          const auto receipt = receipts.find(name);
+          require(index.deferredStoredBundles && receipt != receipts.end() &&
+                  receipt->second.plaintextBytes <= (1ULL << 30));
+          bytes += receipt->second.plaintextBytes + 28;
+        }
+      }
+      result->bytesByNodes.emplace(role.nodeIndices, bytes);
+    }
   }
   return result;
 }

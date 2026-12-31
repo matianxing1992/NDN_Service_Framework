@@ -735,7 +735,8 @@ candidateArtifactInventoryFor(const NativeRequestRuntime* runtime,
       prepared.deterministic != splitter.deterministic)
     return std::nullopt;
   return buildNativeCandidateArtifactInventoryV4(
-    *runtime->planningCache, runtime->budget.maxCandidates, runtime->residencyManifestDigest);
+    *runtime->planningCache, runtime->budget.maxCandidates, runtime->residencyManifestDigest,
+    runtime->storedAcquisition.get());
 }
 
 std::optional<NativePlacementProbeAllowlistV4>

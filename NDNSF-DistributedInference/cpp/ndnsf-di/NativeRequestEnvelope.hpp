@@ -7,6 +7,7 @@
 namespace ndnsf::di {
 
 struct NativePreparedPlanningCache;
+struct NativeStoredModelAcquisition;
 
 struct NativeCandidateArtifactInventoryV4
 {
@@ -21,7 +22,8 @@ struct NativeCandidateArtifactInventoryV4
 std::optional<NativeCandidateArtifactInventoryV4>
 buildNativeCandidateArtifactInventoryV4(
   const NativePreparedPlanningCache& planningCache, std::size_t maxCandidates,
-  const std::string& residencyManifestDigest = {});
+  const std::string& residencyManifestDigest = {},
+  const NativeStoredModelAcquisition* acquisition = nullptr);
 
 struct NativePlacementProbePairV4
 {
