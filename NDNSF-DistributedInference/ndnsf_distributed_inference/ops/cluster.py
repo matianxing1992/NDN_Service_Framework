@@ -1648,6 +1648,8 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                     exit_code=request_child.poll() if request_child else None)
             handler = signal.signal(signal.SIGTERM, signal.SIG_IGN)
             try:
+                if facility is not None:
+                    facility.capture_failure(directory)
                 result = _close(state, root, facility) if facility else _close(state, root)
             finally:
                 signal.signal(signal.SIGTERM, handler)

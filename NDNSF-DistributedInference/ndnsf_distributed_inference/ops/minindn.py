@@ -669,6 +669,35 @@ class MiniNdnFacility:
             output.write('continue\n')
         self.switched = True
 
+    def capture_failure(self, directory):
+        """Read final counters before teardown without replacing the first failure."""
+        if self.record['status'] != 'STARTED':
+            return
+        # A failed child or expired deployment also trips the normal run guard.
+        # Use a shared closeout budget and only read the original live namespaces.
+        original = self.deadline
+        self.deadline = time.monotonic() + 3
+
+        def guard():
+            if time.monotonic() >= self.deadline:
+                raise cluster.ClusterError('MININDN_COUNTER_TIMEOUT')
+
+        try:
+            for name, start, end, read in (('egress', 'initial', 'final', self.shape),
+                                           ('forwarding', 'before', 'after', self.snapshot)):
+                try:
+                    if (not (directory / f'{name}-{start}.json').is_file() or
+                            (directory / f'{name}-{end}.json').exists()):
+                        continue
+                    if any(child.poll() is not None for _, child in self.children):
+                        raise cluster.ClusterError('MININDN_SHELL_EXITED')
+                    guard()
+                    read(directory, guard, end)
+                except Exception as error:
+                    self.record.setdefault('counter_errors', {})[name] = type(error).__name__
+        finally:
+            self.deadline = original
+
     def close(self):
         return close_facility(self.state, self.root, self.network, self.children)
 

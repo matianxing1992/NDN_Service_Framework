@@ -11015,3 +11015,43 @@ def test_minindn_egress_covers_ten_providers_plus_requester_and_repo(ops, minind
     rows[-1]['from'] = 'b'
     with pytest.raises(parser.DeploymentConfigError, match='unique direct link'):
         parser.load_deployment(write_config(base, raw))
+
+
+@pytest.mark.parametrize('failure', ['early', 'request', 'final', 'read', 'timeout', 'shell'])
+def test_minindn_failure_counters_preserve_original_error_and_completed_reads(
+        ops, tmp_path, monkeypatch, failure):
+    module = importlib.import_module('_spec217_ops.minindn')
+    state = dict(failure='REQUESTER_EXIT:1')
+    deadline = time.monotonic() - 1
+    facility = module.MiniNdnFacility(dict(nodes=[]), tmp_path, state, deadline)
+    facility.record['status'] = 'STARTED'
+    facility.children = [({}, SimpleNamespace(poll=lambda: 1 if failure == 'shell' else None))]
+    if failure != 'early':
+        for file in ('egress-initial.json', 'forwarding-before.json'):
+            (tmp_path / file).write_text('{}')
+    if failure == 'final':
+        (tmp_path / 'egress-final.json').write_text('saved')
+    reads = []
+
+    def read(folder, guard, phase):
+        guard()
+        reads.append(phase)
+        if failure == 'read' and phase == 'final':
+            raise OSError('counter unavailable')
+        if failure == 'timeout':
+            facility.deadline = deadline
+            guard()
+
+    monkeypatch.setattr(facility, 'shape', read)
+    monkeypatch.setattr(facility, 'snapshot', read)
+    facility.capture_failure(tmp_path)
+    assert facility.deadline == deadline and state['failure'] == 'REQUESTER_EXIT:1'
+    if failure in ('early', 'shell'):
+        assert not reads
+    elif failure == 'final':
+        assert reads == ['after'] and (tmp_path / 'egress-final.json').read_text() == 'saved'
+    elif failure == 'timeout':
+        assert reads == ['final']
+    else:
+        assert reads == ['final', 'after']
+    assert bool(facility.record.get('counter_errors')) == (failure in ('read', 'timeout', 'shell'))
