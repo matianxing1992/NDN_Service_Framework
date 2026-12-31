@@ -9173,7 +9173,8 @@ def test_requester_edge_binds_only_unique_inbound_face(ops, monkeypatch, case):
                   actors=[dict(kind='requester', identity='/test/user')])
     if case == 'workstation-provider':
         config['actors'].extend([dict(kind='provider', identity='/test/text', external=True),
-                                 dict(kind='provider', identity='/test/denoiser', external=False)])
+                                 dict(kind='provider', identity='/test/denoiser', external=False),
+                                 dict(kind='repo', identity='/test/repo', external=True)])
     node = dict(id='edge', nfd=dict(address='192.0.2.5', port=6363))
     calls = []
 
@@ -9193,7 +9194,7 @@ def test_requester_edge_binds_only_unique_inbound_face(ops, monkeypatch, case):
     if case in ('verified', 'workstation-provider'):
         prefixes = ['/test/user', '/test/group']
         if case == 'workstation-provider':
-            prefixes.append('/test/text')
+            prefixes.extend(['/test/text', '/test/repo'])
         observed = node_module._bind_requester_edge(config, node, run, lambda: None)
         assert observed == dict(node='edge', face_id=258, remote='tcp4://192.0.2.9:33223',
                                 local='tcp4://192.0.2.5:6363', prefixes=prefixes)
@@ -10846,7 +10847,8 @@ def test_container_mounts_source_cache_tokenizer_read_only(node_container):
 
 
 @pytest.mark.parametrize('case', ['valid', 'no-external-provider', 'no-edge', 'no-cache',
-                                  'own-requester', 'busy-gateway', 'nonlocal', 'duplicate-repo'])
+                                  'own-requester', 'busy-gateway', 'nonlocal', 'duplicate-repo',
+                                  'remote-repo', 'local-repo', 'unprovisioned-repo'])
 def test_minindn_peer_window_requires_owned_services(ops, minindn_deployment, case):
     parser, _ = ops
     root, config = minindn_deployment
@@ -10858,12 +10860,13 @@ def test_minindn_peer_window_requires_owned_services(ops, minindn_deployment, ca
         config['requester_edge'] = dict(node='b', peer_ipv4='127.0.0.1', directory=str(edge))
     if case == 'nonlocal':
         config['requester_edge']['peer_ipv4'] = '192.0.2.9'
-    if case != 'duplicate-repo':
+    if not case.endswith('-repo'):
         config['actors'] = [a for a in config['actors'] if a['kind'] != 'repo']
     if case != 'own-requester':
         config['requester'] = {}
     for actor in config['actors']:
-        external = ((actor['kind'] == 'requester' and case != 'own-requester') or
+        external = ((actor['kind'] == 'repo' and case == 'remote-repo') or
+                    (actor['kind'] == 'requester' and case != 'own-requester') or
                     (actor['id'] == 'p1' and case != 'no-external-provider'))
         if external:
             for key in ('resources', 'parameters', 'credential_home', 'node'):
@@ -10871,11 +10874,27 @@ def test_minindn_peer_window_requires_owned_services(ops, minindn_deployment, ca
             actor['external'] = True
         else:
             actor['node'] = 'b' if actor['id'] == 'p0' and case == 'busy-gateway' else 'a'
-    if case != 'no-cache':
+    if case in ('remote-repo', 'local-repo'):
+        provider = next(a for a in config['actors'] if a['id'] == 'p0')
+        source = root / 'shared'
+        source.mkdir()
+        (source / 'source.json').write_text('{}')
+        (root / 'view.json').write_text(json.dumps(
+            dict(mode='shared_verified', root=str(source), visible='all')))
+        (root / 'trust-root-registry-v1.json').write_text('{}')
+        (root / 'recipients.json').write_text(json.dumps({a['identity']: 'key.pem'
+                                                          for a in config['actors']
+                                                          if a['kind'] == 'provider'}))
+        provider['parameters'] = {'selection-provisioned': True,
+                                  'experiment-shared-model': 'view.json',
+                                  'selection-offer-key-file': 'key.pem',
+                                  'grant-authority-public-key': 'key.pem',
+                                  'recipient-key-map': 'recipients.json'}
+    elif case not in ('no-cache', 'unprovisioned-repo'):
         for actor in config['actors']:
             if actor['kind'] == 'provider' and not actor.get('external'):
                 actor.setdefault('parameters', {})['cache-compatibility-source-dir'] = 'source'
-    if case not in ('valid', 'no-external-provider'):
+    if case not in ('valid', 'no-external-provider', 'local-repo', 'remote-repo'):
         with pytest.raises(parser.DeploymentConfigError, match='service_window_seconds|requester_edge'):
             parser.load_deployment(write_config(root, config))
         return

@@ -1713,9 +1713,11 @@ def configure_shared_model(deployment: dict, source: Path, views: Path, initial:
     """Render local MiniNDN experiment controls. Native Providers own admission and reads."""
     providers = {a["id"]: a for a in deployment["actors"]
                  if a["kind"] == "provider" and not a.get("external")}
+    peer_repo = ("requester_edge" in deployment and not deployment["requester"] and
+                 any(a["kind"] == "repo" for a in deployment["actors"]))
     if (deployment["platform"]["kind"] != "minindn" or
-            deployment["requester"].get("model_input", {}).get("mode") not in ("source", "stored")
-            or not providers or set(initial) != providers.keys()):
+            (not peer_repo and deployment["requester"].get("model_input", {}).get("mode")
+             not in ("source", "stored")) or not providers or set(initial) != providers.keys()):
         raise SuiteError("shared models require a Repo deployment and each local Provider")
     prepare = set(initial.values()) == {"prepare"}
     if not prepare and not set(initial.values()) <= {"K0", "K25", "K75", "K2"}:

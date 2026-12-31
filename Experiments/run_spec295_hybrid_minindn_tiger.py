@@ -253,20 +253,43 @@ def bind_qwen_cuda(actor, node, device, memory_mib):
     actor["resources"]["gpu_devices"] = [device]
 
 
+def _repo_leaf(config, site, repo_site, repo_mbps):
+    """Resolve one source publication to one Repo leaf, with asymmetric shaping."""
+    repos = [a for a in config["actors"] if a["kind"] == "repo"]
+    model = config["requester"]["model_input"]
+    if not repos:
+        require(repo_site is None and repo_mbps is None and model["mode"] == "source-cache",
+                "expected source-cache without Repo")
+        return None
+    target = model.get("repo_target", {})
+    require(len(repos) == 1 and model["mode"] in ("source", "stored") and
+            repo_site in ("local", "peer") and type(repo_mbps) is int and repo_mbps > 0 and
+            target.get("provider_identity") == repos[0]["identity"] and
+            target.get("service_prefix") == config["network"]["repo_service"] and
+            target.get("repo_node") == repos[0].get("parameters", {}).get(
+                "repo-node", repos[0]["identity"]) and not repos[0].get("external"),
+            "expected a single matching Repo, site and egress rate")
+    return repos[0] if site == repo_site else None
+
+
 def project_minindn_peer(base, bundle, remote, prefix, edge, publication, *,
-                          tokenizer, window=300, cuda=None):
+                          tokenizer, window=300, cuda=None, repo_site=None, repo_mbps=None):
     """Project a prepared star onto the peer. Never transfer the local actors' keys."""
     config = load_json(base / "deployment.json")
     source = config["requester"]["model_input"]
-    source_dir = Path(source["source_directory"])
-    require(source["mode"] == "source-cache" and
-            source["source_namespace"] == "sha256:" + source_dir.name, "wrong source cache")
-    check_published_root(config, publication, source_dir / "objects/packs")
+    repo = _repo_leaf(config, "peer", repo_site, repo_mbps)
+    replacements = {str(base): str(remote)}
+    if source["mode"] == "source-cache":
+        source_dir = Path(source["source_directory"])
+        require(source["source_namespace"] == "sha256:" + source_dir.name, "wrong source cache")
+        check_published_root(config, publication, source_dir / "objects/packs")
+        replacements[str(source_dir)] = str(remote / "source" / source_dir.name)
+    else:
+        require(publication is None, "Repo and source-cache publication cannot be combined")
     bundle.mkdir(mode=0o700, parents=True, exist_ok=False)
-    copy_published_cache(source_dir, bundle)
+    if source["mode"] == "source-cache":
+        copy_published_cache(source_dir, bundle)
     shutil.copytree(base / "inputs", bundle / "inputs")
-    replacements = {str(base): str(remote),
-                    str(source_dir): str(remote / "source" / source_dir.name)}
     nodes = {n["id"]: n for n in config["nodes"]}
     config["nodes"] = [nodes["router"]]
 
@@ -278,7 +301,8 @@ def project_minindn_peer(base, bundle, remote, prefix, edge, publication, *,
     cuda = dict(cuda or {})
     leaf("provider0", "gateway")
     for actor in config["actors"]:
-        if actor["kind"] == "requester" or actor["id"] == "provider-0":
+        if (actor["kind"] == "requester" or actor["id"] == "provider-0" or
+                (actor["kind"] == "repo" and actor is not repo)):
             make_external(actor)
             continue
         if actor["kind"] == "provider":
@@ -289,7 +313,8 @@ def project_minindn_peer(base, bundle, remote, prefix, edge, publication, *,
                 node["gpu_devices"] = [device]
                 bind_qwen_cuda(actor, node, device, memory_mib)
         else:
-            require(actor["kind"] in ("controller", "artifact-authority"), "unexpected peer actor")
+            require(actor["kind"] in ("controller", "artifact-authority", "repo"),
+                    "unexpected peer actor")
             leaf(actor["node"], actor["id"])
             actor["node"] = actor["id"]
         home = Path(actor["credential_home"])
@@ -316,7 +341,8 @@ def project_minindn_peer(base, bundle, remote, prefix, edge, publication, *,
                                                 for n in names if n != "router"))
     config["platform"].update(
         topology_sha256="sha256:" + hashlib.sha256(topology.read_bytes()).hexdigest(),
-        egress=[{"from": src, "to": dst, "mbps": 1000, "delay_us": 50,
+        egress=[{"from": src, "to": dst, "delay_us": 50,
+                 "mbps": repo_mbps if repo and src == repo["node"] else 1000,
                  "queue_packets": 4096, "loss_percent": 0, "jitter_us": 0}
                 for name in names if name != "router"
                 for src, dst in ((name, "router"), ("router", name))])
@@ -418,13 +444,15 @@ def make_external(actor):
 
 
 def project_workstation(base, directory, configuration_sha256, release_sha256,
-                        *, cpu_threads, cpu_mib, mbps, delay_us, jitter_us=0, fixed=None):
+                        *, cpu_threads, cpu_mib, mbps, delay_us, jitter_us=0, fixed=None,
+                        repo_site=None, repo_mbps=None):
     """Keep one CPU leaf, a Requester and a dedicated gateway on a wired star."""
     config = load_json(base / "deployment.json")
     if fixed:
         fix_placement(config, fixed)
+    repo = _repo_leaf(config, "local", repo_site, repo_mbps)
     for actor in config["actors"]:
-        if actor["kind"] == "requester":
+        if actor["kind"] == "requester" or actor is repo:
             continue
         if actor["id"] == "provider-0":
             actor["resources"]["cpus"] = cpu_threads
@@ -442,6 +470,12 @@ def project_workstation(base, directory, configuration_sha256, release_sha256,
     gateway.update(id="gateway", host="gateway")
     gateway["nfd"]["socket"] = str(base / "sockets/gateway.sock")
     config["nodes"] = [nodes[key] for key in ("requester", "provider0", "router")] + [gateway]
+    if repo:
+        template = nodes[repo["node"]]
+        repo["node"] = repo["id"]
+        config["nodes"].append(dict(template, id=repo["node"], host=repo["node"],
+                                    nfd=dict(template["nfd"], socket=str(
+                                        base / "sockets" / (repo["node"] + ".sock")))))
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     platform["uplink"] = dict(node="gateway", directory=str(directory), port=16362,
                               configuration_sha256=configuration_sha256, release_sha256=release_sha256)
@@ -449,14 +483,21 @@ def project_workstation(base, directory, configuration_sha256, release_sha256,
     links = ["requester:router delay=0.05ms bw=1000 loss=0",
              "provider0:router delay=0.05ms bw=1000 loss=0",
              f"gateway:router delay={delay_us / 1000:g}ms bw={mbps} loss=0"]
-    topology.write_text("[nodes]\nrequester: _\nrouter: _\nprovider0: _\ngateway: _\n\n"
-                        "[links]\n" + "\n".join(links) + "\n")
+    names = ["requester", "router", "provider0", "gateway"]
+    if repo:
+        names.append(repo["node"])
+        links.append(repo["node"] + ":router delay=0.05ms bw=1000 loss=0")
+    topology.write_text("[nodes]\n" + "".join(f"{name}: _\n" for name in names) +
+                        "\n[links]\n" + "\n".join(links) + "\n")
     platform["topology_sha256"] = "sha256:" + hashlib.sha256(topology.read_bytes()).hexdigest()
     rows = []
-    for leaf in ("requester", "provider0", "gateway"):
+    for leaf in (name for name in names if name != "router"):
         for source, dest in ((leaf, "router"), ("router", leaf)):
             remote = leaf == "gateway"
-            rows.append({"from": source, "to": dest, "mbps": mbps if remote else 1000,
+            rate = mbps if remote else 1000
+            if repo and source == repo["node"]:
+                rate = repo_mbps
+            rows.append({"from": source, "to": dest, "mbps": rate,
                          "delay_us": delay_us if remote else 50, "queue_packets": 4096,
                          "loss_percent": 0, "jitter_us": jitter_us if remote else 0})
     platform["egress"] = rows

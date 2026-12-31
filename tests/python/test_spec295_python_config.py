@@ -1180,6 +1180,57 @@ def test_spec295_native_rank_bounds_are_measured_by_provider():
         collection.check_executed_layers(action, execution)
 
 
+@pytest.mark.parametrize('owner,mbps', [('local', 50), ('peer', 500)])
+def test_two_star_repo_uses_one_leaf_and_one_rate_limit(tmp_path, owner, mbps):
+    import run_spec295_hybrid_minindn_tiger as hybrid
+    import run_qwen06b_spec295_suite as suite
+
+    base = tmp_path / 'base'
+    (base / 'inputs').mkdir(parents=True)
+    (base / 'inputs/trust-schema.conf').write_text('trust')
+    nodes = [dict(id=n, host=n, nfd={}) for n in ('provider0', 'provider1', 'requester', 'router')]
+    actors = []
+    for name in ('requester', 'controller', 'artifact-authority', 'repo', 'provider-0', 'provider-1'):
+        provider = name.startswith('provider-')
+        home = base / 'credentials' / name
+        home.mkdir(parents=True)
+        params = {}
+        if provider:
+            (home / 'map.json').write_text('{}')
+            params['recipient-key-map'] = str(home / 'map.json')
+        actors.append(dict(kind='provider' if provider else name, id=name, identity='/' + name,
+                           node=name.replace('-', '') if provider else 'requester',
+                           external=False, credential_home=str(home), resources={}, parameters=params))
+    model = dict(mode='source', repo_target=dict(provider_identity='/repo', repo_node='/repo',
+                                                service_prefix='/repo-service'))
+    config = dict(actors=actors, nodes=nodes, model={}, security={}, requester=dict(model_input=model),
+                  network=dict(repo_service='/repo-service'),
+                  platform=dict(kind='minindn', topology=str(base / 'inputs/topology.conf')))
+    hybrid.write_json(base / 'deployment.json', config, 0o600)
+    args = dict(repo_site=owner, repo_mbps=mbps)
+    peer = hybrid.project_minindn_peer(base, tmp_path / 'bundle', tmp_path / 'remote',
+                                       tmp_path / 'prefix', tmp_path / 'gateway', None,
+                                       tokenizer=tmp_path / 'tokenizer', **args)
+    local = hybrid.project_workstation(base, tmp_path / 'edge', '0' * 64, '0' * 64,
+                                        cpu_threads=4, cpu_mib=16384, mbps=1000, delay_us=50, **args)
+    hybrid.check_site_owners(local, peer)
+    for site, dep in [('local', local), ('peer', peer)]:
+        rows = dep['platform']['egress']
+        assert len(rows) == 2 * (len(dep['nodes']) - 1)
+        assert {r['from'] for r in rows} == {n['host'] for n in dep['nodes']}
+        assert [(r['from'], r['to'], r['mbps']) for r in rows if r['mbps'] != 1000] == (
+            [('repo', 'router', mbps)] if owner == site else [])
+    assert (tmp_path / 'bundle/credentials/repo').exists() == (owner == 'peer')
+    assert not (tmp_path / 'bundle/credentials/requester').exists()
+    source = tmp_path / 'shared'
+    source.mkdir()
+    suite.write_json(source / 'source.json', dict(objects={}))
+    suite.configure_shared_model(peer, source, tmp_path / 'views', {'provider-1': 'K0'}, seed=1)
+    model['repo_target']['repo_node'] = '/wrong'
+    with pytest.raises(ValueError, match='matching Repo'):
+        hybrid._repo_leaf(config, owner, **args)
+
+
 @pytest.mark.parametrize('fault', ['missing', 'duplicate', 'site', 'rate', 'provider'])
 def test_complete_simulation_graph_is_distinct_from_probed_edges(fault):
     import analyze_qwen06b_spec295 as analysis

@@ -782,9 +782,10 @@ def load_deployment(path, *, prepare_only=False):
     for kind in ("controller", "requester"):
         if len(by_kind[kind]) != 1:
             _fail("actors", "requires exactly one " + kind)
+    window_peers = ('requester', 'provider', 'repo') if namespaced else ('requester', 'provider')
     if 'service_window_seconds' in config and (
             not by_kind['requester'][0]['external'] or
-            any(actor['external'] and actor['kind'] not in ('requester', 'provider')
+            any(actor['external'] and actor['kind'] not in window_peers
                 for actor in actors.values())):
         _fail('service_window_seconds', 'requires an external Requester and owned services')
     external_providers = [actor for actor in by_kind['provider'] if actor['external']]
@@ -903,6 +904,10 @@ def load_deployment(path, *, prepare_only=False):
                    for a in by_kind["provider"]):
                 _fail("route.prefix", "conflicts with Fast tensor forwarding")
 
+    local_providers = [a for a in by_kind['provider'] if not a['external']]
+    repo_provisioned = bool(by_kind['repo']) and all(
+        a['parameters'].get('selection-provisioned') is True and
+        'cache-compatibility-source-dir' not in a['parameters'] for a in local_providers)
     if 'uplink' in platform:
         field = 'platform.uplink'
         spec = _object(platform['uplink'], field,
@@ -912,15 +917,17 @@ def load_deployment(path, *, prepare_only=False):
         if 'deployment_id' in spec:
             _identifier(spec['deployment_id'], field + '.deployment_id')
         gateway = _identifier(spec['node'], field + '.node')
+        cache_mode = model_input.get('mode') == 'source-cache' and not by_kind['repo']
+        repo_mode = ('deployment_id' in spec and repo_provisioned and
+                     model_input.get('mode') in ('source', 'stored') and 'repo_target' in model_input)
         if (not namespaced or fast_nodes or fast or gateway not in nodes or benchmark or
                 any(a.get('node') == gateway for a in actors.values()) or
                 not controller['external'] or not by_kind['artifact-authority'] or
                 not by_kind['artifact-authority'][0]['external'] or
                 by_kind['requester'][0]['external'] or not external_providers or
                 ('deployment_id' not in spec and not any(not a['external'] for a in by_kind['provider'])) or
-                by_kind['repo'] or
-                model_input.get('mode') != 'source-cache' or 'uplink' in actors):
-            _fail(field, 'requires a MiniNDN source-cache workstation and dedicated NFD gateway')
+                not (cache_mode or repo_mode) or 'uplink' in actors):
+            _fail(field, 'requires a MiniNDN workstation with source-cache or Repo and a dedicated NFD gateway')
         port = _integer(spec['port'], field + '.port', 1024)
         if port > 65535 or port == nodes[gateway]['nfd']['port']:
             _fail(field + '.port', 'expected distinct local TCP port')
@@ -966,9 +973,9 @@ def load_deployment(path, *, prepare_only=False):
                     len(os.fsencode(directory / 'edge.sock')) >= 108):
                 _fail(field, 'expected a short deployment-owned directory without public read/write')
             edge['directory'] = str(directory)
-            if by_kind['repo'] or any(not a['parameters'].get('cache-compatibility-source-dir')
-                                      for a in by_kind['provider'] if not a['external']):
-                _fail(field, 'MiniNDN peer requires explicit local source caches without Repo')
+            if not repo_provisioned and (by_kind['repo'] or any(
+                    not a['parameters'].get('cache-compatibility-source-dir') for a in local_providers)):
+                _fail(field, 'MiniNDN peer requires explicit local source caches or a Selection Repo')
         for actor in ([] if namespaced else [by_kind['requester'][0], *external_providers]):
             prefix = actor['identity']
             wire = _name(prefix, field)
@@ -1009,7 +1016,8 @@ def load_deployment(path, *, prepare_only=False):
             continue
         field = 'provider.parameters.experiment-shared-model'
         if (platform['kind'] != 'minindn' or actor['external'] or
-                model_input.get('mode') not in ('source', 'stored') or
+                (model_input.get('mode') not in ('source', 'stored') and
+                 not ('requester_edge' in config and repo_provisioned)) or
                 params.get('selection-provisioned') is not True or
                 any(k in params for k in ('cache-compatibility-source-dir', 'artifact-cache-dir'))):
             _fail(field, 'requires local MiniNDN Selection with independent role caches')
