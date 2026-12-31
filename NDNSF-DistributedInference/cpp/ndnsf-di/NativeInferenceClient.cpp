@@ -23,7 +23,9 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-kv-owner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/control-byte-inventory.hpp"
+#include "ndn-service-framework/NetworkProbeRate.hpp"
 #include "ndn-service-framework/ServiceUser.hpp"
+#include "ndn-service-framework/detail/exclusive-ack.hpp"
 
 #include <atomic>
 #include <algorithm>
@@ -926,6 +928,7 @@ struct NativeInferenceHandle::Operation
   DiRequestPhase phase = DiRequestPhase::New;
   std::uint64_t attempt = 1;
   std::chrono::steady_clock::time_point deadline{};
+  std::chrono::steady_clock::time_point selectionProbeDeadline{};
   std::function<void()> cancelDeadline;
   std::function<void()> cancelBootstrapRetry;
   std::function<void()> cancelRecoveryRetry;
@@ -2262,6 +2265,11 @@ void dispatchPlacementProbeIntentOnce(
   }
   const auto service = runtime->contract.serviceName;
   const auto requester = runtime->requesterIdentity;
+  const auto inferenceRoster = roster;
+  if (!intent.repoSource.empty()) {
+    roster.push_back(intent.repoSource);
+    std::sort(roster.begin(), roster.end());
+  }
   const auto rosterDigest = nativePlanningDigest(nativeCanonicalJson(NativeJson(roster)));
 
   // Core owns the Interest request ID and generates one fresh targeted Interest
@@ -2276,7 +2284,8 @@ void dispatchPlacementProbeIntentOnce(
   try {
     user->postToIo([operation, user, intent, fanIn, cacheContext,
                     sourceAttempt, service, requester, requestId, deadlineMs,
-                    roster, rosterDigest, probeDeadline, remeasurement, boots = refresh.boots] {
+                    roster, inferenceRoster, rosterDigest, probeDeadline, remeasurement,
+                    boots = refresh.boots] {
       NativeJson currentBoots = boots;
       try {
         const auto now = static_cast<std::uint64_t>(
@@ -2287,7 +2296,7 @@ void dispatchPlacementProbeIntentOnce(
             cacheContext->requesterIdentity == requester &&
             cacheContext->serviceName == service &&
             cacheContext->deadlineMs == deadlineMs && deadlineMs > now &&
-            cacheContext->candidateProviders == roster &&
+            cacheContext->candidateProviders == inferenceRoster &&
             !cacheContext->placementObservationSnapshotDigest.empty() &&
             cacheContext->placementObservationSnapshot.at("expires_at_ms")
               .get<std::uint64_t>() > now) {
@@ -2314,10 +2323,12 @@ void dispatchPlacementProbeIntentOnce(
       for (const auto& requested : intent.observers) {
         const auto observer = requested.observerProvider;
         const auto nonce = fanIn->round.intentNonceByObserver.at(observer);
-        auto completeOne = [fanIn, observer,
+        auto completeOne = [fanIn, observer, probeDeadline,
                             once = std::make_shared<std::atomic<bool>>(false)]
           (std::optional<NativeJson> response) mutable {
           if (once->exchange(true)) return;
+          if (std::chrono::steady_clock::now() >= probeDeadline)
+            response.reset();
           std::function<void(NativePlacementProbeRoundV1)> complete;
           std::optional<NativePlacementProbeRoundV1> round;
           {
@@ -2358,7 +2369,7 @@ void dispatchPlacementProbeIntentOnce(
           for (const auto& edge : requested.goodputEdges)
             goodputEdges.push_back({{"src_provider", edge.sourceProvider},
                                     {"dst_provider", edge.destinationProvider}});
-          const auto scope = NativeJson{
+          auto scope = NativeJson{
             {"schema", "ndnsf-di-placement-probe-scope-v1"},
             {"request_id", requestId}, {"attempt", sourceAttempt},
             {"requester_identity", requester}, {"observer_provider", observer},
@@ -2366,20 +2377,17 @@ void dispatchPlacementProbeIntentOnce(
             {"roster_digest", rosterDigest}, {"rtt_pairs", rttPairs},
             {"goodput_edges", goodputEdges}, {"deadline_ms", deadlineMs},
             {"intent_nonce", nonce}};
+          if (!intent.repoSource.empty())
+            scope["train_profile_digest"] = ndn_service_framework::NETWORK_PROBE_SHORT_PROFILE_DIGEST;
           const auto scopeDigest = nativePlanningDigest(nativeCanonicalJson(scope));
           NativeJson kinds = NativeJson::array();
           if (!requested.goodputEdges.empty()) kinds.push_back("active_probe_goodput");
           if (!requested.rttPairs.empty()) kinds.push_back("active_probe_rtt");
-          NativeJson probeRequest{
-            {"action", "measure"},
-            {"schema", "ndnsf-di-placement-probe-request-v1"},
-            {"request_id", requestId}, {"attempt", sourceAttempt},
-            {"requester_identity", requester}, {"observer_provider", observer},
-            {"service", service}, {"provider_roster", roster},
-            {"roster_digest", rosterDigest}, {"rtt_pairs", rttPairs},
-            {"goodput_edges", goodputEdges}, {"measurement_kinds", kinds},
-            {"deadline_ms", deadlineMs}, {"intent_nonce", nonce},
-            {"scope_digest", scopeDigest}};
+          auto probeRequest = std::move(scope);
+          probeRequest["action"] = "measure";
+          probeRequest["schema"] = "ndnsf-di-placement-probe-request-v1";
+          probeRequest["measurement_kinds"] = std::move(kinds);
+          probeRequest["scope_digest"] = scopeDigest;
           const auto wire = nativeCanonicalJson(probeRequest);
           if (wire.empty() || wire.size() > 4096) {
             completeOne(std::nullopt);
@@ -2572,8 +2580,18 @@ void dispatchPlacementProbeIntentOnce(
               catch (const std::exception&) { completeOne(std::nullopt); }
             };
 
-          auto sendMeasurement = [sendProbe, completeOne]
+          auto sendMeasurement = [sendProbe, completeOne, fanIn, observer,
+                                  source = intent.repoSource]
             (NativeJson hints = NativeJson::object()) mutable {
+              if (!source.empty()) {
+                const auto epoch = hints.value(source, std::string{});
+                if (epoch.empty()) {
+                  completeOne(std::nullopt);
+                  return;
+                }
+                std::lock_guard<std::mutex> lock(fanIn->mutex);
+                fanIn->round.repoBootByObserver[observer] = epoch;
+              }
               sendProbe(std::move(hints), false, completeOne);
             };
           auto authorizeAndMeasure =
@@ -2763,7 +2781,8 @@ void dispatchPlacementProbeIntentOnce(
             const auto boot = currentBoots.find(target);
             if (boot != currentBoots.end()) cachedBoots[target] = *boot;
           }
-          if (remeasurement || cachedBoots.size() != authorizationTargets.size() || !cacheContext) {
+          if (!intent.repoSource.empty() || remeasurement || !cacheContext ||
+              cachedBoots.size() != authorizationTargets.size()) {
             fallback();
             continue;
           }
@@ -2899,12 +2918,14 @@ void dispatchPlacementProbeIntent(
 {
   // One logical planning round, with at most one fresh-scope remeasurement
   // per unstable observer. All grants and measurements share this deadline.
-  const auto deadline = std::min(operation->deadline,
-    std::chrono::steady_clock::now() + std::chrono::milliseconds(5000));
-  const auto sourceAttempt = [&] {
+  const auto bounds = [&] {
     std::lock_guard<std::mutex> lock(operation->mutex);
-    return operation->attempt;
+    return std::make_pair(operation->attempt, operation->selectionProbeDeadline);
   }();
+  const auto sourceAttempt = bounds.first;
+  auto deadline = std::min(operation->deadline, bounds.second);
+  if (!intent.repoSource.empty())
+    deadline = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::seconds(1));
   dispatchPlacementProbeIntentOnce(operation, intent, context, deadline, sourceAttempt, false,
     [operation, context, deadline, sourceAttempt, onComplete = std::move(onComplete)]
     (NativePlacementProbeRoundV1 first) mutable {
@@ -3623,6 +3644,9 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
         if (remaining <= static_cast<std::int64_t>(operation->options.ackTimeoutMs))
           throw NativeDiError("NATIVE_REQUEST_TIMEOUT", "local", "begin",
             "request budget cannot accommodate the ACK window", operation->requestId, operation->attempt);
+        // A missing peer must leave time to send Selection to the entire ACK set.
+        operation->selectionProbeDeadline = std::chrono::steady_clock::now() +
+          ndn_service_framework::detail::ExclusiveAck::MAX_WAIT - std::chrono::milliseconds(500);
         operation->coreOptions = operation->options;
         operation->coreOptions.timeoutMs = static_cast<std::uint64_t>(remaining);
         logRuntimeEvidence("NDNSF_DI_NATIVE_CORE_TIMER requestId=" + operation->requestId +
@@ -3773,7 +3797,8 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
           logRuntimePhase("di-cli", "planEnd", operation->requestId,
                           std::to_string(sourceAttempt), planPhaseFields);
           if (planned.placementProbeIntent) {
-            const std::uint32_t nextRound = probeRound ? probeRound->roundCount + 1 : 1;
+            const std::uint32_t nextRound = !planned.placementProbeIntent->repoSource.empty()
+              ? 0 : probeRound ? probeRound->roundCount + 1 : 1;
             if (nextRound > 2)
               throw NativeDiError("NATIVE_PLACEMENT_PROBE_REPEATED", "planning",
                 "targeted-probe", "placement requested more than two probe rounds",

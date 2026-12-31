@@ -3211,6 +3211,106 @@ BOOST_AUTO_TEST_CASE(WholeRosterV4ProfileSelectionIsAtomicInProductionHelper)
     binding, closure, admission, cache, 1, 8500));
 }
 
+BOOST_AUTO_TEST_CASE(RepoProbeOnlyMeasuresAcquirableMissAndChecksIndependentBoot)
+{
+  using namespace ndn_service_framework;
+  Fixture f;
+  auto binding = f.binding({f.candidateArtifact()});
+  auto source = std::make_shared<NativeStoredModelAcquisition>();
+  source->repoProvider = "/8=repo";
+  binding.storedAcquisition = source;
+  NativePlacementObservationSnapshotV4 snapshot;
+  snapshot.expiresAtMs = 8100;
+  snapshot.value = {{"eligible_link_observations", NativeJson::array()},
+    {"expires_at_ms", snapshot.expiresAtMs}, {"provider_offers", NativeJson::array()}};
+  for (const auto& peer : f.roster) {
+    snapshot.value["provider_offers"].push_back({
+      {"provider", peer}, {"boot_epoch", "worker-1"},
+      {"values", {{"residency", NativeJson::array()}}}});
+  }
+  auto& residency = snapshot.value["provider_offers"][0]["values"]["residency"];
+  residency.push_back({{"state", "EXACT_LOADED"}, {"missing_verified_bytes", 0U}});
+  residency.push_back({{"state", "ABSENT_ACQUIRABLE"}, {"acquirable", false},
+                       {"missing_verified_bytes", 8192U}});
+  binding.placementObservationSnapshot = snapshot.value;
+  BOOST_CHECK(nativeRepoProbeIntentV1(binding).observers.empty());
+  residency.back()["acquirable"] = true;
+  binding.placementObservationSnapshot = snapshot.value;
+  NativePlacementProbeRoundV1 round;
+  round.intent = nativeRepoProbeIntentV1(binding);
+  BOOST_REQUIRE_EQUAL(round.intent.observers.size(), 1U);
+  const auto& observer = f.roster.front();
+  BOOST_CHECK_EQUAL(round.intent.observers.front().observerProvider, observer);
+  BOOST_CHECK_EQUAL(round.intent.repoSource, "/repo");
+  const std::string nonce = "repo-probe-unique-intent";
+  auto roster = f.roster;
+  roster.push_back("/repo");
+  std::sort(roster.begin(), roster.end());
+  const NativeJson scope{
+    {"schema", "ndnsf-di-placement-probe-scope-v1"},
+    {"request_id", f.requestId}, {"attempt", 1},
+    {"requester_identity", f.requesterIdentity}, {"observer_provider", observer},
+    {"service", f.service}, {"provider_roster", roster},
+    {"roster_digest", nativePlanningDigest(nativeCanonicalJson(NativeJson(roster)))},
+    {"rtt_pairs", NativeJson::array({NativeJson{
+      {"src_provider", observer}, {"dst_provider", "/repo"}}})},
+    {"goodput_edges", NativeJson::array({NativeJson{
+      {"src_provider", "/repo"}, {"dst_provider", observer}}})},
+    {"train_profile_digest", NETWORK_PROBE_SHORT_PROFILE_DIGEST},
+    {"deadline_ms", binding.deadlineMs}, {"intent_nonce", nonce}};
+  round.intentNonceByObserver.emplace(observer, nonce);
+  round.repoBootByObserver.emplace(observer, "source-1");
+  NativeJson rtt{{"observer", observer}, {"target", "/repo"},
+    {"kind", "active_probe_rtt"}, {"value", 1.0}, {"target_signature_validated", true},
+    {"peer_boot_epoch", "source-1"}, {"data_name", "/repo/rtt/1"},
+    {"observed_at_ms", 3250U}, {"expires_at_ms", 8250U}};
+  auto rate = rtt;
+  rate.update(NativeJson{{"data_name", "/repo/train/1"}, {"kind", "active_probe_goodput"},
+    {"train_complete", true}, {"probe_profile_validated", true},
+    {"received_segments", 4U}, {"sent_segments", 4U},
+    {"profile_digest", NETWORK_PROBE_SHORT_PROFILE_DIGEST},
+    {"probe_rtt_ms", std::vector<double>(4, 1.3)},
+    {"probe_interest_gaps_ms", std::vector<double>(3, 0.01)},
+    {"probe_data_arrival_gaps_ms", std::vector<double>(3, 2.0)},
+    {"probe_data_wire_bytes", std::vector<std::uint64_t>(4, 2400)},
+    {"payload_bytes", 8192U}, {"wire_bytes", 9600U}, {"elapsed_ms", 8.192}});
+  NetworkTelemetrySnapshot timing;
+  timing.kind = NetworkTelemetrySampleKind::ActiveProbeGoodput;
+  timing.probeComplete = timing.targetSignatureValidated = timing.probeSignatureValid = true;
+  timing.probeSegmentsSent = timing.receivedSegments = 4;
+  timing.probeProfileDigest = NETWORK_PROBE_SHORT_PROFILE_DIGEST;
+  timing.probeSourceTimingValidated = true;
+  timing.probeDataArrivalGapsMs.fill(2.0);
+  timing.probeSourceSendGapsMs.fill(0.1);
+  rate.update(nativeProbeTrainRateMetadataV4(timing));
+  round.responseByObserver[observer] = {
+    {"schema", "ndnsf-di-placement-probe-response-v1"},
+    {"request_id", f.requestId}, {"attempt", 1}, {"requester_identity", f.requesterIdentity},
+    {"observer_provider", observer}, {"service", f.service}, {"observer_boot_epoch", "worker-1"},
+    {"scope_digest", nativePlanningDigest(nativeCanonicalJson(scope))}, {"intent_nonce", nonce},
+    {"deadline_ms", binding.deadlineMs}, {"completed_at_ms", 3300U},
+    {"requested_rtt_count", 1U}, {"requested_goodput_count", 1U},
+    {"observations", NativeJson::array({rtt, rate})}};
+  const auto merge = [&] {
+    return mergeNativePlacementProbeRoundV1(snapshot, round, binding, 3300).value;
+  };
+  const auto result = merge();
+  BOOST_REQUIRE_EQUAL(result.at("repo_path_observations").size(), 2U);
+  BOOST_CHECK(result.at("eligible_link_observations").empty());
+  BOOST_CHECK(result.at("provider_offers") == snapshot.value.at("provider_offers"));
+  const auto& row = result.at("repo_path_observations").back().at("row");
+  BOOST_CHECK_EQUAL(row.at("src_peer").get<std::string>(), "/repo");
+  BOOST_CHECK_CLOSE(row.at("probe_train_goodput_mbps").get<double>(), 8.192, 0.01);
+  round.repoBootByObserver[observer] = "source-2";
+  BOOST_CHECK(merge().at("repo_path_observations").empty());
+  round.repoBootByObserver[observer] = "source-1";
+  round.responseByObserver[observer]["observations"][1]["profile_digest"] =
+    NETWORK_PROBE_WARMED_PROFILE_DIGEST;
+  BOOST_CHECK(merge().at("repo_path_observations").empty());
+  round.intent.repoSource = "/other";
+  BOOST_CHECK_THROW(merge(), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_CASE(Spec196MergesOnlyFreshTargetedGoodputBoundToIntentAndProviderBoots)
 {
   Fixture f;

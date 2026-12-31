@@ -160,8 +160,15 @@ struct NativePlacementProbeRoundV1
   std::map<std::string, NativeJson> responseByObserver;
   std::chrono::steady_clock::time_point placementDeadline{};
   std::shared_ptr<const NativePlacementProbeRoundV1> previousRound;
+  /** Counts tensor rounds only. A preceding acquisition sample has index zero. */
   std::uint32_t roundCount = 1;
+  /** Source epochs from independent authenticated grants, never observer assertions. */
+  std::map<std::string, std::string> repoBootByObserver;
 };
+
+/** Request bounded path samples only for admitted, acquirable cache misses. */
+NativePlacementProbeIntentV1
+nativeRepoProbeIntentV1(const NativeOfferBindingContext& context);
 
 /** Select only fully admitted observers with estimator-confirmed unstable trains.
  * A caller may remeasure each selected observer once using a fresh scope;

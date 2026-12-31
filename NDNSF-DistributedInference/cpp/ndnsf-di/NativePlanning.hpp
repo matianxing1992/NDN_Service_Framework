@@ -49,6 +49,8 @@ struct NativePlacementProbeObserverV1
 struct NativePlacementProbeIntentV1
 {
   std::vector<NativePlacementProbeObserverV1> observers;
+  /** Empty for inference edges. Only the planner can request a stored-model source. */
+  std::string repoSource = {};
 };
 
 struct NativeStrategyIdentity

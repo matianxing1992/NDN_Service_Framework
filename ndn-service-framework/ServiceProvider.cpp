@@ -18741,11 +18741,14 @@ namespace ndn_service_framework
                                       5000)));
         const double fetchInitCwnd = static_cast<double>(
             std::max(1, intEnvOrDefault("NDNSF_COLLAB_LARGE_FETCH_INIT_CWND", 8)));
+        // Stored objects can return a full window of large Data packets at once.
+        // Limit that burst separately from collaboration dependencies.
+        const int defaultWindow = allowDigestSha256Segments && !forwardingHint.empty() ? 16 : 64;
         const size_t exactSegmentWindow = static_cast<size_t>(
-            std::max(1, intEnvOrDefault("NDNSF_COLLAB_LARGE_EXACT_SEGMENT_WINDOW", 64)));
+            std::max(1, intEnvOrDefault("NDNSF_COLLAB_LARGE_EXACT_SEGMENT_WINDOW", defaultWindow)));
         const bool fetchTimingEnabled = isTruthyEnv("NDNSF_COLLAB_LARGE_FETCH_TIMING");
-        const bool telemetryExportEnabled =
-            isTruthyEnv("NDNSF_NETWORK_TELEMETRY_EXPORT");
+        const bool telemetryExportEnabled = isTruthyEnv("NDNSF_NETWORK_TELEMETRY_EXPORT") ||
+            (allowDigestSha256Segments && isTruthyEnv("NDNSF_PHASE_TIMING"));
         const bool exactSegmentFetch = allowDigestSha256Segments ||
             (expectedSegments > 0 &&
              boolEnvOrDefault("NDNSF_COLLAB_LARGE_EXACT_SEGMENT_FETCH", true));
@@ -19623,7 +19626,10 @@ namespace ndn_service_framework
         const double firstSegmentMs = fetchStats->receivedSegments == 0 ? 0.0 :
             elapsedMsSince(fetchStart, fetchStats->firstSegmentReceived);
         ndn::Name producerProvider;
-        if (auto parsed = parseCollaborationDataName(dataName)) {
+        if (allowDigestSha256Segments) {
+            producerProvider = expectedProducer;
+        }
+        else if (auto parsed = parseCollaborationDataName(dataName)) {
             producerProvider = parsed->producerName;
         }
         m_networkTelemetry.updateLargeDataFetch(
@@ -19651,6 +19657,8 @@ namespace ndn_service_framework
                          << toString(NetworkTelemetrySampleKind::LargeDataFetch)
                          << " consumerProvider=" << identity.toUri()
                          << " producerProvider=" << producerProvider.toUri()
+                         << " forwardingHint=" << forwardingHint.toUri()
+                         << " window=" << exactSegmentWindow
                          << " keyScope=" << keyScope
                          << " dataName=" << dataName.toUri()
                          << " elapsed_ms=" << elapsedMs

@@ -573,6 +573,20 @@ void validatePlacementProbeIntent(const NativePlacementProbeIntentV1& intent,
                                   edge.at("dst_provider").get<std::string>());
     }
   }
+  const auto& source = intent.repoSource;
+  if (!source.empty()) {
+    if (!context.storedAcquisition ||
+        ndn::Name(context.storedAcquisition->repoProvider).toUri() != source ||
+        providers.count(source))
+      throw std::invalid_argument("placement probe source differs from stored model");
+    allowedGoodputEdges.clear();
+    allowedRttPairs.clear();
+    for (const auto& peer : providers) {
+      allowedGoodputEdges.emplace(source, peer);
+      allowedRttPairs.emplace(peer, source);
+    }
+    providers.insert(source);
+  }
   std::set<std::string> observers;
   std::size_t totalEdges = 0;
   std::string previousObserver;
@@ -580,6 +594,8 @@ void validatePlacementProbeIntent(const NativePlacementProbeIntentV1& intent,
     if (observer.observerProvider.empty() ||
         (!previousObserver.empty() && previousObserver >= observer.observerProvider) ||
         !providers.count(observer.observerProvider) ||
+        (!source.empty() && (observer.rttPairs.size() != 1 ||
+                             observer.goodputEdges.size() != 1)) ||
         !observers.insert(observer.observerProvider).second ||
         observer.rttPairs.size() > MAX_PLACEMENT_PROBE_EDGES ||
         observer.goodputEdges.size() > MAX_PLACEMENT_PROBE_EDGES ||
@@ -716,8 +732,13 @@ void mergeTargetedPlacementProbeRound(
       !snapshot.value.at("provider_offers").is_array())
     throw std::invalid_argument("placement probe snapshot is incomplete");
 
-  const auto rosterDigest = nativePlanningDigest(
-    nativeCanonicalJson(NativeJson(context.candidateProviders)));
+  const bool acquisition = !round.intent.repoSource.empty();
+  auto roster = context.candidateProviders;
+  if (acquisition) {
+    roster.push_back(round.intent.repoSource);
+    std::sort(roster.begin(), roster.end());
+  }
+  const auto rosterDigest = nativePlanningDigest(nativeCanonicalJson(NativeJson(roster)));
   const auto hasPositiveNumberArray = [] (const NativeJson& object,
                                           const char* field,
                                           const std::size_t size) {
@@ -752,7 +773,9 @@ void mergeTargetedPlacementProbeRound(
     throw std::invalid_argument("placement probe snapshot provider roster mismatch");
 
   std::set<std::string> dataNames;
-  auto& eligible = snapshot.value["eligible_link_observations"];
+  auto& eligible = snapshot.value[acquisition ? "repo_path_observations" :
+                                               "eligible_link_observations"];
+  if (acquisition) eligible = NativeJson::array();
   for (const auto& requested : round.intent.observers) {
     const auto nonce = round.intentNonceByObserver.find(requested.observerProvider);
     if (nonce == round.intentNonceByObserver.end() || nonce->second.size() < 16 ||
@@ -778,7 +801,11 @@ void mergeTargetedPlacementProbeRound(
     try {
       const auto& response = responseIt->second;
       const auto encoded = nativeCanonicalJson(response);
-      const auto scope = targetedProbeScopeJson(context, requested, rosterDigest, nonce->second);
+      auto scope = targetedProbeScopeJson(context, requested, rosterDigest, nonce->second);
+      if (acquisition) {
+        scope["provider_roster"] = roster;
+        scope["train_profile_digest"] = ndn_service_framework::NETWORK_PROBE_SHORT_PROFILE_DIGEST;
+      }
       const auto scopeDigest = nativePlanningDigest(nativeCanonicalJson(scope));
       const auto& observerOffer = *offerByProvider.at(requested.observerProvider);
       const auto observerBoot = observerOffer.at("boot_epoch").get<std::string>();
@@ -836,11 +863,11 @@ void mergeTargetedPlacementProbeRound(
         if (captured == 0 || captured > nowMs || nowMs - captured > 5000 ||
             expires <= nowMs || expires <= captured || expires > context.deadlineMs)
           throw std::invalid_argument("targeted placement observation is stale");
-        const auto targetOffer = offerByProvider.find(target);
-        if (targetOffer == offerByProvider.end() ||
-            !targetOffer->second->contains("boot_epoch") ||
-            !observation.contains("peer_boot_epoch") ||
-            observation.at("peer_boot_epoch") != targetOffer->second->at("boot_epoch"))
+        const auto targetBoot = acquisition ?
+          round.repoBootByObserver.at(requested.observerProvider) :
+          offerByProvider.at(target)->at("boot_epoch").get<std::string>();
+        if (targetBoot.empty() || !observation.contains("peer_boot_epoch") ||
+            observation.at("peer_boot_epoch") != targetBoot)
           throw std::invalid_argument("targeted placement peer boot does not match its offer");
         const auto dataName = observation.value("data_name", std::string{});
         if (dataName.empty() || dataName.size() > 512 || !dataNames.insert(dataName).second)
@@ -854,10 +881,16 @@ void mergeTargetedPlacementProbeRound(
           const auto edge = std::make_pair(target, requested.observerProvider);
           if (!requestedGoodput.count(edge) || !seenGoodput.insert(edge).second)
             throw std::invalid_argument("targeted_goodput_edge_does_not_match_intent");
+          const auto shape = ndn_service_framework::networkProbeShape(acquisition ?
+            ndn_service_framework::NetworkProbeTrain::SHORT :
+            ndn_service_framework::NetworkProbeTrain::WARMED);
+          const auto segments = shape.segments;
           if (!observation.value("train_complete", false) ||
+              (acquisition && (!profileValidated ||
+                observation.value("profile_digest", std::string{}) != shape.digest)) ||
               !observation.value("target_signature_validated", false) ||
-              observation.value("sent_segments", std::uint64_t{0}) != ndn_service_framework::NETWORK_PROBE_WARMED_SEGMENTS ||
-              observation.value("received_segments", std::uint64_t{0}) != ndn_service_framework::NETWORK_PROBE_WARMED_SEGMENTS)
+              observation.value("sent_segments", std::uint64_t{0}) != segments ||
+              observation.value("received_segments", std::uint64_t{0}) != segments)
             throw std::invalid_argument("targeted_goodput_train_or_signature_invalid");
           if (!observation.contains("value") || !observation.at("value").is_number() ||
               !std::isfinite(observation.at("value").get<double>()) ||
@@ -873,7 +906,6 @@ void mergeTargetedPlacementProbeRound(
           if (!observation.contains("profile_digest") ||
               !observation.at("profile_digest").is_string())
             throw std::invalid_argument("targeted_goodput_profile_digest_invalid");
-          constexpr auto segments = ndn_service_framework::NETWORK_PROBE_WARMED_SEGMENTS;
           if (!hasPositiveNumberArray(observation, "probe_rtt_ms", segments) ||
               !hasPositiveNumberArray(observation, "probe_interest_gaps_ms", segments - 1) ||
               !hasPositiveNumberArray(observation, "probe_data_arrival_gaps_ms", segments - 1) ||
@@ -902,7 +934,7 @@ void mergeTargetedPlacementProbeRound(
             {"kind", "ACTIVE_PROBE_GOODPUT"},
             {"direction_semantics", "PAYLOAD_SOURCE_TO_RECEIVER"},
             {"src_peer", target}, {"dst_peer", requested.observerProvider},
-            {"src_boot_epoch", targetOffer->second->at("boot_epoch")},
+            {"src_boot_epoch", targetBoot},
             {"dst_boot_epoch", observerBoot},
             {"captured_at_ms", captured}, {"expires_at_ms", expires},
             {"goodput_mbps", observation.at("value")},
@@ -945,8 +977,7 @@ void mergeTargetedPlacementProbeRound(
             if (totalWire > 0)
               row["wire_bytes"] = totalWire;
           }
-          if (observation.at("profile_digest") ==
-              ndn_service_framework::NETWORK_PROBE_TRAIN_PROFILE_DIGEST) {
+          if (observation.at("profile_digest") == shape.digest) {
             const auto& source = observation.at("probe_source_send_gaps_ms");
             if (!source.is_array() || source.size() != segments - 2 ||
                 !observation.at("probe_source_timing_validated").is_boolean())
@@ -970,7 +1001,7 @@ void mergeTargetedPlacementProbeRound(
               timing.probeDataArrivalGapsMs[i] =
                 observation.at("probe_data_arrival_gaps_ms")[i].get<double>();
             auto metadata = nativeProbeTrainRateMetadataV4(timing);
-            if (metadata.value("probe_rate_status", std::string{}) == "UNKNOWN") {
+            if (!acquisition && metadata.value("probe_rate_status", std::string{}) == "UNKNOWN") {
               const auto reason = metadata.value("probe_rate_reason", std::string{});
               if (reason == "CLOCK_RESOLUTION" || reason == "ARRIVAL_GAP_DOMINATED") {
                 const auto bound =
@@ -1035,7 +1066,7 @@ void mergeTargetedPlacementProbeRound(
             {"observer_peer", requested.observerProvider},
             {"observer_boot_epoch", observerBoot},
             {"src_boot_epoch", observerBoot},
-            {"dst_boot_epoch", targetOffer->second->at("boot_epoch")},
+            {"dst_boot_epoch", targetBoot},
             {"topology_digest", nullptr},
             {"captured_at_ms", captured}, {"expires_at_ms", expires},
             {"sample_count", std::uint64_t{1}},
@@ -1079,18 +1110,16 @@ void mergeTargetedPlacementProbeRound(
       continue;
     }
   }
-  snapshot.value["targeted_probe_round_completed_at_ms"] = nowMs;
-  snapshot.value["targeted_probe_intent_digest"] =
-    nativePlanningDigest(nativeCanonicalJson(NativeJson{
-      {"observers", [&] {
-        NativeJson rows = NativeJson::array();
-        for (const auto& observer : round.intent.observers) {
-          rows.push_back({{"observer", observer.observerProvider},
-            {"rtt_pairs", placementProbePairsJson(observer.rttPairs)},
-            {"goodput_edges", placementProbePairsJson(observer.goodputEdges)}});
-        }
-        return rows;
-      }()}}));
+  const std::string prefix = acquisition ? "repo_probe_" : "targeted_probe_";
+  snapshot.value[prefix + "round_completed_at_ms"] = nowMs;
+  auto rows = NativeJson::array();
+  for (const auto& observer : round.intent.observers) {
+    rows.push_back({{"observer", observer.observerProvider},
+      {"rtt_pairs", placementProbePairsJson(observer.rttPairs)},
+      {"goodput_edges", placementProbePairsJson(observer.goodputEdges)}});
+  }
+  snapshot.value[prefix + "intent_digest"] =
+    nativePlanningDigest(nativeCanonicalJson(NativeJson{{"observers", std::move(rows)}}));
   snapshot.value["expires_at_ms"] = snapshot.expiresAtMs;
   snapshot.digest = nativePlanningDigest(nativePlacementObservationCanonicalJson(
     snapshot.value, context.preparedPlanningTemplate.get()));
@@ -1419,6 +1448,9 @@ logPlacementObservationSnapshot(const std::string& requestId,
              << " activeProbeGoodput=" << goodputCount
              << " activeProbeGoodputRows=" << boundedJsonSummary(activeProbeGoodputRows, 16)
              << " ineligibleLinkObservations=" << ineligibleCount;
+      if (snapshot.contains("repo_path_observations"))
+        record << " repoPathRows=" << boundedJsonSummary(
+          snapshot.at("repo_path_observations"), MAX_PLACEMENT_PROBE_EDGES);
       if (snapshot.contains("request_transfer_profile")) {
         const auto profile = nativeCanonicalJson(snapshot.at("request_transfer_profile"));
         record << " requestTransferProfileDigest=" << nativePlanningDigest(profile)
@@ -2343,7 +2375,8 @@ NativePlannedRequest planNativeRequestImpl(
   context.allowedRttPairs = encoded.allowedRttPairs;
   context.allowedGoodputEdges = encoded.allowedGoodputEdges;
   context.placementOfferObjects = runtime.placementOfferObjects;
-  context.placementProbeRoundCompleted = placementProbeRound != nullptr || observationFallback;
+  const bool hasTensorRound = placementProbeRound && placementProbeRound->roundCount > 0;
+  context.placementProbeRoundCompleted = hasTensorRound || observationFallback;
   if (observationFallback)
     context.placementObservationFallbackReason = "SNAPSHOT_STALE";
   context.preferredProvidersByRole = options.preferredProvidersByRole;
@@ -2529,7 +2562,7 @@ NativePlannedRequest planNativeRequestImpl(
   }
   if (placementProbeRound && !observationFallback) {
     std::vector<const NativePlacementProbeRoundV1*> rounds;
-    for (const auto* cursor = placementProbeRound; cursor != nullptr && rounds.size() < 2;
+    for (const auto* cursor = placementProbeRound; cursor != nullptr && rounds.size() < 3;
          cursor = cursor->previousRound.get()) {
       rounds.push_back(cursor);
     }
@@ -2576,6 +2609,19 @@ NativePlannedRequest planNativeRequestImpl(
     !trainingRequest && !reusePinnedConversationPlacement && !encoded.recovery &&
     context.placementObservationSnapshot.is_object() &&
     runtime.jointLayerProfile.totalLayers > 0;
+  if (!placementProbeRound && !observationFallback && !trainingRequest &&
+      !reusePinnedConversationPlacement && !encoded.recovery) {
+    auto acquisition = nativeRepoProbeIntentV1(context);
+    if (!acquisition.observers.empty()) {
+      requireFreshObservation();
+      NativePlannedRequest deferred;
+      deferred.placementDeadline = strategyDeadline;
+      deferred.placementProbeIntent = std::move(acquisition);
+      deferred.placementProbeCacheContext =
+        std::make_shared<const NativeOfferBindingContext>(std::move(context));
+      return deferred;
+    }
+  }
   bool dynamicCandidates = false;
   std::map<std::string, std::vector<NativeSelectionRoleV3>> dynamicRolesByCandidate;
   if (adaptiveDynamic) {
@@ -2824,7 +2870,7 @@ NativePlannedRequest planNativeRequestImpl(
     logPlanPhase(control.requestId, "candidate_role_copy", candidateCopyTiming);
     context.requiredExecutionCapabilities = nativePlanRequiredCapabilities(candidate);
     context.requireTensorRecipient = closure.invocationV3 &&
-      (!candidate.executionPlan.dependencies.empty() || !stateless);
+      (!candidate.executionPlan.dependencies.empty() || !stateless || context.storedAcquisition);
     context.distinctProviderPairs = nativeDistinctProviderPairs(candidate);
     context.placementCandidateDigest = candidate.candidateDigest;
     if (trainingRequest) {
@@ -3020,7 +3066,9 @@ NativePlannedRequest planNativeRequestImpl(
     requireFreshObservation();
     logPlanPhase(control.requestId, "placement_and_role_validation", placementTiming);
     if (proposal.placementProbeIntent) {
-      if ((!allowSecondProbeRound && placementProbeRound) ||
+      if (!proposal.placementProbeIntent->repoSource.empty())
+        throw std::invalid_argument("strategy may not select a stored-model source");
+      if ((!allowSecondProbeRound && hasTensorRound) ||
           context.placementProbeRoundCompleted)
         throw std::invalid_argument("placement strategy requested a second probe round");
       validatePlacementProbeIntent(*proposal.placementProbeIntent, context);
@@ -3426,8 +3474,12 @@ NativePlannedRequest planNativeRequestImpl(
     logPlanPhase(control.requestId, "sealing_input_prepare", sealingInputTiming);
     phaseStarted = planPhaseStarted();
     auto core = NativePlanSealer::sealCore(model, candidate, proposal, execution, offers, closure.digest, sealing);
+    // Stored-model keys use the selected offer's authenticated RSA recipient.
+    // The older owner-recovery path has no such stored-publication binding.
+    const bool hasStoredModelObjects = core.artifacts.modelObjectKeyIndex &&
+      core.artifacts.modelObjectKeyIndex->storedPublication.has_value();
     if (closure.invocationV3 && (core.artifacts.ownerRecoverableObjects ||
-        (core.artifacts.modelObjectKeyIndex && core.artifacts.modelObjectKeyIndex->storedPublication)))
+        (hasStoredModelObjects && (!context.storedAcquisition || !context.requireTensorRecipient))))
       throw NativeDiError("UNSUPPORTED_FEATURE", "planning", "model-keys",
                           "model key distribution requires recipient key admission",
                           control.requestId, control.attempt);
@@ -3617,8 +3669,6 @@ NativePlannedRequest planNativeRequestImpl(
     NativeWorkScope projectionWork(control.workStatistics, "projection-build", NativeWorkKind::LOCAL);
     phaseStarted = planPhaseStarted();
     std::unique_ptr<NativeGroupKeyAdmission> recipientKeys;
-    const bool hasStoredModelObjects = core.artifacts.modelObjectKeyIndex &&
-      core.artifacts.modelObjectKeyIndex->storedPublication.has_value();
     if (!execution.dependencies.empty() || restoring || core.artifacts.ownerRecoverableObjects ||
         hasStoredModelObjects) {
       std::vector<ndn_service_framework::AckSelectionCandidate> selectedAcks;
@@ -4263,6 +4313,51 @@ std::optional<std::uint64_t> estimateNativeRequestTransferEncodedBytesV1(
   return estimateRequestTransferBytes(profile, sourceDigest, inputDigest, dependency, roles, true);
 }
 
+NativePlacementProbeIntentV1
+nativeRepoProbeIntentV1(const NativeOfferBindingContext& context)
+{
+  NativePlacementProbeIntentV1 intent;
+  const auto& snapshot = context.placementObservationSnapshot;
+  if (!context.storedAcquisition || context.storedAcquisition->repoProvider.empty() ||
+      !snapshot.contains("provider_offers"))
+    return intent;
+  const auto source = ndn::Name(context.storedAcquisition->repoProvider).toUri();
+  // Never add a second spelling of the same actor to the measurement roster.
+  for (const auto& provider : context.candidateProviders) {
+    if (ndn::Name(provider) == ndn::Name(source))
+      return intent;
+  }
+  std::vector<std::pair<std::uint64_t, std::string>> misses;
+  for (const auto& offer : snapshot.at("provider_offers")) {
+    const auto& values = offer.at("values");
+    if (!values.contains("residency") || !values.at("residency").is_array())
+      continue;
+    std::uint64_t largest = 0;
+    for (const auto& row : values.at("residency")) {
+      if (row.value("state", std::string{}) == "ABSENT_ACQUIRABLE" &&
+          row.value("acquirable", false) && row.contains("missing_verified_bytes") &&
+          row.at("missing_verified_bytes").is_number_unsigned())
+        largest = std::max(largest, row.at("missing_verified_bytes").get<std::uint64_t>());
+    }
+    if (largest > 0)
+      misses.emplace_back(largest, offer.at("provider").get<std::string>());
+  }
+  if (misses.empty())
+    return intent;
+  // Spend two directed edges per receiver. Prioritize large transfers, then
+  // restore canonical observer order independently of offer arrival order.
+  std::sort(misses.rbegin(), misses.rend());
+  if (misses.size() > MAX_PLACEMENT_PROBE_EDGES / 2)
+    misses.resize(MAX_PLACEMENT_PROBE_EDGES / 2);
+  std::sort(misses.begin(), misses.end(),
+    [](const auto& a, const auto& b) { return a.second < b.second; });
+  intent.repoSource = source;
+  for (const auto& [bytes, provider] : misses)
+    intent.observers.push_back({provider, {{provider, source}}, {{source, provider}}});
+  validatePlacementProbeIntent(intent, context);
+  return intent;
+}
+
 NativePlacementObservationSnapshotV4
 mergeNativePlacementProbeRoundV1(
   const NativePlacementObservationSnapshotV4& original,
@@ -4281,6 +4376,8 @@ NativePlacementProbeIntentV1 selectNativePlacementProbeRemeasurementV1(
   const std::uint64_t nowMs)
 {
   NativePlacementProbeIntentV1 selected;
+  if (!round.intent.repoSource.empty())
+    return selected;
   try {
     const auto& ack = context.placementObservationSnapshot;
     if (context.deadlineMs <= nowMs ||
