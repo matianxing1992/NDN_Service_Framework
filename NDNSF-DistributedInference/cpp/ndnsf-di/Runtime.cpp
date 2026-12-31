@@ -485,10 +485,11 @@ FrozenConfig freezeConfig(const std::filesystem::path& path,
   };
   const auto& catalog = requiredObject(root, "catalog");
   const auto& source = requiredObject(catalog, "source");
-  const bool openGguf = modelInputMode == "stored" &&
+  const bool localGguf = NativeRequestCatalog::usesLocalGguf(catalog);
+  const bool openGguf = localGguf && modelInputMode == "stored" &&
     catalog.at("splitter").at("kind") == GGUF_FOLDER_SPLITTER &&
     catalog.at("model").at("adapter").at("name") == GGUF_CHAT_ADAPTER;
-  if (NativeRequestCatalog::usesLocalGguf(catalog) && !openGguf) {
+  if (localGguf && !openGguf) {
     const auto modelInput = root.value("model_input", NativeJson::object());
     const auto folder = catalog.at("splitter").at("kind") == GGUF_FOLDER_SPLITTER;
     const bool publishGguf = folder && publishOnly &&
@@ -2179,11 +2180,12 @@ struct StoredModelPreparationOperation
                       std::string("operation requires model_input.mode=") + mode);
       const auto configuration = nativeParseJson(frozen.canonicalJson);
       const auto& catalog = configuration.at("catalog");
-      const bool repositoryGguf = (frozen.modelInputMode == "publish-stored" ||
-                                   frozen.modelInputMode == "stored") &&
+      const bool localGguf = NativeRequestCatalog::usesLocalGguf(catalog);
+      const bool repositoryGguf = localGguf &&
+        (frozen.modelInputMode == "publish-stored" || frozen.modelInputMode == "stored") &&
         catalog.at("splitter").at("kind") == GGUF_FOLDER_SPLITTER &&
         catalog.at("model").at("adapter").at("name") == GGUF_CHAT_ADAPTER;
-      if (NativeRequestCatalog::usesLocalGguf(catalog) && !repositoryGguf)
+      if (localGguf && !repositoryGguf)
         throw DiError("MODEL_INPUT_MODE_MISMATCH", "local", boundary,
                       "local GGUF model preparation uses User::prepare");
       owner = state->coreOwner;
