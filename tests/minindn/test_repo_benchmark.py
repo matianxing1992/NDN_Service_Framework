@@ -6,6 +6,11 @@ directory. Use a complete 500 MB write-read run, or set the variable to the
 write directory and NDNSF_REPO_BENCHMARK_READ_EVIDENCE to the subsequent
 read directory on the same host after restarting the Repo. The test only
 reads evidence and skips by default.
+
+For the six-rate probe comparison, NDNSF_PROBE_REPO_CALIBRATION points to
+a JSON file with "short-train", "warmed-train" and "write" evidence directories
+and a "reads" map from decimal Mbps strings to independent read directories.
+Use pytest -s to see payload rates, sample coverage and signed relative errors.
 """
 
 from __future__ import annotations
@@ -15,6 +20,7 @@ import json
 import math
 import os
 from pathlib import Path
+from statistics import median
 
 import pytest
 
@@ -43,7 +49,7 @@ def _throughput_mbps(row: dict[str, object], complete: dict[str, object]) -> flo
     return PAYLOAD_BYTES * BITS_PER_BYTE / MEGABIT / seconds
 
 
-def _check_topology(config: dict) -> None:
+def _check_topology(config: dict, rate: int = 1000) -> None:
     platform = config["platform"]
     assert platform["kind"] == "minindn"
     topology = Path(platform["topology"]).read_bytes()
@@ -59,7 +65,7 @@ def _check_topology(config: dict) -> None:
     assert links, "topology has no links"
     for options in links:
         speeds = [option.partition("=")[2] for option in options if option.startswith("bw=")]
-        assert len(speeds) == 1 and float(speeds[0]) == 1000, "expected 1 Gbps links"
+        assert len(speeds) == 1 and float(speeds[0]) == rate, f"expected {rate} Mbps links"
     hosts = {node["id"]: node["host"] for node in config["nodes"]}
     requester, = (a for a in config["actors"] if a["kind"] == "requester")
     target = config["requester"]["model_input"]["repo_target"]
@@ -137,7 +143,10 @@ def benchmark_rows() -> tuple[list[dict], list[dict]]:
 
 def test_repo_benchmark_default_profile(benchmark_rows: tuple[list[dict], list[dict]]) -> None:
     """Keep an explicitly tuned run distinguishable from the default fixture."""
-    writer, reader = benchmark_rows
+    _check_default_profile(*benchmark_rows)
+
+
+def _check_default_profile(writer: list[dict], reader: list[dict]) -> None:
     write = _phase_row(writer, "publication-total")
     read = _phase_row(reader, "retrieval-total")
     for rows, total in ((writer, write), (reader, read)):
@@ -193,3 +202,114 @@ def test_repo_benchmark_meets_1gbps_read_and_write_gate(
     _check_groups(rows, total, complete["groups"])
     speed = _throughput_mbps(total, complete)
     assert speed >= minimum, f"Repo {phase} {speed:.1f} Mbps < {minimum} Mbps"
+
+
+def _check_egress(qdiscs: list[dict], rate: int) -> None:
+    root, = (q for q in qdiscs if q.get("root"))
+    assert root["kind"] == "netem" and root["handle"] == "7:"
+    options = root["options"]
+    assert options["limit"] == 4096 and options["rate"]["rate"] * 8 == rate * 1_000_000
+    # tc may round the 50 us delay down by one microsecond.
+    assert abs(options["delay"]["delay"] * 1e6 - 50) < 2
+    assert options["delay"]["jitter"] == 0 and not options.get("loss")
+
+
+def _probe_samples(directory: Path, mode: str, rates: set[int]) -> dict[int, list[float]]:
+    cleanup = json.loads((directory / "cleanup.json").read_bytes())
+    assert cleanup["network_stopped"] and not cleanup["errors"]
+    assert cleanup["processes"] and all(p["returncode"] == 0 for p in cleanup["processes"])
+    matrix = json.loads((directory / "matrix.json").read_bytes())
+    assert matrix["control"] == mode
+    count = 4 if mode == "short-train" else 16
+    samples = {}
+    for cell in matrix["cells"]:
+        rate = cell["bandwidth_mbps"]
+        assert rate in rates and rate not in samples
+        root = directory / Path(cell["path"]).name
+        for node in ("ps", "po", "pc-ps", "pc-po"):
+            _check_egress(json.loads((root / (node + "-link.json")).read_bytes())["qdisc"], rate)
+        result = json.loads((root / "native-result.json").read_bytes())
+        assert result == cell["native_result"] and result["expected_bandwidth_mbps"] == rate
+        # Exclude the first train. Keep missing samples in the denominator.
+        assert [r["round"] for r in result["records"]] == [2, 3, 4, 5, 6]
+        samples[rate] = []
+        for record in result["records"]:
+            rtt, train = record["response"]["observations"]
+            assert rtt["kind"] == "active_probe_rtt" and train["kind"] == "active_probe_goodput"
+            assert rtt["target_signature_validated"] and train["target_signature_validated"]
+            assert train["train_complete"]
+            assert train["sent_segments"] == train["received_segments"] == count
+            value = record["goodput_mbps"]
+            if record["status"] == "UNKNOWN":
+                assert value is None
+            else:
+                assert record["status"] == "MEASURED_GOODPUT" and math.isfinite(value) and value > 0
+                samples[rate].append(value)
+        assert math.isclose(result["unknown_fraction"], 1 - len(samples[rate]) / 5)
+    assert samples.keys() == rates
+    return samples
+
+
+def _calibration_phase(directory: Path, rate: int, phase: str, frozen: dict) -> tuple[list[dict], int, float]:
+    config = json.loads((directory / "configuration.json").read_bytes())
+    _check_topology(config, rate)
+    assert {k: v for k, v in config.items() if k not in ("deployment_id", "platform")} == frozen
+    operation = json.loads((directory / "operation.json").read_bytes())
+    assert operation["status"] == "STOPPED" and operation["execution"] == "REPO_BENCHMARK_COMPLETE"
+    assert operation["cleanup"] and all(not c["forced"] for c in operation["cleanup"])
+    links = json.loads((directory / "egress-initial.json").read_bytes())["interfaces"]
+    targets = config["platform"]["egress"]
+    assert len(links) == len(targets)
+    directions = set()
+    for link in links:
+        target = link["target"]
+        assert target in targets and target["mbps"] == rate and target["loss_percent"] == 0
+        assert link["source"] == target["from"]
+        directions.add((target["from"], target["to"]))
+        _check_egress(link["qdiscs"], rate)
+    hosts = {n["id"]: n["host"] for n in config["nodes"]}
+    endpoints = {hosts[actor["node"]] for actor in config["actors"]
+                 if actor["kind"] in ("requester", "repo")}
+    assert len(endpoints) == 2
+    routers = [{v for u, v in directions if u == host and (v, u) in directions}
+               for host in endpoints]
+    assert routers[0] == routers[1] and len(routers[0]) == 1
+    rows = _rows(directory, "repo-file-statistics.jsonl")
+    complete = _phase_row(rows, "complete")
+    assert complete["pass"] is True and complete["stagedPhase"] == phase
+    total = _phase_row(rows, "publication-total" if phase == "write" else "retrieval-total")
+    _check_groups(rows, total, complete["groups"])
+    return rows, _repo_pid(directory, rows), _throughput_mbps(total, complete)
+
+
+def test_probe_estimates_against_restarted_repo() -> None:
+    """Validate matched measurements independently of the estimator's accuracy."""
+    path = os.getenv("NDNSF_PROBE_REPO_CALIBRATION")
+    if not path:
+        pytest.skip("set NDNSF_PROBE_REPO_CALIBRATION to the comparison inputs")
+    inputs = json.loads(Path(path).read_bytes())
+    rates = {10, 50, 100, 400, 500, 1000}
+    assert set(inputs["reads"]) == {str(rate) for rate in rates}
+    tools = [json.loads((Path(inputs[mode]) / "candidate-tools.json").read_bytes())
+             for mode in ("short-train", "warmed-train")]
+    for binary in ("DI_NetworkProbeCalibration", "App_ServiceController"):
+        assert tools[0][binary]["sha256"] == tools[1][binary]["sha256"]
+    samples = {mode: _probe_samples(Path(inputs[mode]), mode, rates)
+               for mode in ("short-train", "warmed-train")}
+    source = Path(inputs["write"])
+    config = json.loads((source / "configuration.json").read_bytes())
+    frozen = {k: v for k, v in config.items() if k not in ("deployment_id", "platform")}
+    writer, pid, _ = _calibration_phase(source, 1000, "write", frozen)
+    pids = {pid}
+    for rate in sorted(rates):
+        directory = Path(inputs["reads"][str(rate)])
+        reader, pid, measured = _calibration_phase(directory, rate, "read", frozen)
+        _check_default_profile(writer, reader)
+        assert pid not in pids
+        pids.add(pid)
+        for mode, cells in samples.items():
+            valid = cells[rate]
+            estimate = median(valid) if valid else None
+            print(json.dumps({"profile": mode, "configured_mbps": rate, "read_mbps": measured,
+                              "valid": len(valid), "attempts": 5, "median_mbps": estimate,
+                              "relative_error": estimate / measured - 1 if valid else None}))
