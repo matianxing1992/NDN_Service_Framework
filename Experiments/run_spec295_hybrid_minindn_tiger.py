@@ -469,6 +469,16 @@ def require(condition, reason):
         raise ValueError(reason)
 
 
+def check_site_owners(workstation, remote):
+    """Both projections must describe the same actors with complementary ownership."""
+    require(workstation["network"] == remote["network"], "service prefixes differ")
+
+    def actors(dep):
+        return {(a["id"], a["kind"], a["identity"]): a["external"] for a in dep["actors"]}
+    require(actors(remote) == {k: not v for k, v in actors(workstation).items()},
+            "role ownership mismatch")
+
+
 def run_site(root, prefix, ssh, deadline):
     """Join a submitted service window. The installed owners manage both NFDs."""
     config = root / "base/workstation.json"
@@ -481,12 +491,7 @@ def run_site(root, prefix, ssh, deadline):
             ".." not in Path(directory).parts, "unexpected remote directory")
     edge_dir = root / "edge"
     require(not list(edge_dir.iterdir()), "reuse of a previous operation")
-    require(workstation["network"] == remote["network"], "service prefixes differ")
-
-    def actors(dep):
-        return {(a["kind"], a["identity"]): a["external"] for a in dep["actors"]}
-    require(actors(remote) == {k: not v for k, v in actors(workstation).items()},
-            "role ownership mismatch")
+    check_site_owners(workstation, remote)
 
     def read(filename, watch=None):
         while time.monotonic() < deadline:
@@ -641,7 +646,7 @@ def verify_run(folder, reference, *, external=False, fixed=None):
     return dict(job=job["job_id"], boot=job["boot_id"], turns=turns)
 
 
-def verify_minindn_pair(folder, reference, *, fixed=None, allocated=()):
+def verify_minindn_pair(folder, reference, *, fixed=None, allocated=(), deployment=None):
     """Verify the two deployment owners before admitting one joined run."""
     uplink = load_json(folder / "uplink.json")
     boots = {}
@@ -670,12 +675,19 @@ def verify_minindn_pair(folder, reference, *, fixed=None, allocated=()):
             re.fullmatch("[0-9a-f]{64}", uplink["edge"].get("release_sha256", "")) and
             uplink["edge"]["release_sha256"] == uplink["window"].get("release_sha256"),
             "invalid gateway binding")
-    turns = verify_turns(folder, reference, external=True, fixed=fixed)
+    if deployment:
+        target = deployment["platform"]["uplink"]
+        require(all(target[k] == uplink["edge"][k] for k in
+                    ("deployment_id", "configuration_sha256", "release_sha256")) and
+                set(uplink["prefixes"]) ==
+                {a["identity"] for a in deployment["actors"] if a["external"]},
+                "unexpected peer or route")
+    turns = verify_turns(folder, reference, external=True, fixed=fixed, deployment=deployment)
     check_gpu_bindings(turns, set(allocated))
     return dict(boots=boots, turns=turns)
 
 
-def verify_turns(folder, reference, *, external, fixed):
+def verify_turns(folder, reference, *, external, fixed, deployment=None):
     """Use the same native role, offer, placement and token checks on both platforms."""
     def records(path):
         return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
@@ -695,7 +707,14 @@ def verify_turns(folder, reference, *, external, fixed):
     placements = {}
     probes = {}
     marker = "NDNSF_DI_NATIVE_PLACEMENT_DECISION requestId="
-    for entry in (folder / "requester.log").read_text().splitlines():
+    log = (folder / "requester.log").read_text()
+    sampling = deployment["requester"]["request"].get("sampling") if deployment else None
+    if sampling:
+        from spec295_collection import check_releases, verify_turn
+        require(fixed is None, "sampling with fixed placement")
+        events = {a["identity"]: (folder / (a["id"] + ".log")).read_text()
+                  for a in deployment["actors"] if a["kind"] == "provider"}
+    for entry in log.splitlines():
         if " NDNSF_DI_NATIVE_PLACEMENT_OBSERVATION_SNAPSHOT " in entry and "activeProbeGoodputRows=" in entry:
             request_id = entry.split("requestId=", 1)[1].split()[0]
             rows, _ = json.JSONDecoder().raw_decode(entry.split("activeProbeGoodputRows=", 1)[1])
@@ -747,7 +766,15 @@ def verify_turns(folder, reference, *, external, fixed):
                                   cpuMs=(role["finishedProcessCpuNs"] -
                                          role["startedProcessCpuNs"]) / 1e6))
         decision = placements.get(req["requestId"])
-        if external:
+        sample = None
+        if sampling:
+            require(not decision, "sampling used a policy decision")
+            sample = verify_turn(log, req, roles, sampling,
+                                 previous=turns[0]["sample"]["receipt"] if turns else None)
+            sample["feedback"] = check_releases(events, req["requestId"], sample["roles"])
+            require(sample["admitted"] == len(sample["feedback"]) == sample["receipt"]["providers"],
+                    "incomplete ACK evidence")
+        elif external:
             require(decision or fixed, "missing placement decision")
         if fixed:
             require(sorted((r["role"], r["provider"]) for r in execution) ==
@@ -769,6 +796,8 @@ def verify_turns(folder, reference, *, external, fixed):
                           decision=decision, probes=measurements,
                           offers=offers.get(req["requestId"], {}),
                           elapsedMs=req["elapsedMs"], tokenIds=output["tokenIds"], roles=execution))
+        if sample:
+            turns[-1]["sample"] = sample
     return turns
 
 
@@ -779,17 +808,29 @@ def main():
                         help="verify collected evidence against the independent C++ oracle log")
     parser.add_argument("--deployment", type=Path,
                         help="workstation deployment for verifying a fixed placement")
+    parser.add_argument("--peer-deployment", type=Path,
+                        help="peer MiniNDN projection for verifying a joined run")
     parser.add_argument("--prefix", type=Path)
     parser.add_argument("--ssh-host", default=DEFAULT_SSH_HOST)
     parser.add_argument("--ssh-key", type=Path)
     args = parser.parse_args()
+    if args.peer_deployment and not (args.reference and args.deployment):
+        parser.error("--peer-deployment requires --reference and --deployment")
     if args.reference:
-        external = load_json(args.root / "check.json")["external_actors"] > 0
-        fixed = None
-        if args.deployment:
-            fixed = load_json(args.deployment)["requester"]["fixed_placement"]["role_providers"]
-        print(json.dumps(verify_run(args.root, args.reference, external=external, fixed=fixed),
-                         indent=2))
+        deployment = load_json(args.deployment) if args.deployment else None
+        fixed = (deployment["requester"].get("fixed_placement", {}).get("role_providers")
+                 if deployment else None)
+        if args.peer_deployment:
+            peer = load_json(args.peer_deployment)
+            check_site_owners(deployment, peer)
+            allocated = [device for node in deployment["nodes"] + peer["nodes"]
+                         for device in node["gpu_devices"]]
+            result = verify_minindn_pair(args.root, args.reference, fixed=fixed,
+                                         allocated=allocated, deployment=deployment)
+        else:
+            external = load_json(args.root / "check.json")["external_actors"] > 0
+            result = verify_run(args.root, args.reference, external=external, fixed=fixed)
+        print(json.dumps(result, indent=2))
         return
     if not args.prefix or not args.ssh_key:
         parser.error("running a deployment requires --prefix and --ssh-key")

@@ -1135,3 +1135,17 @@ def test_qwen_cuda_assignment_is_bound_to_node_and_preserves_host_limits():
         "limit-nic-mbps": 1000, "limit-memory-mib": 16384,
         "offer-backend": "onnxruntime-cuda", "limit-device-memory-mib": 3072,
         "declared-cpu-ops": "GroupQueryAttention"}
+
+
+def test_site_projections_require_complementary_owners_and_stable_actor_ids():
+    from run_spec295_hybrid_minindn_tiger import check_site_owners
+
+    owner = dict(id="p0", kind="provider", identity="/group/0", external=False)
+    local = dict(network={"group": "/group"}, actors=[owner])
+    peer = dict(local, actors=[dict(owner, external=True)])
+    check_site_owners(local, peer)
+    with pytest.raises(ValueError, match="ownership"):
+        check_site_owners(local, local)
+    peer["actors"][0]["id"] = "p1"
+    with pytest.raises(ValueError, match="ownership"):
+        check_site_owners(local, peer)
