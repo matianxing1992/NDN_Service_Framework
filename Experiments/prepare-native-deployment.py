@@ -729,7 +729,7 @@ def load_local_profile(path):
     if "sampling" in profile:
         sampling = profile["sampling"]
         if (not adaptive_catalog or not isinstance(sampling, dict) or
-                sampling.get("mode") != "RANDOM_FEASIBLE" or
+                sampling.get("mode") not in ("RANDOM_FEASIBLE", "FIXED_CONTROL") or
                 profile.get("placementAdvisor", "off") != "off" or
                 not placement_options.get("require_resource_evidence") or
                 any(key in profile for key in ("automatic", "candidates"))):

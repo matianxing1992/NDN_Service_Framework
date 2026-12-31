@@ -309,6 +309,10 @@ def test_sampling_profile_preserves_random_collection_and_rejects_legacy_menu(tm
     path = _local_profile(tmp_path, sampling=sampling)
     *_, projection = prepare.load_local_profile(path)
     assert projection["placement_options"]["sampling"] == sampling
+    control = dict(sampling, mode="FIXED_CONTROL", split="control", purpose="control",
+                   control_action=["Single", [1], [[3], [[]]], [["/a", "onnxruntime-cpu", "cpu"]]])
+    *_, projection = prepare.load_local_profile(_local_profile(tmp_path, sampling=control))
+    assert projection["placement_options"]["sampling"] == control
     path = _local_profile(tmp_path, sampling=sampling, candidates=["Single"])
     with pytest.raises(ValueError, match="SAMPLING_INVALID"):
         prepare.load_local_profile(path)
