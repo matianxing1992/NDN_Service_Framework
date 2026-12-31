@@ -62,8 +62,12 @@ def site_record(folder, topology, *, boot, config_digest):
     op = read("operation")
     config = read("configuration")
     platform = config["platform"]
+    # cluster.up includes the per-transfer arguments in a Repo benchmark's identity.
+    identity = config
+    if op.get("operation") == "repo-benchmark":
+        identity = dict(config, repo_benchmark=op["repo_benchmark"])
     _check(op["boot_id"] == boot and op["deployment_id"] == config["deployment_id"]
-           and "sha256:" + op["configuration_sha256"] == digest(config) == config_digest
+           and "sha256:" + op["configuration_sha256"] == digest(identity) == config_digest
            and platform["kind"] == "minindn", "SITE")
     wire = topology.read_bytes()
     _check("sha256:" + hashlib.sha256(wire).hexdigest() == platform["topology_sha256"], "TOPOLOGY")

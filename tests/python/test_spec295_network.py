@@ -151,3 +151,21 @@ def test_direction_rows_keep_tc_rounding_and_switch_epochs(tmp_path):
     rows = list(network.direction_rows(site))
     assert [r["target_mbps"] for r in rows] == [100, 1000]
     assert [r["tc_mbps"] for r in rows] == [100, 1000]
+
+
+def test_repo_benchmark_identity_includes_transfer(tmp_path):
+    topo, config_digest = fixture(tmp_path)
+    path = tmp_path / "operation.json"
+    op = json.loads(path.read_text())
+    config = json.loads((tmp_path / "configuration.json").read_text())
+    benchmark = dict(phase="read", file_bytes=1024)
+    signature = network.digest(dict(config, repo_benchmark=benchmark))
+    op.update(operation="repo-benchmark", configuration_sha256=signature[7:],
+              repo_benchmark=benchmark)
+    path.write_text(json.dumps(op))
+    site = network.site_record(tmp_path, topo, boot="boot", config_digest=signature)
+    assert site["config_digest"] == signature != config_digest
+    benchmark["file_bytes"] += 1
+    path.write_text(json.dumps(op))
+    with pytest.raises(ValueError, match="SITE"):
+        network.site_record(tmp_path, topo, boot="boot", config_digest=signature)
