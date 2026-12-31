@@ -976,6 +976,33 @@ def load_deployment(path, *, prepare_only=False):
         writes.append((storage["actor_log_root"], True, "storage.actor_log_root"))
     protected_roots = [Path(release["prefix"])] + [
         Path(actor["credential_home"]) for actor in actors.values() if not actor["external"]]
+    shared_source = None
+    for actor in by_kind['provider']:
+        params = actor.get('parameters', {})
+        if 'experiment-shared-model' not in params:
+            continue
+        field = 'provider.parameters.experiment-shared-model'
+        if (platform['kind'] != 'minindn' or actor['external'] or
+                model_input.get('mode') not in ('source', 'stored') or
+                params.get('selection-provisioned') is not True or
+                any(k in params for k in ('cache-compatibility-source-dir', 'artifact-cache-dir'))):
+            _fail(field, 'requires local MiniNDN Selection with independent role caches')
+        path = resolve(params['experiment-shared-model'], field, exists=True)
+        params['experiment-shared-model'] = path
+        view = _object(_read_json(Path(path)), field, required={'mode', 'root', 'visible'})
+        source_root = Path(resolve(view['root'], field, exists=True, directory=True))
+        if (str(source_root) != view['root'] or
+                (shared_source is not None and source_root != shared_source) or
+                any(source_root == other or source_root in other.parents or
+                    other in source_root.parents for other in roots + protected_roots)):
+            _fail(field, 'requires one separate absolute source directory')
+        if view['mode'] == 'shared_verified':
+            resolve(str(source_root / 'source.json'), field, exists=True)
+        elif view['mode'] != 'prepare' or view['visible'] != []:
+            _fail(field, 'invalid source preparation mode')
+        shared_source = source_root
+    if shared_source:
+        protected_roots.append(shared_source)
     if "controller_recovery_checkpoint" in security:
         checkpoint = Path(security["controller_recovery_checkpoint"])
         parent = checkpoint.parent
@@ -1253,7 +1280,7 @@ def _translate_native(config, by_kind, resolve):
                 "exact-packet-disk-mib",
                 "tensor-segment-bytes",
                 "statistics-file",
-                "cache-compatibility-source-dir",
+                "cache-compatibility-source-dir", "experiment-shared-model",
                 "gguf-chat-runtime-config",
                 "allow-selection-generation-options", "sample-kv-state-values",
                 "capture-ort-profiles",

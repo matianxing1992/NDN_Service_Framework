@@ -848,6 +848,56 @@ def test_cross_site_fixed_and_adaptive_share_assembly_ceiling(tmp_path, monkeypa
         assert bool(catalog["splitter"].get("resources_from_whole_model")) == layout.startswith("pp-")
 
 
+def test_shared_preparation_reuses_each_identity_independently(tmp_path):
+    from types import SimpleNamespace
+    import run_qwen06b_spec295_suite as suite
+
+    host = tmp_path / 'optional'
+    args = SimpleNamespace(model_cache=host, source_cache_base=tmp_path / 'owned')
+    target = suite._shared_model_cache(args)
+    assert not list(target.iterdir())
+    for name in ('first', 'second'):
+        source = host / name
+        source.mkdir(parents=True)
+        (source / 'cache-identity.json').write_text(json.dumps({'version': name}))
+        (source / 'data').write_bytes(b'weights')
+        suite._shared_model_cache(args)
+        assert (target / name / 'data').samefile(source / 'data')
+    stale = target / 'first' / 'cache-identity.json'
+    stale.unlink()
+    stale.write_text('{}')
+    with pytest.raises(suite.SuiteError, match='identity mismatch'):
+        suite._shared_model_cache(args)
+
+
+def test_shared_model_views_use_nested_whole_objects_and_one_source(tmp_path):
+    import run_qwen06b_spec295_suite as suite
+
+    source = tmp_path / 'source'
+    source.mkdir()
+    objects = {f'/model/{i}': {'digest': suite.sha256_digest(bytes([i])), 'bytes': 100}
+               for i in range(4)}
+    suite.write_json(source / 'source.json', {'objects': objects})
+    initial = {'p0': 'K0', 'p1': 'K25', 'p2': 'K75', 'p3': 'K2'}
+    config = {'platform': {'kind': 'minindn'}, 'requester': {'model_input': {'mode': 'stored'}},
+              'actors': [{'id': k, 'kind': 'provider', 'parameters': {}} for k in initial]}
+    config['actors'].append({'id': 'remote', 'kind': 'provider', 'external': True})
+    summary = suite.configure_shared_model(config, source, tmp_path / 'views', initial, seed=42)
+    assert [summary[k]['visible_bytes'] for k in initial] == [0, 100, 300, 400]
+    views = [suite.load_json(a['parameters']['experiment-shared-model'])
+             for a in config['actors'][:-1]]
+    assert all(Path(v['root']) == source for v in views)
+    assert views[0]['visible'] == [] and views[3]['visible'] == 'all'
+    assert set(views[1]['visible']) < set(views[2]['visible'])
+    assert 'parameters' not in config['actors'][-1]
+    assert list(source.iterdir()) == [source / 'source.json']
+    with pytest.raises(suite.SuiteError):
+        suite.configure_shared_model(config, source, tmp_path, {'p0': 'K0'}, seed=42)
+    config['requester']['model_input']['mode'] = 'source-cache'
+    with pytest.raises(suite.SuiteError):
+        suite.configure_shared_model(config, source, tmp_path, initial, seed=42)
+
+
 def test_cross_site_snapshot_needs_the_published_graph(tmp_path):
     from run_spec295_hybrid_minindn_tiger import check_published_root
 

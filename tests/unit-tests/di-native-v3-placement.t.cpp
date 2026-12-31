@@ -9310,6 +9310,35 @@ BOOST_AUTO_TEST_CASE(RequestCostV2StepScheduleScoresTp4DagFast)
     BOOST_CHECK(role.at("repo_read_ms").is_null());
   }
 
+  // Partial inventories may not cover a dynamic cut. Unknown is neither
+  // a free read nor an error in a V4 offer.
+  for (auto& offer : snapshot["provider_offers"]) {
+    for (auto& row : offer["values"]["residency"])
+      row["missing_verified_bytes"] = nullptr;
+  }
+  const auto unknown = decision();
+  for (const auto& role : unknown.at("role_costs"))
+    BOOST_CHECK(!role.contains("missing_verified_bytes"));
+  for (auto& offer : snapshot["provider_offers"]) {
+    for (auto& row : offer["values"]["residency"]) {
+      row["missing_verified_bytes"] = 0U;
+      row["state"] = "CANONICAL_ONLY";
+    }
+  }
+  const auto localSource = decision();
+  BOOST_CHECK_CLOSE(localSource.at("provider_prepare_ms").get<double>(), 100.0, 0.001);
+  for (const auto& role : localSource.at("role_costs")) {
+    BOOST_CHECK_EQUAL(role.at("missing_verified_bytes").get<std::uint64_t>(), 0U);
+    BOOST_CHECK_EQUAL(role.at("repo_rate_source").get<std::string>(), "LOCAL");
+    BOOST_CHECK_EQUAL(role.at("repo_read_ms").get<double>(), 0.0);
+  }
+  for (auto& offer : snapshot["provider_offers"]) {
+    for (auto& row : offer["values"]["residency"]) {
+      row["missing_verified_bytes"] = 1001000U;
+      row["state"] = "ABSENT_ACQUIRABLE";
+    }
+  }
+
   // A generic negative row must not hide a concrete resident copy.
   paths.back()["row"]["expires_at_ms"] = 300U;
   for (auto& offer : snapshot["provider_offers"]) {

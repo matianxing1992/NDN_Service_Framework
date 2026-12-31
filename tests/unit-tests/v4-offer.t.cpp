@@ -13,6 +13,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/shared-model-source.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeConversationCoordinator.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanSealer.hpp"
@@ -1640,6 +1641,118 @@ BOOST_AUTO_TEST_CASE(ColdInventoryCountsSelectedObjectsOnceAndExcludesAssemblyHe
   const auto deferred = nativeStoredModelAcquisition(index, receipts, provider, cache, 1);
   BOOST_CHECK_EQUAL(deferred->bytesByNodes.size(), 1U);
   BOOST_CHECK_EQUAL(deferred->bytesByNodes.at({1, 2}), 200 + 5 * 28);
+}
+
+BOOST_AUTO_TEST_CASE(SharedModelSourceRequiresTheWholeAssignmentBeforeReading)
+{
+  namespace fs = std::filesystem;
+  const auto root = fs::temp_directory_path() /
+    ("di-shared-source-" + std::to_string(::getpid()));
+  BOOST_REQUIRE(fs::create_directory(root));
+  struct Cleanup
+  {
+    fs::path root;
+    ~Cleanup() { std::error_code ec; fs::remove_all(root, ec); }
+  } cleanup{root};
+  const ndn::Name producer("/spec295/owner");
+  const NativeStoredModelReference pub{producer, ndn::Name("/repo"),
+    ndn::Name("/spec295/owner/root"), nativePlanningDigest("publication")};
+  const std::vector<std::uint8_t> key(32, 42);
+  std::vector<NativeStoredModelObject> objects(3);
+  std::map<ndn::Name, std::vector<std::uint8_t>> wires;
+  for (std::size_t i = 0; i < objects.size(); ++i) {
+    const auto name = ndn::Name(producer).append(std::to_string(i));
+    wires[name] = nativeSealStoredModelObject(key, producer, name,
+      std::vector<std::uint8_t>(i + 1, 42), objects.at(i));
+  }
+  const auto newLease = [&] {
+    auto lease = std::make_shared<NativeStoredModelObjectKeyLease>(pub, ndn::Name("/replica"));
+    for (const auto& obj : objects)
+      lease->add({obj, 4096}, nativeStoredModelObjectKey(key, producer, obj.name));
+    lease->finalize();
+    return lease;
+  };
+  NativeProviderResidencyIdentityV4 identity{nativePlanningDigest("artifact"),
+    nativePlanningDigest("manifest"), nativePlanningDigest("graph"), "encoder", 0,
+    "onnxruntime-cpu", "epoch", {}};
+  auto candidate = identity.candidateArtifact();
+  std::size_t reads = 0;
+  auto fetch = [&](const ndn::Name& name) { ++reads; return wires.at(name); };
+  auto active = [] { return true; };
+  const auto configure = [&](const std::string& mode, const NativeJson& visible) {
+    return std::make_shared<NativeSharedModelSource>(NativeJson{
+      {"mode", mode}, {"root", root.string()}, {"visible", visible}});
+  };
+  auto seed = configure("prepare", NativeJson::array());
+  auto one = newLease();
+  seed->acquire(*one, candidate, fetch, active);
+  BOOST_CHECK_EQUAL(reads, 3U);
+  // Two Providers can prepare overlapping roles of the same publication.
+  auto peer = candidate;
+  peer["rank"] = 1U;
+  auto second = newLease();
+  seed->acquire(*second, peer, fetch, active);
+  BOOST_CHECK_EQUAL(std::distance(fs::directory_iterator(root), fs::directory_iterator{}), 4);
+  auto empty = configure("shared_verified", NativeJson::array());
+  auto partial = configure("shared_verified", NativeJson::array({objects[0].ciphertextDigest}));
+  auto full = configure("shared_verified", "all");
+  auto quote = [&](const auto& source) {
+    auto row = candidate;
+    row["state"] = "ABSENT_ACQUIRABLE";
+    row["acquirable"] = true;
+    row["verified_bytes"] = 90;
+    row["missing_verified_bytes"] = 90;
+    NativeProviderResidencySnapshotV4 report{true, {row}};
+    source->apply(report);
+    return report.rows.at(0);
+  };
+  BOOST_CHECK(quote(empty).at("missing_verified_bytes") == 90);
+  BOOST_CHECK(quote(partial).at("missing_verified_bytes") == 61);
+  BOOST_CHECK(quote(full).at("state") == "CANONICAL_ONLY");
+  candidate["rank"] = 1U;
+  BOOST_CHECK(quote(partial).at("missing_verified_bytes") == 61);
+  candidate["rank"] = 2U;
+  BOOST_CHECK(quote(partial).at("missing_verified_bytes").is_null());
+  candidate["rank"] = 0U;
+  reads = 0;
+  auto failed = newLease();
+  BOOST_CHECK_THROW(partial->acquire(*failed, candidate, fetch, [&] { return reads < 2; }),
+                    std::runtime_error);
+  BOOST_CHECK(!failed->hasSharedSource());
+  BOOST_CHECK(quote(partial).at("missing_verified_bytes") == 61);
+  BOOST_CHECK_THROW(failed->readShared(objects[1].name), std::exception);
+  auto corrupt = newLease();
+  BOOST_CHECK_THROW(empty->acquire(*corrupt, candidate, [&](const auto& name) {
+    auto wrong = wires.at(name);
+    wrong.back() ^= 1;
+    return wrong;
+  }, active), std::runtime_error);
+  BOOST_CHECK(!corrupt->hasSharedSource());
+  auto broken = newLease();
+  BOOST_CHECK_THROW(empty->acquire(*broken, candidate, [](const auto&) {
+    return std::vector<std::uint8_t>{1};
+  }, active), std::exception);
+  BOOST_CHECK(!broken->hasSharedSource());
+  reads = 0;
+  auto good = newLease();
+  partial->acquire(*good, candidate, fetch, active);
+  BOOST_CHECK_EQUAL(reads, 2U);
+  BOOST_CHECK(good->hasSharedSource());
+  BOOST_CHECK(good->readShared(objects[1].name) == std::vector<std::uint8_t>(2, 42));
+  BOOST_CHECK_THROW(good->readShared(ndn::Name("/outside")), std::exception);
+  BOOST_CHECK(quote(partial).at("missing_verified_bytes") == 61);
+  const auto admitted = good->objectNames();
+  good.reset();
+  partial->complete(admitted);
+  BOOST_CHECK(quote(partial).at("missing_verified_bytes") == 0);
+  BOOST_CHECK(quote(empty).at("missing_verified_bytes") == 90);
+  auto warm = newLease();
+  partial->acquire(*warm, candidate, fetch, active);
+  BOOST_CHECK_EQUAL(reads, 2U);
+  const auto file = root / objects[1].ciphertextDigest.substr(7);
+  fs::permissions(file, fs::perms::owner_write, fs::perm_options::add);
+  std::ofstream(file, std::ios::binary) << std::string(30, 'x');
+  BOOST_CHECK_THROW(warm->readShared(objects[1].name), std::exception);
 }
 
 BOOST_AUTO_TEST_CASE(CandidateInventoryUsesPreparedPrefixAndRejectsIncompleteOrOversizedSet)

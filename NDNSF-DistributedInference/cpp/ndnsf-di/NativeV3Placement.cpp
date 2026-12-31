@@ -58,7 +58,9 @@ nativeRepoReadRates(const NativeOfferBindingContext& context, std::uint64_t nowM
     const bool missing = std::any_of(entries.begin(), entries.end(), [] (const NativeJson& entry) {
       return entry.value("state", std::string{}) == "ABSENT_ACQUIRABLE" &&
              entry.value("acquirable", false) &&
-             entry.value("missing_verified_bytes", std::uint64_t{0}) > 0;
+             entry.contains("missing_verified_bytes") &&
+             entry.at("missing_verified_bytes").is_number_unsigned() &&
+             entry.at("missing_verified_bytes").get<std::uint64_t>() > 0;
     });
     if (!missing)
       continue;
@@ -2648,6 +2650,11 @@ residencyPreparationMs(const NativeJson& providerOffer, const NativeSelectionRol
       *tier = RoleResidencyTier::ASSEMBLED;
     return load;
   }
+  // A complete source still needs cold assembly. Keep source availability
+  // independent of runner/recipe residency and of measured Repo rates.
+  if (missingBytes && best->at("state") == "CANONICAL_ONLY" &&
+      best->contains("missing_verified_bytes") && best->at("missing_verified_bytes") == 0)
+    *missingBytes = 0;
   if (missingBytes && best->at("state") == "ABSENT_ACQUIRABLE" &&
       best->contains("missing_verified_bytes"))
     *missingBytes = jsonUnsigned(best->at("missing_verified_bytes"));
@@ -3698,7 +3705,9 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
       const auto prep = residencyPreparationMs(*offerIt->second, role, choice, manifest,
                                                exactLoaded, &residencyTier, &missingBytes);
       std::optional<double> acquisitionMs;
-      if (missingBytes && repoRates.count(choice.provider))
+      if (missingBytes && *missingBytes == 0)
+        acquisitionMs = 0.0;
+      else if (missingBytes && repoRates.count(choice.provider))
         acquisitionMs = repoRates.at(choice.provider).estimateMs(*missingBytes);
       if (!prep && m_scoreMode == "preparation-and-network")
         makeUnscoreable(result, "PREPARATION_COST_UNKNOWN");
@@ -3893,7 +3902,8 @@ NativeRolePlacementProposalV3 NativeObservationAwarePlacementV4::proposeRolesImp
         if (missingBytes) {
           costRow["missing_verified_bytes"] = *missingBytes;
           costRow["repo_read_ms"] = acquisitionMs ? NativeJson(*acquisitionMs) : NativeJson(nullptr);
-          costRow["repo_rate_source"] = acquisitionMs ? "DATA_FETCH" : "UNKNOWN";
+          costRow["repo_rate_source"] = *missingBytes == 0 ? "LOCAL" :
+            acquisitionMs ? "DATA_FETCH" : "UNKNOWN";
         }
         costRow["wait_ms"] = waitValue;
         costRow["wait_source"] = waitSource.empty() ? NativeJson(nullptr)

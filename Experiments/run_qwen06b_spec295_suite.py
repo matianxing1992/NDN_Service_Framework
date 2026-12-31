@@ -1684,7 +1684,7 @@ def _shared_model_cache(args) -> Path:
     """Return the shared prepared source cache under --source-cache-base.
 
     The host --model-cache is treated as an existing prepared cache: entries
-    with cache-identity.json are hardlinked/copied once into the owned cache
+    with cache-identity.json are hardlinked once into the owned cache
     under --source-cache-base so prepare-native-deployment can reuse them
     without writing to the host cache.
     """
@@ -1692,18 +1692,60 @@ def _shared_model_cache(args) -> Path:
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
     os.chmod(target, 0o700)
     host = Path(args.model_cache)
-    already = any(
-        (entry / "cache-identity.json").is_file()
-        for entry in target.iterdir()
-        if entry.is_dir()
-    )
-    if not already and host.is_dir():
-        for entry in host.iterdir():
-            if entry.is_dir() and (entry / "cache-identity.json").is_file():
-                destination = target / entry.name
-                if not destination.exists():
-                    shutil.copytree(entry, destination, copy_function=os.link)
+    if not host.is_dir():
+        return target
+    for entry in host.iterdir():
+        if entry.is_symlink() or not (entry / "cache-identity.json").is_file():
+            continue
+        destination = target / entry.name
+        if destination.exists():
+            if (destination.is_symlink() or not (destination / "cache-identity.json").is_file() or
+                    (destination / "cache-identity.json").read_bytes() !=
+                    (entry / "cache-identity.json").read_bytes()):
+                raise SuiteError(f"prepared source identity mismatch: {entry.name}")
+            continue
+        shutil.copytree(entry, destination, copy_function=os.link)
     return target
+
+
+def configure_shared_model(deployment: dict, source: Path, views: Path, initial: dict,
+                           *, seed: int) -> dict:
+    """Render local MiniNDN experiment controls. Native Providers own admission and reads."""
+    providers = {a["id"]: a for a in deployment["actors"]
+                 if a["kind"] == "provider" and not a.get("external")}
+    if (deployment["platform"]["kind"] != "minindn" or
+            deployment["requester"].get("model_input", {}).get("mode") not in ("source", "stored")
+            or not providers or set(initial) != providers.keys()):
+        raise SuiteError("shared models require a Repo deployment and each local Provider")
+    prepare = set(initial.values()) == {"prepare"}
+    if not prepare and not set(initial.values()) <= {"K0", "K25", "K75", "K2"}:
+        raise SuiteError("use a separate seed run or establish actual assembled/resident state")
+    source = source.resolve(strict=True)
+    views = views.resolve()
+    if source == views or source in views.parents:
+        raise SuiteError("experiment views must be outside the immutable source")
+    objects = {} if prepare else load_json(source / "source.json")["objects"]
+    # One order per paired scene. A nearest-prefix cut never splits a bundle.
+    order = sorted(objects, key=lambda name: hashlib.sha256(f"{seed}:{name}".encode()).digest())
+    cumulative = [0]
+    for name in order:
+        cumulative.append(cumulative[-1] + objects[name]["bytes"])
+    total = cumulative[-1]
+    summary = {}
+    for actor_id, actor in providers.items():
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", actor_id):
+            raise SuiteError("invalid local Provider id")
+        state = initial[actor_id]
+        percent = {"prepare": 0, "K0": 0, "K25": 25, "K75": 75, "K2": 100}[state]
+        count = min(range(len(cumulative)), key=lambda i: abs(cumulative[i]*100 - total*percent))
+        visible = "all" if state == "K2" else [objects[k]["digest"] for k in order[:count]]
+        view = views / (actor_id + ".json")
+        write_json(view, {"mode": "prepare" if prepare else "shared_verified",
+                          "root": str(source), "visible": visible})
+        actor.setdefault("parameters", {})["experiment-shared-model"] = str(view)
+        summary[actor_id] = {"state": state, "visible_bytes": cumulative[count],
+                             "source_bytes": total, "view_digest": sha256_digest(view.read_bytes())}
+    return summary
 
 
 def run_attempt(run: dict, attempt: int, args, *, base_profile: dict,

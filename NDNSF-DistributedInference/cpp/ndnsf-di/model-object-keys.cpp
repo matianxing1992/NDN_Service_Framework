@@ -1,6 +1,8 @@
 #include "model-object-keys.hpp"
+#include "shared-model-source.hpp"
 
 #include "NativeRequestCatalog.hpp"
+#include "RuntimeTiming.hpp"
 #include "NativeProviderResidencyV4.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalArtifactPublisher.hpp"
@@ -879,7 +881,7 @@ nativePublishStoredModelObjectKeys(
   return result;
 }
 
-std::shared_ptr<const NativeStoredModelObjectKeyLease>
+std::shared_ptr<NativeStoredModelObjectKeyLease>
 nativeInstallModelObjectKeys(ndn_service_framework::ServiceProvider::CollaborationContext& context,
   const NativeSelectionProjectionV3& projection, const std::string& providerBootId,
   std::chrono::steady_clock::time_point deadline,
@@ -1033,11 +1035,13 @@ nativeInstallModelObjectKeys(ndn_service_framework::ServiceProvider::Collaborati
   return {};
 }
 
+namespace {
+
 std::optional<ndn::Buffer>
-nativeFetchAndOpenStoredModelObjectCurrent(
-  ndn_service_framework::ServiceProvider::CollaborationContext& context,
+fetchStoredWire(ndn_service_framework::ServiceProvider::CollaborationContext& context,
   const NativeStoredModelObjectKeyLease& lease, const ndn::Name& name,
-  std::chrono::steady_clock::time_point deadline, bool assemblyRead)
+  std::chrono::steady_clock::time_point deadline,
+  ndn_service_framework::CollaborationTransferMetrics* metrics)
 {
   require(lease.contains(name));
   const auto& object = lease.object(name);
@@ -1046,13 +1050,73 @@ nativeFetchAndOpenStoredModelObjectCurrent(
     object.ciphertextBytes <= (1ULL << 30) + 28);
   const auto expectedSegments = (object.ciphertextBytes + segmentBytes - 1) / segmentBytes;
   require(expectedSegments > 0 && expectedSegments <= (1U << 18));
+  return context.fetchDigestLargeDataCurrent(name, lease.publication().producer,
+    static_cast<std::size_t>(expectedSegments), segmentBytes, object.ciphertextBytes, deadline,
+    lease.forwardingHint(), metrics);
+}
+
+} // namespace
+
+std::uint64_t
+nativeAcquireSharedModelSource(ndn_service_framework::ServiceProvider::CollaborationContext& context,
+  NativeStoredModelObjectKeyLease& lease, const NativeSelectionProjectionV3& projection,
+  NativeSharedModelSource& source)
+{
+  const auto& role = projection.assemblyContract();
+  const auto identity = NativeProviderResidencyIdentityV4{
+    role.artifactDigest, role.modelManifestDigest, role.graphDigest,
+    role.role.empty() ? role.selectedRole : role.role, role.rank, role.backend,
+    role.protectionEpoch, role.deviceSet};
+  const auto deadline = context.assignment().workDeadline;
+  ndn_service_framework::CollaborationTransferMetrics metrics;
+  const bool measure = !lease.observedSourceBoot().empty();
+  return source.acquire(lease, identity.candidateArtifact(),
+    [&](const ndn::Name& name) {
+      metrics = {};
+      const auto wire = fetchStoredWire(context, lease, name, deadline, measure ? &metrics : nullptr);
+      if (!wire)
+        throw std::runtime_error("DI_SHARED_MODEL_DOWNLOAD_FAILED");
+      return std::vector<std::uint8_t>(wire->begin(), wire->end());
+    },
+    [&] {
+      return context.hasCurrentWorkAuthority() && std::chrono::steady_clock::now() < deadline &&
+             (!context.isStreamed() || !context.streamCancelled());
+    },
+    [&](const ndn::Name& name) {
+      const auto& ref = lease.object(name);
+      logRuntimeEvidence("NDNSF_DI_SHARED_MODEL_VERIFIED session=" + context.sessionId() +
+        " digest=" + ref.ciphertextDigest + " bytes=" + std::to_string(ref.ciphertextBytes));
+      if (measure) {
+        context.recordVerifiedFetch(lease.forwardingHint(), lease.observedSourceBoot(),
+          lease.object(name).ciphertextBytes, lease.segmentBytes(name), metrics);
+      }
+    });
+}
+
+std::optional<ndn::Buffer>
+nativeFetchAndOpenStoredModelObjectCurrent(
+  ndn_service_framework::ServiceProvider::CollaborationContext& context,
+  const NativeStoredModelObjectKeyLease& lease, const ndn::Name& name,
+  std::chrono::steady_clock::time_point deadline, bool assemblyRead)
+{
+  if (lease.hasSharedSource()) {
+    if (!context.hasCurrentWorkAuthority() || std::chrono::steady_clock::now() >= deadline ||
+        (context.isStreamed() && context.streamCancelled()))
+      return std::nullopt;
+    const auto& ref = lease.object(name);
+    logRuntimeEvidence("NDNSF_DI_SHARED_MODEL_READ session=" + context.sessionId() +
+      " digest=" + ref.ciphertextDigest + " bytes=" + std::to_string(ref.ciphertextBytes));
+    const auto plaintext = lease.readShared(name);
+    return ndn::Buffer(plaintext.begin(), plaintext.end());
+  }
+  const auto& object = lease.object(name);
+  const auto segmentBytes = lease.segmentBytes(name);
   ndn_service_framework::CollaborationTransferMetrics metrics;
   // A first-window burst is not a sustained object transfer. Exclude per-request
   // decoder reads even when the tokenizer itself spans multiple windows.
   const bool measure = assemblyRead && !lease.observedSourceBoot().empty();
-  const auto ciphertext = context.fetchDigestLargeDataCurrent(name, lease.publication().producer,
-    static_cast<std::size_t>(expectedSegments), segmentBytes, object.ciphertextBytes, deadline,
-    lease.forwardingHint(), measure ? &metrics : nullptr);
+  const auto ciphertext = fetchStoredWire(context, lease, name, deadline,
+                                          measure ? &metrics : nullptr);
   if (!ciphertext || ciphertext->size() != object.ciphertextBytes ||
       nativePlanningDigest(ciphertext->data(), ciphertext->size()) != object.ciphertextDigest)
     return std::nullopt;

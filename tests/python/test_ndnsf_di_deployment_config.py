@@ -2638,6 +2638,40 @@ def minindn_deployment(deployment):
     return base, config
 
 
+def test_minindn_shared_model_keeps_writable_provider_caches_private(ops, minindn_deployment):
+    module = importlib.import_module('_spec217_ops.deployment_config')
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    root, config = minindn_deployment
+    source = root / 'shared'
+    source.mkdir()
+    (source / 'source.json').write_text('{}')
+    providers = [a for a in config['actors'] if a['kind'] == 'provider']
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({a['identity']: 'key.pem' for a in providers}))
+    for actor, visible in zip(providers, [[], 'all']):
+        view = root / (actor['id'] + '.json')
+        view.write_text(json.dumps(dict(mode='shared_verified', root=str(source), visible=visible)))
+        actor['parameters'] = {'experiment-shared-model': str(view), 'selection-provisioned': True,
+                               'selection-offer-key-file': 'key.pem',
+                               'grant-authority-public-key': 'key.pem',
+                               'recipient-key-map': 'recipients.json'}
+    frozen = module.load_deployment(write_config(root, config))
+    caches = []
+    for actor in [a for a in frozen['actors'] if a['kind'] == 'provider']:
+        argv, _ = cluster._native_launch(frozen, actor, root,
+                                         dict(boot_id='a' * 32, configuration_sha256='b' * 64))
+        assert argv[argv.index('--experiment-shared-model') + 1] == str(root / (actor['id'] + '.json'))
+        caches.append(argv[argv.index('--artifact-cache-dir') + 1])
+    assert len(set(caches)) == 2
+    providers[0]['parameters']['cache-compatibility-source-dir'] = str(source)
+    with pytest.raises(ValueError, match='experiment-shared-model'):
+        module.load_deployment(write_config(root, config))
+    del providers[0]['parameters']['cache-compatibility-source-dir']
+    (source / 'source.json').unlink()
+    with pytest.raises(ValueError, match='experiment-shared-model'):
+        module.load_deployment(write_config(root, config))
+
+
 @pytest.mark.parametrize('option', [{}, {'enable-segment-manifest': True},
                                     {'enable-segment-manifest': False},
                                     {'enable-segment-manifest': 'true'}])

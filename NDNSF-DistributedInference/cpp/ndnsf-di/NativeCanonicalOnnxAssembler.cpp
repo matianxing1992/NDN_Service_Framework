@@ -3682,7 +3682,8 @@ prepareNativeCanonicalOnnxRole(
       // Content-addressed material payload cache.  It is role/recipe neutral:
       // any authenticated payload digest selected by this role can be reused.
       std::optional<NativeMaterialFragmentCache> fragmentCache;
-      if (!options.cacheDir.empty())
+      if (!options.cacheDir.empty() && !(projection.storedModelObjectKeyLease &&
+          projection.storedModelObjectKeyLease->hasSharedSource()))
         fragmentCache.emplace(std::filesystem::path(options.cacheDir) / "material");
       const auto appendMaterialPayload = [&] (const std::string& payloadId,
                                               const MaterialObjectReceipt& item,

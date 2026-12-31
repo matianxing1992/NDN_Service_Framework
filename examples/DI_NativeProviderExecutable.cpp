@@ -23,6 +23,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV3.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/shared-model-source.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeStandaloneTokenizer.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeYoloMergeRunner.hpp"
@@ -243,6 +244,7 @@ struct Options
   /** Conservative wait bound per queued item, in milliseconds. */
   int queueWaitBoundMsPerItem = 0;
   std::string cacheCompatibilitySourceDir;
+  std::string sharedModelConfig;
   std::string ggufChatRuntimeConfig;
   // Sealed WAN denoise loop for the DiT role. It is part of the deployment
   // configuration, so a sampled run is reproducible from its configuration
@@ -924,6 +926,9 @@ parseArgs(int argc, char** argv)
         throw std::invalid_argument(arg + " must be a positive integer in MiB");
       options.artifactCacheMaxMiB = parsePositiveInt(value, arg);
     }
+    else if (arg == "--experiment-shared-model") {
+      options.sharedModelConfig = readValue();
+    }
     else if (arg == "--cache-compatibility-source-dir") {
       options.cacheCompatibilitySourceDir = readValue();
     }
@@ -1179,6 +1184,12 @@ parseArgs(int argc, char** argv)
   if (options.allowPreassembledDiagnostic && !options.checkOnly) {
     throw std::invalid_argument(
       "--allow-preassembled-diagnostic is restricted to --check-only");
+  }
+  if (!options.sharedModelConfig.empty() &&
+      (!options.serve || !options.selectionProvisioned ||
+       !std::filesystem::path(options.sharedModelConfig).is_absolute() ||
+       !options.cacheCompatibilitySourceDir.empty())) {
+    throw std::invalid_argument("experimental shared model requires Selection and no source override");
   }
   if (!options.cacheCompatibilitySourceDir.empty()) {
     if (!options.serve)
@@ -1706,7 +1717,7 @@ printUsage(const char* program)
     << "[--tensor-segment-bytes <positive-bytes>] "
     << "[--artifact-cache-entries <positive-count>] "
     << "[--runner-cache-entries <count>] "
-    << "[--cache-compatibility-source-dir <verified-cache-dir>] "
+    << "[--experiment-shared-model <config>] [--cache-compatibility-source-dir <verified-cache-dir>] "
     << "[--gguf-chat-runtime-config <provider-local-json>] "
     << "[--tokenizer-json <path>] "
     << "[--statistics-file <jsonl-path>] [--sample-kv-state-values | --capture-complete-kv-state] "
@@ -1835,6 +1846,20 @@ main(int argc, char** argv)
       ndn_service_framework::validateConfiguredActorName(ndn::Name(options.providerName), "provider");
       ndn_service_framework::validateConfiguredActorName(ndn::Name(options.groupName), "group");
       ndn_service_framework::validateConfiguredActorName(ndn::Name(options.controllerName), "controller");
+    }
+    std::shared_ptr<NativeSharedModelSource> sharedModelSource;
+    if (!options.sharedModelConfig.empty()) {
+      namespace fs = std::filesystem;
+      const auto bytes = fs::file_size(options.sharedModelConfig);
+      if (!bytes || bytes > 512 * 1024)
+        throw std::invalid_argument("invalid experimental model source config size");
+      if (fs::exists(options.artifactCacheDir) && !fs::is_empty(options.artifactCacheDir))
+        throw std::invalid_argument("experimental role cache must start empty");
+      std::ifstream input(options.sharedModelConfig, std::ios::binary);
+      std::string wire(bytes, '\0');
+      if (!input.read(wire.data(), bytes))
+        throw std::invalid_argument("cannot read experimental model source config");
+      sharedModelSource = std::make_shared<NativeSharedModelSource>(nativeParseJson(wire, 4));
     }
     std::optional<NativeJson> kvHandoff;
     if (!options.kvHandoffConfigPath.empty()) {
@@ -2792,7 +2817,8 @@ main(int argc, char** argv)
               charge.deductFrom(sample.resources);
             return sample;
           },
-          [offeredBackend = options.offerBackend, offeredDevices = options.offerDevices,
+          [sharedModelSource, offeredBackend = options.offerBackend,
+           offeredDevices = options.offerDevices,
            weakArtifactCache = std::weak_ptr<ProviderArtifactCache>(artifactCache),
            weakRunnerCache = std::weak_ptr<NativeProviderRunnerReuseCache>(runnerReuseCache),
            weakSessionCache = std::weak_ptr<OnnxRuntimeSessionCache>(sessionCache),
@@ -2810,10 +2836,13 @@ main(int argc, char** argv)
             const auto sessionCache = weakSessionCache.lock();
             const auto plaintextCache = weakPlaintextCache.lock();
             const auto persistentIndex = weakPersistentRecipeIndex.lock();
-            return queryNativeProviderResidencyOwnersV4(
+            auto snapshot = queryNativeProviderResidencyOwnersV4(
               candidateArtifacts, processEpoch, capturedAtMs, expiresAtMs,
               artifactCache.get(), runnerCache.get(), sessionCache.get(),
               plaintextCache.get(), persistentIndex.get(), offeredBackend, offeredDevices);
+            if (sharedModelSource)
+              sharedModelSource->apply(snapshot);
+            return snapshot;
           },
           [weakProvider = std::weak_ptr<ndn_service_framework::ServiceProvider>(provider),
            localProvider = options.providerName, providerBootId](
@@ -3061,6 +3090,7 @@ main(int argc, char** argv)
       };
       auto installTask =
         [options,
+         sharedModelSource,
          shareCompletions,
          withdrawalDrainTimeout,
          statisticsOutput,
@@ -3165,6 +3195,7 @@ main(int argc, char** argv)
               factory, artifactCache, sessionCache);
             config.localProviderName = options.providerName;
             config.providerBootId = providerBootId;
+            config.sharedModelSource = sharedModelSource;
             config.protectedResidentAuthority = protectedResidentAuthority;
             if (runnerReuseCache) {
               config.runnerReuseLookup =
