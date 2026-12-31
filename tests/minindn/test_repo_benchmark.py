@@ -528,3 +528,84 @@ def test_stored_model_after_provider_restart() -> None:
         assert cost["provider"] == provider and cost["residency_tier"] == tier
         assert not cost.get("missing_verified_bytes") and cost.get("repo_read_ms") is None
         assert not any(f"target={repo} " in l and "PROBE_GRANT_DISPATCH " in l for l in records)
+
+
+def test_shared_source_after_repo_interruption() -> None:
+    """Check a single cold receiver across an interrupted download and a fresh cold/warm boot."""
+    location = os.environ.get("NDNSF_DI_REPO_RECOVERY_EVIDENCE")
+    if not location:
+        pytest.skip("set NDNSF_DI_REPO_RECOVERY_EVIDENCE to a JSON file with pause and boot paths")
+    record = json.loads(Path(location).read_text())
+    first, second = (Path(record[key]) for key in ("interrupted", "restored"))
+    pause = record["pause"]
+    assert pause["boot"] == first.name != second.name and pause["stopped"]
+    assert pause["stop"] < pause["resume"]
+    configs = []
+    for folder in (first, second):
+        operation = json.loads((folder / "operation.json").read_text())
+        assert operation["boot_id"] == folder.name
+        repo, = (r for r in operation["launches"] if r["kind"] == "repo")
+        if folder == first:
+            assert repo["proof"]["pid"] == pause["pid"]
+        for owner in (operation, operation["facility"]):
+            assert owner["cleanup"] and all(not r["forced"] and r["status"] == "ZERO"
+                                            for r in owner["cleanup"])
+        config = json.loads((folder / "configuration.json").read_text())
+        configs.append(config)
+    for key in ("model", "platform", "network", "release"):
+        assert configs[0][key] == configs[1][key]
+    for key in ("model_input", "request", "catalog"):
+        assert configs[0]["requester"][key] == configs[1]["requester"][key]
+    assert configs[0]["requester"]["turns"][0] == configs[1]["requester"]["turns"][0]
+
+    failed, = _rows(first, "requester-statistics.jsonl")
+    cold, warm = _rows(second, "requester-statistics.jsonl")
+    assert failed["status"] == "failed" and not failed["responseStatus"] and failed["error"]
+    for row in (cold, warm):
+        assert row["status"] == "executed" and row["responseStatus"] and row["leaseDrainConfirmed"]
+    assert len({r["requestId"] for r in (failed, cold, warm)}) == 3
+
+    def events(folder, request, name):
+        field = "requestId" if name == "READY" else "session"
+        for line in (folder / "provider-0.log").read_text().splitlines():
+            if f" NDNSF_DI_SHARED_MODEL_{name} " in line:
+                fields = dict(v.split("=", 1) for v in line.split() if "=" in v)
+                if fields[field] == request["requestId"]:
+                    yield fields
+
+    def objects(folder, request, name):
+        items = {}
+        for fields in events(folder, request, name):
+            key, size = fields["digest"], int(fields["bytes"])
+            assert size > 0 and (name != "VERIFIED" or key not in items)
+            assert items.setdefault(key, size) == size
+        return items
+
+    partial = objects(first, failed, "VERIFIED")
+    assert len(partial) >= pause["objects"] > 0
+    assert not list(events(first, failed, "READY")) and not objects(first, failed, "READ")
+    interrupted = (first / "provider-0.log").read_text()
+    assert "stage=RUNNER_READY" not in interrupted
+    assert "DI_SHARED_MODEL_DOWNLOAD_FAILED" in interrupted
+    assert any("NDNSF_DI_PROBE_REFRESH " in line and "status=unavailable " in line
+               and pause["stop"] < float(line.split()[0]) * 1e9 < pause["resume"]
+               for line in (first / "requester.log").read_text().splitlines())
+    acquired = objects(second, cold, "VERIFIED")
+    assert partial.items() < acquired.items()
+    assert acquired == objects(second, cold, "READ")
+    ready, = events(second, cold, "READY")
+    assert int(ready["verifiedBytes"]) == sum(acquired.values())
+    reused, = events(second, warm, "READY")
+    assert int(reused["verifiedBytes"]) == 0 and not objects(second, warm, "VERIFIED")
+    for folder, request in ((first, failed), (second, cold), (second, warm)):
+        decision, = (json.loads(line.split("decisionJson=", 1)[1])
+                     for line in (folder / "requester.log").read_text().splitlines()
+                     if "PLACEMENT_DECISION " in line and f"requestId={request['requestId']} " in line)
+        assert decision["status"] == "SCORED"
+        cost, = decision["role_costs"]
+        assert cost.get("repo_read_ms") is None
+        if request is warm:
+            assert cost["residency_tier"] == "EXACT_LOADED" and not cost.get("missing_verified_bytes")
+        else:
+            assert cost["residency_tier"] == "COLD" and cost["repo_rate_source"] == "UNKNOWN"
+            assert cost["missing_verified_bytes"] == sum(acquired.values())
