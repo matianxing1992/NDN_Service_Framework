@@ -12269,18 +12269,49 @@ namespace ndn_service_framework
             removeName(call.largeResponseReferenceProvidersInFlight, provider);
             handleDecryptedResponse(id, provider, resolved, true);
         };
-        const auto fail = [finish](const auto&...) { finish(nullptr, "result unavailable"); };
         const auto lifetime = ndn::time::milliseconds(std::min<uint64_t>(4000, remaining));
-        ndn::Interest interest(binding.inputDataName);
-        interest.setCanBePrefix(false).setMustBeFresh(true).setInterestLifetime(lifetime);
-        owner->deadline = m_scheduler.schedule(lifetime, [fail] { fail(); });
-        owner->exact = m_face.expressInterest(interest,
-            [weak, verifier = validator, finish, fail](const ndn::Interest&, const ndn::Data& packet) {
-                if (weak.expired())
-                    return;
-                verifier->validate(packet,
-                    [finish, verifier](const ndn::Data& data) { finish(&data, {}); }, fail);
-            }, fail, fail);
+        owner->fetchDeadline = std::chrono::steady_clock::now() +
+                               std::chrono::milliseconds(lifetime.count());
+        const auto fail = [finish, id](const char* reason) {
+            NDN_LOG_WARN("NDNSF_RESULT_FETCH_FAILED requestId=" << id << " reason=" << reason);
+            finish(nullptr, "result unavailable");
+        };
+        owner->deadline = m_scheduler.schedule(lifetime, [fail] { fail("deadline"); });
+        // Retry only a missing immutable result or index. Keep a single pending
+        // Interest and the original deadline, including time spent in validation.
+        const auto send = [this, weak, verifier = validator, finish, fail, name = binding.inputDataName]
+            (const auto& again, unsigned attempt) -> void {
+            const auto active = weak.lock();
+            if (!active || active->terminal)
+                return;
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(
+                active->fetchDeadline - std::chrono::steady_clock::now());
+            if (left.count() <= 0)
+                return fail("deadline");
+            const bool last = attempt == 2;
+            const auto wait = last ? left : std::min(left, std::chrono::milliseconds(500 << attempt));
+            ndn::Interest interest(name);
+            interest.setCanBePrefix(false).setMustBeFresh(true)
+                    .setInterestLifetime(ndn::time::milliseconds(wait.count()));
+            active->exact = m_face.expressInterest(interest,
+                [weak, verifier, finish, fail](const ndn::Interest&, const ndn::Data& packet) {
+                    const auto current = weak.lock();
+                    if (!current || current->terminal)
+                        return;
+                    verifier->validate(packet,
+                        [finish, verifier](const ndn::Data& data) { finish(&data, {}); },
+                        [fail](const auto&, const auto&) { fail("validation"); });
+                },
+                [fail](const auto&, const auto&) { fail("nack"); },
+                [again, attempt, last, fail](const ndn::Interest& expired) {
+                    if (last)
+                        return fail("timeout");
+                    NDN_LOG_DEBUG("NDNSF_RESULT_RETRY name=" << expired.getName()
+                                  << " attempt=" << attempt + 2);
+                    again(again, attempt + 1);
+                });
+        };
+        send(send, 0);
         return true;
     }
 
