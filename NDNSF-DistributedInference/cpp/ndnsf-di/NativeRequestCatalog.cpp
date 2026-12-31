@@ -519,7 +519,7 @@ public:
   /** All units of the stage advertise the largest resolved rank requirement. */
   std::uint64_t
   rankBytes(const qwen::QwenTpShape& shape, std::uint64_t begin, std::uint64_t end,
-            const std::vector<std::uint64_t>& weights) const
+            const std::vector<qwen::QwenTpRankRange>& ranges) const
   {
     const auto stage = bytes(begin, end);
     if (m_sliced.empty()) return stage;
@@ -528,7 +528,7 @@ public:
     const auto ffn = m_sliced[end].ffn - m_sliced[begin].ffn;
     const auto fixed = stage - kv - linear - ffn;
     std::uint64_t largest = 0;
-    for (const auto& r : qwen::resolveQwenTpRankRanges(shape, weights, !shape.linear.layers.empty())) {
+    for (const auto& r : ranges) {
       auto rank = fixed + nativeFfnSliceBytes(ffn, shape.ffn, r.ffnEnd - r.ffnBegin);
       if (kv)
         rank += nativeFfnSliceBytes(kv, shape.kvHeads, r.kvEnd - r.kvBegin);
@@ -2306,16 +2306,23 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       -> std::optional<NativeRoleResourceRequirement> {
         auto stageReq = baseResources;
         const std::uint64_t span = finish - begin;
-        const auto largest = *std::max_element(weights.begin(), weights.end());
-        std::uint64_t sum = 0;
-        for (const auto weight : weights) {
-          if (weight > UINT64_MAX - sum) return std::nullopt;
-          sum += weight;
+        const auto ranges = qwen::resolveQwenTpRankRanges(
+          shape, weights, !shape.linear.layers.empty());
+        if (stageReq.kvBytes) {
+          // Attention and recurrent state follow the resolved head groups. Either axis
+          // can own the largest share after rounding to whole groups.
+          const auto bytes = scaleUp(*stageReq.kvBytes, span, totalLayers);
+          std::uint64_t largest = 0;
+          for (const auto& r : ranges) {
+            largest = std::max(largest, scaleUp(bytes, r.kvEnd - r.kvBegin, shape.kvHeads));
+            if (r.linearEnd > r.linearBegin)
+              largest = std::max(largest, scaleUp(bytes, r.linearEnd - r.linearBegin,
+                                                   shape.linear.keyHeads));
+          }
+          stageReq.kvBytes = largest;
         }
-        if (stageReq.kvBytes)
-          stageReq.kvBytes = scaleUp(scaleUp(*stageReq.kvBytes, span, totalLayers), largest, sum);
         if (stageReq.weightBytes && *stageReq.weightBytes > 0) {
-          const auto rank = pipeline->rankBytes(shape, begin, finish, weights);
+          const auto rank = pipeline->rankBytes(shape, begin, finish, ranges);
           if (rank > *stageReq.weightBytes) return std::nullopt;
           stageReq.weightBytes = std::max<std::uint64_t>(1, rank);
         }

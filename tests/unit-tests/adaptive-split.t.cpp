@@ -390,6 +390,30 @@ BOOST_AUTO_TEST_CASE(MaterializesTensorParallelRanksWithDistinctArtifacts)
   BOOST_CHECK_EQUAL(artifacts.size(), 2U);
 }
 
+BOOST_AUTO_TEST_CASE(TensorStateBudgetUsesResolvedHeads)
+{
+  auto fixture = makeFixture();
+  auto& profiles = fixture.configuration["splitter"]["resources_by_role"];
+  profiles.at("/LLM/Pipeline/Stage/0")["kv_bytes"] = 12000;
+  const auto loaded = NativeRequestCatalog::load(nativeCanonicalJson(fixture.configuration),
+                                                 fixture.source, fixture.control);
+  // The two KV heads cannot be split in thirds. Both ranks own exactly one.
+  const auto layout = jointLayout({{0, 2}, {2, 4}}, {2, 1},
+    {NativeJson::array({1, 2}), NativeJson::array()});
+  const auto materialized = loaded.dynamicLayoutMaterializer(
+    NativeDynamicLayoutRequest{layout, 2}, requestControl());
+  BOOST_REQUIRE(materialized);
+  const auto& profile = loaded.jointLayerProfile;
+  const auto rank = profile.tensorMemory(0, 2, {1, 2});
+  for (const auto& role : materialized->roles) {
+    const auto& req = materialized->candidate.requirementsByRole.at(role.selectedRole);
+    BOOST_REQUIRE(req.kvBytes);
+    BOOST_CHECK_EQUAL(*req.kvBytes, role.layerBegin == 0 ? 3000U : 6000U);
+    if (role.layerBegin == 0)
+      BOOST_CHECK_EQUAL(*req.estimatedPeakGpuMemoryBytes(), rank.peakBytes);
+  }
+}
+
 BOOST_AUTO_TEST_CASE(TensorSearchAndAdmissionReserveTheStageBeforeSlicing)
 {
   constexpr auto mib = 1ULL << 20;

@@ -1313,6 +1313,45 @@ def test_complete_simulation_graph_is_distinct_from_probed_edges(fault):
         analysis._check_training_network(scene)
 
 
+def test_mixed_attention_profile_reserves_longest_independent_turn():
+    import run_qwen06b_spec295_suite as suite
+    from types import SimpleNamespace
+
+    base, _, catalog, options, recipe = suite.model_inputs(SimpleNamespace(model_dir=None))
+    split = catalog["splitter"]
+    role, = split["roles"]
+    split["resources_by_role"][role]["kv_bytes"] = 1
+    recipe["modelContract"] = dict(
+        layer_types=["linear_attention", "full_attention"] * 14,
+        linear_num_key_heads=2, linear_key_head_dim=4, linear_num_value_heads=4,
+        linear_value_head_dim=8, linear_conv_kernel_dim=4, num_key_value_heads=2,
+        head_dim=8, max_position_embeddings=128)
+    provider = dict(cpu_threads=1, cpu_millicores=1000, host_memory_gib=8,
+                    staging_gib=16, worker_count=1, disk_media="nvme")
+    link = dict(bandwidth_mbps=1000, delay_us=50, jitter_us=0, loss_percent=0)
+    scenario = dict(scenario_id="mixed", suite="R14", providers=[provider] * 2,
+                    topology=dict(link=link, providers=2, kind="star"),
+                    workload=dict(input_tokens=2, generated_tokens=2, expected_turns=2),
+                    placement=dict(expected_turns=2, queue_wait_bound_ms_per_item=200))
+
+    def reserve(capacity=None):
+        _, files, _ = suite.build_profile(
+            scenario, "spec295-joint", "mixed", base_profile=base, full_catalog=catalog,
+            generation_options=options, recipe=recipe, calibration_bytes=b"", adaptive=True,
+            score_mode="network-only", context_capacity=capacity)
+        return json.loads(files["catalog.json"])["splitter"]["resources_by_role"][role]["kv_bytes"]
+
+    # Fixed state is a 48 x 3 convolution history plus a 32 x 4 recurrent matrix.
+    assert reserve() == 28 * (48 * 3 + 32 * 4) * 4
+    assert reserve(128) == 28 * 2 * 2 * 128 * 8 * 4
+    assert split["resources_by_role"][role]["kv_bytes"] == 1
+    for bad in (3, 129, 8.5, True):
+        with pytest.raises(suite.ProfileError, match="context"):
+            reserve(bad)
+    split["resources_by_role"][role]["kv_bytes"] = 1 << 26
+    assert reserve(128) == 1 << 26
+
+
 def test_ten_provider_star_profile_preserves_all_egress_directions():
     import run_qwen06b_spec295_suite as suite
     from types import SimpleNamespace

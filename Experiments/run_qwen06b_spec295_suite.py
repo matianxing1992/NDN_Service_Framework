@@ -824,6 +824,7 @@ def build_profile(
     prefix: Path | None = None,
     use_native: bool = False,
     base_pp_budgets: dict | None = None,
+    context_capacity: int | None = None,
 ) -> tuple[dict, dict, list]:
     """Build one per-run local profile and its artifacts in memory.
 
@@ -874,6 +875,23 @@ def build_profile(
         splitter = catalog["splitter"]
         splitter["adaptive"] = True
         splitter["layer_resource_profile"] = copy.deepcopy(material_profile or QWEN06B_LAYER_RESOURCE_PROFILE)
+        contract = recipe.get("modelContract", {})
+        if "linear_attention" in contract.get("layer_types", []):
+            from qwen_catalog_layout import hybrid_state_bytes_by_layer
+
+            needed = workload["input_tokens"] + workload["generated_tokens"]
+            capacity = needed if context_capacity is None else context_capacity
+            if (type(capacity) is not int or not needed <= capacity <= contract["max_position_embeddings"]
+                    or len(contract["layer_types"]) != layers):
+                raise ProfileError("invalid mixed-attention context or layer count")
+            # The adaptive splitter prorates the whole-model budget by layer count.
+            # Cover even a short stage consisting only of the largest state type.
+            state = hybrid_state_bytes_by_layer(contract, capacity)
+            role, = splitter["roles"]
+            resource = splitter["resources_by_role"][role]
+            resource["kv_bytes"] = max(resource["kv_bytes"], layers * max(state))
+            notes.append(f"mixed-attention context={capacity} state_bytes={sum(state)} "
+                         f"adaptive_budget={resource['kv_bytes']}")
         max_assembled = (catalog["recipe"]["max_assembled_bytes"] if material_profile
                          else FULL_MAX_ASSEMBLED_BYTES)
         if max_assembled_override is not None:
