@@ -1982,7 +1982,8 @@ requirePlacementProbeKeys(const NativeJson& value,
                           std::initializer_list<const char*> expected)
 {
   const auto hintFields = value.is_object() && value.contains("peer_boot_epochs") ? 1 : 0;
-  if (!value.is_object() || value.size() != expected.size() + hintFields) {
+  const auto profileFields = value.contains("train_profile_digest") ? 1 : 0;
+  if (!value.is_object() || value.size() != expected.size() + hintFields + profileFields) {
     throw std::invalid_argument("placement probe request has wrong fields");
   }
   for (const auto* field : expected) {
@@ -2108,18 +2109,15 @@ placementProbeObservationJson(
       {"data_name", sample.dataName.toUri()},
       {"target_signature_validated", sample.targetSignatureValidated}};
   }
-  NativeJson probeRtt = NativeJson::array();
-  for (const auto value : sample.probeRttMs)
-    probeRtt.push_back(value);
-  NativeJson interestGaps = NativeJson::array();
-  for (const auto value : sample.probeInterestGapsMs)
-    interestGaps.push_back(value);
-  NativeJson dataArrivalGaps = NativeJson::array();
-  for (const auto value : sample.probeDataArrivalGapsMs)
-    dataArrivalGaps.push_back(value);
-  NativeJson probeWireBytes = NativeJson::array();
-  for (const auto value : sample.probeDataWireBytes)
-    probeWireBytes.push_back(value);
+  const auto count = sample.receivedSegments;
+  if (count < 2 || count > sample.probeRttMs.size())
+    throw std::invalid_argument("placement probe train size is invalid");
+  const auto prefix = [] (const auto& values, std::size_t size) {
+    auto array = NativeJson::array();
+    for (std::size_t i = 0; i < size; ++i)
+      array.push_back(values[i]);
+    return array;
+  };
   NativeJson result{
     {"observer", sample.providerName.toUri()},
     {"target", sample.peerName.toUri()},
@@ -2135,10 +2133,10 @@ placementProbeObservationJson(
     {"probe_profile_validated", sample.probeSignatureValid},
     {"received_segments", sample.receivedSegments},
     {"sent_segments", sample.probeSegmentsSent},
-    {"probe_rtt_ms", std::move(probeRtt)},
-    {"probe_interest_gaps_ms", std::move(interestGaps)},
-    {"probe_data_arrival_gaps_ms", std::move(dataArrivalGaps)},
-    {"probe_data_wire_bytes", std::move(probeWireBytes)},
+    {"probe_rtt_ms", prefix(sample.probeRttMs, count)},
+    {"probe_interest_gaps_ms", prefix(sample.probeInterestGapsMs, count - 1)},
+    {"probe_data_arrival_gaps_ms", prefix(sample.probeDataArrivalGapsMs, count - 1)},
+    {"probe_data_wire_bytes", prefix(sample.probeDataWireBytes, count)},
     {"profile_digest", sample.probeProfileDigest}};
   result.update(nativeProbeTrainRateMetadataV4(sample));
   return result;
@@ -2167,10 +2165,13 @@ isUsablePlacementProbeRow(
   }
   if (sample.kind ==
       ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeGoodput) {
+    using namespace ndn_service_framework;
+    const auto shape = networkProbeShape(sample.probeProfileDigest == NETWORK_PROBE_SHORT_PROFILE_DIGEST ?
+      NetworkProbeTrain::SHORT : NetworkProbeTrain::WARMED);
     return sample.probeComplete && sample.targetSignatureValidated &&
-           sample.probeSegmentsSent == ndn_service_framework::NETWORK_PROBE_WARMED_SEGMENTS &&
-           sample.receivedSegments == ndn_service_framework::NETWORK_PROBE_WARMED_SEGMENTS && sample.payloadBytes > 0 &&
-           !sample.probeProfileDigest.empty() && std::isfinite(sample.goodputMbps) &&
+           sample.probeSegmentsSent == shape.segments && sample.receivedSegments == shape.segments &&
+           sample.probeProfileDigest == shape.digest && sample.payloadBytes > 0 &&
+           std::isfinite(sample.goodputMbps) &&
            sample.goodputMbps > 0 && std::isfinite(sample.elapsedMs) &&
            sample.elapsedMs > 0;
   }
@@ -2777,9 +2778,18 @@ makeNativePlacementMeasurementTargetedHandler(ServiceProvider& provider)
         }
       }
 
-      const auto expectedScope = placementProbeScopeIdentity(
+      auto expectedScope = placementProbeScopeIdentity(
         requestId, attempt, requester, observer, service, roster, rosterDigest,
         rttPairs, goodputEdges, deadlineMs, intentNonce);
+      auto train = ndn_service_framework::NetworkProbeTrain::WARMED;
+      if (decoded.contains("train_profile_digest")) {
+        const auto digest = readPlacementProbeString(decoded, "train_profile_digest");
+        if (digest != ndn_service_framework::NETWORK_PROBE_SHORT_PROFILE_DIGEST ||
+            goodputEdges.empty() || action == "cache")
+          throw std::invalid_argument("unsupported placement train profile");
+        train = ndn_service_framework::NetworkProbeTrain::SHORT;
+        expectedScope["train_profile_digest"] = digest;
+      }
       if (nativePlanningDigest(nativeCanonicalJson(expectedScope)) != scopeDigest) {
         throw std::invalid_argument("placement probe scope digest mismatch");
       }
@@ -2898,7 +2908,7 @@ makeNativePlacementMeasurementTargetedHandler(ServiceProvider& provider)
                 edges.push_back({ndn::Name(edge.first), ndn::Name(edge.second)});
               }
               return edges;
-            }(), probeDeadline);
+            }(), probeDeadline, train);
       };
       if (!authorizeScope()) {
         fail("placement probe scope rejected");

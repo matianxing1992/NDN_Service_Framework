@@ -79,6 +79,9 @@ NetworkTelemetryStore::update(const NetworkTelemetryKey& key,
        sample.dataName.toUri().size() > 512)) {
     return;
   }
+  const auto shape = networkProbeShape(
+    sample.probeProfileDigest == NETWORK_PROBE_SHORT_PROFILE_DIGEST ?
+      NetworkProbeTrain::SHORT : NetworkProbeTrain::WARMED);
   if (sample.kind == NetworkTelemetrySampleKind::ActiveProbeGoodput &&
       sample.probeSourceTimingValidated &&
       std::any_of(sample.probeSourceSendGapsMs.begin(),
@@ -95,19 +98,21 @@ NetworkTelemetryStore::update(const NetworkTelemetryKey& key,
        sample.peerBootEpoch.size() > 128 || sample.payloadBytes == 0 ||
        sample.wireBytes < sample.payloadBytes || sample.elapsedMs <= 0.0 ||
        sample.firstByteMs < 0.0 || sample.firstByteMs > sample.elapsedMs ||
-        sample.receivedSegments != NETWORK_PROBE_WARMED_SEGMENTS ||
+       sample.receivedSegments != shape.segments ||
        sample.probeSegmentsSent != sample.receivedSegments ||
        !sample.probeComplete || sample.probeProfileDigest.size() != 71 ||
        sample.probeProfileDigest.compare(0, 7, "sha256:") != 0 ||
        (sample.probeSignatureValid &&
-        (std::any_of(sample.probeRttMs.begin(), sample.probeRttMs.end(),
+        (std::any_of(sample.probeRttMs.begin(), sample.probeRttMs.begin() + shape.segments,
                    [] (double value) { return !std::isfinite(value) || value <= 0.0; }) ||
-         std::any_of(sample.probeInterestGapsMs.begin(), sample.probeInterestGapsMs.end(),
+         std::any_of(sample.probeInterestGapsMs.begin(),
+                     sample.probeInterestGapsMs.begin() + shape.segments - 1,
                    [] (double value) { return !std::isfinite(value) || value <= 0.0; }) ||
          std::any_of(sample.probeDataArrivalGapsMs.begin(),
-                     sample.probeDataArrivalGapsMs.end(),
+                     sample.probeDataArrivalGapsMs.begin() + shape.segments - 1,
                      [] (double value) { return !std::isfinite(value) || value <= 0.0; }) ||
-         std::any_of(sample.probeDataWireBytes.begin(), sample.probeDataWireBytes.end(),
+         std::any_of(sample.probeDataWireBytes.begin(),
+                     sample.probeDataWireBytes.begin() + shape.segments,
                      [] (size_t value) { return value == 0; }))))) {
     return;
   }
@@ -478,7 +483,7 @@ NetworkTelemetryStore::authorizeActiveProbeRequest(
   const std::vector<NetworkTelemetryDataEdge>& allowedRttPairs,
   const std::vector<NetworkTelemetryDataEdge>& allowedGoodputEdges,
   std::chrono::steady_clock::time_point expiresAt,
-  std::shared_ptr<std::atomic<bool>> registrationCancelled)
+  std::shared_ptr<std::atomic<bool>> registrationCancelled, NetworkProbeTrain train)
 {
   constexpr size_t MAX_AUTHORIZED_CANDIDATES = 17;
   constexpr size_t MAX_AUTHORIZED_RTT_PAIRS = 16;
@@ -563,7 +568,7 @@ NetworkTelemetryStore::authorizeActiveProbeRequest(
   if (existing != m_activeProbeAuthorizations.end()) {
     // A replay can reuse the original authorization, but cannot broaden its
     // roster, renew its lifetime, or reopen a completed/cancelled collection.
-    return !existing->second.collectionClosed &&
+    return existing->second.train == train && !existing->second.collectionClosed &&
            !authorizationCancelled(existing->second) &&
            existing->second.candidateProviders == canonicalCandidates &&
            existing->second.allowedRttPairs.size() == canonicalRttPairs.size() &&
@@ -592,6 +597,7 @@ NetworkTelemetryStore::authorizeActiveProbeRequest(
   ActiveProbeAuthorization authorization;
   authorization.candidateProviders = std::move(canonicalCandidates);
   authorization.allowedRttPairs = std::move(canonicalRttPairs);
+  authorization.train = train;
   authorization.allowedGoodputEdges = std::move(canonicalEdges);
   authorization.expiresAt = expiresAt;
   authorization.registrationCancelled = std::move(registrationCancelled);
@@ -613,6 +619,18 @@ NetworkTelemetryStore::activeProbeScopeDeadline(
       authorizationCancelled(it->second))
     return std::nullopt;
   return it->second.expiresAt;
+}
+
+std::optional<NetworkProbeShape>
+NetworkTelemetryStore::activeProbeShape(const std::string& requestScopeDigest) const
+{
+  std::lock_guard<std::mutex> lock(m_activeProbeAuthorizationMutex);
+  const auto it = m_activeProbeAuthorizations.find(requestScopeDigest);
+  if (it == m_activeProbeAuthorizations.end() ||
+      it->second.expiresAt <= std::chrono::steady_clock::now() ||
+      authorizationCancelled(it->second))
+    return std::nullopt;
+  return networkProbeShape(it->second.train);
 }
 
 bool
@@ -723,7 +741,7 @@ NetworkTelemetryStore::acceptActiveProbeGoodputSegment(
   if (requestScopeDigest.empty() || requestScopeDigest.size() > 128 ||
       sourceProvider.empty() || destinationProvider.empty() ||
       sourceProvider == destinationProvider || runNonce.empty() ||
-      runNonce.size() > 20 || segmentCount != MAX_ACTIVE_GOODPUT_SEGMENTS ||
+      runNonce.size() > 20 || segmentCount > MAX_ACTIVE_GOODPUT_SEGMENTS ||
       segment >= segmentCount) {
     return false;
   }
@@ -742,6 +760,8 @@ NetworkTelemetryStore::acceptActiveProbeGoodputSegment(
     return false;
   }
 
+  if (segmentCount != networkProbeShape(authorization->second.train).segments)
+    return false;
   auto train = authorization->second.receivedGoodputTrains.find(edge);
   if (train == authorization->second.receivedGoodputTrains.end()) {
     train = authorization->second.receivedGoodputTrains.emplace(

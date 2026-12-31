@@ -208,7 +208,12 @@ public:
     const std::vector<NetworkTelemetryDataEdge>& allowedRttPairs,
     const std::vector<NetworkTelemetryDataEdge>& allowedGoodputEdges,
     std::chrono::steady_clock::time_point expiresAt,
-    std::shared_ptr<std::atomic<bool>> registrationCancelled = {});
+    std::shared_ptr<std::atomic<bool>> registrationCancelled = {},
+    NetworkProbeTrain train = NetworkProbeTrain::WARMED);
+
+  /** Return the original authorized shape for a live scope. */
+  std::optional<NetworkProbeShape>
+  activeProbeShape(const std::string& requestScopeDigest) const;
 
   /** Original authorization expiry, absent when expired or registration closed. */
   std::optional<std::chrono::steady_clock::time_point>
@@ -302,6 +307,7 @@ private:
     std::map<NetworkTelemetryDataEdge, GoodputTrain> receivedGoodputTrains;
     std::chrono::steady_clock::time_point expiresAt;
     std::shared_ptr<std::atomic<bool>> registrationCancelled;
+    NetworkProbeTrain train = NetworkProbeTrain::WARMED;
     bool collectionClosed = false;
   };
 

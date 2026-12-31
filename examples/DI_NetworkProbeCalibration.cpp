@@ -118,6 +118,7 @@ NativeJson invoke(ndn::Face& face, ServiceUser& user, const std::string& target,
     throw std::runtime_error("targeted invocation timed out");
   if (!ndnsf::di::probe_calibration::hasAuthenticatedSigner(*response, target))
     throw std::runtime_error("targeted response signer mismatch");
+  std::cout << "NDNSF_PROBE_RESPONSE_SIGNER " << response->getSignerCertificate() << std::endl;
   if (!response->getStatus())
     throw std::runtime_error("targeted invocation rejected remotely: " + response->getErrorInfo());
   const auto result = response->getPayload();
@@ -165,6 +166,11 @@ NativeJson measure(ndn::Face& face, ServiceUser& user, const NativeJson& config,
     {"roster_digest", nativePlanningDigest(nativeCanonicalJson(roster))},
     {"rtt_pairs", rttPairs}, {"goodput_edges", edges},
     {"deadline_ms", deadlineMs}, {"intent_nonce", nonce}};
+  const auto train = config.value("train_profile", "warmed");
+  if (train == "short")
+    scope["train_profile_digest"] = NETWORK_PROBE_SHORT_PROFILE_DIGEST;
+  else if (train != "warmed")
+    throw std::runtime_error("unknown calibration train profile");
   const auto digest = nativePlanningDigest(nativeCanonicalJson(scope));
   auto request = scope;
   request["schema"] = "ndnsf-di-placement-probe-request-v1";
@@ -243,6 +249,14 @@ NativeJson recordFromResponse(const NativeJson& result, const NativeJson& reques
     {"status", "UNKNOWN"}, {"reason", "MISSING_TRAIN"}, {"rtt_ms", nullptr},
     {"goodput_mbps", nullptr}, {"wire_equivalent_mbps", nullptr},
     {"response", result}};
+  const auto train = request.contains("train_profile_digest") ?
+    NetworkProbeTrain::SHORT : NetworkProbeTrain::WARMED;
+  const auto shape = networkProbeShape(train);
+  if (request.contains("train_profile_digest") && request.at("train_profile_digest") != shape.digest)
+    throw std::runtime_error("unsupported calibration train digest");
+  const auto first = train == NetworkProbeTrain::SHORT ? 0U : NETWORK_PROBE_WARMED_START;
+  const auto measuredCount = train == NetworkProbeTrain::SHORT ?
+    2U : NETWORK_PROBE_WARMED_MEASURED_SEGMENTS;
   bool sawRtt = false;
   bool sawTrain = false;
   for (const auto& row : result.at("observations")) {
@@ -263,17 +277,21 @@ NativeJson recordFromResponse(const NativeJson& result, const NativeJson& reques
       continue;
     }
     if (row.at("kind") != "active_probe_goodput" || sawTrain ||
-        row.at("train_complete") != true || row.at("sent_segments") != NETWORK_PROBE_WARMED_SEGMENTS ||
-        row.at("received_segments") != NETWORK_PROBE_WARMED_SEGMENTS ||
-        row.at("profile_digest") != NETWORK_PROBE_TRAIN_PROFILE_DIGEST ||
-        row.at("probe_data_arrival_gaps_ms").size() != NETWORK_PROBE_WARMED_SEGMENTS - 1 ||
-        row.at("probe_source_send_gaps_ms").size() != NETWORK_PROBE_WARMED_SEGMENTS - 2 ||
-        row.at("probe_data_wire_bytes").size() != NETWORK_PROBE_WARMED_SEGMENTS)
+        row.at("train_complete") != true || row.at("sent_segments") != shape.segments ||
+        row.at("received_segments") != shape.segments ||
+        row.at("profile_digest") != shape.digest ||
+        row.at("probe_data_arrival_gaps_ms").size() != shape.segments - 1 ||
+        row.at("probe_source_send_gaps_ms").size() != shape.segments - 2 ||
+        row.at("probe_data_wire_bytes").size() != shape.segments)
       throw std::runtime_error("invalid dedicated train observation");
     sawTrain = true;
-    const auto arrival = row.at("probe_data_arrival_gaps_ms").get<NetworkProbeArrivalGaps>();
-    const auto sent = row.at("probe_source_send_gaps_ms").get<NetworkProbeSourceGaps>();
-    const auto wireSizes = row.at("probe_data_wire_bytes").get<NetworkProbeWireSizes>();
+    NetworkProbeArrivalGaps arrival{};
+    NetworkProbeSourceGaps sent{};
+    for (std::size_t i = 0; i + 1 < shape.segments; ++i)
+      arrival[i] = row.at("probe_data_arrival_gaps_ms").at(i).get<double>();
+    for (std::size_t i = 0; i + 2 < shape.segments; ++i)
+      sent[i] = row.at("probe_source_send_gaps_ms").at(i).get<double>();
+    const auto wireSizes = row.at("probe_data_wire_bytes").get<std::vector<std::size_t>>();
     std::size_t totalWireBytes = 0;
     for (const auto size : wireSizes) {
       if (size == 0 || size > 6144)
@@ -283,16 +301,15 @@ NativeJson recordFromResponse(const NativeJson& result, const NativeJson& reques
     // Core counts encoded Content, including the probe's TLV fields. The
     // estimator separately uses the profile's dedicated payload size.
     const auto contentBytes = row.at("payload_bytes").get<std::size_t>();
-    if (contentBytes <= NETWORK_PROBE_WARMED_SEGMENTS * NETWORK_PROBE_WARMED_PAYLOAD_BYTES ||
-        contentBytes > NETWORK_PROBE_WARMED_SEGMENTS * NETWORK_PROBE_WARMED_MAX_CONTENT_BYTES ||
+    if (contentBytes <= shape.segments * shape.payloadBytes ||
+        contentBytes > shape.segments * NETWORK_PROBE_WARMED_MAX_CONTENT_BYTES ||
         contentBytes >= totalWireBytes)
       throw std::runtime_error("invalid dedicated train Content byte count");
     // A complete, authenticated but reordered train remains an UNKNOWN
     // sample. Match the production metadata helper's trusted conjunction.
     const bool trusted = row.at("probe_profile_validated").get<bool>() &&
       row.at("probe_source_timing_validated").get<bool>();
-    const auto rate = estimateWarmedNetworkProbeTrainRate(arrival, sent,
-      NETWORK_PROBE_WARMED_PAYLOAD_BYTES, trusted);
+    const auto rate = estimateActiveNetworkProbeRate(train, arrival, sent, trusted);
     const bool measured = rate.status == NetworkProbeRateStatus::MeasuredGoodput;
     if (row.at("probe_rate_status") != (measured ? "MEASURED_GOODPUT" : "UNKNOWN") ||
         row.at("probe_rate_reason") != rate.reason)
@@ -308,14 +325,14 @@ NativeJson recordFromResponse(const NativeJson& result, const NativeJson& reques
         1e-9 + rate.goodputMbps * 1e-6)
       throw std::runtime_error("provider rate differs from Core recomputation");
     double referenceWireBytes = 0;
-    for (std::size_t index = NETWORK_PROBE_WARMED_START + 1;
-         index <= NETWORK_PROBE_WARMED_START + NETWORK_PROBE_WARMED_MEASURED_SEGMENTS; ++index)
+    for (std::size_t index = first + 1;
+         index <= first + measuredCount; ++index)
       referenceWireBytes += wireSizes[index];
     record["status"] = "MEASURED_GOODPUT";
     record["goodput_mbps"] = rate.goodputMbps;
     record["reference_data_wire_bytes"] = referenceWireBytes;
     record["wire_equivalent_mbps"] = rate.goodputMbps * referenceWireBytes /
-      static_cast<double>(NETWORK_PROBE_WARMED_MEASURED_SEGMENTS * NETWORK_PROBE_WARMED_PAYLOAD_BYTES);
+      static_cast<double>(measuredCount * shape.payloadBytes);
   }
   return record;
 }
@@ -470,7 +487,7 @@ int runUser(ndn::Face& face, ndn::KeyChain& keyChain,
   if (authorizationCase != "measure" && authorizationCase != "deny" && authorizationCase != "revoke")
     throw std::runtime_error("invalid authorization case");
   ServiceUser user(face, ndn::Name(config.at("group").get<std::string>()),
-    identityCert, identityCert, controllerCert,
+    identityCert, getEcdsaSigningCertificateOrFallback(keyChain, identityCert), controllerCert,
     config.at("trust_schema").get<std::string>(), keyChain);
   user.init();
   user.fetchPermissionsFromController(controllerCert.getIdentity());
@@ -552,12 +569,25 @@ int runUser(ndn::Face& face, ndn::KeyChain& keyChain,
   if (!std::isfinite(bandwidth) || bandwidth < 0)
     throw std::runtime_error("invalid reference bandwidth");
   NativeJson records = NativeJson::array();
+  const bool randomized = config.contains("period_seed");
+  if (randomized && (intervalMs != 3000 ||
+      !ndnsf::di::probe_calibration::isValidRepetitionBudget(repeats, warmup, 3600)))
+    throw std::runtime_error("invalid randomized calibration interval");
+  std::mt19937 cadence(config.value("period_seed", 0U));
+  auto next = Clock::now();
+  if (randomized)
+    next += std::chrono::milliseconds(std::uniform_int_distribution<unsigned>(0, intervalMs)(cadence));
   for (std::size_t i = 0; i < warmup + repeats; ++i) {
+    if (randomized) {
+      pumpUntil(face, [&] { return Clock::now() >= next; }, next + std::chrono::milliseconds(50));
+      next = Clock::now() + std::chrono::milliseconds(
+        std::uniform_int_distribution<unsigned>(2400, 3600)(cadence));
+    }
     auto record = measure(face, user, config, i + 1);
     std::cout << "NDNSF_PROBE_CALIBRATION_ROUND " << nativeCanonicalJson(record) << std::endl;
     if (i >= warmup)
       records.push_back(std::move(record));
-    if (intervalMs > 0 && i + 1 < warmup + repeats) {
+    if (!randomized && intervalMs > 0 && i + 1 < warmup + repeats) {
       const auto next = Clock::now() + std::chrono::milliseconds(intervalMs);
       pumpUntil(face, [&] { return Clock::now() >= next; }, next + std::chrono::milliseconds(50));
     }
@@ -607,6 +637,12 @@ int main(int argc, char** argv)
     const auto identityCert = ensureControllerSignedCertificate(face, keyChain,
       controller, identity, identity, config.at("bootstrap_token").get<std::string>());
     keyChain.setDefaultIdentity(keyChain.getPib().getIdentity(identity));
+    const auto signer = getEcdsaSigningCertificateOrFallback(keyChain, identityCert);
+    if (config.value("require_ec", false) &&
+        (getCertificateKeyType(signer) != ndn::KeyType::EC ||
+         getCertificateKeyType(identityCert) != ndn::KeyType::RSA))
+      throw std::runtime_error("expected separate EC signing and RSA encryption keys");
+    std::cout << "NDNSF_PROBE_SIGNER " << signer.getName() << std::endl;
     CertificatePublisher publisher(face, keyChain, identityCert.getName());
     if (role == "user")
       return runUser(face, keyChain, identityCert, *controllerCert, config);
@@ -615,6 +651,8 @@ int main(int argc, char** argv)
       throw std::runtime_error("invalid Provider runtime budget");
     ServiceProvider provider(face, ndn::Name(config.at("group").get<std::string>()),
       identityCert, *controllerCert, config.at("trust_schema").get<std::string>());
+    if (provider.getSigningCertificateName() != signer.getName())
+      throw std::runtime_error("provider signing identity changed");
     auto registration = provider.addScopedTargetedService(ndn::Name(NETWORK_PROBE_SERVICE),
       ndnsf::di::makeNativePlacementMeasurementTargetedHandler(provider));
     provider.setHandlerThreads(1);

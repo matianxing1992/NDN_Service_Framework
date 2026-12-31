@@ -724,19 +724,24 @@ NativeJson nativeProbeTrainRateMetadataV4(
 {
   using namespace ndn_service_framework;
   const bool active = sample.kind == NetworkTelemetrySampleKind::ActiveProbeGoodput;
+  const auto train = sample.probeProfileDigest == NETWORK_PROBE_SHORT_PROFILE_DIGEST ?
+    NetworkProbeTrain::SHORT : NetworkProbeTrain::WARMED;
+  const auto shape = networkProbeShape(train);
   const bool trusted = active && sample.probeComplete &&
-    sample.probeSegmentsSent == NETWORK_PROBE_WARMED_SEGMENTS && sample.receivedSegments == NETWORK_PROBE_WARMED_SEGMENTS &&
+    sample.probeSegmentsSent == shape.segments && sample.receivedSegments == shape.segments &&
     sample.targetSignatureValidated && sample.probeSignatureValid &&
-    sample.probeProfileDigest == NETWORK_PROBE_TRAIN_PROFILE_DIGEST &&
-    sample.probeSourceTimingValidated;
-  const auto estimate = estimateWarmedNetworkProbeTrainRate(sample.probeDataArrivalGapsMs,
-    sample.probeSourceSendGapsMs, NETWORK_PROBE_WARMED_PAYLOAD_BYTES, trusted);
+    sample.probeProfileDigest == shape.digest && sample.probeSourceTimingValidated;
+  const auto estimate = estimateActiveNetworkProbeRate(train, sample.probeDataArrivalGapsMs,
+                                                       sample.probeSourceSendGapsMs, trusted);
+  auto sends = NativeJson::array();
+  for (std::size_t i = 0; active && i + 2 < shape.segments; ++i)
+    sends.push_back(sample.probeSourceSendGapsMs[i]);
   const bool measured = estimate.status == NetworkProbeRateStatus::MeasuredGoodput;
   // The provider metadata contract (Spec 197) keeps a rejected train UNKNOWN;
   // the requester's own merge rebuilds the conservative bound for pricing.
   return NativeJson{
     {"probe_source_send_gaps_ms", active ?
-      NativeJson(sample.probeSourceSendGapsMs) :
+      std::move(sends) :
       NativeJson(nullptr)},
     {"probe_source_timing_validated", active ?
       NativeJson(sample.probeSourceTimingValidated) : NativeJson(nullptr)},

@@ -2356,7 +2356,8 @@ namespace ndn_service_framework{
                 const std::vector<ndn::Name>& candidateProviders,
                 const std::vector<NetworkTelemetryDataEdge>& authorizedRttPairs,
                 const std::vector<NetworkTelemetryDataEdge>& authorizedGoodputEdges,
-                std::chrono::steady_clock::time_point expiresAt);
+                std::chrono::steady_clock::time_point expiresAt,
+                NetworkProbeTrain train = NetworkProbeTrain::WARMED);
             void collectCandidatePeerObservations(
                 const std::vector<ndn::Name>& authorizedCandidateProviders,
                 const std::vector<NetworkTelemetryDataEdge>& authorizedRttPairs,

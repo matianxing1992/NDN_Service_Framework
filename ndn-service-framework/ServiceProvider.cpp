@@ -885,7 +885,6 @@ namespace ndn_service_framework
         };
 
         constexpr size_t ACTIVE_GOODPUT_SEGMENT_COUNT = NETWORK_PROBE_WARMED_SEGMENTS;
-        constexpr size_t ACTIVE_GOODPUT_CONTENT_BYTES = NETWORK_PROBE_WARMED_PAYLOAD_BYTES;
         constexpr size_t ACTIVE_GOODPUT_MAX_CONTENT_BYTES = NETWORK_PROBE_WARMED_MAX_CONTENT_BYTES;
         constexpr size_t ACTIVE_GOODPUT_MAX_INTEREST_WIRE_BYTES = 2048;
         constexpr size_t ACTIVE_GOODPUT_MAX_DATA_WIRE_BYTES = 6144;
@@ -893,11 +892,9 @@ namespace ndn_service_framework
         constexpr auto ACTIVE_GOODPUT_COLLECTOR_DEADLINE = std::chrono::milliseconds(1000);
         constexpr auto ACTIVE_PEER_PROBE_SCOPE_POLL_INTERVAL =
             std::chrono::milliseconds(40);
-        constexpr const char* ACTIVE_GOODPUT_PROFILE_DIGEST =
-            NETWORK_PROBE_TRAIN_PROFILE_DIGEST;
 
         std::string
-        makeActiveGoodputPayload(const std::string& runNonce, size_t segment)
+        makeActiveGoodputPayload(const std::string& runNonce, size_t segment, size_t bytes)
         {
             std::uint64_t state = 1469598103934665603ULL;
             for (const unsigned char c : runNonce) {
@@ -907,7 +904,7 @@ namespace ndn_service_framework
             if (state == 0) {
                 state = 1;
             }
-            std::string payload(ACTIVE_GOODPUT_CONTENT_BYTES, '\0');
+            std::string payload(bytes, '\0');
             for (auto& byte : payload) {
                 state ^= state << 13;
                 state ^= state >> 7;
@@ -2026,7 +2023,7 @@ namespace ndn_service_framework
         const std::vector<ndn::Name>& candidateProviders,
         const std::vector<NetworkTelemetryDataEdge>& authorizedRttPairs,
         const std::vector<NetworkTelemetryDataEdge>& authorizedGoodputEdges,
-        std::chrono::steady_clock::time_point expiresAt)
+        std::chrono::steady_clock::time_point expiresAt, NetworkProbeTrain train)
     {
         std::shared_ptr<std::atomic<bool>> registrationCancelled;
         {
@@ -2042,7 +2039,7 @@ namespace ndn_service_framework
         }
         const bool accepted = m_networkTelemetry.authorizeActiveProbeRequest(
             requestScopeDigest, candidateProviders, authorizedRttPairs,
-            authorizedGoodputEdges, expiresAt, std::move(registrationCancelled));
+            authorizedGoodputEdges, expiresAt, std::move(registrationCancelled), train);
         return accepted;
     }
 
@@ -2504,7 +2501,10 @@ namespace ndn_service_framework
                                     observerProvider, target,
                                     ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeGoodput,
                                     confirmedBootEpoch);
-                                if (!active()) {
+                                const auto shape = goodputProvider->m_networkTelemetry
+                                    .activeProbeShape(requestScopeDigest);
+                                if (!active() || !shape ||
+                                    (sample && sample->probeProfileDigest != shape->digest)) {
                                     sample.reset();
                                 }
                             }
@@ -3167,7 +3167,8 @@ namespace ndn_service_framework
         const std::string& scope, const std::string& runNonce, size_t segment)
     {
         const auto scopeDeadline = m_networkTelemetry.activeProbeScopeDeadline(scope);
-        if (!scopeDeadline || segment >= ACTIVE_GOODPUT_SEGMENT_COUNT)
+        const auto shape = m_networkTelemetry.activeProbeShape(scope);
+        if (!shape || !scopeDeadline || segment >= shape->segments)
             return;
         const auto key = observer.toUri() + "\n" + scope + "\n" + runNonce;
         auto found = m_sourceGoodputTrains.find(key);
@@ -3216,12 +3217,12 @@ namespace ndn_service_framework
             response.setField("requestScopeDigest", scope);
             response.setField("runNonce", runNonce);
             response.setField("segment", std::to_string(index));
-            response.setField("segmentCount", std::to_string(ACTIVE_GOODPUT_SEGMENT_COUNT));
+            response.setField("segmentCount", std::to_string(shape->segments));
             response.setField("targetBootEpoch", getProviderBootEpoch());
-            response.setField("payload", makeActiveGoodputPayload(runNonce, index));
-            response.setField("probeProfileDigest", ACTIVE_GOODPUT_PROFILE_DIGEST);
-            if (index == ACTIVE_GOODPUT_SEGMENT_COUNT - 1) {
-                for (size_t gap = 0; gap < ACTIVE_GOODPUT_SEGMENT_COUNT - 2; ++gap) {
+            response.setField("payload", makeActiveGoodputPayload(runNonce, index, shape->payloadBytes));
+            response.setField("probeProfileDigest", shape->digest);
+            if (index == shape->segments - 1) {
+                for (size_t gap = 0; gap < shape->segments - 2; ++gap) {
                     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
                         (*sentAt)[gap + 1] - (*sentAt)[gap]).count();
                     if (ns < 0 || ns > 500000000)
@@ -3245,16 +3246,16 @@ namespace ndn_service_framework
         if (train->interests[segment])
             return;
         train->interests[segment] = interest;
-        if (segment < ACTIVE_GOODPUT_SEGMENT_COUNT - 1) {
+        if (segment < shape->segments - 1) {
             if (!stillAuthorized()) {
                 m_sourceGoodputTrains.erase(found);
                 return;
             }
             // Pre-sign burst segments as Interests arrive so releasing the
-            // completed train does not stall behind 15 synchronous signatures.
+            // completed train does not stall behind the synchronous signatures.
             train->preparedData[segment] = buildData(segment, nullptr);
         }
-        if (std::any_of(train->interests.begin(), train->interests.end(),
+        if (std::any_of(train->interests.begin(), train->interests.begin() + shape->segments,
                         [] (const auto& entry) { return !entry.has_value(); }))
             return;
 
@@ -3263,7 +3264,7 @@ namespace ndn_service_framework
         cancelTimerQuietly(*train->timer);
         m_sourceGoodputTrains.erase(found);
         std::array<std::chrono::steady_clock::time_point, ACTIVE_GOODPUT_SEGMENT_COUNT - 1> sentAt;
-        for (size_t index = 0; index < ACTIVE_GOODPUT_SEGMENT_COUNT - 1; ++index) {
+        for (size_t index = 0; index < shape->segments - 1; ++index) {
             if (!stillAuthorized() || !train->preparedData[index])
                 return;
             sentAt[index] = std::chrono::steady_clock::now();
@@ -3271,13 +3272,13 @@ namespace ndn_service_framework
         }
         if (!stillAuthorized())
             return;
-        auto report = buildData(ACTIVE_GOODPUT_SEGMENT_COUNT - 1, &sentAt);
+        auto report = buildData(shape->segments - 1, &sentAt);
         if (!stillAuthorized())
             return;
         m_face.put(report);
         NDN_LOG_WARN("NDNSF_DI_PROVIDER_PEER_PROBE_RESPONSE provider=" << identity.toUri()
                      << " observerProvider=" << observer.toUri()
-                     << " kind=goodput status=sent profile=" << ACTIVE_GOODPUT_PROFILE_DIGEST);
+                     << " kind=goodput status=sent profile=" << shape->digest);
     }
 
     void ServiceProvider::probePeerGoodput(
@@ -3295,13 +3296,23 @@ namespace ndn_service_framework
             std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                 ACTIVE_GOODPUT_COLLECTOR_DEADLINE);
         deadline = std::min(deadline, started + goodputCap);
+        const auto shape = m_networkTelemetry.activeProbeShape(requestScopeDigest);
+        if (!shape) {
+            callback(std::nullopt);
+            return;
+        }
         const auto stageObserver = m_peerGoodputStageObserver;
         struct TrainState
         {
             std::mutex mutex;
             std::function<void(std::optional<NetworkTelemetrySnapshot>)> callback;
             std::array<std::shared_ptr<const ndn::Data>, ACTIVE_GOODPUT_SEGMENT_COUNT> capturedData{};
-            size_t captureRemaining = ACTIVE_GOODPUT_SEGMENT_COUNT;
+            explicit TrainState(NetworkProbeShape profile)
+              : shape(profile), captureRemaining(profile.segments), remaining(profile.segments)
+            {
+            }
+            const NetworkProbeShape shape;
+            size_t captureRemaining;
             bool validationStarted = false;
             std::array<bool, ACTIVE_GOODPUT_SEGMENT_COUNT> received{};
             std::array<std::chrono::steady_clock::time_point,
@@ -3311,7 +3322,7 @@ namespace ndn_service_framework
             std::array<size_t, ACTIVE_GOODPUT_SEGMENT_COUNT> dataWireBytes{};
             NetworkProbeSourceGaps sourceSendGapsMs{};
             bool sourceTimingValidated = false;
-            size_t remaining = ACTIVE_GOODPUT_SEGMENT_COUNT;
+            size_t remaining;
             size_t payloadBytes = 0;
             size_t wireBytes = 0;
             std::chrono::steady_clock::time_point started;
@@ -3321,7 +3332,7 @@ namespace ndn_service_framework
             bool completed = false;
         };
 
-        auto state = std::make_shared<TrainState>();
+        auto state = std::make_shared<TrainState>(*shape);
         state->callback = std::move(callback);
         auto finish = [state,
                        callbackState = std::weak_ptr<PeerProbeCallbackState>(
@@ -3337,10 +3348,10 @@ namespace ndn_service_framework
             std::chrono::steady_clock::time_point firstData;
             std::chrono::steady_clock::time_point lastData;
             std::chrono::steady_clock::time_point firstInterest;
-            std::array<double, ACTIVE_GOODPUT_SEGMENT_COUNT> probeRttMs{};
-            std::array<double, ACTIVE_GOODPUT_SEGMENT_COUNT - 1> interestGapsMs{};
-            std::array<double, ACTIVE_GOODPUT_SEGMENT_COUNT - 1> dataArrivalGapsMs{};
-            std::array<size_t, ACTIVE_GOODPUT_SEGMENT_COUNT> dataWireSizes{};
+            NetworkProbePacketTimes probeRttMs{};
+            NetworkProbeArrivalGaps interestGapsMs{};
+            NetworkProbeArrivalGaps dataArrivalGapsMs{};
+            NetworkProbeWireSizes dataWireSizes{};
             bool probeSignatureValid = false;
             size_t capturedCount = 0;
             std::string peerBootEpoch;
@@ -3357,7 +3368,7 @@ namespace ndn_service_framework
                 }
                 state->completed = true;
                 callback = std::move(state->callback);
-                capturedCount = ACTIVE_GOODPUT_SEGMENT_COUNT - state->captureRemaining;
+                capturedCount = state->shape.segments - state->captureRemaining;
                 state->capturedData.fill(nullptr);
                 sourceSendGapsMs = state->sourceSendGapsMs;
                 sourceTimingValidated = state->sourceTimingValidated;
@@ -3370,14 +3381,14 @@ namespace ndn_service_framework
                     payloadBytes = state->payloadBytes;
                     wireBytes = state->wireBytes;
                     firstData = *std::min_element(state->dataReceivedAt.begin(),
-                                                  state->dataReceivedAt.end());
+                                                  state->dataReceivedAt.begin() + state->shape.segments);
                     lastData = *std::max_element(state->dataReceivedAt.begin(),
-                                                 state->dataReceivedAt.end());
+                                                 state->dataReceivedAt.begin() + state->shape.segments);
                     firstInterest = state->started;
                     peerBootEpoch = state->peerBootEpoch;
                     dataName = state->dataName;
                     probeSignatureValid = true;
-                    for (size_t i = 0; i < ACTIVE_GOODPUT_SEGMENT_COUNT; ++i) {
+                    for (size_t i = 0; i < state->shape.segments; ++i) {
                         const auto rtt = state->dataReceivedAt[i] -
                                          state->interestSentAt[i];
                         probeRttMs[i] = std::chrono::duration<double, std::milli>(rtt).count();
@@ -3391,7 +3402,7 @@ namespace ndn_service_framework
                             probeSignatureValid = false;
                         }
                     }
-                    for (size_t i = 0; i + 1 < ACTIVE_GOODPUT_SEGMENT_COUNT; ++i) {
+                    for (size_t i = 0; i + 1 < state->shape.segments; ++i) {
                         interestGapsMs[i] = std::chrono::duration<double, std::milli>(
                             state->interestSentAt[i + 1] - state->interestSentAt[i]).count();
                         dataArrivalGapsMs[i] = std::chrono::duration<double, std::milli>(
@@ -3407,9 +3418,9 @@ namespace ndn_service_framework
 
             std::optional<NetworkTelemetrySnapshot> sample;
             if (publish) {
-                const auto gapsText = [] (const auto& values) {
+                const auto gapsText = [&] (const auto& values) {
                     std::ostringstream text;
-                    for (size_t i = 0; i < values.size(); ++i) {
+                    for (size_t i = 0; i + 1 < state->shape.segments; ++i) {
                         if (i != 0) text << ',';
                         text << values[i];
                     }
@@ -3448,9 +3459,9 @@ namespace ndn_service_framework
                             provider->m_networkTelemetry.updateActiveProbeGoodput(
                                 observerProvider, sourceProvider, requestScopeDigest,
                                 peerBootEpoch, dataName, payloadBytes,
-                                wireBytes, ACTIVE_GOODPUT_SEGMENT_COUNT, firstByte,
+                                wireBytes, state->shape.segments, firstByte,
                                 elapsed,
-                                ACTIVE_GOODPUT_PROFILE_DIGEST,
+                                state->shape.digest,
                                 probeSignatureValid, probeRttMs, interestGapsMs,
                                 dataArrivalGapsMs, dataWireSizes,
                                 sourceSendGapsMs, sourceTimingValidated);
@@ -3506,11 +3517,11 @@ namespace ndn_service_framework
             ndn::Name expectedDataName;
             size_t wireBytes = 0;
         };
-        auto preparedSegments = std::make_shared<std::array<
-            PreparedGoodputSegment, ACTIVE_GOODPUT_SEGMENT_COUNT>>();
+        auto preparedSegments =
+            std::make_shared<std::vector<PreparedGoodputSegment>>(state->shape.segments);
         try {
             for (size_t segment = 0;
-                 segment < ACTIVE_GOODPUT_SEGMENT_COUNT; ++segment) {
+                 segment < state->shape.segments; ++segment) {
                 PeerNetworkGoodputProbe probe;
                 probe.setField("observerProvider", identity.toUri());
                 probe.setField("targetProvider", sourceProvider.toUri());
@@ -3518,14 +3529,14 @@ namespace ndn_service_framework
                 probe.setField("runNonce", runNonce);
                 probe.setField("segment", std::to_string(segment));
                 probe.setField("segmentCount",
-                               std::to_string(ACTIVE_GOODPUT_SEGMENT_COUNT));
+                               std::to_string(state->shape.segments));
                 probe.setField("contentBytes",
-                               std::to_string(ACTIVE_GOODPUT_CONTENT_BYTES));
+                               std::to_string(state->shape.payloadBytes));
 
                 const auto probeName = makePeerProbeRpcName(PeerProbeCall{
                     "PROBE-GOODPUT", identity, sourceProvider, requestScopeDigest,
-                    runNonce, segment, ACTIVE_GOODPUT_SEGMENT_COUNT,
-                    ACTIVE_GOODPUT_CONTENT_BYTES, false, true});
+                    runNonce, segment, state->shape.segments,
+                    state->shape.payloadBytes, false, true});
                 auto& prepared = (*preparedSegments)[segment];
                 prepared.interest = ndn::Interest(probeName);
                 prepared.interest.setCanBePrefix(true);
@@ -3580,7 +3591,7 @@ namespace ndn_service_framework
             }
             {
                 std::lock_guard<std::mutex> lock(state->mutex);
-                if (state->completed || segment >= ACTIVE_GOODPUT_SEGMENT_COUNT) {
+                if (state->completed || segment >= state->shape.segments) {
                     return;
                 }
             }
@@ -3666,7 +3677,7 @@ namespace ndn_service_framework
                             if (state->completed || state->validationStarted ||
                                 state->capturedData[segment])
                                 return;
-                            constexpr size_t trainWireCap = ACTIVE_GOODPUT_SEGMENT_COUNT *
+                            const size_t trainWireCap = state->shape.segments *
                                 (ACTIVE_GOODPUT_MAX_INTEREST_WIRE_BYTES +
                                  ACTIVE_GOODPUT_MAX_DATA_WIRE_BYTES);
                             captureFailed = state->wireBytes > trainWireCap ||
@@ -3679,7 +3690,7 @@ namespace ndn_service_framework
                                 --state->captureRemaining;
                                 startValidation = state->captureRemaining == 0;
                                 state->validationStarted = startValidation;
-                                capturedCount = ACTIVE_GOODPUT_SEGMENT_COUNT - state->captureRemaining;
+                                capturedCount = state->shape.segments - state->captureRemaining;
                             }
                         }
                         if (captureFailed) {
@@ -3701,7 +3712,7 @@ namespace ndn_service_framework
                         }
                         // Collect every arrival before any train signature validation or
                         // payload parsing can delay the following packet's callback.
-                        for (size_t segment = 0; segment < ACTIVE_GOODPUT_SEGMENT_COUNT; ++segment) {
+                        for (size_t segment = 0; segment < state->shape.segments; ++segment) {
                             std::shared_ptr<const ndn::Data> capturedData;
                             std::chrono::steady_clock::time_point dataReceivedAt;
                             size_t retainedCount = 0;
@@ -3764,7 +3775,7 @@ namespace ndn_service_framework
                                     std::lock_guard<std::mutex> lock(state->mutex);
                                     if (state->completed)
                                         return;
-                                    capturedCount = ACTIVE_GOODPUT_SEGMENT_COUNT - state->captureRemaining;
+                                    capturedCount = state->shape.segments - state->captureRemaining;
                                     retainedCount = std::count_if(state->capturedData.begin(),
                                         state->capturedData.end(), [] (const auto& packet) {
                                             return static_cast<bool>(packet);
@@ -3799,11 +3810,11 @@ namespace ndn_service_framework
                                         response.getVersion() ==
                                             DeploymentControlMessage::VERSION &&
                                         response.getFields().size() ==
-                                            (segment == ACTIVE_GOODPUT_SEGMENT_COUNT - 1 ?
-                                              9 + ACTIVE_GOODPUT_SEGMENT_COUNT - 2 : 9) &&
+                                            (segment == state->shape.segments - 1 ?
+                                              9 + state->shape.segments - 2 : 9) &&
                                         response.hasField("probeProfileDigest") &&
                                         response.getField("probeProfileDigest") ==
-                                            ACTIVE_GOODPUT_PROFILE_DIGEST &&
+                                            state->shape.digest &&
                                         response.hasField("observerProvider") &&
                                         response.hasField("targetProvider") &&
                                         response.hasField("requestScopeDigest") &&
@@ -3820,9 +3831,9 @@ namespace ndn_service_framework
                                         response.getField("segment") ==
                                             std::to_string(segment) &&
                                         response.getField("segmentCount") ==
-                                            std::to_string(ACTIVE_GOODPUT_SEGMENT_COUNT) &&
+                                            std::to_string(state->shape.segments) &&
                                         response.getField("payload") ==
-                                            makeActiveGoodputPayload(runNonce, segment) &&
+                                            makeActiveGoodputPayload(runNonce, segment, state->shape.payloadBytes) &&
                                         !response.getField("targetBootEpoch").empty() &&
                                         response.getField("targetBootEpoch").size() <= 128 &&
                                         provider->m_networkTelemetry.isActiveProbeGoodputAuthorized(
@@ -3833,9 +3844,9 @@ namespace ndn_service_framework
                                         targetBootEpoch =
                                             response.getField("targetBootEpoch");
                                         accepted = true;
-                                        if (segment == ACTIVE_GOODPUT_SEGMENT_COUNT - 1) {
+                                        if (segment == state->shape.segments - 1) {
                                             sourceTimingValidated = true;
-                                            for (size_t gap = 0; gap < ACTIVE_GOODPUT_SEGMENT_COUNT - 2; ++gap) {
+                                            for (size_t gap = 0; gap < state->shape.segments - 2; ++gap) {
                                                 const auto field = "sourceSendGap" +
                                                     std::to_string(gap) + "Ns";
                                                 if (!response.hasField(field)) {
@@ -3873,7 +3884,7 @@ namespace ndn_service_framework
                                         return;
                                     }
                                     state->received[segment] = true;
-                                    if (segment == ACTIVE_GOODPUT_SEGMENT_COUNT - 1) {
+                                    if (segment == state->shape.segments - 1) {
                                         state->sourceSendGapsMs = sourceSendGapsMs;
                                         state->sourceTimingValidated = sourceTimingValidated;
                                     }
@@ -3927,7 +3938,7 @@ namespace ndn_service_framework
                         const ndn::Interest&) {
                         finish(true);
                     });
-                if (segment + 1 < ACTIVE_GOODPUT_SEGMENT_COUNT) {
+                if (segment + 1 < state->shape.segments) {
                     // All train Interests are signed before collection
                     // starts. Face::expressInterest posts its actual send;
                     // queue the next admission behind that send so a cancel
@@ -4145,24 +4156,25 @@ namespace ndn_service_framework
                     size_t segment = 0;
                     const auto parsedSegment = std::from_chars(
                         segmentText.data(), segmentText.data() + segmentText.size(), segment);
-                    const bool segmentShapeValid =
+                    const auto shape = provider->m_networkTelemetry.activeProbeShape(scope);
+                    const bool segmentShapeValid = shape &&
                         parsedSegment.ec == std::errc() &&
                         parsedSegment.ptr == segmentText.data() + segmentText.size() &&
-                        segment < ACTIVE_GOODPUT_SEGMENT_COUNT &&
+                        segment < shape->segments &&
                         !runNonce.empty() && runNonce.size() <= 20 &&
                         std::all_of(runNonce.begin(), runNonce.end(),
                                     [] (unsigned char c) { return std::isdigit(c); }) &&
                         probe.getField("segmentCount") ==
-                            std::to_string(ACTIVE_GOODPUT_SEGMENT_COUNT) &&
+                            std::to_string(shape->segments) &&
                         probe.getField("contentBytes") ==
-                            std::to_string(ACTIVE_GOODPUT_CONTENT_BYTES) &&
+                            std::to_string(shape->payloadBytes) &&
                         ndn::Name(probe.getField("targetProvider")) == provider->identity &&
                         ndn::Name(probe.getField("observerProvider")) == requesterIdentity &&
                         !scope.empty() && scope.size() <= 128 &&
                         matchesPeerProbeRpcName(validated, PeerProbeCall{
                             "PROBE-GOODPUT", requesterIdentity, provider->identity,
-                            scope, runNonce, segment, ACTIVE_GOODPUT_SEGMENT_COUNT,
-                            ACTIVE_GOODPUT_CONTENT_BYTES, false, true});
+                            scope, runNonce, segment, shape->segments,
+                            shape->payloadBytes, false, true});
                     if (!segmentShapeValid) {
                         return;
                     }
@@ -4182,7 +4194,7 @@ namespace ndn_service_framework
                     const bool newSegmentAccepted =
                         provider->m_networkTelemetry.acceptActiveProbeGoodputSegment(
                             scope, provider->identity, requesterIdentity, runNonce,
-                            segment, ACTIVE_GOODPUT_SEGMENT_COUNT);
+                            segment, shape->segments);
                     if (!newSegmentAccepted) {
                         return;
                     }
