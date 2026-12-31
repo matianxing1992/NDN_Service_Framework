@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""MiniNDN smoke test for C++ NDNSF token certificate bootstrap."""
+"""MiniNDN smoke test for C++ NDNSF standalone LP or compatibility token bootstrap."""
 
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from types import SimpleNamespace
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "Experiments"))
 
+import lp_bootstrap
 import NDNSF_NewAPI_Minindn_Perf as perf  # noqa: E402
 from mininet.log import info, setLogLevel  # noqa: E402
 from minindn.apps.app_manager import AppManager  # noqa: E402
@@ -38,12 +41,13 @@ def shell_quote(value: object) -> str:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="MiniNDN C++ token bootstrap smoke")
+    parser = argparse.ArgumentParser(description=__doc__)
+    lp_bootstrap.add_options(parser)
     parser.add_argument("--topology-file", default=str(DEFAULT_TOPOLOGY))
     parser.add_argument("--controller-node", default="memphis")
     parser.add_argument("--provider-node", default="ucla")
     parser.add_argument("--user-node", default="memphis")
-    parser.add_argument("--output-dir", default=str(REPO / "results/token_bootstrap_minindn"))
+    parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--controller-wait-s", type=float, default=3.0)
     parser.add_argument("--provider-wait-s", type=float, default=5.0)
     parser.add_argument("--user-timeout-s", type=float, default=35.0)
@@ -87,7 +91,7 @@ def configure_routes(ndn, args: argparse.Namespace) -> None:
 def start(node, name: str, command: str, env: dict[str, str], output_dir: Path, processes):
     log_path = output_dir / f"{name}.log"
     log_file = log_path.open("wb")
-    log(f"start {name} on {node.name}: {command}")
+    log(f"start {name} on {node.name}")
     proc = getPopen(node, command, envDict=env, shell=True,
                     stdout=log_file, stderr=subprocess.STDOUT)
     processes.append((proc, log_file, log_path))
@@ -102,6 +106,7 @@ def stop(processes) -> None:
                 proc.wait(timeout=3)
             except Exception:
                 proc.kill()
+                proc.wait()
         log_file.close()
 
 
@@ -119,7 +124,7 @@ def wait_log(path: Path, needle: str, timeout_s: float, proc=None) -> bool:
 def app_cmd(binary: str, *argv: str) -> str:
     parts = [
         "cd", shell_quote(REPO), "&&",
-        "exec", shell_quote(Path(os.environ["NDNSF_PREFIX"]) / "bin" / binary),
+        "exec", shell_quote(lp_bootstrap.installed_prefix() / "bin" / binary),
     ]
     parts.extend(shell_quote(arg) for arg in argv)
     return " ".join(parts)
@@ -128,17 +133,21 @@ def app_cmd(binary: str, *argv: str) -> str:
 def main() -> int:
     args = build_parser().parse_args()
     os.umask(0o077)
-    prefix = Path(os.environ.get("NDNSF_PREFIX", ""))
-    if not prefix.is_absolute() or not all(os.access(prefix / "bin" / name, os.X_OK)
-                                          for name in ("App_ServiceController", "App_Provider",
-                                                       "App_User", "ndnsf-pair")):
-        raise SystemExit("Set NDNSF_PREFIX to an installed LP compatibility fixture prefix")
+    prefix = lp_bootstrap.installed_prefix()
+    legacy = args.bootstrap == "token"
+    if legacy and args.lp_state:
+        raise ValueError("--lp-state requires --bootstrap lp")
+    if legacy and not (prefix / "bin/ndnsf-pair").is_file():
+        raise RuntimeError("Token mode requires an installed compatibility prefix")
     sys.argv = [sys.argv[0]]
     setLogLevel("info")
-    output_dir = Path(args.output_dir).resolve()
+    output_dir = (args.output_dir or REPO / "results" / f"hello-{time.time_ns()}").resolve()
     output_dir.mkdir(parents=True, exist_ok=True)
+    if any(output_dir.iterdir()):
+        raise ValueError("Use an empty --output-dir for each run")
 
     perf_args = make_perf_args(args)
+    resources = ExitStack()
     processes = []
     ndn = None
 
@@ -149,34 +158,45 @@ def main() -> int:
         AppManager(ndn, ndn.net.hosts, Nfd, logLevel=args.nfd_log_level)
         perf.wait_for_nfd_sockets(ndn, output_dir)
         configure_routes(ndn, args)
-        # Give each actor only its own private key and the public Controller pin.
-        security = output_dir / "security"
-        security.mkdir(mode=0o700)
-        schema = security / "trust-schema.conf"
-        schema.write_bytes((REPO / "examples/hello-bootstrap.rules").read_bytes() +
-                           (REPO / "examples/trust-schema.conf").read_bytes())
-        installer = prefix / "bin/spec226-public-trust-installer"
-        keyring = security / "controller.keyring"
-        keyring.write_text("controller-abe " + secrets.token_hex(32) + "\n")
-        actor_env = {}
-        for role in ("controller", "provider", "user"):
-            store = security / role
-            store.mkdir(mode=0o700)
-            for part in ("pib", "tpm"):
-                (store / part).mkdir()
-            local = {"NDN_CLIENT_PIB": "pib-sqlite3:" + str(store / "pib"),
-                     "NDN_CLIENT_TPM": "tpm-file:" + str(store / "tpm")}
-            actor_env[role] = local
-            env = dict(os.environ, **local)
-            cert = subprocess.check_output(["ndnsec", "key-gen", "-t", "r",
-                                            "/example/hello/" + role], env=env)
-            if role == "controller":
-                (security / "root.cert").write_bytes(cert)
-                local["NDNSF_FILE_KEYRING"] = str(keyring)
-                local["NDNSF_CONTROLLER_GENERATION_STATE"] = str(security / "epoch")
-            else:
-                subprocess.run([installer, store / "pib", local["NDN_CLIENT_TPM"],
-                                security / "root.cert"], env=env, check=True)
+        if legacy:
+            security = Path(resources.enter_context(tempfile.TemporaryDirectory(prefix="hello-token-")))
+            schema = security / "trust-schema.conf"
+            schema.write_bytes((REPO / "examples/hello-bootstrap.rules").read_bytes() +
+                               (REPO / "examples/trust-schema.conf").read_bytes())
+            installer = prefix / "bin/spec226-public-trust-installer"
+            keyring = security / "controller.keyring"
+            keyring.write_text("controller-abe " + secrets.token_hex(32) + "\n")
+            actor_env = {}
+            for role in ("controller", "provider", "user"):
+                store = security / role
+                store.mkdir(mode=0o700)
+                for part in ("pib", "tpm"):
+                    (store / part).mkdir()
+                local = {"NDN_CLIENT_PIB": "pib-sqlite3:" + str(store / "pib"),
+                         "NDN_CLIENT_TPM": "tpm-file:" + str(store / "tpm")}
+                actor_env[role] = local
+                env = dict(os.environ, **local)
+                cert = subprocess.check_output(["ndnsec", "key-gen", "-t", "r",
+                                                "/example/hello/" + role], env=env)
+                if role == "controller":
+                    (security / "root.cert").write_bytes(cert)
+                    local["NDNSF_FILE_KEYRING"] = str(keyring)
+                    local["NDNSF_CONTROLLER_GENERATION_STATE"] = str(security / "epoch")
+                else:
+                    subprocess.run([installer, store / "pib", local["NDN_CLIENT_TPM"],
+                                    security / "root.cert"], env=env, check=True)
+            controller_options = ["--bootstrap-token-file", "examples/hello.bootstrap-tokens"]
+            provider_options = ["--bootstrap-token", "prov045A"]
+            user_options = ["--bootstrap-token", "user045A"]
+        else:
+            roles = ("controller", "provider", "user")
+            nodes = {role: ndn.net[getattr(args, role + "_node")] for role in roles}
+            ids = {role: "/example/hello/" + role for role in roles}
+            actor_env = resources.enter_context(lp_bootstrap.provision(
+                nodes, ids, "controller", output_dir, args.lp_state))
+            schema = lp_bootstrap.hello_schema(REPO, output_dir)
+            controller_options = []
+            provider_options = user_options = ["--controller-prefix", ids["controller"]]
 
         session = int(time.time()) + os.getpid()
         env = perf.app_env(output_dir, session, perf_args)
@@ -188,7 +208,7 @@ def main() -> int:
             "controller",
             app_cmd("App_ServiceController", "--trust-schema", str(schema),
                     "--controller-prefix", "/example/hello/controller",
-                    "--bootstrap-token-file", "examples/hello.bootstrap-tokens"),
+                    *controller_options),
             dict(env, **actor_env["controller"]),
             output_dir,
             processes)
@@ -200,7 +220,7 @@ def main() -> int:
             ndn.net[args.provider_node],
             "provider",
             app_cmd("App_Provider", "--trust-schema", str(schema),
-                    "--bootstrap-token", "prov045A"),
+                    *provider_options),
             dict(env, **actor_env["provider"]),
             output_dir,
             processes)
@@ -212,7 +232,7 @@ def main() -> int:
             ndn.net[args.user_node],
             "user",
             app_cmd("App_User", "--trust-schema", str(schema),
-                    "--bootstrap-token", "user045A"),
+                    *user_options),
             dict(env, **actor_env["user"]),
             output_dir,
             processes)
@@ -222,7 +242,7 @@ def main() -> int:
             ndn.net[args.user_node],
             "user-reuse",
             app_cmd("App_User", "--trust-schema", str(schema),
-                    "--bootstrap-token", "user045A"),
+                    *user_options),
             dict(env, **actor_env["user"]),
             output_dir,
             processes)
@@ -236,30 +256,37 @@ def main() -> int:
 
         user_issued_count = controller_text.count(
             "NDNSF_CERT_BOOTSTRAP_ISSUED identity=/8=example/8=hello/8=user")
-        required = [
+        token_checks = [
             ("controller issued provider", controller_text, "NDNSF_CERT_BOOTSTRAP_ISSUED identity=/8=example/8=hello/8=provider"),
             ("controller issued user", controller_text, "NDNSF_CERT_BOOTSTRAP_ISSUED identity=/8=example/8=hello/8=user"),
             ("provider installed", provider_text, "NDNSF_CERT_BOOTSTRAP_INSTALLED identity=/example/hello/provider"),
             ("user installed", user_text, "NDNSF_CERT_BOOTSTRAP_INSTALLED identity=/example/hello/user"),
             ("user reused", reuse_text, "NDNSF_CERT_BOOTSTRAP_REUSED identity=/example/hello/user"),
+        ]
+        required = token_checks if legacy else []
+        required.extend([
+            ("provider dispatch", provider_text, "Received HELLO request"),
             ("provider permission", provider_text, "Installed provider permission provider=/example/hello/provider/HELLO service=/8=HELLO"),
             ("user permission", user_text, "Installed user permission provider=/example/hello/provider/HELLO service=/8=HELLO"),
             ("reuse user permission", reuse_text, "Installed user permission provider=/example/hello/provider/HELLO service=/8=HELLO"),
             ("hello response", user_text, "Received response: HELLO"),
             ("reuse hello response", reuse_text, "Received response: HELLO"),
-        ]
+        ])
         missing = [label for label, text, needle in required if needle not in text]
-        if user_proc.returncode != 0 or reuse_proc.returncode != 0 or missing or user_issued_count != 1:
-            raise RuntimeError(f"token bootstrap MiniNDN smoke failed "
+        if not legacy and "NDNSF_CERT_BOOTSTRAP_" in controller_text + provider_text + user_text + reuse_text:
+            missing.append("unexpected token enrollment")
+        if user_proc.returncode or reuse_proc.returncode or missing or user_issued_count != int(legacy):
+            raise RuntimeError(f"{args.bootstrap} bootstrap MiniNDN smoke failed "
                                f"user_rc={user_proc.returncode} reuse_rc={reuse_proc.returncode} "
                                f"user_issued_count={user_issued_count} missing={missing} "
                                f"logs={output_dir}")
-        print(f"TOKEN_BOOTSTRAP_MININDN_OK logs={output_dir}")
+        print(f"{args.bootstrap.upper()}_BOOTSTRAP_MININDN_OK logs={output_dir}")
         return 0
     finally:
-        stop(processes)
-        if ndn is not None:
-            ndn.stop()
+        with resources:
+            stop(processes)
+            if ndn is not None:
+                ndn.stop()
 
 
 if __name__ == "__main__":
