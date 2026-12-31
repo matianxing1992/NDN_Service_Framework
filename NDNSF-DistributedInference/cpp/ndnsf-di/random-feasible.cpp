@@ -274,7 +274,9 @@ NativeFeasibleSampler::NativeFeasibleSampler(NativeJson config)
   : m_config(std::move(config))
 {
   const auto& c = m_config;
-  require(c.is_object() && c.at("mode") == "RANDOM_FEASIBLE" && c.at("version") == 1 &&
+  const bool fixed = c.is_object() && c.at("mode") == "FIXED_CONTROL";
+  require(c.is_object() && (fixed || c.at("mode") == "RANDOM_FEASIBLE") &&
+          c.at("version") == 1 &&
           c.at("phase") == "AFTER_ACK" && c.at("without_replacement") == true &&
           c.at("use_policy_scores") == false && c.at("frozen_only") == false &&
           c.at("levels") == NativeJson::array(
@@ -287,7 +289,9 @@ NativeFeasibleSampler::NativeFeasibleSampler(NativeJson config)
     require(c.at(field).is_string() && !c.at(field).get_ref<const std::string&>().empty() &&
             c.at(field).get_ref<const std::string&>().size() <= 256);
   const auto purpose = c.at("purpose").get<std::string>();
-  require(c.at("split") == "train" || c.at("split") == "val");
+  require(fixed == (purpose == "control") && fixed == c.contains("control_action"));
+  require(fixed ? c.at("split") == "control" :
+          (c.at("split") == "train" || c.at("split") == "val"));
   const auto& history = c.at("history");
   require(c.at("primary_cap").is_number_integer() && c.at("primary_cap") > 0 &&
           c.at("primary_cap") <= 4 && c.at("draw").is_number_integer() &&
@@ -298,7 +302,10 @@ NativeFeasibleSampler::NativeFeasibleSampler(NativeJson config)
     require(c.at("prior_attempts").is_number_integer() &&
             c.at("prior_attempts") >= history.size() && c.at("prior_attempts") <= 4);
   const auto prior = c.value("prior_attempts", history.size());
-  if (purpose == "primary")
+  if (fixed)
+    require(prior == 0 && c.at("control_action").is_array() &&
+            c.at("control_action").size() == 4);
+  else if (purpose == "primary")
     require(prior < c.at("primary_cap").get<std::size_t>());
   else
     require((purpose == "change_split" || purpose == "change_placement") &&
@@ -449,7 +456,13 @@ NativeFeasibleSampler::choose(NativeJointSplitPlacementRequest request, bool pip
   if (c.contains("pool_digest") && c.at("pool_digest") != digest)
     throw std::runtime_error("DI_SAMPLING_SNAPSHOT_DRIFT");
   Random draw(seed, purpose + "/" + std::to_string(prior));
-  auto selected = pick(pool, c.at("history"), purpose, draw, receipt);
+  // A controlled measurement uses exactly the same admitted pool and warm replay.
+  // No draw probability is defined for an action assigned by the experiment.
+  auto selected = purpose == "control" ? c.at("control_action") :
+    pick(pool, c.at("history"), purpose, draw, receipt);
+  if (pool.count(selected) == 0)
+    throw std::runtime_error(complete ? "DI_CONTROL_ACTION_INFEASIBLE" :
+                                        "DI_CONTROL_ACTION_NOT_COVERED");
   auto candidate = std::move(pool.at(selected));
   receipt["action"] = std::move(selected);
   requireActive();

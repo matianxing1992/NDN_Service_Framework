@@ -4366,7 +4366,9 @@ def test_native_launch_rejects_public_requester_output_directory(ops, deployment
     requester = next(actor for actor in frozen['actors'] if actor['kind'] == 'requester')
     output = base / 'work' / 'outputs' / 'turn-0.json'
     frozen['requester']['turns'][0]['output_file'] = str(output)
-    output.parent.mkdir(parents=True)
+    # Isolate the output mode check even when the shell uses a group-writable umask.
+    output.parent.parent.mkdir(mode=0o700)
+    output.parent.mkdir()
     output.parent.chmod(0o755)
     directory = base / 'rendered'
     directory.mkdir()
@@ -10484,6 +10486,15 @@ def test_spec295_sampling_uses_bounded_v4_collection(ops, minindn_deployment):
     request["sampling"] = sampling
     loaded = parser.load_deployment(write_config(root, config))
     assert loaded["requester"]["request"]["sampling"] == sampling
+    control = dict(sampling, mode="FIXED_CONTROL", split="control", purpose="control",
+                   control_action=["Single", [1], [[28], [[]]], [["/p", "onnxruntime-cpu", "cpu"]]])
+    request["sampling"] = control
+    assert parser.load_deployment(write_config(root, config))["requester"]["request"]["sampling"] == control
+    for change in (dict(mode="RANDOM_FEASIBLE"), dict(split="train"), dict(purpose="primary"),
+                   dict(prior_attempts=1), dict(control_action=[])):
+        request["sampling"] = dict(control, **change)
+        with pytest.raises(parser.DeploymentConfigError, match="sampling"):
+            parser.load_deployment(write_config(root, config))
     for change in (dict(check_budget=4097), dict(seed_hex=42), dict(candidates=[]),
                    dict(split="test"), dict(draw=1), dict(use_policy_scores=True)):
         request["sampling"] = dict(sampling, **change)

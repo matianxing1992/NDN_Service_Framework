@@ -710,7 +710,7 @@ def verify_turns(folder, reference, *, external, fixed, deployment=None):
     log = (folder / "requester.log").read_text()
     sampling = deployment["requester"]["request"].get("sampling") if deployment else None
     if sampling:
-        from spec295_collection import check_releases, verify_turn
+        from spec295_collection import check_executed_layers, check_releases, verify_turn
         require(fixed is None, "sampling with fixed placement")
         events = {a["identity"]: (folder / (a["id"] + ".log")).read_text()
                   for a in deployment["actors"] if a["kind"] == "provider"}
@@ -771,6 +771,7 @@ def verify_turns(folder, reference, *, external, fixed, deployment=None):
             require(not decision, "sampling used a policy decision")
             sample = verify_turn(log, req, roles, sampling,
                                  previous=turns[0]["sample"]["receipt"] if turns else None)
+            check_executed_layers(sample["receipt"]["action"], execution)
             sample["feedback"] = check_releases(events, req["requestId"], sample["roles"])
             require(sample["admitted"] == len(sample["feedback"]) == sample["receipt"]["providers"],
                     "incomplete ACK evidence")

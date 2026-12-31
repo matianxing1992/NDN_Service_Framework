@@ -188,6 +188,10 @@ def test_sampling_history_uses_failed_draws_and_checks_environment():
     failed = dict(environment="env", group="group", split="train", purpose="primary",
                   error="expired", receipt=dict(cold, pool_digest="pool", replay=False,
                                                 action=["Single"]))
+    with pytest.raises(ValueError, match="NETWORK_DIGEST"):
+        collection.sampling_request(row, initial, [dict(failed, scope="field")])
+    with pytest.raises(ValueError, match="CONTROL_HISTORY"):
+        collection.sampling_request(row, initial, [dict(failed, purpose="control")])
     following = collection.sampling_request(row, initial, [failed])
     assert following["draw"] == 1 and following["history"] == [["Single"]]
     with pytest.raises(ValueError, match="INITIAL_DRIFT"):
@@ -275,6 +279,15 @@ def test_sampling_checks_role_order_snapshot_boot_and_release():
                               completionAdmitted=True, failureReason="", epochsExecuted=1))
     outcome = collection.verify_turn(log, request, providers, options)
     assert outcome["selection_to_terminal_ms"] == 1
+    control = dict(options, purpose="control", mode="FIXED_CONTROL", split="control",
+                   control_action=action)
+    pinned = dict(receipt, purpose="control", split="control")
+    for key in ("probability", "branch_counts"):
+        pinned.pop(key)
+    fixed_log = log.replace(json.dumps(receipt), json.dumps(pinned))
+    assert collection.verify_turn(fixed_log, request, providers, control)["receipt"] == pinned
+    with pytest.raises(ValueError, match="CONTROL"):
+        collection.verify_turn(fixed_log, request, providers, dict(control, control_action=[]))
     with pytest.raises(ValueError, match="ROLE_ORDER"):
         collection.verify_turn(log.replace('order=["A","B"]', 'order=["B","A"]'),
                                request, providers, options)
@@ -1149,3 +1162,15 @@ def test_site_projections_require_complementary_owners_and_stable_actor_ids():
     peer["actors"][0]["id"] = "p1"
     with pytest.raises(ValueError, match="ownership"):
         check_site_owners(local, peer)
+
+
+def test_spec295_native_rank_bounds_are_measured_by_provider():
+    collection = _load("spec295_collection", "Experiments/spec295_collection.py")
+    owners = [[name, "onnxruntime-cpu", "cpu"] for name in ("/a", "/b", "/c")]
+    action = ["Hybrid", [2, 1], [[2, 3], [[], []]], owners]
+    execution = [{"provider": name, "layers": bounds}
+                 for name, bounds in (("/c", [2, 3]), ("/b", [0, 2]), ("/a", [0, 2]))]
+    collection.check_executed_layers(action, execution)
+    execution[1]["layers"] = [0, 3]
+    with pytest.raises(ValueError, match="RUNNER_LAYERS"):
+        collection.check_executed_layers(action, execution)

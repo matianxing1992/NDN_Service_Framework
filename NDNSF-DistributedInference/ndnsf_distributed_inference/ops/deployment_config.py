@@ -1194,14 +1194,22 @@ def _translate_native(config, by_kind, resolve):
                     request.get("placement_strategy") != "native-observation-aware-v4" or
                     request.get("require_resource_evidence") is not True or
                     not isinstance(sampling, dict) or
-                    sampling.get("mode") != "RANDOM_FEASIBLE" or
+                    sampling.get("mode") not in ("RANDOM_FEASIBLE", "FIXED_CONTROL") or
                     sampling.get("phase") != "AFTER_ACK" or
-                    sampling.get("split") not in ("train", "val") or
                     sampling.get("without_replacement") is not True or
                     sampling.get("use_policy_scores") is not False or
                     sampling.get("frozen_only") is not False or
                     any(key in request or key in sampling for key in ("automatic", "candidates"))):
                 _fail(field, "requires independent adaptive V4 collection")
+            if sampling["mode"] == "FIXED_CONTROL":
+                action = sampling.get("control_action")
+                if (sampling.get("split") != "control" or sampling.get("purpose") != "control"
+                        or sampling.get("draw") != 0 or sampling.get("prior_attempts", 0) != 0
+                        or not isinstance(action, list) or len(action) != 4):
+                    _fail(field, "fixed control requires a separate action and an empty history")
+            elif ("control_action" in sampling or sampling.get("purpose") == "control" or
+                  sampling.get("split") not in ("train", "val")):
+                _fail(field, "random collection cannot pin a control")
             for key in ("seed_hex", "order_seed_hex"):
                 seed = sampling.get(key)
                 if not isinstance(seed, str) or not re.fullmatch(r"[0-9a-f]{16}", seed):

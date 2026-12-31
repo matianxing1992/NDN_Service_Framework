@@ -28,6 +28,10 @@ def sampling_request(row, initial, attempts, *, purpose="primary", budget=4096, 
     pairs = set()
     pool = None
     for record in attempts:
+        _require(record["purpose"] != "control", "CONTROL_HISTORY")
+        if record.get("scope") == "field" and not record.get("failure"):
+            from spec295_network import verify_network
+            verify_network(record)
         _require(record["environment"] == row["id"] and record["group"] == row["group"] and
                  record["split"] == row["split"], "FOREIGN_HISTORY")
         kind = record["purpose"]
@@ -68,6 +72,29 @@ def sampling_request(row, initial, attempts, *, purpose="primary", budget=4096, 
     return options
 
 
+def control_request(row, initial, action):
+    """Keep assigned controls outside the train/validation draw history."""
+    options = sampling_request(row, initial, [])
+    return dict(options, mode="FIXED_CONTROL", split="control", purpose="control",
+                control_action=action)
+
+
+def check_executed_layers(action, execution):
+    """Compare native runner layer bounds to the selected cumulative cuts."""
+    _, degrees, (cuts, _), owners = action
+    _require(len(cuts) == len(degrees) and len(owners) == sum(degrees), "CUTS")
+    expected = {}
+    first = rank = 0
+    for end, width in zip(cuts, degrees):
+        _require(end > first and width > 0, "CUTS")
+        for provider, _, _ in owners[rank:rank + width]:
+            expected[provider] = (first, end)
+        rank += width
+        first = end
+    _require(len(expected) == len(execution) == len(owners) and
+             expected == {r["provider"]: tuple(r["layers"]) for r in execution}, "RUNNER_LAYERS")
+
+
 def _event(lines, event, field):
     matches = [line for line in lines if "NDNSF_DI_" + event + " requestId=" in line]
     _require(len(matches) == 1, event)
@@ -89,9 +116,14 @@ def verify_turn(log, request, providers, options, *, previous=None):
         "version", "environment", "group", "split", "purpose", "initial_digest", "draw",
         "seed_hex", "order_seed_hex", "check_budget", "batch")), "REQUEST_BINDING")
     _require(receipt["replay"] == (previous is not None), "REPLAY")
+    control = options["purpose"] == "control"
+    if control:
+        _require(options["mode"] == "FIXED_CONTROL" and options["split"] == "control" and
+                 receipt["action"] == options["control_action"] and
+                 not {"probability", "branch_counts", "anchor"}.intersection(receipt), "CONTROL")
     if previous is not None:
         _require(previous["action"] == receipt["action"], "WARM_REDRAW")
-    else:
+    elif not control:
         counts = receipt["branch_counts"]
         probability = Fraction(*receipt["probability"])
         _require(all(c > 0 for c in counts) and 0 < probability <= 1, "PROBABILITY")

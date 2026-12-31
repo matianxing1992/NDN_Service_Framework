@@ -542,6 +542,33 @@ BOOST_AUTO_TEST_CASE(RandomCollectionCoversUnpricedToyAndReplays)
     });
 }
 
+BOOST_AUTO_TEST_CASE(FixedControlUsesAdmittedPoolAndRechecksReplay)
+{
+  auto request = samplingToy();
+  auto config = samplingConfig();
+  config["control_action"] = NativeJson::array({
+    "PP", {1, 1}, {{1, 3}, {NativeJson::array(), NativeJson::array()}},
+    {{"/b", "onnxruntime-cpu", "cpu"}, {"/a", "onnxruntime-cpu", "cpu"}}});
+  BOOST_CHECK_THROW(NativeFeasibleSampler{config}, std::invalid_argument);
+  config["mode"] = "FIXED_CONTROL";
+  config["purpose"] = "control";
+  BOOST_CHECK_THROW(NativeFeasibleSampler{config}, std::invalid_argument);
+  config["split"] = "control";
+  NativeFeasibleSampler sampler(config);
+  const auto first = sampler.choose(request, true, [] {}).receipt;
+  BOOST_CHECK(first.at("action") == config.at("control_action"));
+  BOOST_CHECK(first.at("unique") == 15 && !first.contains("probability"));
+  std::reverse(request.providers.begin(), request.providers.end());
+  const auto replay = sampler.choose(request, true, [] {}).receipt;
+  BOOST_CHECK(replay.at("replay") && replay.at("action") == first.at("action"));
+  request.providers.pop_back();
+  BOOST_CHECK_THROW(sampler.choose(request, true, [] {}), std::runtime_error);
+  BOOST_CHECK_EXCEPTION(NativeFeasibleSampler(config).choose(request, true, [] {}),
+    std::runtime_error, [](const auto& error) {
+      return std::string(error.what()) == "DI_CONTROL_ACTION_INFEASIBLE";
+    });
+}
+
 BOOST_AUTO_TEST_CASE(RandomCollectionPairsDriftAndExhaustion)
 {
   auto request = samplingToy();
