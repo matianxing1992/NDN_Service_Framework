@@ -87,6 +87,10 @@ def test_bind_each_snapshot_and_separate_missing_from_zero(tmp_path):
                     {"row": dict(kind="ACTIVE_PROBE_RTT", src_peer="/a", dst_peer="/b",
                                  src_boot_epoch=1, dst_boot_epoch=1, captured_at_ms=2,
                                  expires_at_ms=5, rtt_ms=3, source_digest="id")}])
+    probe = dict(snap["eligible_link_observations"][0]["row"], kind="ACTIVE_PROBE_GOODPUT",
+                 source_digest="failed", probe_rate_status="UNKNOWN",
+                 probe_rate_reason="ARRIVAL_DISPERSION_UNSTABLE", probe_train_goodput_mbps=None)
+    snap["eligible_link_observations"].append({"row": probe})
     wire = json.dumps(snap)
     turn = dict(request_id="r", snapshot_digest="sha256:" + hashlib.sha256(wire.encode()).hexdigest())
     log = "NDNSF_DI_SAMPLING_INPUT requestId=r snapshotJson=" + wire
@@ -105,6 +109,7 @@ def test_bind_each_snapshot_and_separate_missing_from_zero(tmp_path):
     network.verify_network(result)
     inputs = result["turns"][0]["network_inputs"]
     assert "topology" not in inputs
+    assert inputs["paths"][0]["goodput"] == ["failed"]
     assert [p["missing"] for p in inputs["paths"]] == [["goodput"], ["rtt", "goodput"]]
     inputs["observations"][0]["row"]["rtt_ms"] = 0
     with pytest.raises(ValueError, match="TURN"):

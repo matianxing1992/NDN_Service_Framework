@@ -133,6 +133,7 @@ def decision_network(log, turn, *, devices=None):
         _check(all(p in devices and str(devices[p]["boot"]) == str(o["boot_epoch"])
                    for p, o in offers.items()), "DEVICE_BOOT")
     paths = {(a, b): dict(src=a, dst=b, rtt=[], goodput=[]) for a in offers for b in offers if a != b}
+    available = set()
     for observation in snap["eligible_link_observations"]:
         row = observation["row"]
         if row["kind"] not in ("ACTIVE_PROBE_RTT", "ACTIVE_PROBE_GOODPUT"):
@@ -143,9 +144,18 @@ def decision_network(log, turn, *, devices=None):
                    for side, p in (("src", src), ("dst", dst))) and
                row["captured_at_ms"] <= snap["captured_at_ms"] < row["expires_at_ms"], "PATH")
         kind = "rtt" if row["kind"] == "ACTIVE_PROBE_RTT" else "goodput"
+        # An unsuccessful probe still has a digest and a reason to retain.
         paths[src, dst][kind].append(row["source_digest"])
-    for path in paths.values():
-        path["missing"] = [key for key in ("rtt", "goodput") if not path[key]]
+        if kind == "rtt":
+            valid = row["rtt_ms"] is not None and row["rtt_ms"] > 0
+        else:
+            valid = (row["probe_rate_status"] in ("MEASURED_GOODPUT", "CONSERVATIVE_BOUND")
+                     and row["probe_train_goodput_mbps"] is not None
+                     and row["probe_train_goodput_mbps"] > 0)
+        if valid:
+            available.add((src, dst, kind))
+    for (src, dst), path in paths.items():
+        path["missing"] = [key for key in ("rtt", "goodput") if (src, dst, key) not in available]
     return dict(request_id=rid, snapshot_digest=turn["snapshot_digest"],
                 captured_at_ms=snap["captured_at_ms"], roster=snap["provider_roster"],
                 resources={p: o["values"]["resources"] for p, o in offers.items()},
