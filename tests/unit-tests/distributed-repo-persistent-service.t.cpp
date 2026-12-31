@@ -772,11 +772,19 @@ BOOST_AUTO_TEST_CASE(NetworkRegistrationCoversOperationsAndRetainsRepoLifetime)
         "production Repo handler was not registered for " << operation);
     }
 
-    const auto capabilityResponse = provider.dispatchRequest(
+    auto capabilityResponse = provider.dispatchRequest(
       ndn::Name("/spec192/user"), provider.getName(),
       capabilityName,
       ndn::Name("/spec192/capability"), ndn_service_framework::RequestMessage{});
     BOOST_CHECK(capabilityResponse.getStatus());
+    BOOST_CHECK(capabilityResponse.getErrorInfo().empty());
+    // The provider adds the invocation bindings before encoding a handler result.
+    capabilityResponse.setUserToken(std::string(32, 'a'));
+    capabilityResponse.setControllerVersion({1, 1});
+    ndn_service_framework::ResponseMessage decoded;
+    BOOST_REQUIRE(decoded.wireDecodeV3(capabilityResponse.wireEncodeV3()));
+    BOOST_CHECK(decoded.getStatus());
+    BOOST_CHECK_EQUAL(responseString(decoded), responseString(capabilityResponse));
     BOOST_CHECK_EQUAL(
       makeRepoServiceName(ndn::Name(RepoClient::DEFAULT_SERVICE_NAME), "STATUS").toUri(ndn::name::UriFormat::ALTERNATE),
       "/NDNSF/DistributedRepo/Object/v1/STATUS");
