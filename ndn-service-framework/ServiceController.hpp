@@ -184,11 +184,6 @@ private:
                                   const ndn::Block& plaintext) const;
   void loadBootstrapTokenFile(const std::string& path);
   void generateBootstrapTokenFile(const std::string& path) const;
-  void sendCertificateBootstrapResponse(const ndn::Interest& interest,
-                                        bool status,
-                                        const std::string& message,
-                                        const ndn::security::Certificate* issuedCertificate);
-
   // ===== handlers =====
   void onServiceAccessInterest(const ndn::InterestFilter&, const ndn::Interest& interest);
   void onServiceProvisionInterest(const ndn::InterestFilter&, const ndn::Interest& interest);
@@ -200,15 +195,12 @@ private:
 private:
   struct RegistrationState
   {
-    size_t pending = 7;
+    size_t pending = 0;
     std::string error;
   };
 
-  struct BootstrapTokenEntry
-  {
-    std::string token;
-    std::string role;
-  };
+  struct Enrollment;
+  std::shared_ptr<Enrollment> m_enrollment;
 
   std::string m_configFilePath;
 
@@ -252,7 +244,6 @@ private:
   ndn::Name m_prefixProviderPermissions;
   ndn::Name m_prefixPolicyManifest;
   ndn::Name m_prefixPolicyStatus;
-  ndn::Name m_prefixCertificateBootstrap;
   size_t m_policyEpoch = 1;
   size_t m_requiredKeyEpoch = 1;
   uint64_t m_policyValidFromMs = 0;
@@ -280,8 +271,6 @@ private:
   // fast lookup tables
   std::map<std::string, std::vector<std::string>> m_userAllowedServices;     // userUri -> services
   std::map<std::string, std::vector<std::string>> m_providerAllowedServices; // providerUri -> services
-  std::map<std::string, BootstrapTokenEntry> m_bootstrapTokens;
-  std::map<std::string, ndn::security::Certificate> m_bootstrapIssuedCertificates;
 };
 
 } // namespace ndn_service_framework

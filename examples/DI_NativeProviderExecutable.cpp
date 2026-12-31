@@ -33,7 +33,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/statistics-file.hpp"
 #include "onnx-kv-state-probe.hpp"
 
-#include "ndn-service-framework/CertificateBootstrap.hpp"
+#include "ndn-service-framework/detail/enrollment.hpp"
 #include "ndn-service-framework/CertificatePublisher.hpp"
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
 #include "ndn-service-framework/ServiceProvider.hpp"
@@ -1500,10 +1500,11 @@ main(int argc, char** argv)
 
       const ndn::Name providerIdentity(options.providerName);
       const ndn::Name controllerIdentity(options.controllerName);
+      ndn_service_framework::detail::checkEnrollmentOption(options.bootstrapToken);
       auto providerCert = getOrCreateIdentity(keyChain, providerIdentity);
       auto controllerCert = loadControllerCertificate(controllerIdentity, keyChain);
       if (!options.bootstrapToken.empty()) {
-        providerCert = ndn_service_framework::ensureControllerSignedCertificate(
+        providerCert = ndn_service_framework::detail::enroll(
           face, keyChain, controllerIdentity, providerIdentity,
           providerIdentity, options.bootstrapToken);
         {

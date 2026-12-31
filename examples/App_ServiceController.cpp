@@ -1,3 +1,4 @@
+#include "ndn-service-framework/detail/enrollment.hpp"
 #include "ndn-service-framework/CertificatePublisher.hpp"
 #include "ndn-service-framework/ServiceController.hpp"
 #include "ndn-service-framework/common.hpp"
@@ -126,6 +127,7 @@ main(int argc, char** argv)
     const std::string policyFile = getOption(argc, argv, "--policy-file", "examples/hello.policies");
     const std::string trustSchema = getOption(argc, argv, "--trust-schema", "examples/trust-schema.conf");
     const std::string bootstrapTokenFile = getOption(argc, argv, "--bootstrap-token-file", "");
+    ndn_service_framework::detail::checkEnrollmentOption(bootstrapTokenFile);
     const std::string ensureIdentityCsv = getOption(
       argc, argv, "--ensure-identities", "");
     const auto revokeAfterMs = getIntegerOption(argc, argv, "--revoke-after-ms", -1);

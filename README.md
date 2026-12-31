@@ -955,12 +955,33 @@ Do not export/import a safebag in this flow; the node private key never leaves
 the node. Use safebags only when a deployment intentionally generates keys on
 one machine and transfers private keys to another machine.
 
-### First contact with a device secret
+### Provisioning an NDN identity
+
+The default SDK uses the identities, public certificates and trust schema
+you supply. It does not install or start an issuer. You can use an existing
+provisioning system or LP Bootstrap. MiniMUAS Live handles provisioning
+during deployment. A certificate establishes an identity. Service access
+still requires a Controller policy grant.
+
+For independent LP provisioning, install LP Bootstrap on the authority and
+device, set their private KeyChain locations, and follow the LP Bootstrap
+README for the `serve` and `join` commands. Keep the authority certificate
+as the trust anchor. Supply verified public recipient certificates to the
+Controller before starting the application. Do not copy any private key.
+
+### Compatibility with staged enrollment
+
+The following staged examples and the HELLO token regression require a
+separate installation configured with `./waf configure --with-lp-bootstrap`.
+Add this flag to your normal configuration with the installed
+`lp-bootstrap` pkg-config module available. Rebuild consumers in this
+profile. The default build rejects explicit enrollment options.
+
 
 This standalone Linux example is for SDK users. MiniMUAS Live handles these
 steps during deployment. Run Controller and device commands on their own hosts.
 
-The Core SDK installs `ndn-service-framework/device-pairing.hpp` and
+The compatibility SDK installs `ndn-service-framework/device-pairing.hpp` and
 `ndnsf-pair`. Use them before ordinary certificate enrollment when a new
 device knows the Controller name but has no authenticated Controller
 certificate. Existing pinned deployments can keep their current workflow.
@@ -1028,9 +1049,9 @@ directly. Both block on a dedicated Face. Persist the returned anchor only
 after checking local pin policy, then use `ensureControllerSignedCertificate`.
 The PAIR exchange does not replace service authorization.
 
-### Automatic ServiceController certificate bootstrap
+### Legacy ServiceController certificate bootstrap
 
-For experiments and managed deployments, the `ServiceController` can also act
+In the compatibility build, the `ServiceController` can also act
 as a built-in certificate signer. This keeps the same security intent as the
 manual flow: each user or provider generates its own private key locally, and
 only a certificate request is sent to the controller. The controller never sees

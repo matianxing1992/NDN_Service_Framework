@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import os
 from pathlib import Path
+import secrets
 import signal
 import subprocess
 import sys
@@ -118,7 +119,7 @@ def wait_log(path: Path, needle: str, timeout_s: float, proc=None) -> bool:
 def app_cmd(binary: str, *argv: str) -> str:
     parts = [
         "cd", shell_quote(REPO), "&&",
-        "exec", shell_quote(REPO / "build/examples" / binary),
+        "exec", shell_quote(Path(os.environ["NDNSF_PREFIX"]) / "bin" / binary),
     ]
     parts.extend(shell_quote(arg) for arg in argv)
     return " ".join(parts)
@@ -126,6 +127,12 @@ def app_cmd(binary: str, *argv: str) -> str:
 
 def main() -> int:
     args = build_parser().parse_args()
+    os.umask(0o077)
+    prefix = Path(os.environ.get("NDNSF_PREFIX", ""))
+    if not prefix.is_absolute() or not all(os.access(prefix / "bin" / name, os.X_OK)
+                                          for name in ("App_ServiceController", "App_Provider",
+                                                       "App_User", "ndnsf-pair")):
+        raise SystemExit("Set NDNSF_PREFIX to an installed LP compatibility fixture prefix")
     sys.argv = [sys.argv[0]]
     setLogLevel("info")
     output_dir = Path(args.output_dir).resolve()
@@ -135,7 +142,6 @@ def main() -> int:
     processes = []
     ndn = None
 
-    Minindn.cleanUp()
     Minindn.verifyDependencies()
     try:
         ndn = Minindn(topoFile=args.topology_file)
@@ -143,30 +149,59 @@ def main() -> int:
         AppManager(ndn, ndn.net.hosts, Nfd, logLevel=args.nfd_log_level)
         perf.wait_for_nfd_sockets(ndn, output_dir)
         configure_routes(ndn, args)
-        perf.initialize_example_keychains(ndn, perf_args, output_dir)
+        # Give each actor only its own private key and the public Controller pin.
+        security = output_dir / "security"
+        security.mkdir(mode=0o700)
+        schema = security / "trust-schema.conf"
+        schema.write_bytes((REPO / "examples/hello-bootstrap.rules").read_bytes() +
+                           (REPO / "examples/trust-schema.conf").read_bytes())
+        installer = prefix / "bin/spec226-public-trust-installer"
+        keyring = security / "controller.keyring"
+        keyring.write_text("controller-abe " + secrets.token_hex(32) + "\n")
+        actor_env = {}
+        for role in ("controller", "provider", "user"):
+            store = security / role
+            store.mkdir(mode=0o700)
+            for part in ("pib", "tpm"):
+                (store / part).mkdir()
+            local = {"NDN_CLIENT_PIB": "pib-sqlite3:" + str(store / "pib"),
+                     "NDN_CLIENT_TPM": "tpm-file:" + str(store / "tpm")}
+            actor_env[role] = local
+            env = dict(os.environ, **local)
+            cert = subprocess.check_output(["ndnsec", "key-gen", "-t", "r",
+                                            "/example/hello/" + role], env=env)
+            if role == "controller":
+                (security / "root.cert").write_bytes(cert)
+                local["NDNSF_FILE_KEYRING"] = str(keyring)
+                local["NDNSF_CONTROLLER_GENERATION_STATE"] = str(security / "epoch")
+            else:
+                subprocess.run([installer, store / "pib", local["NDN_CLIENT_TPM"],
+                                security / "root.cert"], env=env, check=True)
 
         session = int(time.time()) + os.getpid()
         env = perf.app_env(output_dir, session, perf_args)
+        env["LD_LIBRARY_PATH"] = str(prefix / "lib") + ":" + os.environ.get("LD_LIBRARY_PATH", "")
+        env["NDN_LOG"] = env.get("NDN_LOG", "ndn_service_framework.*=INFO") + ":lp_bootstrap.*=INFO"
 
         controller_proc, controller_log = start(
             ndn.net[args.controller_node],
             "controller",
-            app_cmd("App_ServiceController",
+            app_cmd("App_ServiceController", "--trust-schema", str(schema),
                     "--controller-prefix", "/example/hello/controller",
                     "--bootstrap-token-file", "examples/hello.bootstrap-tokens"),
-            env,
+            dict(env, **actor_env["controller"]),
             output_dir,
             processes)
-        if not wait_log(controller_log, "ServiceController listening on:", args.controller_wait_s,
+        if not wait_log(controller_log, "NDNSF_CONTROLLER_READY", args.controller_wait_s,
                         controller_proc):
             raise RuntimeError(f"controller did not become ready; log={controller_log}")
 
         provider_proc, provider_log = start(
             ndn.net[args.provider_node],
             "provider",
-            app_cmd("App_Provider",
+            app_cmd("App_Provider", "--trust-schema", str(schema),
                     "--bootstrap-token", "prov045A"),
-            env,
+            dict(env, **actor_env["provider"]),
             output_dir,
             processes)
         if not wait_log(provider_log, "Provider default registered service /HELLO",
@@ -176,9 +211,9 @@ def main() -> int:
         user_proc, user_log = start(
             ndn.net[args.user_node],
             "user",
-            app_cmd("App_User",
+            app_cmd("App_User", "--trust-schema", str(schema),
                     "--bootstrap-token", "user045A"),
-            env,
+            dict(env, **actor_env["user"]),
             output_dir,
             processes)
         user_proc.wait(timeout=args.user_timeout_s)
@@ -186,9 +221,9 @@ def main() -> int:
         reuse_proc, reuse_log = start(
             ndn.net[args.user_node],
             "user-reuse",
-            app_cmd("App_User",
+            app_cmd("App_User", "--trust-schema", str(schema),
                     "--bootstrap-token", "user045A"),
-            env,
+            dict(env, **actor_env["user"]),
             output_dir,
             processes)
         reuse_proc.wait(timeout=args.user_timeout_s)
@@ -200,16 +235,16 @@ def main() -> int:
         print(user_text, end="" if user_text.endswith("\n") else "\n")
 
         user_issued_count = controller_text.count(
-            "NDNSF_CERT_BOOTSTRAP_ISSUED identity=/example/hello/user")
+            "NDNSF_CERT_BOOTSTRAP_ISSUED identity=/8=example/8=hello/8=user")
         required = [
-            ("controller issued provider", controller_text, "NDNSF_CERT_BOOTSTRAP_ISSUED identity=/example/hello/provider"),
-            ("controller issued user", controller_text, "NDNSF_CERT_BOOTSTRAP_ISSUED identity=/example/hello/user"),
+            ("controller issued provider", controller_text, "NDNSF_CERT_BOOTSTRAP_ISSUED identity=/8=example/8=hello/8=provider"),
+            ("controller issued user", controller_text, "NDNSF_CERT_BOOTSTRAP_ISSUED identity=/8=example/8=hello/8=user"),
             ("provider installed", provider_text, "NDNSF_CERT_BOOTSTRAP_INSTALLED identity=/example/hello/provider"),
             ("user installed", user_text, "NDNSF_CERT_BOOTSTRAP_INSTALLED identity=/example/hello/user"),
             ("user reused", reuse_text, "NDNSF_CERT_BOOTSTRAP_REUSED identity=/example/hello/user"),
-            ("provider permission", provider_text, "Installed provider permission provider=/example/hello/provider/HELLO service=/HELLO"),
-            ("user permission", user_text, "Installed user permission provider=/example/hello/provider/HELLO service=/HELLO"),
-            ("reuse user permission", reuse_text, "Installed user permission provider=/example/hello/provider/HELLO service=/HELLO"),
+            ("provider permission", provider_text, "Installed provider permission provider=/example/hello/provider/HELLO service=/8=HELLO"),
+            ("user permission", user_text, "Installed user permission provider=/example/hello/provider/HELLO service=/8=HELLO"),
+            ("reuse user permission", reuse_text, "Installed user permission provider=/example/hello/provider/HELLO service=/8=HELLO"),
             ("hello response", user_text, "Received response: HELLO"),
             ("reuse hello response", reuse_text, "Received response: HELLO"),
         ]
@@ -225,7 +260,6 @@ def main() -> int:
         stop(processes)
         if ndn is not None:
             ndn.stop()
-        Minindn.cleanUp()
 
 
 if __name__ == "__main__":

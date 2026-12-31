@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 
 from ndnsf import ServiceController, ServiceProvider, ServiceUser
@@ -14,6 +15,7 @@ def _run_user(label: str) -> int:
         group="/example/hello/group",
         controller="/example/hello/controller",
         user="/example/hello/user",
+        trust_schema=os.environ["NDNSF_HELLO_TRUST_SCHEMA"],
         bootstrap_token="user045A",
         permission_wait_ms=2500,
     )
@@ -32,11 +34,15 @@ def _run_user(label: str) -> int:
 
 
 def _run_controller() -> int:
-    ServiceController(
+    controller = ServiceController(
         controller_prefix="/example/hello/controller",
         policy_file="examples/hello.policies",
+        trust_schema=os.environ["NDNSF_HELLO_TRUST_SCHEMA"],
         bootstrap_token_file="examples/hello.bootstrap-tokens",
-    ).run()
+    )
+    thread = controller.start_background()
+    print("PYTHON_CONTROLLER_READY", flush=True)
+    thread.join()
     return 0
 
 
@@ -45,10 +51,13 @@ def _run_provider() -> int:
         group="/example/hello/group",
         controller="/example/hello/controller",
         provider_prefix="/example/hello/provider",
+        trust_schema=os.environ["NDNSF_HELLO_TRUST_SCHEMA"],
         bootstrap_token="prov045A",
     )
     provider.add_handler("/HELLO", lambda payload: b"HELLO")
-    provider.run("/HELLO")
+    thread = provider.start_background("/HELLO")
+    print("PYTHON_PROVIDER_READY", flush=True)
+    thread.join()
     return 0
 
 
