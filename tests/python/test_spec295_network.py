@@ -265,11 +265,14 @@ def test_export_preserves_failed_attempt_and_does_not_split_gateway_totals():
     assert row["directed_links_mbps_delay_us"] == "local a>b=50/25"
     assert not list(export_rows([item], intervals=True))
     assert not list(export_rows([item], paths=True))
+    diagnostic["owners"] = {"local": dict(execution="FAILED", failure=diagnostic.pop("failure")),
+                            "peer": dict(execution="FAILED", failure="no face")}
     diagnostic["requests"] = [dict(requestId=r) for r in ("r1", "r2")]
     with pytest.raises(ValueError, match="inconsistent"):
         list(export_rows([item]))
     index["sha256"] = network.digest(diagnostic)
     rows = list(export_rows([item]))
+    assert json.loads(rows[0]["failure"]) == {"local": "lost", "peer": "no face"}
     assert [(r["request"], r["deployment_gateway_rx_bytes"]) for r in rows] == [
         ("r1", 11), ("r2", 11)]
     with pytest.raises(ValueError, match="inconsistent"):

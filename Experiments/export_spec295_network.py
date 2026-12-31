@@ -44,6 +44,8 @@ def _results(record, graph, common):
     traffic = gateway.get("endpoints", {}).get("local", {}).get("delta") or {}
     rows = (record.get("turns") or record.get("requests") or
             record.get("measurement", {}).get("turns") or [])
+    failures = {k: owner["failure"] for k, owner in record.get("owners", {}).items()
+                if owner.get("failure")}
     for i, turn in enumerate(rows or [{}], 1):
         rid = turn.get("request_id") or turn.get("requestId")
         inputs = turn.get("network_inputs") or {}
@@ -64,7 +66,8 @@ def _results(record, graph, common):
             elapsed_ms=turn.get("elapsed_ms", turn.get("elapsedMs", turn.get("wall_ms"))),
             status=turn.get("status", record.get("status") or
                             ("VERIFIED" if inputs and not record.get("failure") else None)),
-            failure=turn.get("error") or record.get("failure"),
+            failure=turn.get("error") or record.get("failure") or _encode(failures),
+            owner_execution=_encode({k: v.get("execution") for k, v in record.get("owners", {}).items()}),
             directed_links_mbps_delay_us=" | ".join(_links(graph)),
             deployment_gateway_rx_bytes=traffic.get("rx_bytes"),
             deployment_gateway_tx_bytes=traffic.get("tx_bytes"),
