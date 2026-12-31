@@ -379,17 +379,76 @@ NativeFeasibleSampler::choose(NativeJointSplitPlacementRequest request, bool pip
   }
   const bool knownSize = complete && total != OVERFLOW;
   const bool exhaustive = total <= budget;
-  if (!exhaustive) {
-    complete = false;
+  const bool directed = !exhaustive && purpose == "control";
+  const bool axesComplete = complete;
+  complete = complete && exhaustive;
+  if (!exhaustive && !directed) {
     for (auto n = shapes.size(); n > 1; --n)
       std::swap(shapes[n - 1], shapes[batch(n)]);
   }
   Pool pool;
   std::size_t rejected = 0;
   std::size_t incompatible = 0;
-  const auto checks = exhaustive ? total : budget;
+  auto check = [&] (const NativeJointSkeleton& shape, const Counts& cuts,
+                    const std::vector<std::size_t>& owners, const std::vector<Counts>& axes) {
+    try {
+      auto admitted = coordinator.admit(request, shape, cuts, owners);
+      if (!admitted) {
+        ++rejected;
+        return;
+      }
+      const auto key = action(*admitted, cuts, axes, shape.stageTensorDegrees);
+      pool.emplace(key, std::move(*admitted));
+    }
+    catch (const std::invalid_argument&) {
+      ++incompatible;
+    }
+  };
+  // A fixed measurement is not a random draw. In a truncated domain spend one
+  // check on the requested tuple, using the same families, axes and admission.
+  if (directed) {
+    const auto& key = c.at("control_action");
+    const auto& split = key.at(2);
+    const auto it = std::find_if(shapes.begin(), shapes.end(), [&] (const auto& f) {
+      return key.at(1) == f.shape.stageTensorDegrees;
+    });
+    if (it == shapes.end())
+      throw std::runtime_error("DI_CONTROL_ACTION_INFEASIBLE");
+    auto shape = it->shape;
+    require(split.is_array() && split.size() == 2 &&
+            split.at(0).is_array() && split.at(0).size() == shape.stageCount &&
+            split.at(1).is_array() && split.at(1).size() == shape.stageCount &&
+            key.at(3).is_array() && key.at(3).size() == it->roles);
+    Counts cuts;
+    std::vector<Counts> axes;
+    for (std::size_t i = 0; i < shape.stageCount; ++i) {
+      const auto& end = split.at(0).at(i);
+      require(end.is_number_integer() && end > 0 && end <= layers);
+      cuts.push_back(end.get<std::uint64_t>());
+      const auto& choices = menu[shape.stageTensorDegrees[i]];
+      const auto axis = std::find_if(choices.begin(), choices.end(), [&] (const Axis& a) {
+        return split.at(1).at(i) == a.boundaries;
+      });
+      if (axis == choices.end())
+        throw std::runtime_error(axesComplete ? "DI_CONTROL_ACTION_INFEASIBLE" :
+                                             "DI_CONTROL_ACTION_NOT_COVERED");
+      shape.stageRankWeights.push_back(axis->weights);
+      axes.push_back(axis->boundaries);
+    }
+    std::vector<std::size_t> owners;
+    for (const auto& owner : key.at(3)) {
+      const auto provider = std::find_if(providers.begin(), providers.end(), [&] (const auto& p) {
+        return owner == NativeJson::array({p.provider, p.backend, p.deviceId});
+      });
+      if (provider == providers.end())
+        throw std::runtime_error("DI_CONTROL_ACTION_INFEASIBLE");
+      owners.push_back(provider - providers.begin());
+    }
+    check(shape, cuts, owners, axes);
+  }
+  const auto checks = directed ? 1 : (exhaustive ? total : budget);
   std::size_t family = 0;
-  for (std::size_t i = 0; i < checks; ++i) {
+  for (std::size_t i = directed ? 1 : 0; i < checks; ++i) {
     if (i % 16 == 0) requireActive();
     while (shapes[family].remaining == 0)
       family = (family + 1) % shapes.size();
@@ -419,20 +478,11 @@ NativeFeasibleSampler::choose(NativeJointSplitPlacementRequest request, bool pip
     }
     const auto cuts = ends(layers, shape.stageCount,
                            select(combinations(layers - 1, shape.stageCount - 1)));
-    try {
-      auto admitted = coordinator.admit(request, shape, cuts, owners);
-      if (!admitted) {
-        ++rejected;
-        continue;
-      }
-      const auto key = action(*admitted, cuts, axes, shape.stageTensorDegrees);
-      pool.emplace(key, std::move(*admitted));
-    }
-    catch (const std::invalid_argument&) {
-      ++incompatible;
-    }
+    check(shape, cuts, owners, axes);
   }
   requireActive();
+  if (directed && !pool.count(c.at("control_action")))
+    throw std::runtime_error("DI_CONTROL_ACTION_INFEASIBLE");
   if (pool.empty())
     throw std::runtime_error(complete ? "DI_SAMPLING_NO_FEASIBLE_ACTION" :
                                         "DI_SAMPLING_CHECK_BUDGET_EXHAUSTED");
@@ -456,7 +506,6 @@ NativeFeasibleSampler::choose(NativeJointSplitPlacementRequest request, bool pip
   if (c.contains("pool_digest") && c.at("pool_digest") != digest)
     throw std::runtime_error("DI_SAMPLING_SNAPSHOT_DRIFT");
   Random draw(seed, purpose + "/" + std::to_string(prior));
-  // A controlled measurement uses exactly the same admitted pool and warm replay.
   // No draw probability is defined for an action assigned by the experiment.
   auto selected = purpose == "control" ? c.at("control_action") :
     pick(pool, c.at("history"), purpose, draw, receipt);

@@ -569,6 +569,50 @@ BOOST_AUTO_TEST_CASE(FixedControlUsesAdmittedPoolAndRechecksReplay)
     });
 }
 
+BOOST_AUTO_TEST_CASE(FixedControlChecksExactPlacementWhenDomainIsTruncated)
+{
+  auto request = samplingToy();
+  request.layerProfile.totalLayers = 28;
+  for (int i = 3; i < 10; ++i) {
+    auto p = request.providers.front();
+    p.provider = "/p" + std::to_string(i);
+    request.providers.push_back(p);
+  }
+  auto config = samplingConfig();
+  config["mode"] = "FIXED_CONTROL";
+  config["purpose"] = config["split"] = "control";
+  config["control_action"] = NativeJson::array({
+    "PP", {1, 1}, {{14, 28}, {NativeJson::array(), NativeJson::array()}},
+    {{"/a", "onnxruntime-cpu", "cpu"}, {"/p9", "onnxruntime-cpu", "cpu"}}});
+  for (int budget : {1, 4096}) {
+    config["check_budget"] = budget;
+    NativeFeasibleSampler sampler(config);
+    const auto first = sampler.choose(request, false, [] {}).receipt;
+    BOOST_CHECK(first.at("complete") == false && first.at("checked") == 1 &&
+                first.at("unique") == 1 && !first.contains("probability"));
+    BOOST_CHECK(first.at("action") == config.at("control_action"));
+    const auto warm = sampler.choose(request, false, [] {}).receipt;
+    BOOST_CHECK(warm.at("replay") && warm.at("action") == first.at("action"));
+  }
+  auto reject = [&] {
+    BOOST_CHECK_EXCEPTION(NativeFeasibleSampler(config).choose(request, false, [] {}),
+      std::runtime_error, [](const auto& error) {
+        return std::string(error.what()) == "DI_CONTROL_ACTION_INFEASIBLE";
+      });
+  };
+  request.providers.back().acceptsRoles = false;
+  reject();
+  request.providers.back().acceptsRoles = true;
+  config["control_action"][3][1][0] = "/a";
+  reject();
+  config["control_action"][3][1][0] = "/p9";
+  config["control_action"][3][1][2] = "cuda:0";
+  reject();
+  config["control_action"][3][1][2] = "cpu";
+  config["control_action"][2][0][0] = 28;
+  reject();
+}
+
 BOOST_AUTO_TEST_CASE(RandomCollectionPairsDriftAndExhaustion)
 {
   auto request = samplingToy();
