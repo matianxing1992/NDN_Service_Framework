@@ -764,9 +764,20 @@ approval again or hide an exception in a special-case branch.
   traffic through the router. Verify the actual faces and next hops and
   exclude direct links or overlay faces between leaves. Use `0.05ms` one-way
   delay per wired link. A leaf-to-leaf path crosses two links each way, giving
-  about `0.2ms` propagation RTT before processing and queueing. Record delay,
-  bandwidth and topology digest and reuse the same links for matched runs.
+  about `0.2ms` propagation RTT before processing and queueing. Reuse the same
+  links for matched runs.
   Explicit alternative, historical and impairment profiles keep their settings.
+
+- Bind every network experiment result, including controls, retries and failures,
+  to its own topology and resource record. Preserve the instantiated graph,
+  node and actor placement, routes, forwarding and cache settings, NIC limits,
+  directional rate, delay, jitter, loss, queues, changes and background traffic.
+  Record the observed interface settings and counter intervals alongside the
+  configured values. Keep request-time path RTT and goodput, their direction,
+  source, freshness and missing observations separate from deployment totals.
+  Include Repo and cross-site gateways when present. Mark unknown physical hops
+  and capacity explicitly. Retain incomplete evidence for diagnosis and exclude
+  it from comparisons and training that require the missing measurements.
 
 - Keep diagnostic logging disabled in normal execution; enable it explicitly
   for debugging or a qualification check that requires diagnostic evidence.
