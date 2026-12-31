@@ -10903,6 +10903,50 @@ def test_minindn_source_cache_external_provider_needs_dedicated_gateway(ops, min
     assert loaded['platform']['uplink']['node'] == 'b'
 
 
+@pytest.mark.parametrize('site', ['workstation', 'allocation'])
+@pytest.mark.parametrize('valid', [True, False])
+def test_slurm_workstation_repo_requires_selection(ops, minindn_deployment, site, valid):
+    parser, _ = ops
+    root, config = minindn_deployment
+    if site == 'allocation':
+        config['nodes'] = config['nodes'][:1]
+        _tiger_config(root, config)
+        config['requester'] = {}
+        config['service_window_seconds'] = 60
+        config['requester_edge'] = dict(node='a', peer_ipv4='192.0.2.2')
+        external = {'requester', 'repo', 'p0'}
+    else:
+        edge = root / 'edge'
+        edge.mkdir(mode=0o700)
+        config['platform']['uplink'] = dict(node='b', directory=str(edge), port=16362,
+                                            configuration_sha256='a' * 64, release_sha256='b' * 64)
+        config['artifact_authority'] = {}
+        del config['security']['controller_policy']
+        external = {'controller', 'authority', 'p1'}
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({'/test/p0': 'key.pem', '/test/p1': 'key.pem'}))
+    keys = Path('/remote/inputs') if site == 'allocation' else root
+    for actor in config['actors']:
+        if actor['id'] in external:
+            for key in ('node', 'credential_home', 'resources', 'parameters'):
+                actor.pop(key, None)
+            actor['external'] = True
+        elif actor['kind'] == 'provider':
+            actor['node'] = 'a'
+            if valid:
+                actor['parameters'] = {'selection-provisioned': True,
+                                       'selection-offer-key-file': str(keys / 'key.pem'),
+                                       'grant-authority-public-key': str(keys / 'key.pem'),
+                                       'recipient-key-map': str(keys / 'recipients.json')}
+    path = write_config(root, config)
+    if not valid:
+        with pytest.raises(parser.DeploymentConfigError, match='platform.uplink|requester_edge'):
+            parser.load_deployment(path)
+        return
+    frozen = parser.load_deployment(path)
+    assert {a['id'] for a in frozen['actors'] if a['external']} == external
+
+
 def test_container_mounts_source_cache_tokenizer_read_only(node_container):
     config, container, frozen, _, _ = node_container
     cache = frozen.parent.parent / 'test-cache'

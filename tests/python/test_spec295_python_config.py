@@ -1203,17 +1203,36 @@ def test_two_star_repo_uses_one_leaf_and_one_rate_limit(tmp_path, owner, mbps):
                            external=False, credential_home=str(home), resources={}, parameters=params))
     model = dict(mode='source', repo_target=dict(provider_identity='/repo', repo_node='/repo',
                                                 service_prefix='/repo-service'))
-    config = dict(actors=actors, nodes=nodes, model={}, security={}, requester=dict(model_input=model),
+    config = dict(actors=actors, nodes=nodes, model={}, security={}, storage={},
+                  requester=dict(model_input=model),
                   network=dict(repo_service='/repo-service'),
                   platform=dict(kind='minindn', topology=str(base / 'inputs/topology.conf')))
     hybrid.write_json(base / 'deployment.json', config, 0o600)
     args = dict(repo_site=owner, repo_mbps=mbps)
+    bundle = tmp_path / 'tiger'
+    allocation = (base, bundle, '/project/demo/test', 'compute', '192.0.2.1', 6444,
+                  'rtx_6000', {'provider-1': 8192})
+    if owner == 'local':
+        with pytest.raises(ValueError, match='without a source cache'):
+            hybrid.project_tiger(*allocation, peer='192.0.2.2', publication=base, **args)
+        tiger = hybrid.project_tiger(*allocation, peer='192.0.2.2', **args)
+        assert {a['id'] for a in tiger['actors'] if a['external']} == {
+            'requester', 'provider-0', 'repo'}
+        assert not (bundle / 'credentials/repo').exists()
+        assert not (bundle / 'source').exists()
+        assert 'source_cache_payloads' not in tiger['platform']
+    else:
+        with pytest.raises(ValueError, match='workstation Repo'):
+            hybrid.project_tiger(*allocation, peer='192.0.2.2', **args)
+        assert not bundle.exists()
     peer = hybrid.project_minindn_peer(base, tmp_path / 'bundle', tmp_path / 'remote',
                                        tmp_path / 'prefix', tmp_path / 'gateway', None,
                                        tokenizer=tmp_path / 'tokenizer', **args)
     local = hybrid.project_workstation(base, tmp_path / 'edge', '0' * 64, '0' * 64,
                                         cpu_threads=4, cpu_mib=16384, mbps=1000, delay_us=50, **args)
     hybrid.check_site_owners(local, peer)
+    if owner == 'local':
+        hybrid.check_site_owners(local, tiger)
     for site, dep in [('local', local), ('peer', peer)]:
         rows = dep['platform']['egress']
         assert len(rows) == 2 * (len(dep['nodes']) - 1)

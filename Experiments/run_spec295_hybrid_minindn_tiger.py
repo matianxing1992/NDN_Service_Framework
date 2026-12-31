@@ -351,7 +351,7 @@ def project_minindn_peer(base, bundle, remote, prefix, edge, publication, *,
 
 
 def project_tiger(base, bundle, remote, node, address, port, gpu_type, budgets, *,
-                  publication=None,
+                  publication=None, repo_site=None, repo_mbps=None,
                   peer=None, window=180, cache=DEFAULT_TIGER_SOURCE_CACHE,
                   model=DEFAULT_TIGER_06B_MODEL_DIR, sif=DEFAULT_TIGER_SIF,
                   apptainer=DEFAULT_TIGER_APPTAINER,
@@ -366,10 +366,15 @@ def project_tiger(base, bundle, remote, node, address, port, gpu_type, budgets, 
     require(budgets and set(budgets) <= {a["id"] for a in config["actors"]
                                         if a["kind"] == "provider"}, "invalid GPU owners")
     source = config["requester"]["model_input"]
-    if peer:
-        check_published_root(config, publication, Path(source["source_directory"]) / "objects/packs")
-    if source["mode"] != "source-cache" or Path(cache).name != source["source_namespace"].split(":")[-1]:
-        raise ValueError("frozen source-cache namespace differs")
+    repo = _repo_leaf(config, "local", repo_site, repo_mbps)
+    if source["mode"] == "source-cache":
+        if peer:
+            check_published_root(config, publication, Path(source["source_directory"]) / "objects/packs")
+        if Path(cache).name != source["source_namespace"].split(":")[-1]:
+            raise ValueError("frozen source-cache namespace differs")
+    else:
+        require(peer and repo and publication is None,
+                "a workstation Repo requires a service window without a source cache")
     remote = Path(remote)
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,24}", remote.name):
         raise ValueError("expected a short execution identifier")
@@ -393,8 +398,9 @@ def project_tiger(base, bundle, remote, node, address, port, gpu_type, budgets, 
         config.update(requester={}, service_window_seconds=window,
                       requester_edge=dict(node="edge", peer_ipv4=peer))
         config["security"].pop("requester_policy_revalidation_period_ms", None)
-    substitutions = {str(base): str(remote), source["source_directory"]: str(cache),
-                     str(local_model): str(model)}
+    substitutions = {str(base): str(remote), str(local_model): str(model)}
+    if source["mode"] == "source-cache":
+        substitutions[source["source_directory"]] = str(cache)
     release = "/opt/ndnsf-di/current"
     config["release"] = dict(prefix=release, manifest=str(remote.parent / "ledger.json"))
     config["storage"].update(actor_log_root=str(remote / "logs"),
@@ -412,7 +418,7 @@ def project_tiger(base, bundle, remote, node, address, port, gpu_type, budgets, 
                             nfd=dict(mode="managed", address=address, port=port,
                                      socket=str(tmp / "socket/nfd.sock")))]
     bundle.mkdir(mode=0o700, parents=True, exist_ok=False)
-    if peer:
+    if peer and not repo:
         # A cache namespace identifies the weights. The root and receipt also
         # bind the publishing Requester's prefix, so carry its frozen objects.
         source_dir = Path(source["source_directory"])
@@ -422,7 +428,8 @@ def project_tiger(base, bundle, remote, node, address, port, gpu_type, budgets, 
     shutil.copytree(base / "inputs", bundle / "inputs")
     for actor in config["actors"]:
         name, kind = actor["id"], actor["kind"]
-        if peer and (kind == "requester" or (kind == "provider" and name not in budgets)):
+        if peer and (kind == "requester" or actor is repo or
+                     (kind == "provider" and name not in budgets)):
             make_external(actor)
             continue
         actor["node"] = "edge"

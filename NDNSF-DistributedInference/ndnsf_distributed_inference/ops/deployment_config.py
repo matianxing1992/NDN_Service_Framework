@@ -783,7 +783,8 @@ def load_deployment(path, *, prepare_only=False):
     for kind in ("controller", "requester"):
         if len(by_kind[kind]) != 1:
             _fail("actors", "requires exactly one " + kind)
-    window_peers = ('requester', 'provider', 'repo') if namespaced else ('requester', 'provider')
+    window_peers = ('requester', 'provider', 'repo') if 'requester_edge' in config else (
+        'requester', 'provider')
     if 'service_window_seconds' in config and (
             not by_kind['requester'][0]['external'] or
             any(actor['external'] and actor['kind'] not in window_peers
@@ -919,7 +920,7 @@ def load_deployment(path, *, prepare_only=False):
             _identifier(spec['deployment_id'], field + '.deployment_id')
         gateway = _identifier(spec['node'], field + '.node')
         cache_mode = model_input.get('mode') == 'source-cache' and not by_kind['repo']
-        repo_mode = ('deployment_id' in spec and repo_provisioned and
+        repo_mode = (repo_provisioned and
                      model_input.get('mode') in ('source', 'stored') and 'repo_target' in model_input)
         if (not namespaced or fast_nodes or fast or gateway not in nodes or benchmark or
                 any(a.get('node') == gateway for a in actors.values()) or
@@ -977,7 +978,11 @@ def load_deployment(path, *, prepare_only=False):
             if not repo_provisioned and (by_kind['repo'] or any(
                     not a['parameters'].get('cache-compatibility-source-dir') for a in local_providers)):
                 _fail(field, 'MiniNDN peer requires explicit local source caches or a Selection Repo')
-        for actor in ([] if namespaced else [by_kind['requester'][0], *external_providers]):
+        external_repos = [actor for actor in by_kind['repo'] if actor['external']]
+        if external_repos and not repo_provisioned:
+            _fail(field, 'an external Repo requires Selection-provisioned Providers')
+        origins = [by_kind['requester'][0], *external_providers, *external_repos]
+        for actor in ([] if namespaced else origins):
             prefix = actor['identity']
             wire = _name(prefix, field)
             routes = [row for row in network['routes'] if _name(row['prefix'], 'route.prefix') == wire]
