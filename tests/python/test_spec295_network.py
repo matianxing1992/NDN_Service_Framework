@@ -169,3 +169,41 @@ def test_repo_benchmark_identity_includes_transfer(tmp_path):
     path.write_text(json.dumps(op))
     with pytest.raises(ValueError, match="SITE"):
         network.site_record(tmp_path, topo, boot="boot", config_digest=signature)
+
+
+def test_slurm_forwarding_bound_to_owner_and_gateway(tmp_path):
+    node = dict(id="edge", host="gpu", nfd=dict(mode="managed", socket="/tmp/edge",
+                                                address="192.0.2.1"))
+    config = dict(platform=dict(kind="slurm-apptainer"), deployment_id="x", nodes=[node],
+                  actors=[])
+    job = dict(job_id="12", configuration_sha256=network.digest(config)[7:],
+               release_sha256="a" * 64, boot_id="b")
+    (tmp_path / "configuration.json").write_text(json.dumps(config))
+    folder = tmp_path / "nodes" / "edge"
+    folder.mkdir(parents=True)
+    for index, phase in enumerate(("before", "after")):
+        xml = ('<nfdStatus xmlns="ndn:/localhost/nfd/status/1"><fib/><rib/><cs/>'
+               '<strategyChoices/><faces><face><faceId>8</faceId><localUri>edge</localUri>'
+               '<remoteUri>gateway</remoteUri><byteCounters>'
+               f'<incomingBytes>{index + 1}</incomingBytes><outgoingBytes>{index + 2}</outgoingBytes>'
+               '</byteCounters></face></faces></nfdStatus>')
+        audit = dict(job, node_id="edge", role_id="nfd.edge", status="OBSERVED", host="gpu.test",
+                     native_process=dict(nspid=[2], pid_namespace="ns", start_ticks=3, exe="nfd"),
+                     forwarding=dict(observed_ns=100 + index, socket="/tmp/edge", report=xml,
+                                     interface=dict(address="192.0.2.1")))
+        path = folder / ("forwarding-" + phase + ".json")
+        path.write_text(json.dumps(audit))
+    site = network.slurm_site_record(tmp_path, job)
+    assert site["forwarding"]["after"]["edge"]["counters"]["8"]["rx"] == 2
+    uplink = dict(face=2, uri="local", window=dict(
+        requester_edge=dict(face_id=8, remote="gateway", node="edge")))
+    line = "faceid=2 remote=local in={1i 1B} out={1i 1B}"
+    local = dict(forwarding={phase: {"gateway": dict(face=line)} for phase in ("before", "after")})
+    gateway = network.gateway_record({"local": local, "peer": site}, uplink)
+    assert gateway["endpoints"]["peer"]["delta"] == dict(rx_bytes=1, tx_bytes=1)
+    with pytest.raises(ValueError, match="SLURM_JOB"):
+        network.slurm_site_record(tmp_path, dict(job, job_id="77"))
+    audit["native_process"]["start_ticks"] += 1
+    path.write_text(json.dumps(audit))
+    with pytest.raises(ValueError, match="SLURM_NFD_RESTART"):
+        network.slurm_site_record(tmp_path, job)

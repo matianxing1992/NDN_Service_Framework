@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+import xml.etree.ElementTree as ET
 
 
 def _check(condition, label):
@@ -54,6 +55,12 @@ def _interfaces(rows, expected, links, phase):
     return result
 
 
+def _actors(config):
+    return [{**{k: actor[k] for k in ("identity", "kind", "node", "resources")},
+             "limits": {k: v for k, v in actor["parameters"].items() if k.startswith("limit-")}}
+            for actor in config["actors"] if not actor["external"]]
+
+
 def site_record(folder, topology, *, boot, config_digest):
     """Read the installed manager's normalized configuration and both sets of counters."""
     def read(name):
@@ -73,9 +80,7 @@ def site_record(folder, topology, *, boot, config_digest):
     _check("sha256:" + hashlib.sha256(wire).hexdigest() == platform["topology_sha256"], "TOPOLOGY")
     nodes = {node["host"]: {k: node[k] for k in ("id", "cpus", "gpu_devices")}
              for node in config["nodes"]}
-    actors = [{**{k: actor[k] for k in ("identity", "kind", "node", "resources")},
-               "limits": {k: v for k, v in actor["parameters"].items() if k.startswith("limit-")}}
-              for actor in config["actors"] if not actor["external"]]
+    actors = _actors(config)
     routes = read("routes")["commands"]
     _check(routes and all(cmd["exit_code"] == 0 for cmd in routes), "ROUTES")
     before, after = read("forwarding-before"), read("forwarding-after")
@@ -200,6 +205,60 @@ def decision_network(log, turn, *, devices=None):
                 excluded=snap["ineligible_link_observation_count"])
 
 
+def slurm_site_record(folder, job):
+    """Join the Slurm owner's frozen deployment to timed NFD and interface observations."""
+    config = json.loads((folder / "configuration.json").read_text())
+    _check(config["platform"]["kind"] == "slurm-apptainer" and
+           digest(config) == "sha256:" + job["configuration_sha256"], "SLURM_CONFIG")
+    frames = {"before": {}, "after": {}}
+    nodes = {n["id"]: n for n in config["nodes"]}
+    graph = {}
+    for name, node in nodes.items():
+        role = "nfd." + name
+        if len(role) > 128:
+            role = "nfd." + hashlib.sha256(name.encode()).hexdigest()
+        _check(node["nfd"]["mode"] == "managed", "SLURM_NFD")
+        owner = None
+        for phase in frames:
+            path = folder / "nodes" / name / ("forwarding-" + phase + ".json")
+            audit = json.loads(path.read_text())
+            _check(all(audit[k] == job[k] for k in (
+                "job_id", "boot_id", "configuration_sha256", "release_sha256")) and
+                audit["node_id"] == name and audit["role_id"] == role and
+                node["host"] in (audit["host"], audit["host"].split(".")[0]) and
+                audit["status"] == "OBSERVED", "SLURM_JOB")
+            proc = audit["native_process"]
+            identity = {k: proc[k] for k in ("nspid", "pid_namespace", "start_ticks", "exe")}
+            _check(owner is None or owner == identity, "SLURM_NFD_RESTART")
+            owner = identity
+            row = audit["forwarding"]
+            _check(row["socket"] == node["nfd"]["socket"] and
+                   row["interface"]["address"] == node["nfd"]["address"], "SLURM_INTERFACE")
+            doc = ET.fromstring(row["report"])
+            _check(all(doc.find("{*}" + k) is not None
+                       for k in ("fib", "rib", "faces", "strategyChoices", "cs")), "SLURM_REPORT")
+            faces = {}
+            for face in doc.findall("{*}faces/{*}face"):
+                key = face.findtext("{*}faceId")
+                _check(key and key not in faces, "SLURM_FACE")
+                faces[key] = dict(remote=face.findtext("{*}remoteUri"),
+                                  local=face.findtext("{*}localUri"),
+                                  rx=int(face.findtext("{*}byteCounters/{*}incomingBytes")),
+                                  tx=int(face.findtext("{*}byteCounters/{*}outgoingBytes")))
+            frames[phase][name] = dict(row, owner=identity, counters=faces)
+        start, end = (frames[phase][name] for phase in frames)
+        _check(start["observed_ns"] < end["observed_ns"], "SLURM_INTERVAL")
+        graph[name] = dict(host=node["host"], nfd=node["nfd"],
+                           faces={key: [f["local"], f["remote"]]
+                                  for key, f in start["counters"].items()})
+    _check(graph, "SLURM_NODES")
+    return dict(boot_id=job["boot_id"], deployment_id=config["deployment_id"], kind="slurm",
+                config_digest=digest(config), topology=graph, topology_digest=digest(graph),
+                job=job["job_id"], release=job["release_sha256"], nodes=nodes,
+                actors=_actors(config), forwarding=frames, physical_path="UNKNOWN",
+                physical_capacity_mbps=None, directions=[])
+
+
 def gateway_record(sites, uplink):
     """One intact NFD face measures both directions without summing the two endpoints."""
     peer = uplink["window"]["requester_edge"]
@@ -210,7 +269,15 @@ def gateway_record(sites, uplink):
         frames = sites[key]["forwarding"]
         counts = {}
         for when in ("before", "after"):
-            lines = [line for line in frames[when][node]["face"].splitlines()
+            frame = frames[when][node]
+            if "counters" in frame:
+                counters = frame["counters"].get(str(face))
+                if counters is None and key == "peer" and when == "after":
+                    continue
+                _check(counters and counters["remote"] == remote, "GATEWAY_FACE")
+                counts[when] = counters["rx"], counters["tx"]
+                continue
+            lines = [line for line in frame["face"].splitlines()
                      if line.startswith(f"faceid={face} ")]
             if not lines and when == "after" and key == "peer":
                 continue  # The on-demand face may disappear when the initiator exits.
@@ -240,6 +307,10 @@ def bind_network(record, sites, log, *, uplink=None, verified=None):
             uplink["edge"]["boot_id"] == sites["peer"]["boot_id"] and
             "sha256:" + uplink["edge"]["configuration_sha256"] == sites["peer"]["config_digest"]),
            "UPLINK")
+    if uplink and sites["peer"].get("kind") == "slurm":
+        _check(all(binding["job_id"] == sites["peer"]["job"] and
+                   binding["release_sha256"] == sites["peer"]["release"]
+                   for binding in (uplink["edge"], uplink["window"])), "SLURM_UPLINK")
     graph = dict(schema="spec295-network-v1", attempt_id=record["attempt_id"], sites=sites,
                  uplink=uplink, counter_scope="site_deployment")
     if uplink:
@@ -280,7 +351,8 @@ def verify_network(record):
     for key, site in graph["sites"].items():
         _check(site["boot_id"] == record["boots"][key] and
                site["config_digest"] == record["config"][key] and
-               site["directions"] and site["topology"], "SITE")
+               (site["directions"] or (site.get("kind") == "slurm" and site["forwarding"])) and
+               site["topology"], "SITE")
     _check(len(graph["request_inputs"]) == len(record["turns"]), "TURN_COUNT")
     for turn in record["turns"]:
         inputs = turn["network_inputs"]
@@ -304,8 +376,12 @@ def joined_attempt(folder, local_evidence, peer_evidence, local_topology):
         _check(up["boot_id"] == record["boots"][name] and
                up["deployment_id"] == check["deployment_id"] == record["attempt_id"] and
                check["configuration_digest"] == record["config"][name], "OWNER")
-        sites[name] = site_record(directory, topo, boot=up["boot_id"],
-                                  config_digest=check["configuration_digest"])
+        if name == "peer" and "job_reference" in up:
+            sites[name] = slurm_site_record(directory, up["job_reference"])
+            _check(sites[name]["deployment_id"] == up["deployment_id"], "SLURM_DEPLOYMENT")
+        else:
+            sites[name] = site_record(directory, topo, boot=up["boot_id"],
+                                      config_digest=check["configuration_digest"])
     outcome = bind_network(record, sites, (folder / "requester.log").read_text(),
                            uplink=read("uplink"), verified=read("verified")["turns"])
     verify_network(outcome)

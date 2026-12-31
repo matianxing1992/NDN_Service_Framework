@@ -606,7 +606,7 @@ def check_gpu_bindings(turns, allocated):
     require(len(set(bindings.values())) == len(bindings), "Providers shared an exclusive GPU")
 
 
-def verify_run(folder, reference, *, external=False, fixed=None):
+def verify_run(folder, reference, *, external=False, fixed=None, deployment=None):
     """Join one frozen allocation to its Requester, roles and independent token oracle."""
     expected = "EXTERNAL_UNVERIFIED" if external else "COMPLETE"
     gpu = load_json(folder / "gpu-allocation.json")
@@ -641,7 +641,7 @@ def verify_run(folder, reference, *, external=False, fixed=None):
                         ("boot_id", "job_id", "configuration_sha256", "release_sha256")),
                     "uplink mismatch")
 
-    turns = verify_turns(folder, reference, external=external, fixed=fixed)
+    turns = verify_turns(folder, reference, external=external, fixed=fixed, deployment=deployment)
     check_gpu_bindings(turns, uuids)
     return dict(job=job["job_id"], boot=job["boot_id"], turns=turns)
 
@@ -830,7 +830,8 @@ def main():
                                          allocated=allocated, deployment=deployment)
         else:
             external = load_json(args.root / "check.json")["external_actors"] > 0
-            result = verify_run(args.root, args.reference, external=external, fixed=fixed)
+            result = verify_run(args.root, args.reference, external=external, fixed=fixed,
+                                deployment=deployment)
         print(json.dumps(result, indent=2))
         return
     if not args.prefix or not args.ssh_key:

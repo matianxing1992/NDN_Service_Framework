@@ -8048,7 +8048,14 @@ if payload['facility']=='audit':
   proof=dict(receipt['launches'][0]['proof'],nspid=[receipt['launches'][0]['proof']['pid']],
              pid_namespace=receipt['pid_namespace'],cgroup='0::/slurm/job_12345/step_3')
   value.update(role_id=role,native_process=proof)
- write(root/'nodes'/node/('host-audit-'+suffix+'.json'),value)
+ if payload.get('phase') in ('forwarding-before','forwarding-after'):
+  suffix=payload['phase']
+  if mode!='missing-forwarding':
+   value['forwarding']=dict(report='<nfdStatus/>',observed_ns=time.monotonic_ns(),
+                            socket=payload['socket'],interface={'scope':'host'})
+  write(root/'nodes'/node/(suffix+'.json'),value)
+ else:
+  write(root/'nodes'/node/('host-audit-'+suffix+'.json'),value)
  event(['audit',suffix]); time.sleep(0.03); sys.exit(0 if value['status']!='UNKNOWN' else 1)
 if payload['facility']=='routes':
  value=dict(base,schema='ndnsf-di-host-operation-v1',status='STOPPED',execution='COMPLETE',
@@ -8126,6 +8133,9 @@ while True:
             if payload['role']:
                 native = next(role for role in module._roles(config) if role['id'] == payload['role'])
                 payload['native_receipt'] = str(module._receipt_path(args, native))
+                if '--phase-id' in command:
+                    payload.update(phase=command[command.index('--phase-id') + 1],
+                                   socket=config['nodes'][0]['nfd']['socket'])
         elif '--management' in command and command[command.index('--management') + 1] == 'gpu-probe':
             payload.update(facility='gpu', node=command[command.index('--node') + 1], probe_role=tag)
         else:
@@ -10919,3 +10929,48 @@ def test_minindn_svs_session_store_belongs_to_deployment(ops, minindn_deployment
                 _, env = cluster._native_launch(frozen, actor, directory,
                     dict(boot_id=boot * 32, configuration_sha256='e' * 64))
                 assert Path(env['NDNSF_CONFIG']) == store
+
+
+@pytest.mark.parametrize('mode', ['complete', 'missing-forwarding'])
+def test_timed_allocation_snapshots_do_not_replace_pid_audit(allocation_facility, mode):
+    config, module, args, scenario, events, children = allocation_facility
+    scenario['mode'] = mode
+    args.timing = True
+    args.timeout = 12
+    result = module.run_allocation(args, config)
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    assert ['audit', 'forwarding-before'] in rows
+    if mode == 'complete':
+        assert result['execution'] == 'COMPLETE', result['failure']
+        before = rows.index(['audit', 'forwarding-before'])
+        assert before < rows.index(['role', 'requester']) < rows.index(['audit', 'forwarding-after'])
+        node = config['nodes'][0]['id']
+        assert module._private_json(args.deployment.parent / 'nodes' / node /
+                                    ('host-audit-' + module.management_role_id('nfd', node) +
+                                     '.json'))['status'] == 'OBSERVED'
+    else:
+        assert 'ALLOCATION_NETWORK_RECEIPT_MISSING' in result['failure']
+        assert ['role', 'requester'] not in rows
+    assert all(child.poll() is not None for child in children)
+
+
+def test_slurm_nfd_report_uses_current_image_and_node_socket(node_container, monkeypatch):
+    config, _, _, _, _ = node_container
+    module = importlib.import_module('_spec217_ops.allocation')
+    node = config['nodes'][0]
+    node['nfd']['address'] = '127.0.0.1'
+    config['platform'].update(kind='slurm-apptainer', apptainer='/bin/apptainer', sif='/candidate.sif')
+    wire = b'<nfdStatus><faces/><fib/><rib/><cs/><strategyChoices/></nfdStatus>'
+
+    def run(argv, **kwargs):
+        assert argv[-5:] == ['/candidate.sif', '/opt/ndnsf-di/current/bin/nfdc',
+                             'status', 'report', 'xml']
+        assert 'NDN_CLIENT_TRANSPORT=unix://' + str(node['nfd']['socket']) in argv
+        kwargs['stdout'].write(wire)
+
+    monkeypatch.setattr(module, '_interface_report', lambda addr: dict(address=addr))
+    monkeypatch.setattr(module.subprocess, 'run', run)
+    assert module._forwarding_report(config, node, 10)['report'] == wire.decode()
+    wire = b'<nfdStatus><faces/></nfdStatus>'
+    with pytest.raises(module.cluster.ClusterError, match='INCOMPLETE'):
+        module._forwarding_report(config, node, 10)

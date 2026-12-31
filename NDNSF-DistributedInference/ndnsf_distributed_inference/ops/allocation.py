@@ -16,9 +16,11 @@ import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 
 from . import cluster
-from .container import (SCRIPTS, check_nfd_listeners, gpu_selectors as _gpu_selectors, gpu_slots as _gpu_slots,
+from .container import (SCRIPTS, _apptainer_host_environment, check_nfd_listeners,
+                        gpu_selectors as _gpu_selectors, gpu_slots as _gpu_slots,
                         job_tmp, load_frozen, management_role_id, read_gpu_probe)
 from .deployment_config import _read_json
 from .processes import process_identity, write_json
@@ -193,27 +195,77 @@ def _native_match(proof, receipt, role):
                     r'(?:^|/)step[_-]' + re.escape(receipt['step_id']) + r'(?:/|\.|$)', proof['cgroup']))
 
 
-def _observe_nfd_cs(config, node):
+def _nfdc(config, node, *, use_image=False):
     transport = 'unix://' + str(node['nfd']['socket'])
-    native = shutil.which('nfdc')
+    native = None if use_image else shutil.which('nfdc')
     command = [native or '/usr/local/bin/nfdc']
     if native is None and config['platform'].get('kind') == 'slurm-apptainer':
         apptainer = config['platform'].get('apptainer')
         image = config['platform'].get('sif')
         if apptainer and image:
             socket_dir = str(Path(node['nfd']['socket']).parent)
-            command = [str(apptainer), 'exec', '--cleanenv',
+            env, workdir = _apptainer_host_environment('nfd-audit:' + socket_dir)
+            command = [str(apptainer), 'exec', '--cleanenv', '--containall', '--no-eval',
+                       '--no-mount', 'cwd,hostfs,bind-paths', '--pwd', '/tmp', *workdir,
                        '--bind', socket_dir + ':' + socket_dir,
                        '--env', 'NDN_CLIENT_TRANSPORT=' + transport,
                        str(image), '/opt/ndnsf-di/current/bin/nfdc']
+            return command, env
+    if use_image:
+        raise cluster.ClusterError('ALLOCATION_NFD_IMAGE_MISSING')
+    return command, dict(os.environ, NDN_CLIENT_TRANSPORT=transport)
+
+
+def _observe_nfd_cs(config, node):
+    command, env = _nfdc(config, node)
     try:
         probe = subprocess.run(command + ['cs', 'info'], check=True,
                                capture_output=True, text=True,
-                               env={**os.environ, 'NDN_CLIENT_TRANSPORT': transport}, timeout=15)
+                               env=env, timeout=15)
     except (OSError, subprocess.SubprocessError) as error:
         return {'error': str(error)}
     return {key: int(match[1]) for key in ('capacity', 'nEntries')
             if (match := re.search(key + r'=([0-9]+)', probe.stdout))}
+
+
+_NETWORK_PHASES = ('forwarding-before', 'forwarding-after')
+
+
+def _interface_report(address):
+    # Host-wide counters include other jobs. NFD face counters are job-specific.
+    try:
+        result = subprocess.run(['ip', '-j', '-s', 'address', 'show', 'to', address + '/32'],
+                                capture_output=True, text=True, check=True, timeout=3)
+        link, = json.loads(result.stdout)
+        name = link['ifname']
+        data = {k: link.get(k) for k in ('ifindex', 'ifname', 'mtu', 'operstate', 'qdisc',
+                                        'txqlen', 'stats64')}
+        data.update(address=address, scope='host', observed_ns=time.monotonic_ns())
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        return dict(address=address, scope='host', missing=type(error).__name__)
+    try:
+        speed = int((Path('/sys/class/net') / name / 'speed').read_text())
+        data['speed_mbps'] = speed if speed > 0 else None
+    except (OSError, ValueError):
+        data['speed_mbps'] = None
+    return data
+
+
+def _forwarding_report(config, node, timeout):
+    """Observe this allocation's managed NFD with the frozen image's own client."""
+    command, env = _nfdc(config, node, use_image=True)
+    with tempfile.TemporaryFile() as stream:
+        subprocess.run(command + ['status', 'report', 'xml'], env=env, check=True,
+                       stdout=stream, timeout=min(timeout, 30))
+        stream.seek(0)
+        wire = stream.read(1024 * 1024 + 1)
+    if len(wire) > 1024 * 1024:
+        raise cluster.ClusterError('ALLOCATION_NFD_REPORT_TOO_LARGE')
+    sections = {item.tag.rsplit('}', 1)[-1] for item in ET.fromstring(wire)}
+    if not {'faces', 'fib', 'rib', 'cs', 'strategyChoices'} <= sections:
+        raise cluster.ClusterError('ALLOCATION_NFD_REPORT_INCOMPLETE')
+    return dict(observed_ns=time.monotonic_ns(), socket=node['nfd']['socket'],
+                interface=_interface_report(node['nfd']['address']), report=wire.decode('utf-8'))
 
 
 def audit_node(args, config):
@@ -235,12 +287,15 @@ def audit_node(args, config):
                   release_sha256=args.release_sha256, job_id=job, host=socket.gethostname(),
                   observed_at=time.time(), status='UNKNOWN', cleanup_scope='HOST_UID_JOB',
                   processes=[], errors=[])
-    if (config.get('operation') == 'repo-benchmark' and
+    if (config.get('operation') == 'repo-benchmark' and not getattr(args, 'phase_id', None) and
             args.observe_role == management_role_id('nfd', node['id'])):
         result['cs'] = _observe_nfd_cs(config, node)
     if target_job is not None:
         result.update(auditor_job_id=auditor_job, recovery_id=recovery_id)
     deadline = time.monotonic() + args.timeout
+    phase = getattr(args, 'phase_id', None)
+    network = (phase in _NETWORK_PHASES and
+               args.observe_role == management_role_id('nfd', node['id']))
     try:
         result['auditor_cgroup'] = Path('/proc/self/cgroup').read_text()
         if not _job_cgroup(result['auditor_cgroup'], auditor_job):
@@ -331,13 +386,17 @@ def audit_node(args, config):
             matches = [proof for proof in result['processes'] if receipt and _native_match(proof, receipt, role)]
             if len(matches) != 1:
                 raise cluster.ClusterError('ALLOCATION_NATIVE_HOST_PID_NOT_OBSERVED:' + role['id'])
+            if network:
+                result['forwarding'] = _forwarding_report(config, node, args.timeout)
             result.update(status='OBSERVED', role_id=role['id'], native_process=matches[0])
         else:
             result['status'] = 'SURVIVORS' if result['processes'] else 'ZERO'
-    except (OSError, ValueError, RuntimeError, KeyError, StopIteration) as error:
+    except (OSError, ValueError, RuntimeError, KeyError, StopIteration,
+            ET.ParseError, subprocess.SubprocessError) as error:
         result.update(status='UNKNOWN', failure=str(error) or type(error).__name__)
     suffix = 'recovery' if target_job is not None else args.observe_role or 'final'
-    target = args.deployment.parent / 'nodes' / node['id'] / ('host-audit-' + suffix + '.json')
+    filename = phase + '.json' if network else 'host-audit-' + suffix + '.json'
+    target = args.deployment.parent / 'nodes' / node['id'] / filename
     cluster._private_directory(target.parent)
     write_json(target, result)
     return result
@@ -586,7 +645,9 @@ def run_allocation(args, config):
             else:
                 child = launch(tag, 'audit', command)
                 wait(child, tag)
-            target = args.deployment.parent / 'nodes' / node_id / ('host-audit-' + (role_id or 'final') + '.json')
+            filename = (phase_id + '.json' if phase_id in _NETWORK_PHASES else
+                        'host-audit-' + (role_id or 'final') + '.json')
+            target = args.deployment.parent / 'nodes' / node_id / filename
             value = _private_json(target)
             expected = dict(schema='ndnsf-di-host-node-audit-v1',
                             boot_id=args.boot_id, configuration_sha256=args.configuration_sha256,
@@ -598,19 +659,31 @@ def run_allocation(args, config):
             host = value.get('host', '')
             if node['host'] not in (host, host.split('.')[0]):
                 raise cluster.ClusterError('ALLOCATION_HOST_AUDIT_NODE_MISMATCH:' + node_id)
+            if phase_id in _NETWORK_PHASES:
+                report = value.get('forwarding') or {}
+                if (not report.get('report') or report.get('socket') != node['nfd']['socket'] or
+                        not report.get('observed_ns') or not report.get('interface')):
+                    raise cluster.ClusterError('ALLOCATION_NETWORK_RECEIPT_MISSING:' + node_id)
             if role_id:
                 observed = next(role for role in roles if role['id'] == role_id)
                 if (value.get('role_id') != role_id or not _native_match(
                         value.get('native_process'),
                         read_role(args, observed, phase_id=phase_id) or {}, observed)):
                     raise cluster.ClusterError('ALLOCATION_HOST_AUDIT_PROOF_MISSING:' + role_id)
-                if config.get('operation') == 'repo-benchmark' and observed['kind'] == 'nfd':
+                if (config.get('operation') == 'repo-benchmark' and observed['kind'] == 'nfd' and
+                        phase_id is None):
                     cs = value.get('cs')
                     if not isinstance(cs, dict) or cs.get('capacity') != 0 or cs.get('nEntries') != 0:
                         raise cluster.ClusterError('ALLOCATION_HOST_AUDIT_CS_NOT_ZERO:' + node_id)
             elif value.get('processes') != [] or value.get('errors') != []:
                 raise cluster.ClusterError('ALLOCATION_HOST_AUDIT_ZERO_NOT_PROVEN:' + node_id)
             state['host_audits'].append(str(target))
+
+        def snapshot(phase):
+            if getattr(args, 'timing', False):
+                for nfd in roles:
+                    if nfd['kind'] == 'nfd':
+                        audit(nfd['node'], nfd['id'], phase_id=phase)
 
         def await_ready(child, role, *, phase_id=None):
             wanted = 'SOCKET_BOUND' if role['kind'] == 'nfd' else 'NATIVE_READY'
@@ -811,6 +884,7 @@ def run_allocation(args, config):
                         if role['kind'] == kind:
                             await_ready(role_step(role), role)
                 state['readiness'] = ('OWNED_SERVICES_READY' if state['external_references'] else 'SERVICES_READY')
+                snapshot('forwarding-before')
                 if config.get('operation') == 'repo-benchmark':
                     benchmark_sequence()
                 elif service_window is not None:
@@ -844,6 +918,7 @@ def run_allocation(args, config):
                         raise cluster.ClusterError('ALLOCATION_REQUESTER_NOT_COMPLETE')
                     if not any('host-audit-' + role['id'] + '.json' in item for item in state['host_audits']):
                         raise cluster.ClusterError('ALLOCATION_REQUESTER_HOST_PID_UNOBSERVED')
+                snapshot('forwarding-after')
             state['execution'] = 'COMPLETE'
         except (Exception, KeyboardInterrupt) as error:
             state.update(execution='INTERRUPTED' if stopping else 'FAILED',
