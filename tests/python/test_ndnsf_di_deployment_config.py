@@ -10708,14 +10708,24 @@ def test_slurm_managed_nfd_checks_both_listeners_and_socket_bytes(ops):
     check(dict(socket='/tmp/n.sock', port=0))
 
 
-@pytest.mark.parametrize('fault', ['old-boot', 'wrong-config', 'wrong-prefix', 'route', 'valid'])
+@pytest.mark.parametrize('fault', ['old-boot', 'wrong-config', 'wrong-prefix', 'route', 'valid',
+                                   'peer', 'peer-wrong-site', 'peer-job', 'peer-wrong-address'])
 def test_minindn_uplink_binds_remote_window_and_routes(ops, tmp_path, monkeypatch, fault):
     module = importlib.import_module('_spec217_ops.minindn')
     binding = dict(configuration_sha256='a' * 64, release_sha256='b' * 64)
-    (tmp_path / 'requester-edge.json').write_text(json.dumps(
-        dict(binding, boot_id='b1', job_id='123', address='192.0.2.3', port=6363)))
-    window = dict(binding, boot_id='b1', job_id='123', ready_at=time.time(), seconds=120,
-                  requester_edge=dict(local='tcp4://192.0.2.3:6363', prefixes=['/local', '/group']))
+    address = '192.0.2.3'
+    identity = dict(binding, boot_id='b1')
+    if fault.startswith('peer'):
+        address = '127.0.0.1'
+        binding['deployment_id'] = 'site1'
+        identity['deployment_id'] = 'site2' if fault == 'peer-wrong-site' else 'site1'
+    if 'deployment_id' not in binding or fault == 'peer-job':
+        identity['job_id'] = '123'
+    (tmp_path / 'requester-edge.json').write_text(json.dumps(dict(identity, address=address, port=6363)))
+    remote = '192.0.2.4' if fault == 'peer-wrong-address' else address
+    window = dict(identity, ready_at=time.time(), seconds=120,
+                  requester_edge=dict(local=f'tcp4://{address}:6363', remote=f'tcp4://{remote}:4263',
+                                      prefixes=['/local', '/group']))
     if fault == 'old-boot':
         window['boot_id'] = 'b0'
     elif fault == 'wrong-config':
@@ -10754,7 +10764,7 @@ def test_minindn_uplink_binds_remote_window_and_routes(ops, tmp_path, monkeypatc
             return SimpleNamespace(pid=os.getpid(), poll=lambda: None), {}
 
         facility.management = manage
-        if fault == 'valid':
+        if fault in ('valid', 'peer'):
             facility.connect_uplink(tmp_path, guard, spawn, [])
             assert json.loads((tmp_path / 'uplink.json').read_text())['face'] == '299'
         else:
@@ -10812,3 +10822,89 @@ def test_container_mounts_source_cache_tokenizer_read_only(node_container):
     tokenizer.unlink()
     with pytest.raises(container.cluster.ClusterError, match='INPUT_FILE_MISSING'):
         container.role_mounts(config, frozen, requester)
+
+
+@pytest.mark.parametrize('case', ['valid', 'no-external-provider', 'no-edge', 'no-cache',
+                                  'own-requester', 'busy-gateway', 'nonlocal', 'duplicate-repo'])
+def test_minindn_peer_window_requires_owned_services(ops, minindn_deployment, case):
+    parser, _ = ops
+    root, config = minindn_deployment
+    edge = root / 'edge'
+    edge.mkdir(mode=0o700)
+    config['nodes'][1]['nfd']['address'] = '127.0.0.1'
+    config['service_window_seconds'] = 60
+    if case != 'no-edge':
+        config['requester_edge'] = dict(node='b', peer_ipv4='127.0.0.1', directory=str(edge))
+    if case == 'nonlocal':
+        config['requester_edge']['peer_ipv4'] = '192.0.2.9'
+    if case != 'duplicate-repo':
+        config['actors'] = [a for a in config['actors'] if a['kind'] != 'repo']
+    if case != 'own-requester':
+        config['requester'] = {}
+    for actor in config['actors']:
+        external = ((actor['kind'] == 'requester' and case != 'own-requester') or
+                    (actor['id'] == 'p1' and case != 'no-external-provider'))
+        if external:
+            for key in ('resources', 'parameters', 'credential_home', 'node'):
+                actor.pop(key, None)
+            actor['external'] = True
+        else:
+            actor['node'] = 'b' if actor['id'] == 'p0' and case == 'busy-gateway' else 'a'
+    if case != 'no-cache':
+        for actor in config['actors']:
+            if actor['kind'] == 'provider' and not actor.get('external'):
+                actor.setdefault('parameters', {})['cache-compatibility-source-dir'] = 'source'
+    if case not in ('valid', 'no-external-provider'):
+        with pytest.raises(parser.DeploymentConfigError, match='service_window_seconds|requester_edge'):
+            parser.load_deployment(write_config(root, config))
+        return
+    loaded = parser.load_deployment(write_config(root, config))
+    assert loaded['network']['routes'] == []
+    assert loaded['requester_edge']['node'] == 'b' and loaded['requester'] == {}
+
+
+@pytest.mark.parametrize('fault', ['normal', 'exit-error', 'deadline', 'expired'])
+def test_minindn_peer_service_window_has_finite_lifetime(ops, tmp_path, monkeypatch, fault):
+    module = importlib.import_module('_spec217_ops.minindn')
+    seconds = 120 if fault == 'deadline' else 10
+    facility = module.MiniNdnFacility(dict(service_window_seconds=seconds, nodes=[]), tmp_path, {},
+                                      time.monotonic() + 60)
+    code = int(fault == 'exit-error')
+    child = SimpleNamespace(returncode=code, poll=lambda: code)
+    if fault == 'expired':
+        times = iter([10, 21])
+        monkeypatch.setattr(module.time, 'monotonic', lambda: next(times))
+        child.poll = lambda: None
+    edge = (child, dict(boot_id='boot1', requester_edge=dict(face_id=500)))
+    window = tmp_path / 'service-window.json'
+    if fault == 'normal':
+        facility.serve_requester(tmp_path, lambda: None, edge)
+        assert json.loads(window.read_text())['requester_edge']['face_id'] == 500
+    else:
+        with pytest.raises(module.cluster.ClusterError, match='MININDN_'):
+            facility.serve_requester(tmp_path, lambda: None, edge)
+        assert window.exists() == (fault != 'deadline')
+
+
+def test_minindn_svs_session_store_belongs_to_deployment(ops, minindn_deployment, monkeypatch):
+    parser, _ = ops
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    base, config = minindn_deployment
+    (base / 'trust-root-registry-v1.json').write_text('{}')
+    for provider in config['actors']:
+        if provider['kind'] == 'provider':
+            recipients = provider['id'] + '-recipients.json'
+            (base / recipients).write_text(json.dumps({provider['identity']: 'key.pem'}))
+            provider.setdefault('parameters', {}).update({
+                'grant-authority-public-key': 'key.pem', 'recipient-key-map': recipients})
+    monkeypatch.setenv('NDNSF_CONFIG', '/etc/ndn/ndnsf.conf')
+    frozen = parser.load_deployment(write_config(base, config))
+    store = Path(frozen['storage']['state_root']) / frozen['deployment_id'] / 'ndnsf.conf'
+    for boot in ('a', 'b'):
+        directory = base / boot
+        directory.mkdir()
+        for actor in frozen['actors']:
+            if actor['kind'] in ('provider', 'requester', 'artifact-authority'):
+                _, env = cluster._native_launch(frozen, actor, directory,
+                    dict(boot_id=boot * 32, configuration_sha256='e' * 64))
+                assert Path(env['NDNSF_CONFIG']) == store

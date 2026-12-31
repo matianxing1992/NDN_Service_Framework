@@ -340,8 +340,9 @@ class MiniNdnFacility:
             if not actor['external']:
                 origins.extend([(actor['node'], actor['identity']),
                                 (actor['node'], actor['identity'] + '/KEY')])
-            elif 'uplink' in self.config['platform']:
-                origins.append((self.config['platform']['uplink']['node'], actor['identity']))
+            elif 'uplink' in self.config['platform'] or 'requester_edge' in self.config:
+                edge = self.config['platform'].get('uplink') or self.config['requester_edge']
+                origins.append((edge['node'], actor['identity']))
         origins.extend((route['to'], route['prefix']) for route in self.config['network']['routes'])
         origins.extend((node_id, self.config['network']['group']) for node_id in nodes)
         commands = []
@@ -464,6 +465,68 @@ class MiniNdnFacility:
                             apply(leaf, ['nfdc', 'route', 'add', prefix, face, 'capture'])
         guard()
 
+    def accept_requester(self, directory, guard, spawn, children):
+        """Expose the gateway NFD through one SSH stream-local forward."""
+        from .node import _bind_requester_edge
+
+        edge = self.config['requester_edge']
+        gateway = edge['node']
+        node = next(n for n in self.config['nodes'] if n['id'] == gateway)
+        address, port = node['nfd']['address'], node['nfd']['port']
+        endpoint = Path(edge['directory']) / 'edge.sock'
+        relay = shutil.which('socat')
+        if not relay or os.path.lexists(endpoint):
+            raise cluster.ClusterError('MININDN_EDGE_SOCKET_UNAVAILABLE')
+        env = cluster._environment(self.root / 'requester-edge', node['nfd']['socket'],
+                                   'requester-edge', self.state)
+        child, row = spawn('requester-edge', 'transport', [
+            relay, f'UNIX-LISTEN:{endpoint},mode=0600,unlink-early=0,unlink-close=0',
+            f'TCP4:{address}:{port},nodelay'], env, gateway)
+        children.append(({'id': 'requester-edge', 'kind': 'transport'}, child, row))
+        while not endpoint.exists():
+            guard()
+            time.sleep(0.025)
+        info = endpoint.lstat()
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
+            raise cluster.ClusterError('MININDN_EDGE_SOCKET_INVALID')
+        row['socket'] = dict(path=str(endpoint),
+                             identity=[info.st_dev, info.st_ino, info.st_mtime_ns])
+        self._save()
+        # SSH runs as the invoking user, outside the gateway namespace.
+        if os.geteuid() == 0 and 'SUDO_UID' in os.environ:
+            os.chown(endpoint, int(os.environ['SUDO_UID']), -1, follow_symlinks=False)
+        binding = dict(deployment_id=self.state['deployment_id'], boot_id=self.state['boot_id'],
+                       configuration_sha256=self.state['configuration_sha256'],
+                       release_sha256=cluster._digest_file(Path(self.config['release']['manifest'])))
+        write_json(directory / 'requester-edge.json', dict(binding, address=address, port=port))
+
+        def run(argv, *, allow_route_not_found=False):
+            guard()
+            process, output = self.management(gateway, ['nfdc', *argv])
+            if process.returncode and not (allow_route_not_found and output.strip() == 'Route not found'):
+                raise cluster.ClusterError('MININDN_EDGE_MANAGEMENT_FAILED:' + output[:256])
+            return output
+
+        observed = _bind_requester_edge(self.config, node, run, guard)
+        return child, dict(binding, requester_edge=observed)
+
+    def serve_requester(self, directory, guard, edge):
+        """A clean relay EOF ends service. Only the Requester can attest inference."""
+        child, receipt = edge
+        seconds = self.config['service_window_seconds']
+        until = time.monotonic() + seconds
+        if until >= self.deadline:
+            raise cluster.ClusterError('MININDN_WINDOW_EXCEEDS_DEADLINE')
+        write_json(directory / 'service-window.json',
+                   dict(receipt, ready_at=time.time(), seconds=seconds))
+        while child.poll() is None:
+            guard()
+            if time.monotonic() >= until:
+                raise cluster.ClusterError('MININDN_SERVICE_WINDOW_EXPIRED')
+            time.sleep(0.1)
+        if child.returncode:
+            raise cluster.ClusterError('MININDN_EDGE_RELAY_FAILED')
+
     def connect_uplink(self, directory, guard, spawn, children):
         """Connect one isolated gateway to a job-bound host SSH stream."""
         from .node import _management_rows
@@ -490,7 +553,18 @@ class MiniNdnFacility:
             return row
 
         edge = wait_receipt('requester-edge.json')
-        binding.update(job_id=edge['job_id'], boot_id=edge['boot_id'])
+        if not isinstance(edge.get('boot_id'), str) or not edge['boot_id']:
+            raise cluster.ClusterError('MININDN_UPLINK_BOOT_MISSING')
+        binding['boot_id'] = edge['boot_id']
+        if 'deployment_id' in uplink:
+            if (edge.get('deployment_id') != uplink['deployment_id'] or 'job_id' in edge or
+                    edge.get('address') != '127.0.0.1'):
+                raise cluster.ClusterError('MININDN_UPLINK_PEER_MISMATCH')
+            binding['deployment_id'] = uplink['deployment_id']
+        elif not edge.get('job_id'):
+            raise cluster.ClusterError('MININDN_UPLINK_JOB_MISSING')
+        else:
+            binding['job_id'] = edge['job_id']
         endpoint = peer / 'forward.sock'
         if not stat.S_ISSOCK(endpoint.lstat().st_mode):
             raise cluster.ClusterError('MININDN_UPLINK_SOCKET_INVALID')
@@ -542,6 +616,8 @@ class MiniNdnFacility:
         local = {a['identity'] for a in self.config['actors'] if not a['external']}
         if (observed['local'] != 'tcp4://%s:%s' % (edge['address'], edge['port']) or
                 set(observed['prefixes']) != local | {group} or
+                ('deployment_id' in uplink and
+                 not re.fullmatch(r'tcp4://127[.]0[.]0[.]1:[0-9]+', observed.get('remote', ''))) or
                 window['ready_at'] + window['seconds'] <= time.time()):
             raise cluster.ClusterError('MININDN_UPLINK_WINDOW_MISMATCH')
         write_json(directory / 'uplink.json', dict(edge=edge, window=window, face=faces[0],

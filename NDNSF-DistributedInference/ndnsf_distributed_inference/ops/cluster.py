@@ -260,6 +260,10 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
     if config['platform']['kind'] in ('host', 'minindn'):
         # Select the checked release before an executable's configured global RUNPATH.
         env['LD_LIBRARY_PATH'] = str(prefix.parent / 'lib')
+    if config['platform']['kind'] == 'minindn':
+        # The network namespaces share /etc. Persist SVS counters across boots of this deployment.
+        root = Path(config['storage']['state_root']) / config['deployment_id']
+        env['NDNSF_CONFIG'] = str(root / 'ndnsf.conf')
     keyring = actor_file_keyring(config, actor)
     if keyring:
         env['NDNSF_FILE_KEYRING'] = keyring
@@ -752,7 +756,7 @@ def _close(state, root, facility=None):
                 requester.get('completion') == 'RUNNING'):
             requester.update(completion='INTERRUPTED', cleanup=dict(record),
                              exit_code=record.get('exitCode'))
-        if row.get('kind') == 'nfd' and result['status'] == 'ZERO' and row.get('socket'):
+        if row.get('kind') in ('nfd', 'transport') and result['status'] == 'ZERO' and row.get('socket'):
             path = Path(row['socket']['path'])
             try:
                 info = path.lstat()
@@ -918,6 +922,8 @@ def _consume_provider_stops(root, state, children):
 def _check_running(children):
     for actor, child, row in children:
         if actor['kind'] != 'requester' and child.poll() is not None:
+            if actor['kind'] == 'transport' and row.get('serving') and child.returncode == 0:
+                continue
             if child.returncode == 0 and (_provider_withdrawal_complete(actor, row) or
                                           _operator_stop_complete(row)):
                 continue
@@ -1435,6 +1441,7 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
         request_child = None
         request_actor = None
         facility = None
+        edge = None
 
         def guard():
             nonlocal last_budget
@@ -1504,6 +1511,8 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                     facility.shape(directory, guard, 'initial')
                 if 'uplink' in config['platform']:
                     facility.connect_uplink(directory, guard, spawn, children)
+                elif 'requester_edge' in config:
+                    edge = facility.accept_requester(directory, guard, spawn, children)
             # Controller.start() proves its own PUBPARAMS path; NAC clients depend on it.
             for controller_phase in (True, False):
                 pending = []
@@ -1526,7 +1535,7 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
             state['status'] = 'SERVICES_READY'
             snapshot = (facility is not None and
                         config['requester'].get('request', {}).get('workload'))
-            if snapshot:
+            if snapshot or edge:
                 facility.snapshot(directory, guard, 'before')
             if pending == [] and any(a['kind'] in ('provider', 'artifact-authority', 'repo')
                                      for a, _, _ in children):
@@ -1534,6 +1543,13 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                     if reference['kind'] == 'controller':
                         reference['verification'] = 'NATIVE_PERMISSION_BOOTSTRAP'
             write_json(root / 'state.json', state)
+            if edge:
+                relay = next(row for actor, _, row in children if actor['id'] == 'requester-edge')
+                relay['serving'] = True
+                facility.serve_requester(directory, guard, edge)
+                facility.snapshot(directory, guard, 'after')
+                if config['platform'].get('egress'):
+                    facility.shape(directory, guard, 'final')
             for actor, argv, env in launches:
                 if actor['kind'] != 'requester':
                     continue

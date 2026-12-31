@@ -1083,3 +1083,37 @@ def test_tiger_exclusive_gpu_bindings_across_turns():
         check_gpu_bindings([first, dict(roles=[role("p1", "B")])], devices)
     with pytest.raises(ValueError, match="unallocated"):
         check_gpu_bindings([first], {"A"})
+
+
+@pytest.mark.parametrize("fault", ["none", "old-boot", "missing-release", "failed", "forced"])
+def test_join_two_minindn_owners(tmp_path, monkeypatch, fault):
+    import run_spec295_hybrid_minindn_tiger as hybrid
+
+    def put(name, value):
+        hybrid.write_json(tmp_path / (name + ".json"), value)
+
+    for site in ("local", "peer"):
+        put(site + "-check", dict(platform="minindn", status="CONFIGURATION_CHECKED",
+                                  deployment_id="pair", configuration_digest="sha256:" + "b" * 64))
+        for action in ("up", "status", "down"):
+            put(site + "-" + action, dict(
+                deployment_id="pair", boot_id=site, status="STOPPED",
+                execution="EXTERNAL_UNVERIFIED", requester=dict(exit_code=0),
+                failure="CHILD_EXIT" if fault == "failed" and site == "local" else None,
+                cleanup=[dict(status="ZERO", forced=fault == "forced" and site == "peer")]))
+    edge = dict(boot_id="peer", deployment_id="pair", configuration_sha256="b" * 64,
+                release_sha256="a" * 64)
+    window = dict(edge)
+    if fault == "old-boot":
+        window["boot_id"] = "prior"
+    if fault == "missing-release":
+        window.pop("release_sha256")
+    put("requester-edge", edge)
+    put("service-window", window)
+    put("uplink", {"edge": edge, "window": window})
+    monkeypatch.setattr(hybrid, "verify_turns", lambda *args, **kwargs: [{"roles": []}])
+    if fault == "none":
+        assert hybrid.verify_minindn_pair(tmp_path, None)["boots"]["peer"] == "peer"
+    else:
+        with pytest.raises(ValueError):
+            hybrid.verify_minindn_pair(tmp_path, None)

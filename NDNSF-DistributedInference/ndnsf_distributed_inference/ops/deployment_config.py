@@ -415,8 +415,8 @@ def load_deployment(path, *, prepare_only=False):
             "host", "minindn", "slurm-apptainer"):
         _fail("platform.kind", "unsupported platform")
     if 'service_window_seconds' in config:
-        if platform['kind'] != 'slurm-apptainer' or config.get('operation', 'run') != 'run':
-            _fail('service_window_seconds', 'requires a Slurm inference deployment')
+        if platform['kind'] == 'host' or config.get('operation', 'run') != 'run':
+            _fail('service_window_seconds', 'requires a Slurm inference deployment or a MiniNDN peer')
         _integer(config['service_window_seconds'], 'service_window_seconds', 1)
     namespaced = platform["kind"] == "minindn"
     local = platform["kind"] != "slurm-apptainer"
@@ -788,7 +788,11 @@ def load_deployment(path, *, prepare_only=False):
                 for actor in actors.values())):
         _fail('service_window_seconds', 'requires an external Requester and owned services')
     external_providers = [actor for actor in by_kind['provider'] if actor['external']]
-    if 'service_window_seconds' in config and external_providers:
+    if 'service_window_seconds' in config and namespaced:
+        if ('requester_edge' not in config or 'uplink' in platform or fast_nodes or
+                not any(not a['external'] for a in by_kind['provider'])):
+            _fail('service_window_seconds', 'requires a managed MiniNDN edge and owned Providers')
+    elif 'service_window_seconds' in config and external_providers:
         if (len(external_providers) != 1 or 'requester_edge' not in config or
                 not any(not actor['external'] for actor in by_kind['provider'])):
             _fail('service_window_seconds',
@@ -902,15 +906,19 @@ def load_deployment(path, *, prepare_only=False):
     if 'uplink' in platform:
         field = 'platform.uplink'
         spec = _object(platform['uplink'], field,
-                       {'node', 'directory', 'port', 'configuration_sha256', 'release_sha256'},
+                       {'node', 'directory', 'port', 'configuration_sha256', 'release_sha256',
+                        'deployment_id'},
                        {'node', 'directory', 'port', 'configuration_sha256', 'release_sha256'})
+        if 'deployment_id' in spec:
+            _identifier(spec['deployment_id'], field + '.deployment_id')
         gateway = _identifier(spec['node'], field + '.node')
         if (not namespaced or fast_nodes or fast or gateway not in nodes or benchmark or
                 any(a.get('node') == gateway for a in actors.values()) or
                 not controller['external'] or not by_kind['artifact-authority'] or
                 not by_kind['artifact-authority'][0]['external'] or
                 by_kind['requester'][0]['external'] or not external_providers or
-                not any(not a['external'] for a in by_kind['provider']) or by_kind['repo'] or
+                ('deployment_id' not in spec and not any(not a['external'] for a in by_kind['provider'])) or
+                by_kind['repo'] or
                 model_input.get('mode') != 'source-cache' or 'uplink' in actors):
             _fail(field, 'requires a MiniNDN source-cache workstation and dedicated NFD gateway')
         port = _integer(spec['port'], field + '.port', 1024)
@@ -932,7 +940,10 @@ def load_deployment(path, *, prepare_only=False):
         field = 'requester_edge'
         if 'service_window_seconds' not in config:
             _fail(field, 'requires an external Requester window')
-        edge = _object(config[field], field, {'node', 'peer_ipv4'}, {'node', 'peer_ipv4'})
+        keys = {'node', 'peer_ipv4'}
+        if namespaced:
+            keys.add('directory')
+        edge = _object(config[field], field, keys, keys)
         node_id = _identifier(edge['node'], field + '.node')
         if node_id not in nodes or nodes[node_id]['nfd']['mode'] != 'managed':
             _fail(field + '.node', 'requires a managed allocation node')
@@ -943,7 +954,22 @@ def load_deployment(path, *, prepare_only=False):
                 _fail(field + '.' + key, 'expected IPv4 address')
             if address.is_unspecified or address.is_multicast:
                 _fail(field + '.' + key, 'requires a unicast address')
-        for actor in [by_kind['requester'][0], *external_providers]:
+        if namespaced:
+            if (edge['peer_ipv4'] != '127.0.0.1' or nodes[node_id]['nfd']['address'] != '127.0.0.1'
+                    or fast or network['routes'] or 'requester-edge' in actors
+                    or any(a.get('node') == node_id for a in actors.values())):
+                _fail(field, 'requires a dedicated loopback gateway with derived routes')
+            directory = Path(resolve(edge['directory'], field + '.directory', exists=True, directory=True))
+            info = directory.stat()
+            if (info.st_uid != os.geteuid() or info.st_mode & 0o066 or
+                    not re.fullmatch(r'[A-Za-z0-9_./-]+', str(directory)) or
+                    len(os.fsencode(directory / 'edge.sock')) >= 108):
+                _fail(field, 'expected a short deployment-owned directory without public read/write')
+            edge['directory'] = str(directory)
+            if by_kind['repo'] or any(not a['parameters'].get('cache-compatibility-source-dir')
+                                      for a in by_kind['provider'] if not a['external']):
+                _fail(field, 'MiniNDN peer requires explicit local source caches without Repo')
+        for actor in ([] if namespaced else [by_kind['requester'][0], *external_providers]):
             prefix = actor['identity']
             wire = _name(prefix, field)
             routes = [row for row in network['routes'] if _name(row['prefix'], 'route.prefix') == wire]

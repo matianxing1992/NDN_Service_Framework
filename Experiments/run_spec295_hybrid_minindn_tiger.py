@@ -227,6 +227,83 @@ def check_published_root(config, publication, packs):
             "current layout manifest digest mismatch")
 
 
+def copy_published_cache(source_dir, bundle):
+    """Copy the publication index and packs. Payloads stay in the site's shared store."""
+    snapshot = bundle / "source" / source_dir.name
+    snapshot.mkdir(parents=True, mode=0o700)
+    (snapshot / "payloads").mkdir(mode=0o700)
+    shutil.copyfile(source_dir / "cache-identity.json", snapshot / "cache-identity.json")
+    packs = source_dir / "objects" / "packs"
+    require((packs / "index.txt").is_file(), "prepublish the matching Requester cache")
+    require(all(f.is_file() and not f.is_symlink() and
+                re.fullmatch(r"index[.]txt|pack-[0-9]+[.]bin", f.name)
+                for f in packs.iterdir()), "unexpected source cache contents")
+    shutil.copytree(packs, snapshot / "objects" / "packs")
+
+
+def project_minindn_peer(base, bundle, remote, prefix, edge, publication, *, tokenizer, window=300):
+    """Project a prepared star onto the peer. Never transfer the local actors' keys."""
+    config = load_json(base / "deployment.json")
+    source = config["requester"]["model_input"]
+    source_dir = Path(source["source_directory"])
+    require(source["mode"] == "source-cache" and
+            source["source_namespace"] == "sha256:" + source_dir.name, "wrong source cache")
+    check_published_root(config, publication, source_dir / "objects/packs")
+    bundle.mkdir(mode=0o700, parents=True, exist_ok=False)
+    copy_published_cache(source_dir, bundle)
+    shutil.copytree(base / "inputs", bundle / "inputs")
+    replacements = {str(base): str(remote),
+                    str(source_dir): str(remote / "source" / source_dir.name)}
+    nodes = {n["id"]: n for n in config["nodes"]}
+    config["nodes"] = [nodes["router"]]
+
+    def leaf(template, name):
+        node = dict(nodes[template], id=name, host=name)
+        node["nfd"] = dict(node["nfd"], socket=str(remote / "sockets" / (name + ".sock")))
+        config["nodes"].append(node)
+
+    leaf("provider0", "gateway")
+    for actor in config["actors"]:
+        if actor["kind"] == "requester" or actor["id"] == "provider-0":
+            make_external(actor)
+            continue
+        if actor["kind"] == "provider":
+            leaf(actor["node"], actor["node"])
+        else:
+            require(actor["kind"] in ("controller", "artifact-authority"), "unexpected peer actor")
+            leaf(actor["node"], actor["id"])
+            actor["node"] = actor["id"]
+        home = Path(actor["credential_home"])
+        shutil.copytree(home, bundle / home.relative_to(base))
+        if actor.get("file_keyring"):
+            key = Path(actor["file_keyring"])
+            shutil.copy2(key, bundle / key.relative_to(base))
+        if actor["kind"] == "provider":
+            path = bundle / Path(actor["parameters"]["recipient-key-map"]).relative_to(base)
+            write_json(path, rewrite_paths(load_json(path), replacements), 0o600)
+    trust = bundle / "inputs/trust-schema.conf"
+    trust.write_text(rewrite_paths(trust.read_text(), replacements))
+    config.update(requester={}, service_window_seconds=window,
+                  requester_edge=dict(node="gateway", peer_ipv4="127.0.0.1", directory=str(edge)),
+                  release=dict(prefix=str(prefix),
+                               manifest=str(prefix / "share/ndnsf/stack-install-manifest.json")))
+    config["security"].pop("requester_policy_revalidation_period_ms", None)
+    config["model"]["tokenizer"] = str(tokenizer)
+    names = [node["host"] for node in config["nodes"]]
+    topology = bundle / "inputs/topology.conf"
+    topology.write_text("[nodes]\n" + "".join(f"{n}: _\n" for n in names) +
+                        "\n[links]\n" + "".join(f"{n}:router delay=0.05ms bw=1000 loss=0\n"
+                                                for n in names if n != "router"))
+    config["platform"].update(
+        topology_sha256="sha256:" + hashlib.sha256(topology.read_bytes()).hexdigest(),
+        egress=[{"from": src, "to": dst, "mbps": 1000, "delay_us": 50,
+                 "queue_packets": 4096, "loss_percent": 0, "jitter_us": 0}
+                for name in names if name != "router"
+                for src, dst in ((name, "router"), ("router", name))])
+    write_json(bundle / "deployment.json", rewrite_paths(config, replacements), 0o600)
+    return load_json(bundle / "deployment.json")
+
+
 def project_tiger(base, bundle, remote, node, address, port, gpu_type, budgets, *,
                   publication=None,
                   peer=None, window=180, cache=DEFAULT_TIGER_SOURCE_CACHE,
@@ -284,16 +361,7 @@ def project_tiger(base, bundle, remote, node, address, port, gpu_type, budgets, 
         # A cache namespace identifies the weights. The root and receipt also
         # bind the publishing Requester's prefix, so carry its frozen objects.
         source_dir = Path(source["source_directory"])
-        snapshot = bundle / "source" / source_dir.name
-        snapshot.mkdir(parents=True, mode=0o700)
-        (snapshot / "payloads").mkdir(mode=0o700)
-        shutil.copyfile(source_dir / "cache-identity.json", snapshot / "cache-identity.json")
-        packs = source_dir / "objects" / "packs"
-        require((packs / "index.txt").is_file(), "prepublish the matching Requester cache")
-        require(all(f.is_file() and not f.is_symlink() and
-                    re.fullmatch(r"index[.]txt|pack-[0-9]+[.]bin", f.name)
-                    for f in packs.iterdir()), "unexpected source cache contents")
-        shutil.copytree(packs, snapshot / "objects" / "packs")
+        copy_published_cache(source_dir, bundle)
         substitutions[str(source_dir)] = str(remote / "source" / source_dir.name)
         config["platform"]["source_cache_payloads"] = str(Path(cache) / "payloads")
     shutil.copytree(base / "inputs", bundle / "inputs")
@@ -516,10 +584,6 @@ def check_gpu_bindings(turns, allocated):
 
 def verify_run(folder, reference, *, external=False, fixed=None):
     """Join one frozen allocation to its Requester, roles and independent token oracle."""
-    def records(path):
-        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
-
-    layers, offers = provider_evidence(folder)
     expected = "EXTERNAL_UNVERIFIED" if external else "COMPLETE"
     gpu = load_json(folder / "gpu-allocation.json")
     check = load_json(folder / "check.json")
@@ -553,6 +617,51 @@ def verify_run(folder, reference, *, external=False, fixed=None):
                         ("boot_id", "job_id", "configuration_sha256", "release_sha256")),
                     "uplink mismatch")
 
+    turns = verify_turns(folder, reference, external=external, fixed=fixed)
+    check_gpu_bindings(turns, uuids)
+    return dict(job=job["job_id"], boot=job["boot_id"], turns=turns)
+
+
+def verify_minindn_pair(folder, reference, *, fixed=None, allocated=()):
+    """Verify the two deployment owners before admitting one joined run."""
+    uplink = load_json(folder / "uplink.json")
+    boots = {}
+    for site in ("local", "peer"):
+        checked = load_json(folder / (site + "-check.json"))
+        require(checked["platform"] == "minindn" and checked["status"] == "CONFIGURATION_CHECKED",
+                "unchecked MiniNDN site")
+        for stage in ("up", "status", "down"):
+            row = load_json(folder / f"{site}-{stage}.json")
+            require(row["deployment_id"] == checked["deployment_id"] and
+                    row["status"] == "STOPPED" and row["execution"] == "EXTERNAL_UNVERIFIED" and
+                    not row["failure"] and row["cleanup"] and
+                    all(c["status"] == "ZERO" and not c["forced"] for c in row["cleanup"]) and
+                    row["boot_id"] and boots.setdefault(site, row["boot_id"]) == row["boot_id"],
+                    f"{site} {stage} incomplete")
+            if site == "local":
+                require(row["requester"]["exit_code"] == 0, "Requester did not finish")
+        if site == "peer":
+            for key, name in (("edge", "requester-edge"), ("window", "service-window")):
+                receipt = load_json(folder / (name + ".json"))
+                require(receipt == uplink[key] and receipt["boot_id"] == boots[site] and
+                        receipt["deployment_id"] == checked["deployment_id"] and
+                        "sha256:" + receipt["configuration_sha256"] == checked["configuration_digest"],
+                        "unbound peer receipt")
+    require(boots["local"] != boots["peer"] and
+            re.fullmatch("[0-9a-f]{64}", uplink["edge"].get("release_sha256", "")) and
+            uplink["edge"]["release_sha256"] == uplink["window"].get("release_sha256"),
+            "invalid gateway binding")
+    turns = verify_turns(folder, reference, external=True, fixed=fixed)
+    check_gpu_bindings(turns, set(allocated))
+    return dict(boots=boots, turns=turns)
+
+
+def verify_turns(folder, reference, *, external, fixed):
+    """Use the same native role, offer, placement and token checks on both platforms."""
+    def records(path):
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    layers, offers = provider_evidence(folder)
     line = reference.read_text().splitlines()[-1]
     prefix = "SPEC220_CPP_MODEL_REFERENCE_PASS "
     require(line.startswith(prefix), "independent oracle failed")
@@ -641,8 +750,7 @@ def verify_run(folder, reference, *, external=False, fixed=None):
                           decision=decision, probes=measurements,
                           offers=offers.get(req["requestId"], {}),
                           elapsedMs=req["elapsedMs"], tokenIds=output["tokenIds"], roles=execution))
-    check_gpu_bindings(turns, uuids)
-    return dict(job=job["job_id"], boot=job["boot_id"], turns=turns)
+    return turns
 
 
 def main():
