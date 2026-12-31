@@ -277,3 +277,35 @@ def test_export_preserves_failed_attempt_and_does_not_split_gateway_totals():
         ("r1", 11), ("r2", 11)]
     with pytest.raises(ValueError, match="inconsistent"):
         list(export_rows([item, item]))
+
+
+def test_export_distinguishes_probe_direction_missing_and_rejected_rate():
+    from export_spec295_network import _observations
+
+    def actor(identity, kind):
+        return dict(identity=identity, kind=kind)
+
+    graph = dict(sites={"local": dict(actors=[actor("/r", "requester"), actor("/s", "repo")]),
+                        "peer": dict(actors=[actor("/p", "provider")])})
+    samples = [dict(provider="/p", sample=dict(kind="ACK_RTT", observed_at_ms=2, rtt_ms=4))]
+    probe = dict(kind="ACTIVE_PROBE_GOODPUT", src_peer="/s", dst_peer="/p",
+                 captured_at_ms=3, expires_at_ms=7, probe_rate_status="UNKNOWN",
+                 probe_rate_reason="CLOCK_RESOLUTION", probe_train_goodput_mbps=10)
+    read = dict(kind="DATA_FETCH", src_peer="/s", dst_peer="/p", captured_at_ms=1,
+                expires_at_ms=8, goodput_mbps=20)
+    path = dict(repo="/s", observations=[dict(row=r, source_kind="TARGETED_RESPONSE",
+                                              reported_by="/p") for r in (probe, read)])
+    inputs = dict(captured_at_ms=4, offers={"/p": {}}, requester_samples=samples,
+                  observations=[], paths=[], repo_paths={"/p": path})
+    record = dict(turns=[dict(network_inputs=inputs, request_id="q", snapshot_digest="f")])
+    rows = list(_observations(record, graph, {}))
+    assert len(rows) == 4
+    by_kind = {r["kind"]: r for r in rows}
+    ack, rtt = by_kind["ACK_RTT"], by_kind["ACTIVE_PROBE_RTT"]
+    train, fetch = by_kind["ACTIVE_PROBE_GOODPUT"], by_kind["DATA_FETCH"]
+    assert (ack["src"], ack["dst"], ack["rtt_ms"], ack["age_ms"]) == ("/r", "/p", 4, 2)
+    assert (rtt["src"], rtt["dst"], rtt["status"]) == ("/p", "/s", "MISSING")
+    assert train["src_site"] == "local" and train["dst_site"] == "peer"
+    assert train["status"] == "UNKNOWN" and train["train_mbps"] is None
+    assert train["reason"] == "CLOCK_RESOLUTION" and train["expires_ms"] == 7
+    assert fetch["prior_fetch_mbps"] == 20 and fetch["train_mbps"] is None

@@ -75,6 +75,8 @@ def _results(record, graph, common):
             physical_path=gateway.get("physical_path", "UNKNOWN" if len(graph["sites"]) > 1 else ""),
             ack_rtt_ms=_encode({a["provider"]: (a["sample"] or {}).get("rtt_ms") for a in samples}),
             path_missing=_encode([p for p in inputs.get("paths", []) if p["missing"]]),
+            repo_missing=_encode({p: path["missing"] for p, path in inputs.get("repo_paths", {}).items()}),
+            planned_network=_encode((record.get("initial") or {}).get("network")),
             repo_observations=_encode(repo), verified_download_bytes=_encode(_downloads(graph, turn, rid)),
             participants=_sites(graph, "actors"), hosts=_sites(graph, "nodes"),
             provider_resources=_encode(inputs.get("resources")), boots=_sites(graph, "boot_id"),
@@ -142,7 +144,61 @@ def _paths(record, graph, common):
                 source_disk_limit_bytes=limits.get("disk_bytes"), snapshot=turn["snapshot_digest"])
 
 
-def export_rows(entries, *, intervals=False, paths=False):
+def _observations(record, graph, common):
+    """One row per pre-selection sample, or an explicit gap for each unobserved path."""
+    sites = {a["identity"]: name for name, site in graph["sites"].items() for a in site["actors"]}
+    requester, = [a["identity"] for site in graph["sites"].values()
+                  for a in site["actors"] if a["kind"] == "requester"]
+    for i, turn in enumerate(record["turns"], 1):
+        inputs = turn["network_inputs"]
+        decision = inputs["captured_at_ms"]
+        base = dict(**common, environment=record.get("environment"), turn=i,
+                    request=turn["request_id"], snapshot=turn["snapshot_digest"],
+                    snapshot_ms=decision)
+        expected = {(requester, p, "ACK_RTT") for p in inputs["offers"]}
+        for path in inputs["paths"]:
+            for kind in ("ACTIVE_PROBE_RTT", "ACTIVE_PROBE_GOODPUT"):
+                expected.add((path["src"], path["dst"], kind))
+        samples = list(inputs["observations"])
+        for p, path in inputs.get("repo_paths", {}).items():
+            repo = path["repo"]
+            expected.update([(p, repo, "ACTIVE_PROBE_RTT"), (repo, p, "ACTIVE_PROBE_GOODPUT"),
+                             (repo, p, "DATA_FETCH")])
+            samples.extend(path["observations"])
+        for sample in inputs["requester_samples"]:
+            row = sample["sample"]
+            if row:
+                samples.append(dict(source_kind="ACK", reported_by=requester,
+                                    row=dict(row, src_peer=requester, dst_peer=sample["provider"],
+                                             captured_at_ms=row["observed_at_ms"])))
+
+        def observation(src, dst, kind, item):
+            row = item.get("row", {})
+            seen = row.get("captured_at_ms")
+            expiry = row.get("expires_at_ms")
+            status = row.get("probe_rate_status") or ("OBSERVED" if item else "MISSING")
+            return dict(**base, src=src, dst=dst, src_site=sites[src], dst_site=sites[dst],
+                        kind=kind, direction=row.get("direction_semantics") or
+                        ("REQUESTER_RESPONDER_ROUND_TRIP" if kind.endswith("RTT")
+                         else "PAYLOAD_SOURCE_TO_RECEIVER"),
+                        reporter=item.get("reported_by"), source=item.get("source_kind"),
+                        captured_ms=seen, age_ms=decision-seen if seen is not None else None,
+                        expires_ms=expiry, status=status, reason=row.get("probe_rate_reason"),
+                        rtt_ms=row.get("rtt_ms"), train_mbps=row.get("probe_train_goodput_mbps")
+                        if status in ("MEASURED_GOODPUT", "CONSERVATIVE_BOUND") else None,
+                        prior_fetch_mbps=row.get("goodput_mbps") if kind == "DATA_FETCH" else None,
+                        source_digest=row.get("source_digest"))
+
+        for item in samples:
+            row = item["row"]
+            key = row["src_peer"], row["dst_peer"], row["kind"]
+            expected.discard(key)
+            yield observation(*key, item)
+        for key in sorted(expected):
+            yield observation(*key, {})
+
+
+def export_rows(entries, *, intervals=False, paths=False, observations=False):
     seen = set()
     for entry in entries:
         idx, record = entry["index"], entry["record"]
@@ -163,6 +219,9 @@ def export_rows(entries, *, intervals=False, paths=False):
                 if not site.get("missing"):
                     for row in direction_rows(site):
                         yield dict(**common, site=name, **row)
+        elif observations:
+            if "network" in record:
+                yield from _observations(record, graph, common)
         elif paths:
             if "network" in record:
                 yield from _paths(record, graph, common)
@@ -175,11 +234,13 @@ if __name__ == "__main__":
     parser.add_argument("archive", type=Path, help="network-evidence.jsonl.gz")
     view = parser.add_mutually_exclusive_group()
     view.add_argument("--paths", action="store_true", help="one row per decision-time direction")
+    view.add_argument("--observations", action="store_true", help="individual samples and missing paths")
     view.add_argument("--intervals", action="store_true", help="one row per directed tc interval")
     args = parser.parse_args()
     with gzip.open(args.archive) as stream:
         writer = None
-        for row in export_rows(map(json.loads, stream), intervals=args.intervals, paths=args.paths):
+        for row in export_rows(map(json.loads, stream), intervals=args.intervals, paths=args.paths,
+                               observations=args.observations):
             if writer is None:
                 writer = csv.DictWriter(sys.stdout, fieldnames=list(row))
                 writer.writeheader()
