@@ -726,6 +726,15 @@ def load_local_profile(path):
                 raise ValueError("DEPLOYMENT_LOCAL_PROFILE_CALIBRATION_SIZE")
             placement_options["placement_calibration"] = {
                 "path": str(source), "sha256": "sha256:" + row["sha256"]}
+    if "sampling" in profile:
+        sampling = profile["sampling"]
+        if (not adaptive_catalog or not isinstance(sampling, dict) or
+                sampling.get("mode") != "RANDOM_FEASIBLE" or
+                profile.get("placementAdvisor", "off") != "off" or
+                not placement_options.get("require_resource_evidence") or
+                any(key in profile for key in ("automatic", "candidates"))):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SAMPLING_INVALID")
+        placement_options["sampling"] = sampling
     advisor = profile.get("placementAdvisor", "off")
     if advisor != "off":
         if (advisor not in ("shadow", "online") or not dynamic or kind != "minindn" or

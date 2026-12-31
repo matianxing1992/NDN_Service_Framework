@@ -10470,6 +10470,27 @@ def test_spec295_adaptive_catalog_accepts_request_cost_v2(ops, minindn_deploymen
         "requester"]["request"]["queue_wait_bound_ms_per_item"] == 12.5
 
 
+def test_spec295_sampling_uses_bounded_v4_collection(ops, minindn_deployment):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config)
+    sampling = dict(mode="RANDOM_FEASIBLE", version=1, phase="AFTER_ACK",
+                    levels=["mode", "stage_degrees", "partition", "ordered_placement"],
+                    split="train", environment="toy", group="test-group", initial_digest="init",
+                    purpose="primary", primary_cap=1, history=[], draw=0, check_budget=512,
+                    seed_hex="1212121212121212", order_seed_hex="3434343434343434",
+                    without_replacement=True, use_policy_scores=False, frozen_only=False)
+    request = config["requester"]["request"]
+    request["sampling"] = sampling
+    loaded = parser.load_deployment(write_config(root, config))
+    assert loaded["requester"]["request"]["sampling"] == sampling
+    for change in (dict(check_budget=4097), dict(seed_hex=42), dict(candidates=[]),
+                   dict(split="test"), dict(draw=1), dict(use_policy_scores=True)):
+        request["sampling"] = dict(sampling, **change)
+        with pytest.raises(parser.DeploymentConfigError, match="sampling"):
+            parser.load_deployment(write_config(root, config))
+
+
 def test_spec295_adaptive_catalog_with_legacy_score_mode_is_bounded(ops, minindn_deployment):
     parser, _ = ops
     root, config = minindn_deployment

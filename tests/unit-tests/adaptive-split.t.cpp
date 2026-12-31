@@ -11,6 +11,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/random-feasible.hpp"
 #include "tests/fixtures/test-resource-paths.hpp"
 
 #include <boost/test/unit_test.hpp>
@@ -430,6 +431,229 @@ BOOST_AUTO_TEST_CASE(ScoredPlacementKeepsCutOrderOnlyWithinRoundoff)
     {{cost, true}, {std::nextafter(cost, 0.0), true}}), 0U);
   BOOST_CHECK_EQUAL(*chooseNativePlanningCandidate(
     {{cost, true}, {cost - 0.001, true}}), 1U);
+}
+
+NativeJson
+samplingConfig()
+{
+  return NativeJson{
+    {"mode", "RANDOM_FEASIBLE"}, {"version", 1}, {"phase", "AFTER_ACK"},
+    {"levels", {"mode", "stage_degrees", "partition", "ordered_placement"}},
+    {"without_replacement", true}, {"primary_cap", 4},
+    {"pair_caps", {{"change_split", 1}, {"change_placement", 1}}},
+    {"seed_hex", "1122334455667788"}, {"order_seed_hex", "1122334455667799"},
+    {"frozen_only", false}, {"use_policy_scores", false},
+    {"environment", "toy"}, {"group", "toy-group"}, {"initial_digest", "init"},
+    {"split", "train"}, {"purpose", "primary"}, {"draw", 0},
+    {"history", NativeJson::array()}, {"check_budget", 4096}};
+}
+
+NativeJointSplitPlacementRequest
+samplingToy()
+{
+  NativeJointSplitPlacementRequest request;
+  request.layerProfile.totalLayers = 3;
+  request.layerProfile.weightBytesPerLayer = 1024;
+  request.layerProfile.hiddenBytes = 4096;
+  for (auto id : {"/a", "/b", "/c"}) {
+    NativeJointProviderProfile p;
+    p.provider = id;
+    p.cpuMillicores = 2000;
+    p.hostMemoryBytes = p.stagingBytes = 1ULL << 32;
+    request.providers.push_back(p);
+  }
+  request.expectedCostOracle = [](const auto&) -> std::optional<double> {
+    throw std::logic_error("sampling must not price an action");
+  };
+  return request;
+}
+
+BOOST_AUTO_TEST_CASE(RandomCollectionCoversUnpricedToyAndReplays)
+{
+  auto request = samplingToy();
+  auto config = samplingConfig();
+  std::map<NativeJson, int> counts;
+  int singles = 0;
+  constexpr int TRIALS = 24000;
+  for (int i = 0; i < TRIALS; ++i) {
+    config["seed_hex"] = std::to_string(1000000000000000ULL + i);
+    const auto draw = NativeFeasibleSampler(config).choose(request, true, [] {});
+    const auto& r = draw.receipt;
+    BOOST_REQUIRE(r.at("complete") && r.at("unique") == 15 && r.at("checked") == 15);
+    const auto& key = r.at("action");
+    const bool single = key.at(0) == "Single";
+    singles += single;
+    BOOST_REQUIRE(r.at("branch_counts") ==
+                  NativeJson::array({2, 1, single ? 1 : 2, single ? 3 : 6}));
+    BOOST_REQUIRE(r.at("probability") == NativeJson::array({1, single ? 6 : 24}));
+    ++counts[key];
+  }
+  double mass = 0.0;
+  const auto check = [&](const NativeJson& key, int denominator) {
+    const auto n = counts.at(key);
+    const double p = 1.0 / denominator;
+    mass += p;
+    const double z = (n - TRIALS * p) / std::sqrt(TRIALS * p * (1.0 - p));
+    BOOST_TEST_MESSAGE(key.dump() << " count=" << n << " z=" << z);
+    BOOST_CHECK_LE(std::abs(z), 5.0);
+  };
+  BOOST_CHECK_LE(std::abs(singles - TRIALS / 2), 5 * std::sqrt(TRIALS * 0.25));
+  BOOST_REQUIRE_EQUAL(counts.size(), 15U);
+  for (const auto& a : request.providers) {
+    const auto device = [](const auto& p) {
+      return NativeJson::array({p.provider, p.backend, p.deviceId});
+    };
+    const auto single = NativeJson::array({"Single", {1}, {{3}, {NativeJson::array()}},
+                                          {device(a)}});
+    check(single, 6);
+    for (const auto& b : request.providers) {
+      if (b.provider == a.provider) continue;
+      for (auto cut : {1, 2}) {
+        const auto pp = NativeJson::array({"PP", {1, 1},
+          {{cut, 3}, {NativeJson::array(), NativeJson::array()}}, {device(a), device(b)}});
+        check(pp, 24);
+      }
+    }
+  }
+  BOOST_CHECK_CLOSE(mass, 1.0, 0.000001);
+  NativeFeasibleSampler sampler(config);
+  const auto first = sampler.choose(request, true, [] {}).receipt;
+  std::reverse(request.providers.begin(), request.providers.end());
+  request.providers.front().estimatedWaitMs = 999999;
+  request.providers.back().estimatedWaitMs = 1;
+  request.providers.front().decodeMsPerLayer = 777;
+  BOOST_CHECK(NativeFeasibleSampler(config).choose(request, true, [] {}).receipt == first);
+  std::swap(request.providers.front().estimatedWaitMs, request.providers.back().estimatedWaitMs);
+  auto renamed = request;
+  for (auto& p : renamed.providers)
+    p.provider = "/new" + p.provider;
+  auto normalized = NativeFeasibleSampler(config).choose(renamed, true, [] {}).receipt.at("action");
+  for (auto& device : normalized[3])
+    device[0] = device[0].get<std::string>().substr(4);
+  BOOST_CHECK(normalized == first.at("action"));
+  const auto warm = sampler.choose(request, true, [] {}).receipt;
+  BOOST_CHECK(warm.at("replay") && warm.at("action") == first.at("action"));
+  for (auto& p : request.providers) {
+    if (p.provider == first.at("action")[3][0][0]) p.acceptsRoles = false;
+  }
+  BOOST_CHECK_EXCEPTION(sampler.choose(request, true, [] {}),
+    std::runtime_error, [](const auto& error) {
+      return std::string(error.what()) == "DI_SAMPLING_REPLAY_INFEASIBLE";
+    });
+}
+
+BOOST_AUTO_TEST_CASE(RandomCollectionPairsDriftAndExhaustion)
+{
+  auto request = samplingToy();
+  auto config = samplingConfig();
+  const auto first = NativeFeasibleSampler(config).choose(request, true, [] {}).receipt;
+  config["draw"] = 1;
+  config["pool_digest"] = first.at("pool_digest");
+  config["history"].push_back(first.at("action"));
+  const auto next = NativeFeasibleSampler(config).choose(request, true, [] {}).receipt;
+  BOOST_CHECK(next.at("action") != first.at("action"));
+  config["primary_cap"] = 1;
+  config["purpose"] = "change_placement";
+  const auto second = NativeFeasibleSampler(config).choose(request, true, [] {}).receipt;
+  BOOST_CHECK(second.at("action")[3] != first.at("action")[3]);
+  BOOST_CHECK(second.at("action")[2] == first.at("action")[2]);
+  BOOST_CHECK(second.at("probability") ==
+              NativeJson::array({1, first.at("action")[0] == "Single" ? 2 : 5}));
+  config["purpose"] = "change_split";
+  auto& anchor = config["history"][0];
+  anchor = NativeJson::array({"PP", {1, 1}, {{1, 3}, {NativeJson::array(), NativeJson::array()}},
+    {{"/a", "onnxruntime-cpu", "cpu"}, {"/b", "onnxruntime-cpu", "cpu"}}});
+  const auto split = NativeFeasibleSampler(config).choose(request, true, [] {}).receipt;
+  BOOST_CHECK(split.at("action")[2][0] == NativeJson::array({2, 3}));
+  BOOST_CHECK(split.at("action")[3] == anchor[3]);
+  BOOST_CHECK(split.at("probability") == NativeJson::array({1, 1}));
+  request.providers.pop_back();
+  BOOST_CHECK_EXCEPTION(NativeFeasibleSampler(config).choose(request, true, [] {}),
+    std::runtime_error, [](const auto& error) {
+      return std::string(error.what()) == "DI_SAMPLING_SNAPSHOT_DRIFT";
+    });
+  config = samplingConfig();
+  config["check_budget"] = 1;
+  const auto partial = NativeFeasibleSampler(config).choose(request, true, [] {}).receipt;
+  BOOST_CHECK(!partial.at("complete") && partial.at("unique") == 1);
+  NativeFeasibleSampler pinned(config);
+  const auto chosen = pinned.choose(request, true, [] {}).receipt;
+  request.providers.push_back(samplingToy().providers.back());
+  request.layerProfile.tensorSlices = [](const auto&) -> std::vector<std::uint64_t> {
+    throw std::logic_error("warm replay must not build a new sampling pool");
+  };
+  const auto replay = pinned.choose(request, true, [] {}).receipt;
+  BOOST_CHECK(replay.at("replay") && replay.at("checked") == 1 &&
+              replay.at("action") == chosen.at("action") && !replay.contains("probability"));
+  request.providers.clear();
+  BOOST_CHECK_EXCEPTION(NativeFeasibleSampler(config).choose(request, true, [] {}),
+    std::runtime_error, [](const auto& error) {
+      return std::string(error.what()) == "DI_SAMPLING_NO_ADMITTED_ACK";
+    });
+  config["split"] = "test";
+  BOOST_CHECK_EXCEPTION(NativeFeasibleSampler{config}, std::invalid_argument, [](const auto& error) {
+    return std::string(error.what()) == "DI_INVALID_FEASIBLE_SAMPLING";
+  });
+}
+
+BOOST_AUTO_TEST_CASE(RandomCollectionUsesHardDeviceLimitsWithoutCalibration)
+{
+  auto request = samplingToy();
+  auto config = samplingConfig();
+  request.providers[2].acceptsRoles = false;
+  auto& gpu = request.providers[1];
+  gpu.backend = "onnxruntime-cuda";
+  gpu.deviceId = "cuda:0";
+  gpu.deviceMemoryBytes = gpu.totalDeviceMemoryBytes = 1ULL << 30;
+  request.layerProfile.tensorUnits = 2;
+  request.layerProfile.tensorSlices = [](const auto& weights) { return weights; };
+  const auto mixed = NativeFeasibleSampler(config).choose(request, false, [] {}).receipt;
+  // Two Single plus two cuts in both directions. Mixed-backend TP is excluded.
+  BOOST_CHECK(mixed.at("complete") && mixed.at("unique") == 6);
+  gpu.deviceMemoryBytes = 0;
+  const auto one = NativeFeasibleSampler(config).choose(request, false, [] {}).receipt;
+  BOOST_CHECK(one.at("unique") == 1 && one.at("probability") == NativeJson::array({1, 1}));
+  config["pool_digest"] = one.at("pool_digest");
+  config["history"].push_back(one.at("action"));
+  config["draw"] = 1;
+  BOOST_CHECK_EXCEPTION(NativeFeasibleSampler(config).choose(request, false, [] {}),
+    std::runtime_error, [](const auto& error) {
+      return std::string(error.what()) == "DI_SAMPLING_POOL_EXHAUSTED";
+    });
+  request.providers.front().hostMemoryBytes = 0;
+  BOOST_CHECK_EXCEPTION(NativeFeasibleSampler(samplingConfig()).choose(request, false, [] {}),
+    std::runtime_error, [](const auto& error) {
+      return std::string(error.what()) == "DI_SAMPLING_NO_FEASIBLE_ACTION";
+    });
+}
+
+BOOST_AUTO_TEST_CASE(RandomCollectionUsesTensorGridAndChecksDeadlines)
+{
+  auto request = samplingToy();
+  request.layerProfile.tensorUnits = 3;
+  request.layerProfile.tensorSlices = [](const auto& weights) { return weights; };
+  auto config = samplingConfig();
+  // Single: 3. PP: 12 + 6. TP: 3*6 + 6. Hybrid: two orders * 3 * 2 * 6.
+  auto draw = NativeFeasibleSampler(config).choose(request, false, [] {});
+  BOOST_CHECK(draw.receipt.at("complete") && draw.receipt.at("unique") == 117);
+  for (int i = 0; i < 7; ++i) {
+    auto p = request.providers[0];
+    p.provider = "/peer" + std::to_string(i);
+    request.providers.push_back(p);
+  }
+  request.layerProfile.totalLayers = 64;
+  draw = NativeFeasibleSampler(config).choose(request, false, [] {});
+  BOOST_CHECK(!draw.receipt.at("complete") && draw.receipt.at("checked") == 4096);
+  BOOST_CHECK(draw.receipt.at("domain_size") > 4096 && draw.receipt.at("duplicates") == 0);
+  BOOST_CHECK(NativeFeasibleSampler(config).choose(request, false, [] {}).receipt == draw.receipt);
+  config["batch"] = 1;
+  const auto other = NativeFeasibleSampler(config).choose(request, false, [] {}).receipt;
+  BOOST_CHECK(other.at("pool_digest") != draw.receipt.at("pool_digest"));
+  int calls = 0;
+  BOOST_CHECK_EXCEPTION(NativeFeasibleSampler(config).choose(request, false, [&] {
+    if (++calls == 5) throw std::runtime_error("cancelled");
+  }), std::runtime_error, [](const auto& e) { return std::string(e.what()) == "cancelled"; });
+  BOOST_CHECK_EQUAL(calls, 5);
 }
 
 BOOST_AUTO_TEST_CASE(ProbeBudgetReachesTheOnlyFeasiblePair)

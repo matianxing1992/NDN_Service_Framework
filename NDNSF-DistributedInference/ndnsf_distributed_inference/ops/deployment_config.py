@@ -1161,6 +1161,31 @@ def _translate_native(config, by_kind, resolve):
                       "adaptive placement requires 2..16 candidates")
         mode = request.get("placement_score_mode", "preparation-and-network")
         advisor = request.get("placement_advisor", "off")
+        if "sampling" in request:
+            field = "requester.request.sampling"
+            sampling = request["sampling"]
+            if (not adaptive or advisor != "off" or
+                    request.get("placement_strategy") != "native-observation-aware-v4" or
+                    request.get("require_resource_evidence") is not True or
+                    not isinstance(sampling, dict) or
+                    sampling.get("mode") != "RANDOM_FEASIBLE" or
+                    sampling.get("phase") != "AFTER_ACK" or
+                    sampling.get("split") not in ("train", "val") or
+                    sampling.get("without_replacement") is not True or
+                    sampling.get("use_policy_scores") is not False or
+                    sampling.get("frozen_only") is not False or
+                    any(key in request or key in sampling for key in ("automatic", "candidates"))):
+                _fail(field, "requires independent adaptive V4 collection")
+            for key in ("seed_hex", "order_seed_hex"):
+                seed = sampling.get(key)
+                if not isinstance(seed, str) or not re.fullmatch(r"[0-9a-f]{16}", seed):
+                    _fail(field, "invalid sampling seed")
+            history = sampling.get("history")
+            if (not isinstance(history, list) or len(history) > 4 or
+                    len(history) != _integer(sampling.get("draw"), field, 0) or
+                    (history and not sampling.get("pool_digest")) or
+                    _integer(sampling.get("check_budget"), field) > 4096):
+                _fail(field, "invalid sampling history or budget")
         adaptive_score = mode == ADAPTIVE_SCORE_MODE
         if advisor not in ("off", "shadow", "online") or (
                 advisor != "off" and (

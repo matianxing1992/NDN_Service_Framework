@@ -461,7 +461,8 @@ struct Solver
   bool buildStage(std::uint64_t begin, std::uint64_t end,
                   const std::vector<std::size_t>& stageProviders,
                   const std::vector<std::uint64_t>& weights,
-                  bool isFirst, bool isLast, StageRuntime& out) const
+                  bool isFirst, bool isLast, StageRuntime& out,
+                  bool admissionOnly = false) const
   {
     if (begin >= end || stageProviders.empty() ||
         stageProviders.size() != weights.size())
@@ -534,9 +535,11 @@ struct Solver
         base);
       auto consumed = checkedAdd(weightBytes, fixed, "joint rank source bytes");
       auto peak = layerProfile.runtimePeakBytes;
-      const bool exact = stageProviders.size() == 1 && layerProfile.pipelineMemory;
+      const bool tensor = admissionOnly && stageProviders.size() > 1 && layerProfile.tensorMemory;
+      const bool exact = tensor || (stageProviders.size() == 1 && layerProfile.pipelineMemory);
       if (exact) {
-        const auto memory = layerProfile.pipelineMemory(begin, end);
+        const auto memory = tensor ? layerProfile.tensorMemory(begin, end, weights)
+                                   : layerProfile.pipelineMemory(begin, end);
         consumed = memory.initializerBytes;
         peak = memory.peakBytes;
       }
@@ -576,6 +579,12 @@ struct Solver
       role.cpu = cpu;
       role.host = host;
       role.staging = assembled;
+      if (admissionOnly) {
+        role.tensorDegree = stageProviders.size();
+        role.rankWeight = weights[rank];
+        out.roles.push_back(role);
+        continue;
+      }
       role.prepareMs = prepareMs(provider, begin, end, rank, stageProviders.size());
       const double rankLayers = fraction * static_cast<double>(layers);
       double prefill = rankLayers * profile.prefillMsPerLayer;
@@ -607,6 +616,7 @@ struct Solver
       maxPrepare = std::max(maxPrepare, role.prepareMs);
       maxWait = std::max(maxWait, role.waitMs);
     }
+    if (admissionOnly) return true;
     // A tensor-parallel stage runs an all-reduce per layer over its ranks.
     double collectivePrefill = 0.0;
     double collectiveDecode = 0.0;
@@ -677,7 +687,7 @@ struct Solver
   finishCandidate(NativeJointSkeletonMode mode,
                   const std::vector<StageRuntime>& stages,
                   const NativeJointSkeleton& skeleton, std::uint32_t skeletonIndex,
-                  bool mergedAdjacent) const
+                  bool mergedAdjacent, bool admissionOnly = false) const
   {
     NativeJointCandidate candidate;
     candidate.mode = mode;
@@ -719,6 +729,7 @@ struct Solver
         providerLabel += providers[role.providerIndex].profile->provider;
       }
       candidate.stageProviders.push_back(std::move(providerLabel));
+      if (admissionOnly) continue;
       prefill += stage.prefillMs;
       decode += stage.decodeMs;
       prepare = std::max(prepare, stage.prepareMs);
@@ -733,6 +744,7 @@ struct Solver
         transfer += forward + forwardDecode * static_cast<double>(request.generatedTokens - 1);
       }
     }
+    if (admissionOnly) return candidate;
     const auto feedback = feedbackMs(stages.front(), stages.back());
     if (!std::isfinite(feedback)) return {};
     decode += feedback;
@@ -1064,6 +1076,38 @@ struct Solver
 };
 
 } // namespace
+
+std::optional<NativeJointCandidate>
+NativeJointSplitPlacementCoordinator::admit(
+  const NativeJointSplitPlacementRequest& request, const NativeJointSkeleton& shape,
+  const std::vector<std::uint64_t>& ends, const std::vector<std::size_t>& owners) const
+{
+  shape.validate();
+  if (shape.stageCount > m_maxStages || request.providers.size() > m_maxProviders ||
+      shape.stageCount != ends.size() || shape.stageRankWeights.size() != ends.size() ||
+      !ends.front() || ends.back() != request.layerProfile.totalLayers ||
+      std::adjacent_find(ends.begin(), ends.end(), std::greater_equal<>()) != ends.end() ||
+      owners.size() != std::accumulate(shape.stageTensorDegrees.begin(),
+                                       shape.stageTensorDegrees.end(), std::size_t{0}))
+    return std::nullopt;
+  std::set<std::size_t> distinct;
+  for (auto index : owners) {
+    if (index >= request.providers.size() || !request.providers[index].acceptsRoles ||
+        !distinct.insert(index).second)
+      return std::nullopt;
+  }
+  Solver solver(request, m_maxStages);
+  std::vector<StageRuntime> stages(ends.size());
+  auto next = owners.begin();
+  for (std::size_t i = 0; i < ends.size(); ++i) {
+    const auto last = next + shape.stageTensorDegrees[i];
+    if (!solver.buildStage(i ? ends[i - 1] : 0, ends[i], {next, last},
+                           shape.stageRankWeights[i], !i, i + 1 == ends.size(), stages[i], true))
+      return std::nullopt;
+    next = last;
+  }
+  return solver.finishCandidate(shape.mode, stages, shape, 0, false, true);
+}
 
 NativeJointSplitPlacementResult
 NativeJointSplitPlacementCoordinator::run(const NativeJointSplitPlacementRequest& request) const

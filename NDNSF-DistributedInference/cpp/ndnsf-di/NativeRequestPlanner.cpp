@@ -1,6 +1,7 @@
 #include "detail/placement-host-memory.hpp"
 #include <iostream>
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
+#include "random-feasible.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-probe-budget.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/conflict-permit.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
@@ -2058,7 +2059,8 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
     std::string selectedDevice = "cpu";
     std::uint64_t bestFreeMb = 0;
     std::uint64_t bestTotalMb = 0;
-    if (catalogAllowsCuda && calibration && calibration->supportsBackend("onnxruntime-cuda") &&
+    if (catalogAllowsCuda &&
+        (runtime.sampling || (calibration && calibration->supportsBackend("onnxruntime-cuda"))) &&
         std::find(obs.backends.begin(), obs.backends.end(), "onnxruntime-cuda") !=
           obs.backends.end()) {
       for (const auto& res : obs.resources) {
@@ -2115,8 +2117,19 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
       profile.estimatedWaitMs = jointNumber(values.at("estimated_wait_ms"));
     if (!profile.estimatedWaitMs && values.contains("estimated_wait_bound_ms"))
       profile.estimatedWaitMs = jointNumber(values.at("estimated_wait_bound_ms"));
-    if (!depth && !profile.estimatedWaitMs)
+    if (!runtime.sampling && !depth && !profile.estimatedWaitMs)
       continue;
+    if (runtime.sampling) {
+      // The v7 text design assigns one execution device per Provider. Do
+      // not silently pick one by free memory or by its calibration score.
+      if (obs.devices.size() > 1)
+        throw std::invalid_argument("DI_SAMPLING_MULTIPLE_DEVICES_PER_PROVIDER");
+      if (std::find(obs.backends.begin(), obs.backends.end(), profile.backend) ==
+          obs.backends.end() || (!obs.devices.empty() && obs.devices.front() != profile.deviceId))
+        continue;
+      request.providers.push_back(std::move(profile));
+      continue;
+    }
     // Calibration v2 / hetero-v1 supplies three-state preparation and per-layer compute.
     if (calibration) {
       const auto* timing = useCuda
@@ -2238,7 +2251,7 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
     }
     request.providers.push_back(std::move(profile));
   }
-  {
+  if (!runtime.sampling) {
     using Coordinator = NativeJointSplitPlacementCoordinator;
     for (const auto& skeleton : Coordinator::defaultSkeletons(request.layerProfile.totalLayers)) {
       if (isGgufFolder && (skeleton.stageCount > 2 ||
@@ -2694,6 +2707,10 @@ NativePlannedRequest planNativeRequestImpl(
       return deferred;
     }
   }
+  if (runtime.sampling && (!adaptiveDynamic || conversationTurn ||
+      ports.placementIdentity.name != "native-observation-aware-v4"))
+    throw std::invalid_argument("DI_SAMPLING_REQUIRES_ADAPTIVE_V4");
+  std::optional<NativeFeasibleSampler::Draw> sampled;
   bool dynamicCandidates = false;
   std::map<std::string, std::vector<NativeSelectionRoleV3>> dynamicRolesByCandidate;
   if (adaptiveDynamic) {
@@ -2710,7 +2727,8 @@ NativePlannedRequest planNativeRequestImpl(
     if (jointRequest.providers.size() >= 4 && placementProbeRound &&
         placementProbeRound->roundCount < 2 && !observationFallback)
       linkContext.placementProbeRoundCompleted = false;
-    auto missing = bindJointPlacementLinks(jointRequest, linkContext, snapshotCheckedAtMs);
+    auto missing = bindJointPlacementLinks(jointRequest, linkContext, snapshotCheckedAtMs,
+                                           runtime.sampling != nullptr);
     if (!missing.observers.empty()) {
       requireFreshObservation();
       validatePlacementProbeIntent(missing, context);
@@ -2722,7 +2740,27 @@ NativePlannedRequest planNativeRequestImpl(
       return deferred;
     }
     NativeJointSplitPlacementCoordinator coordinator;
-    const auto jointResult = coordinator.run(jointRequest);
+    NativeJointSplitPlacementResult jointResult;
+    if (runtime.sampling) {
+      if (isRuntimeEvidenceEnabled()) {
+        logRuntimeEvidence("NDNSF_DI_SAMPLING_INPUT requestId=" + control.requestId +
+          " snapshot=" + context.placementObservationSnapshotDigest + " snapshotJson=" +
+          nativePlacementObservationCanonicalJson(context.placementObservationSnapshot,
+                                                   context.preparedPlanningTemplate.get()));
+      }
+      sampled = runtime.sampling->choose(std::move(jointRequest),
+        model.descriptor.adapterId == GGUF_FOLDER_ADAPTER, [&] {
+          extensionControl.requireActive();
+          requireFreshObservation();
+        });
+      logRuntimeEvidence("NDNSF_DI_SAMPLING_DRAW requestId=" + control.requestId +
+        " snapshot=" + context.placementObservationSnapshotDigest +
+        " receiptJson=" + nativeCanonicalJson(sampled->receipt));
+      jointResult.candidates.push_back(sampled->candidate);
+    }
+    else {
+      jointResult = coordinator.run(jointRequest);
+    }
     control.requireActive();
     if (jointResult.budgetExhausted)
       throw std::runtime_error("DI_NATIVE_POLICY_BUDGET_EXCEEDED");
@@ -2734,7 +2772,7 @@ NativePlannedRequest planNativeRequestImpl(
     extended.expiresAtMs = extended.value.value("expires_at_ms", std::uint64_t{0});
     extended.capturedAtMs = extended.value.value("captured_at_ms", std::uint64_t{0});
     const double bestJointCostMs = jointResult.candidates.front().estimatedCostMs;
-    logRuntimeEvidence("NDNSF_DI_ADAPTIVE_JOINT_CANDIDATES requestId=" + control.requestId +
+    if (!sampled) logRuntimeEvidence("NDNSF_DI_ADAPTIVE_JOINT_CANDIDATES requestId=" + control.requestId +
       " count=" + std::to_string(jointResult.candidates.size()) +
       " top=" + [&] {
         std::string text;
@@ -2788,7 +2826,7 @@ NativePlannedRequest planNativeRequestImpl(
       const auto candidateDigest = candidate.candidateDigest;
       dynamicRolesByCandidate.emplace(candidateDigest, roles);
       candidates.push_back(std::move(candidate));
-      logRuntimeEvidence("NDNSF_DI_ADAPTIVE_SPLIT_DECISION requestId=" + control.requestId +
+      if (!sampled) logRuntimeEvidence("NDNSF_DI_ADAPTIVE_SPLIT_DECISION requestId=" + control.requestId +
         " skeleton=" + joint.skeletonLabel + " cost_ms=" + std::to_string(joint.estimatedCostMs) +
         " prepare_ms=" + std::to_string(joint.estimatedPrepareMs) +
         " wait_ms=" + std::to_string(joint.estimatedQueueWaitMs) +
@@ -2845,7 +2883,8 @@ NativePlannedRequest planNativeRequestImpl(
     logRuntimeEvidence("NDNSF_DI_NATIVE_PLANNING_TEMPLATE requestId=" + control.requestId +
       " reused=1 candidates=" + std::to_string(candidateCount));
 
-  const bool compareCandidates = runtime.budget.maxCandidates > 1 && !reusePinnedConversationPlacement &&
+  const bool compareCandidates = !sampled && runtime.budget.maxCandidates > 1 &&
+    !reusePinnedConversationPlacement &&
     ports.placementIdentity.name != "native-fixed-provider-map";
   auto placementControl = extensionControl;
   NativePlacementCostInput costInput;
@@ -3039,7 +3078,40 @@ NativePlannedRequest planNativeRequestImpl(
     ScopedProbeRoundFlag probeRoundGuard(
       context.placementProbeRoundCompleted, allowSecondProbeRound);
     try {
-      if (reusePinnedConversationPlacement) {
+      if (sampled) {
+        const auto& plan = candidate.executionPlan;
+        const auto& assignment = sampled->candidate.roles;
+        std::vector<std::string> order;
+        for (const auto& stage : plan.stageLayout)
+          order.insert(order.end(), stage.unitRoleIds.begin(), stage.unitRoleIds.end());
+        if (order.empty()) order = plan.roles;
+        if (order.size() != assignment.size() || roles.size() != order.size())
+          throw std::invalid_argument("DI_SAMPLING_ROLE_COUNT_MISMATCH");
+        std::map<std::string, std::string> fixed;
+        for (std::size_t i = 0; i < order.size(); ++i) {
+          if (!fixed.emplace(order[i], assignment[i].provider).second)
+            throw std::invalid_argument("DI_SAMPLING_DUPLICATE_ROLE");
+        }
+        const NativeFixedProviderPlacement pinnedPlacement(fixed);
+        expectedPlacementIdentity = pinnedPlacement.identity();
+        proposal = pinnedPlacement.proposeRoles(
+          context, closure.digest, roles, offers, epochMs(), extensionControl);
+        for (const auto& role : proposal.roles) {
+          const auto index = std::find(order.begin(), order.end(), role.selectedRole);
+          if (index == order.end())
+            throw std::invalid_argument("DI_SAMPLING_UNKNOWN_ROLE");
+          const auto& expected = assignment.at(index - order.begin());
+          const auto device = role.deviceSet.empty() ? "cpu" : role.deviceSet.front();
+          if (role.deviceSet.size() > 1 || expected.deviceId != device ||
+              expected.backend != role.backend ||
+              proposal.providerByRole.at(role.selectedRole) != expected.provider)
+            throw std::invalid_argument("DI_SAMPLING_PLACEMENT_MISMATCH");
+        }
+        logRuntimeEvidence("NDNSF_DI_SAMPLING_BOUND requestId=" + control.requestId +
+          " candidate=" + candidate.candidateDigest + " order=" + nativeCanonicalJson(order) +
+          " roles=" + nativeCanonicalJson(fixed));
+      }
+      else if (reusePinnedConversationPlacement) {
         // The Conversation owner already pinned this assignment. Current ACK
         // admission and feasibility remain authoritative for this new turn.
         const NativeFixedProviderPlacement pinnedPlacement(conversationTurn->providersByRole);

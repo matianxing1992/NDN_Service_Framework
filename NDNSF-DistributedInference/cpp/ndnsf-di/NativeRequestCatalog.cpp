@@ -2243,12 +2243,49 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     const auto baseResources = resourceProfiles.at(baseRole);
     auto roleIdentity = std::make_shared<NativeStrategyIdentity>();
     const auto adaptiveFamily = std::string(route == CatalogRoute::LLAMA ? "llama" : "qwen");
+    const auto tensorRequirement =
+      [baseResources, totalLayers, profile, headBytes, tiedHeadBytes]
+      (std::uint64_t begin, std::uint64_t finish, const std::vector<std::uint64_t>& weights)
+      -> std::optional<NativeRoleResourceRequirement> {
+        auto stageReq = baseResources;
+        const std::uint64_t span = finish - begin;
+        const auto largest = *std::max_element(weights.begin(), weights.end());
+        std::uint64_t sum = 0;
+        for (const auto weight : weights) {
+          if (weight > UINT64_MAX - sum) return std::nullopt;
+          sum += weight;
+        }
+        const auto rankBytes = [&] (std::uint64_t value) {
+          return scaleUp(scaleUp(value, span, totalLayers), largest, sum);
+        };
+        if (stageReq.kvBytes)
+          stageReq.kvBytes = rankBytes(*stageReq.kvBytes);
+        if (stageReq.weightBytes && *stageReq.weightBytes > 0) {
+          const auto layerWeight = rankBytes(profile.weightBytes);
+          const std::uint64_t embOnly = profile.embeddingBytes >= headBytes
+            ? (profile.embeddingBytes - headBytes) : profile.embeddingBytes;
+          const std::uint64_t lastFixed =
+            (begin != 0) ? (headBytes + tiedHeadBytes) : headBytes;
+          const std::uint64_t fixedBytes =
+            (begin == 0 ? embOnly : 0) + (finish == totalLayers ? lastFixed : 0);
+          const std::uint64_t baseStageWeight =
+            fixedBytes > std::numeric_limits<std::uint64_t>::max() - layerWeight
+              ? *baseResources.weightBytes : layerWeight + fixedBytes;
+          const std::uint64_t headroom = layerWeight / 7 + 1;
+          const auto stageWeight =
+            headroom > std::numeric_limits<std::uint64_t>::max() - baseStageWeight
+              ? *baseResources.weightBytes : baseStageWeight + headroom;
+          stageReq.weightBytes = std::min(*baseResources.weightBytes,
+                                          std::max<std::uint64_t>(1, stageWeight));
+        }
+        return stageReq;
+      };
     auto materializer =
       [preparation = result.preparation,
        ownedModel = result.preparation->modelRefFor(result.model.descriptor),
        shape, inspection, contentDigest, artifactProfileDigest, baseRole, prefix, baseArtifact,
        baseWeightBytes, baseResources, baseMapping, totalLayers, roleIdentity, adaptiveFamily,
-       profile, headBytes, tiedHeadBytes, pipeline]
+       tensorRequirement, pipeline]
       (const NativeJson& layout, const NativeRequestControl& requestControl)
       -> std::optional<NativeDynamicLayoutResult> {
         requestControl.requireActive();
@@ -2333,37 +2370,9 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
             stageReq = pipeline->requirement(baseResources, *begin, *finish).first;
           }
           else {
-            const std::uint64_t span = *finish - *begin;
-            const auto& weights = rankWeights.at(role);
-            const auto largest = *std::max_element(weights.begin(), weights.end());
-            std::uint64_t sum = 0;
-            for (const auto weight : weights) {
-              if (weight > UINT64_MAX - sum) return std::nullopt;
-              sum += weight;
-            }
-            const auto rankBytes = [&] (std::uint64_t value) {
-              return scaleUp(scaleUp(value, span, totalLayers), largest, sum);
-            };
-            if (stageReq.kvBytes)
-              stageReq.kvBytes = rankBytes(*stageReq.kvBytes);
-            if (stageReq.weightBytes && *stageReq.weightBytes > 0) {
-              const auto layerWeight = rankBytes(profile.weightBytes);
-              const std::uint64_t embOnly = profile.embeddingBytes >= headBytes
-                ? (profile.embeddingBytes - headBytes) : profile.embeddingBytes;
-              const std::uint64_t lastFixed =
-                (*begin != 0) ? (headBytes + tiedHeadBytes) : headBytes;
-              const std::uint64_t fixedBytes =
-                (*begin == 0 ? embOnly : 0) + (*finish == totalLayers ? lastFixed : 0);
-              const std::uint64_t baseStageWeight =
-                fixedBytes > std::numeric_limits<std::uint64_t>::max() - layerWeight
-                  ? *baseResources.weightBytes : layerWeight + fixedBytes;
-              const std::uint64_t headroom = layerWeight / 7 + 1;
-              const auto stageWeight =
-                headroom > std::numeric_limits<std::uint64_t>::max() - baseStageWeight
-                  ? *baseResources.weightBytes : baseStageWeight + headroom;
-              stageReq.weightBytes = std::min(*baseResources.weightBytes,
-                                              std::max<std::uint64_t>(1, stageWeight));
-            }
+            auto requirement = tensorRequirement(*begin, *finish, rankWeights.at(role));
+            if (!requirement) return std::nullopt;
+            stageReq = std::move(*requirement);
           }
           stageResources.emplace(role, std::move(stageReq));
           const auto baseInputs = baseMapping.inputs.find(base);
@@ -2454,6 +2463,27 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     result.cooperativeSplitter = adaptiveStrategy;
     result.adaptiveSplitter = true;
     result.jointLayerProfile = profile.toJointProfile();
+    result.jointLayerProfile.tensorUnits = shape.kvHeads;
+    result.jointLayerProfile.tensorSlices = [shape](const auto& weights) {
+      std::vector<std::uint64_t> cuts;
+      for (const auto& range : qwen::resolveQwenTpRankRanges(
+             shape, weights, !shape.linear.layers.empty())) {
+        cuts.insert(cuts.end(), {range.kvEnd, range.ffnEnd, range.linearEnd});
+      }
+      return cuts;
+    };
+    result.jointLayerProfile.tensorMemory =
+      [tensorRequirement, linear = shape.linear.layers](auto begin, auto end, const auto& weights) {
+        if (!linear.empty()) {
+          const auto count = std::distance(linear.lower_bound(begin), linear.lower_bound(end));
+          if (!count || static_cast<std::uint64_t>(count) == end - begin)
+            throw std::invalid_argument("mixed attention stage needs both axes");
+        }
+        const auto stage = tensorRequirement(begin, end, weights);
+        if (!stage) throw std::invalid_argument("invalid rank weights");
+        return NativeJointLayerResourceProfile::PipelineMemory{
+          stage->weightBytes.value(), stage->estimatedPeakGpuMemoryBytes().value()};
+      };
     result.jointLayerProfile.pipelineBytesPerToken = pipeline->boundaryBytes();
     result.jointLayerProfile.pipelineMemory =
       [pipeline, baseResources] (std::uint64_t begin, std::uint64_t end) {

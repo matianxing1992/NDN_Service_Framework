@@ -1,0 +1,34 @@
+#ifndef NDNSF_DI_RANDOM_FEASIBLE_HPP
+#define NDNSF_DI_RANDOM_FEASIBLE_HPP
+
+#include "NativeCanonicalJson.hpp"
+#include "NativeJointSplitPlacementCoordinator.hpp"
+
+#include <mutex>
+
+namespace ndnsf::di {
+
+/** One explicitly configured collection attempt. Subsequent turns revalidate its action. */
+class NativeFeasibleSampler
+{
+public:
+  explicit NativeFeasibleSampler(NativeJson config);
+
+  struct Draw
+  {
+    NativeJointCandidate candidate;
+    NativeJson receipt;
+  };
+
+  Draw
+  choose(NativeJointSplitPlacementRequest request, bool pipelineOnly,
+         const std::function<void()>& requireActive);
+
+private:
+  NativeJson m_config;
+  std::mutex m_mutex;
+  std::optional<Draw> m_draw;
+};
+
+} // namespace ndnsf::di
+#endif // NDNSF_DI_RANDOM_FEASIBLE_HPP

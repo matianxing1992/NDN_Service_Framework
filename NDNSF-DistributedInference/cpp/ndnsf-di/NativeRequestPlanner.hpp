@@ -18,6 +18,8 @@ class KeyChain;
 
 namespace ndnsf::di {
 
+class NativeFeasibleSampler;
+
 struct NativeConversationTurn;
 struct NativeKvOwnerKeyOperations;
 class NativeConversationCoordinator;
@@ -53,6 +55,7 @@ struct NativeRequestRuntime
   std::shared_ptr<const NativePlacementCalibration> placementCalibration;
   NativePlacementAdvisorMode advisor = NativePlacementAdvisorMode::Off;
   std::shared_ptr<NativePlacementAdviceState> advice;
+  std::shared_ptr<NativeFeasibleSampler> sampling;
   enum class ProbeRefresh { Off, Periodic, ShortPeriod, PairedShort };
   ProbeRefresh probeRefresh = ProbeRefresh::Off;
   std::shared_ptr<const NativeAuthenticatedGrantClient> grants;

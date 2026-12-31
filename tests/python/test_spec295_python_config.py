@@ -177,6 +177,130 @@ def test_adaptive_profile_loads_request_cost_v2_with_bounded_search():
         assert options["placement_strategy"] == "native-observation-aware-v4"
 
 
+def test_sampling_history_uses_failed_draws_and_checks_environment():
+    collection = _load("spec295_collection", "Experiments/spec295_collection.py")
+    sampling = dict(mode="RANDOM_FEASIBLE", seed_hex="a" * 16, frozen_only=False,
+                    primary_cap=2, pair_caps={"change_split": 1, "change_placement": 1})
+    row = dict(schema="spec295-r14-design-v7", id="env", group="group", split="train",
+               sampling=sampling)
+    initial = dict(cache="K2", input="toy")
+    cold = collection.sampling_request(row, initial, [])
+    failed = dict(environment="env", group="group", split="train", purpose="primary",
+                  error="expired", receipt=dict(cold, pool_digest="pool", replay=False,
+                                                action=["Single"]))
+    following = collection.sampling_request(row, initial, [failed])
+    assert following["draw"] == 1 and following["history"] == [["Single"]]
+    with pytest.raises(ValueError, match="INITIAL_DRIFT"):
+        collection.sampling_request(row, dict(initial, cache="K0"), [failed])
+    with pytest.raises(ValueError, match="PRIMARY_CAP"):
+        collection.sampling_request(row, initial, [failed, dict(failed, receipt=None)])
+    with pytest.raises(ValueError, match="DESIGN"):
+        collection.sampling_request(dict(row, split="test"), initial, [])
+
+
+def test_sampling_one_supplement_can_close_both_contrasts():
+    collection = _load("spec295_collection", "Experiments/spec295_collection.py")
+    row = dict(schema="spec295-r14-design-v7", id="env", group="g", split="train",
+               sampling=dict(mode="RANDOM_FEASIBLE", seed_hex="a" * 16, frozen_only=False,
+                             primary_cap=2, pair_caps={"change_split": 1, "change_placement": 1}))
+    initial = dict(cache="K2")
+    options = collection.sampling_request(row, initial, [])
+
+    def record(cut, order, purpose="primary"):
+        receipt = dict(options, pool_digest="pool", replay=False,
+                       action=["PP", [1, 1], cut, order], purpose=purpose)
+        return dict(environment="env", group="g", split="train", purpose=purpose,
+                    failure="TIMEOUT", receipt=receipt)
+
+    primary = [record(14, "AB"), record(15, "BA")]
+    request = collection.sampling_request(row, initial, primary, purpose="change_split")
+    assert request["draw"] == 2
+    with pytest.raises(ValueError, match="PAIR_ALREADY_PRESENT"):
+        collection.sampling_request(row, initial, primary + [record(15, "AB", "change_split")],
+                                    purpose="change_placement")
+    request = collection.sampling_request(row, initial, primary + [record(16, "AB", "change_split")],
+                                          purpose="change_placement")
+    assert request["history"] == [r["receipt"]["action"] for r in primary]
+
+
+def test_sampling_keeps_zero_ack_and_post_draw_timeout():
+    collection = _load("spec295_collection", "Experiments/spec295_collection.py")
+    config = dict(environment="env", group="g", initial_digest="initial", split="train",
+                  seed_hex="a" * 16, purpose="primary", draw=0, batch=0, check_budget=64)
+    missing = collection.attempt_record(config, "", attempt_id="a", failure="NO_ACK")
+    assert missing["receipt"] is None and not missing["turns"]
+    receipt = dict(config, action=["PP"], replay=False)
+    log = "NDNSF_DI_SAMPLING_DRAW requestId=req snapshot=digest receiptJson=" + json.dumps(receipt)
+    timeout = collection.attempt_record(config, log, attempt_id="b", parent="a",
+                                        failure="TIMEOUT", censored=True)
+    assert timeout["receipt"] == receipt and timeout["censored"] and timeout["parent"] == "a"
+    assert not timeout["turns"] and "elapsed_ms" not in timeout
+    with pytest.raises(ValueError, match="MULTIPLE_DRAWS"):
+        collection.attempt_record(config, log + "\n" + log, attempt_id="bad", failure="TIMEOUT")
+
+
+def test_sampling_checks_role_order_snapshot_boot_and_release():
+    collection = _load("spec295_collection", "Experiments/spec295_collection.py")
+    options = dict(environment="example", group="group", split="val", version=1,
+                   history=[], seed_hex="a" * 16, order_seed_hex="b" * 16, purpose="primary",
+                   initial_digest="init", batch=0, check_budget=2, draw=0)
+    action = ["PP", [1, 1], [[1, 3], [[], []]],
+              [["/b", "onnxruntime-cpu", "cpu"], ["/a", "onnxruntime-cpu", "cpu"]]]
+    receipt = dict(options, action=action, replay=False, branch_counts=[1, 1, 1, 2],
+                   probability=[1, 2], checked=2, unique=2, rejected=0, incompatible=0,
+                   duplicates=0, providers=2)
+    snapshot = json.dumps(dict(request_id="r", provider_roster=["/a", "/b"],
+                               provider_offers=[dict(provider=p, boot_epoch=1)
+                                                for p in ("/a", "/b")]))
+    digest = "sha256:" + hashlib.sha256(snapshot.encode()).hexdigest()
+    roles = json.dumps({"A": "/b", "B": "/a"})
+    log = "\n".join([
+        f"NDNSF_DI_SAMPLING_INPUT requestId=r snapshot={digest} snapshotJson={snapshot}",
+        f"NDNSF_DI_SAMPLING_DRAW requestId=r snapshot={digest} receiptJson={json.dumps(receipt)}",
+        f'NDNSF_DI_SAMPLING_BOUND requestId=r candidate=id order=["A","B"] roles={roles}',
+        "NDNSF_DI_NATIVE_PLACEMENT_SELECTED requestId=r strategy=native-fixed-provider-map "
+        f"providerByRoleJson={roles}",
+        "x role=user event=SELECTION_PUBLISHED steady_us=99 requestId=probe service=y",
+        "x role=user event=SELECTION_PUBLISHED steady_us=100 requestId=r service=y",
+        "x executionRole=requester phase=terminal steady_us=1100 requestId=r service=y"])
+    request = dict(requestId="r", status="executed", leaseDrainConfirmed=True,
+                   responseStatus=True, error="", elapsedMs=2, planDigest="plan")
+    providers = []
+    for role, provider in json.loads(roles).items():
+        final = dict(providerBootId="1", roles=[role], providerName=provider,
+                     requestId="r", realCompute="true", executionCompleted="true",
+                     runnerKind="onnxruntime-cpu", cpuFallbackUsed="false")
+        providers.append(dict(provider=provider, role=role, planDigest="plan",
+                              requestId="r", providerBootId="1", finalExecutionEvidence=final,
+                              completionAdmitted=True, failureReason="", epochsExecuted=1))
+    outcome = collection.verify_turn(log, request, providers, options)
+    assert outcome["selection_to_terminal_ms"] == 1
+    with pytest.raises(ValueError, match="ROLE_ORDER"):
+        collection.verify_turn(log.replace('order=["A","B"]', 'order=["B","A"]'),
+                               request, providers, options)
+    with pytest.raises(ValueError, match="SNAPSHOT"):
+        collection.verify_turn(log.replace(digest, "different"), request, providers, options)
+    providers[0]["providerBootId"] = "2"
+    with pytest.raises(ValueError, match="RESTART"):
+        collection.verify_turn(log, request, providers, options)
+    hold = "x event=EXCLUSIVE_ACK_OFFERED steady_us=10 requestId=r x=y\n"
+    release = "x event=EXCLUSIVE_ACK_NOT_SELECTED steady_us=1010 requestId=r x=y"
+    assert collection.check_releases({"/a": hold + release}, "r", {})[
+        "/a"]["offer_to_decision_ms"] == 1
+    with pytest.raises(ValueError, match="DECISION_MISSING"):
+        collection.check_releases({"/a": hold}, "r", {})
+
+
+def test_sampling_profile_preserves_random_collection_and_rejects_legacy_menu(tmp_path):
+    sampling = {"mode": "RANDOM_FEASIBLE", "seed_hex": "1111222233334444"}
+    path = _local_profile(tmp_path, sampling=sampling)
+    *_, projection = prepare.load_local_profile(path)
+    assert projection["placement_options"]["sampling"] == sampling
+    path = _local_profile(tmp_path, sampling=sampling, candidates=["Single"])
+    with pytest.raises(ValueError, match="SAMPLING_INVALID"):
+        prepare.load_local_profile(path)
+
+
 def test_adaptive_profile_defaults_to_eight_candidates_and_2000ms():
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()

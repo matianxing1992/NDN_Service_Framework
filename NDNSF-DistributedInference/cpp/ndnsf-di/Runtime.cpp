@@ -17,6 +17,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
+#include "random-feasible.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ModelPreparationCache.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-repository-publication.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-preparation.hpp"
@@ -90,6 +91,7 @@ struct FrozenConfig
   std::shared_ptr<const NativeOfferAdmission> offerAdmission;
   std::shared_ptr<const ConflictAdmissionConfig> conflictAdmission;
   std::shared_ptr<const LlamaChatCacheKey> chatCacheHints;
+  std::shared_ptr<NativeFeasibleSampler> sampling;
 };
 } // namespace detail
 
@@ -786,13 +788,25 @@ FrozenConfig freezeConfig(const std::filesystem::path& path,
     chatCacheHints = std::make_shared<const LlamaChatCacheKey>(
       hints.at("equivalent_prompts").get<std::vector<std::vector<std::string>>>(), keyPath);
   }
+  std::shared_ptr<NativeFeasibleSampler> sampling;
+  if (request.contains("sampling")) {
+    if (publishOnly || request.value("placement_strategy", "") != "native-observation-aware-v4" ||
+        !request.value("require_resource_evidence", false) ||
+        request.value("placement_advisor", "off") != "off" ||
+        request.contains("automatic") || request.contains("candidates") ||
+        root.contains("fixed_placement") || root.contains("conversation") ||
+        (request.contains("workload") && request.at("workload").value("concurrency", 1) != 1))
+      throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "sampling",
+                    "random collection requires an independent V4 request");
+    sampling = std::make_shared<NativeFeasibleSampler>(request.at("sampling"));
+  }
   return FrozenConfig{canonicalPath, canonicalJson,
                       nativePlanningDigest(canonicalJson), modelInputMode, requesterIdentity,
                       coreAuthorityIdentity, group, trustSchema, authorityIdentity,
                       authorityService, protectionEpoch, std::move(requesterPrivate),
                       std::move(authorityPublic), std::move(trustValidator),
                       std::move(verifiedOfferAdmission), std::move(conflictAdmission),
-                      std::move(chatCacheHints)};
+                      std::move(chatCacheHints), std::move(sampling)};
 }
 
 bool sameTrustDomain(const FrozenConfig& a, const FrozenConfig& b)
@@ -1588,6 +1602,7 @@ std::shared_ptr<NativeInferenceClient> makeRuntimeClient(
     runtime.residencyManifestDigest = package->preparedPublication->manifestDigest;
   runtime.conflictAdmission = registration->second.conflictAdmission;
   runtime.chatCacheHints = registration->second.chatCacheHints;
+  runtime.sampling = registration->second.sampling;
   runtime.conversationOwner = state->conversations;
   // A training request seals its group capability with the requester's own
   // ECDSA certificate. Resolve that signer from the Runtime-owned KeyChain

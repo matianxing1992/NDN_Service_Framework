@@ -2818,7 +2818,8 @@ NativeJson v4ProbeTrainEstimates(const NativeJson& snapshot)
 
 NativePlacementProbeIntentV1
 bindJointPlacementLinks(NativeJointSplitPlacementRequest& request,
-                        const NativeOfferBindingContext& context, std::uint64_t nowMs)
+                        const NativeOfferBindingContext& context, std::uint64_t nowMs,
+                        bool collectUnpriced)
 {
   using Bundle = detail::PlacementProbeBundle;
   std::set<Bundle::Edge> rates, rtts;
@@ -2853,6 +2854,10 @@ bindJointPlacementLinks(NativeJointSplitPlacementRequest& request,
   // Price just one unsharded layer here: no split or network cost is known yet.
   std::vector<std::pair<double, std::string>> peers;
   for (const auto& p : request.providers) {
+    if (collectUnpriced) {
+      if (p.acceptsRoles) peers.emplace_back(0.0, p.provider);
+      continue;
+    }
     if (!request.layerProfile.mayFitRole(p))
       continue;
     const auto wait = p.estimatedWaitMs.value_or(detail::calibratedQueueWait(

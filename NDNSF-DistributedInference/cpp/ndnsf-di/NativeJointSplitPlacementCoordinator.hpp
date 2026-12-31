@@ -160,6 +160,12 @@ struct NativeJointLayerResourceProfile
   /** Source-bound accounting for an unsharded [begin, end) stage. */
   std::function<PipelineMemory(std::uint64_t, std::uint64_t)> pipelineMemory;
 
+  /** Model-owned slice geometry and stage reservations, before cost pruning. */
+  std::uint64_t tensorUnits = 0;
+  std::function<std::vector<std::uint64_t>(const std::vector<std::uint64_t>&)> tensorSlices;
+  std::function<PipelineMemory(std::uint64_t, std::uint64_t,
+                               const std::vector<std::uint64_t>&)> tensorMemory;
+
   /** Necessary conditions for any rank, before choosing layers or probing links. */
   bool
   mayFitRole(const NativeJointProviderProfile& provider) const;
@@ -297,6 +303,11 @@ public:
 
   /** Maintained skeleton set for a decoder with `layers` layers. */
   static std::vector<NativeJointSkeleton> defaultSkeletons(std::uint64_t layers);
+
+  /** Check a concrete ordered allocation without scoring or solving a DP. */
+  std::optional<NativeJointCandidate>
+  admit(const NativeJointSplitPlacementRequest& request, const NativeJointSkeleton& shape,
+        const std::vector<std::uint64_t>& ends, const std::vector<std::size_t>& owners) const;
 
   /** Run the bounded joint search. A request with no feasible placement
    * returns an empty candidate list and marks `budgetExhausted` only when the
