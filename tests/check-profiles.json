@@ -974,6 +974,7 @@
     "tests/unit-tests/producer-signer-policy.t.cpp": "core",
     "tests/unit-tests/protected-carrier.t.cpp": "core",
     "tests/unit-tests/protected-material-reuse.t.cpp": "repo",
+    "tests/unit-tests/provider-compute-benchmark.t.cpp": "di",
     "tests/unit-tests/provider-staging-cleanup.t.cpp": "di",
     "tests/unit-tests/published-content-name.t.cpp": "core",
     "tests/unit-tests/repo-ack-window.t.cpp": "repo",

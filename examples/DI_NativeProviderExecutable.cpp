@@ -44,6 +44,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/statistics-file.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/work-statistics-json.hpp"
 #include "onnx-kv-state-probe.hpp"
+#include "provider-compute-benchmark.hpp"
 
 #include "ndn-service-framework/CertificateBootstrap.hpp"
 #include "ndn-service-framework/CertificatePublisher.hpp"
@@ -293,6 +294,7 @@ struct Options
   NativeTensorAuthProfile tensorAuth = NATIVE_TENSOR_AUTH_PROFILES[0];
   bool segmentManifestEnabled = true;
   bool tensorOnDemand = false;
+  ProviderBenchmark benchmark;
   std::uint32_t onnxCpuThreads = 1;
   bool requireExecutionLease = false;
   std::string conflictLeasePolicyPath;
@@ -861,7 +863,16 @@ parseArgs(int argc, char** argv)
       return std::string(argv[++i]);
     };
 
-    if (arg == "--plan") {
+    if (arg == "--compute-benchmark") {
+      options.benchmark.suite = readValue();
+    }
+    else if (arg == "--compute-benchmark-digest") {
+      options.benchmark.digest = readValue();
+    }
+    else if (arg == "--compute-benchmark-store") {
+      options.benchmark.store = readValue();
+    }
+    else if (arg == "--plan") {
       options.planPath = readValue();
     }
     else if (arg == "--manifest") {
@@ -1147,6 +1158,16 @@ parseArgs(int argc, char** argv)
     }
   }
 
+  if (!options.benchmark.suite.empty()) {
+    if (options.checkOnly || options.serve != options.selectionProvisioned ||
+        !options.planPath.empty() || !options.manifestPath.empty() ||
+        options.benchmark.store.empty() || options.benchmark.digest.empty())
+      throw std::invalid_argument("invalid compute benchmark mode or missing store/digest");
+    if (!options.serve) return options;
+  }
+  else if (!options.benchmark.digest.empty() || !options.benchmark.store.empty()) {
+    throw std::invalid_argument("benchmark options require --compute-benchmark");
+  }
   if (options.selectionProvisioned) {
     if (!options.serve || options.checkOnly || options.selectionOfferKeyFile.empty() ||
         !options.planPath.empty() || !options.manifestPath.empty() ||
@@ -1737,6 +1758,8 @@ printUsage(const char* program)
     << "[--execution-policy DATA_DRIVEN_V2|LEGACY_READY_SET_V1] "
     << "[--admission-lease-ttl-ms <ms>] "
     << "[--selection-offer-key-file <ed25519.pem>] "
+    << "[--compute-benchmark <suite-dir> --compute-benchmark-digest <sha256> "
+    << "--compute-benchmark-store <private-dir>] "
     << "[--offer-backend <name>] [--offer-device <device>] "
     << "[--offer-can-provision] [--offer-has-model]\n"
     << "[--tensor-auth hmac-salt|rsa|ecdsa|rsa-manifest|ecdsa-manifest] "
@@ -1835,6 +1858,21 @@ main(int argc, char** argv)
     if (localConfig && argc != 3)
       throw std::invalid_argument("--config requires one local Provider configuration file");
     auto options = localConfig ? loadLocalProviderConfig(argv[2]) : parseArgs(argc, argv);
+    if (!options.benchmark.suite.empty()) {
+      try {
+        options.benchmark.run(options.offerBackend, options.offerDevices,
+                              options.onnxCpuThreads, options.limitCpuMillicores,
+                              options.limitMemoryMiB, options.limitDeviceMemoryMiB,
+                              !options.serve, g_shutdownRequested);
+      }
+      catch (const std::exception& error) {
+        options.benchmark.resourceLock.reset();
+        if (!options.serve || g_shutdownRequested) throw;
+        options.benchmark.result = {{"status", "UNKNOWN"}, {"error", error.what()}};
+      }
+      std::cout << "NDNSF_DI_COMPUTE_BENCHMARK " << options.benchmark.result.dump() << std::endl;
+      if (!options.serve) return 0;
+    }
     const auto ggufChat = options.ggufChatRuntimeConfig.empty() ?
       std::optional<NativeGgufChatDeployment>{} :
       std::optional<NativeGgufChatDeployment>{

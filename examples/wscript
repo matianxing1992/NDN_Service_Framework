@@ -502,7 +502,7 @@ def build(bld):
 
         bld.program(name='di-native-provider',
                     target='di-native-provider',
-                    source=["DI_NativeProviderExecutable.cpp"],
+                    source=["DI_NativeProviderExecutable.cpp", "provider-compute-benchmark.cpp"],
                     rpath=[runtime_libdir],
                     includes=['..', '../ndn-service-framework', '../NDNSF-DistributedRepo/include',
                               '../NDNSF-DistributedInference/cpp/adapters/onnx'],
