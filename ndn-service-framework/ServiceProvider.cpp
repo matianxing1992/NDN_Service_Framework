@@ -19152,7 +19152,12 @@ namespace ndn_service_framework
                             finishIfComplete();
                             (*issueMoreSegments)();
                         };
-                    state->pending.emplace(i, m_face.expressInterest(
+                    // Keep remote Repo segments off the Face that handles incoming requests.
+                    const auto& faces = m_registrationControl->readFaces;
+                    const bool splitReads = allowDigestSha256Segments && !forwardingHint.empty() &&
+                        forwardingHint != identity && expectedProducer != identity && faces.front();
+                    auto& readFace = splitReads ? *faces[i % faces.size()] : m_face;
+                    state->pending.emplace(i, readFace.expressInterest(
                         interest,
                         [dataValidator, state, fetchStats, failOnce, processValidated, i,
                          issueMoreSegments, fetchTimingEnabled, fetchStart, requestId,
