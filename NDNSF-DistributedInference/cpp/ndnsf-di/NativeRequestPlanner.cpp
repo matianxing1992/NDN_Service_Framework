@@ -1760,6 +1760,14 @@ nativeFrozenParticipantSelection(std::vector<ndn_service_framework::SelectedPart
   return std::make_shared<const FrozenSelection>(std::move(selected));
 }
 
+void
+NativeRequestRuntime::includePreviousLayout(const NativePreparedPlanningCandidate& previous)
+{
+  auto inventory = std::make_shared<NativePreparedPlanningCache>(*planningCache);
+  inventory->candidates.push_back(previous);
+  previousLayoutInventory = std::move(inventory);
+}
+
 NativeRequestRuntime nativeRequestRuntimeFromJson(
   const std::string& configurationJson,
   const NativeRequestCatalog& catalog,
@@ -2251,7 +2259,7 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
         const auto rowEpoch = entry.value("protection_epoch", std::string{});
         if (!rowRank || artifact.empty() || roleName.empty())
           continue;
-        for (const auto& prepared : runtime.planningCache->candidates) {
+        for (const auto& prepared : runtime.residencyCandidates().candidates) {
           for (const auto& known : prepared.roles) {
             if (known.artifactDigest != artifact || known.role != roleName ||
                 known.rank != *rowRank || known.graphDigest != rowGraph ||
@@ -2617,7 +2625,7 @@ NativePlannedRequest planNativeRequestImpl(
       sameStrategyIdentity(runtime.planningCache->splitter, ports.splitterIdentity)) {
     const auto decodeReusesBefore = decodeCache ? decodeCache->decodeReuseCount() : 0;
     placementSnapshot = trySelectNativePlacementObservationSnapshotV4(
-      context, closure, admission, *runtime.planningCache,
+      context, closure, admission, runtime.residencyCandidates(),
       runtime.budget.maxCandidates, epochMs(), &model.graph,
       &snapshotUnavailableReason,
       requestTransferProfile.is_null() ? nullptr : &requestTransferProfile, decodeCache,

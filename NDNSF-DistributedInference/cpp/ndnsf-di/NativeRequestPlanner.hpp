@@ -114,6 +114,16 @@ struct NativeRequestRuntime
    * Required by a training request; ordinary inference ignores both fields. */
   std::string trainingSealerCertificateName;
   ndn::security::KeyChain* trainingSealerKeyChain = nullptr;
+
+  /** Ask for residency of the last successful cut without changing the sealed catalog. */
+  void includePreviousLayout(const NativePreparedPlanningCandidate& previous);
+
+  const NativePreparedPlanningCache& residencyCandidates() const
+  {
+    return previousLayoutInventory ? *previousLayoutInventory : *planningCache;
+  }
+
+  std::shared_ptr<const NativePreparedPlanningCache> previousLayoutInventory;
 };
 
 std::shared_ptr<const ndn_service_framework::ParticipantSelectionPolicy>

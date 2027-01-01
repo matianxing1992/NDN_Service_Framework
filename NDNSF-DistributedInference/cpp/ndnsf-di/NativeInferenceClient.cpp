@@ -738,7 +738,7 @@ candidateArtifactInventoryFor(const NativeRequestRuntime* runtime,
       prepared.deterministic != splitter.deterministic)
     return std::nullopt;
   return buildNativeCandidateArtifactInventoryV4(
-    *runtime->planningCache, runtime->budget.maxCandidates, runtime->residencyManifestDigest,
+    runtime->residencyCandidates(), runtime->budget.maxCandidates, runtime->residencyManifestDigest,
     runtime->storedAcquisition.get());
 }
 
@@ -755,7 +755,7 @@ candidateProbeAllowlistFor(const NativeRequestRuntime* runtime,
       prepared.deterministic != splitter.deterministic)
     return std::nullopt;
   return buildNativePlacementProbeAllowlistV4(
-    *runtime->planningCache, runtime->budget.maxCandidates,
+    runtime->residencyCandidates(), runtime->budget.maxCandidates,
     candidateProviderUris(providers), runtime->adaptiveSplitter,
     runtime->sampling ? runtime->sampling->fixedProbePairs()
                       : std::vector<NativePlacementProbeEdgeV1>{});
@@ -5260,10 +5260,8 @@ NativeInferenceClient::requestCooperative(
     if (previous && previous->candidate.graphDigest == base.candidate.graphDigest &&
         previous->candidate.candidateDigest != base.candidate.candidateDigest &&
         previous->roles.size() + base.roles.size() <= MAX_NATIVE_PLACEMENT_CANDIDATE_ARTIFACTS) {
-      auto cache = std::make_shared<NativePreparedPlanningCache>(*m_runtime->planningCache);
-      cache->candidates.push_back(*previous);
       auto configured = *m_runtime;
-      configured.planningCache = std::move(cache);
+      configured.includePreviousLayout(*previous);
       requestRuntime = std::make_shared<const NativeRequestRuntime>(std::move(configured));
     }
   }
