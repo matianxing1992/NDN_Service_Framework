@@ -1520,11 +1520,15 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                     facility.connect_uplink(directory, guard, spawn, children)
                 elif 'requester_edge' in config:
                     edge = facility.accept_requester(directory, guard, spawn, children)
-            # Controller.start() proves its own PUBPARAMS path; NAC clients depend on it.
-            for controller_phase in (True, False):
+            # NAC clients need the Controller's PUBPARAMS. Providers also probe the
+            # Repo at startup, which can race a large store reopening its index.
+            has_repo = any(actor['kind'] == 'repo' for actor, _, _ in launches)
+            phases = ((('artifact-authority', 'repo'), ('provider',)) if has_repo
+                      else (('artifact-authority', 'provider'),))
+            for kinds in (('controller',), *phases):
                 pending = []
                 for actor, argv, env in launches:
-                    if actor['kind'] == 'requester' or (actor['kind'] == 'controller') != controller_phase:
+                    if actor['kind'] not in kinds:
                         continue
                     guard()
                     child, row = spawn(actor['id'], actor['kind'], argv, env, actor['node'])

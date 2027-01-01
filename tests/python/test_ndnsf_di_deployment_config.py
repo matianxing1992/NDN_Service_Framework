@@ -4455,6 +4455,7 @@ def test_controller_readiness_precedes_dependent_launches(
     spawned = []
     released = False
     controller_polls = 0
+    repo_polls = 0
     group_verified = False
 
     class Child:
@@ -4465,15 +4466,19 @@ def test_controller_readiness_precedes_dependent_launches(
         guard()
         assert group_verified, 'role spawned before group forwarding validation'
         assert kind == 'controller' or released, 'dependent spawned before Controller readiness'
+        assert kind != 'provider' or repo_polls == 2, 'Provider started before Repo readiness'
         spawned.append(kind)
         row = {'id': actor_id, 'kind': kind, 'proof': {'pid': 0}}
         state['launches'].append(row)
         return Child(), row
 
     def ready(row, actor, state):
-        nonlocal released, controller_polls
+        nonlocal released, controller_polls, repo_polls
         if actor['kind'] != 'controller':
             assert released
+            if actor['kind'] == 'repo':
+                repo_polls += 1
+                return repo_polls == 2
             return True
         assert spawned == ['controller']
         controller_polls += 1
