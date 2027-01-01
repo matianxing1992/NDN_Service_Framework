@@ -399,3 +399,68 @@ def test_benchmarks_export_all_acks_and_do_not_impute_old_or_expired_scores():
     inputs["captured_at_ms"] = 1100
     _, b = _benchmarks(record, {})
     assert b["score_ms"] is None and b["reason"] == "EXPIRED"
+
+
+@pytest.mark.parametrize("fault", [None, "expired", "wrong_boot", "replay", "reporter",
+                                   "direction", "duplicate_digest", "zero_bound"])
+def test_export_data_direction_uses_receiver_rtt_and_separates_bounds(fault):
+    from export_spec295_network import _paths
+
+    def sample(src, dst, key, **values):
+        rtt = "rtt_ms" in values
+        row = dict(kind="ACTIVE_PROBE_RTT" if rtt else "ACTIVE_PROBE_GOODPUT",
+                   src_peer=src, dst_peer=dst, src_boot_epoch=1, dst_boot_epoch=1,
+                   direction_semantics=("REQUESTER_RESPONDER_ROUND_TRIP" if rtt
+                                        else "PAYLOAD_SOURCE_TO_RECEIVER"),
+                   source_digest=key, captured_at_ms=3, expires_at_ms=9, **values)
+        return dict(reported_by=src if rtt else dst, row=row)
+
+    samples = [
+        sample("a", "b", "ra", rtt_ms=9),
+        sample("b", "a", "rb", rtt_ms=2),
+        sample("a", "b", "ga", probe_rate_status="MEASURED_GOODPUT",
+               probe_train_goodput_mbps=78),
+        sample("b", "a", "gb", probe_rate_status="CONSERVATIVE_BOUND",
+               probe_train_goodput_mbps=17)]
+    inputs = dict(observations=samples, offers={p: dict(boot="1") for p in "ab"},
+                  captured_at_ms=5, resources={"a": {}, "b": {}})
+    turn = dict(network_inputs=inputs, receipt=dict(action=["PP", [1, 1], [[1, 2], []], []]),
+                request_id="q", snapshot_digest="s", elapsed_ms=20, selection_to_terminal_ms=12)
+    record = dict(environment="test", purpose="train", turns=[turn])
+
+    def rows():
+        return list(_paths(record, {"sites": {}}, {}))
+
+    if fault == "expired":
+        samples[1]["row"]["expires_at_ms"] = 5
+    elif fault == "wrong_boot":
+        samples[2]["row"]["src_boot_epoch"] = 2
+    elif fault == "replay":
+        samples.append(samples[1])
+    elif fault == "reporter":
+        samples[2]["reported_by"] = "a"
+    elif fault == "direction":
+        samples[1]["row"]["direction_semantics"] = "PAYLOAD_SOURCE_TO_RECEIVER"
+    elif fault == "duplicate_digest":
+        samples[2]["row"]["source_digest"] = "ra"
+    elif fault == "zero_bound":
+        samples[3]["row"]["probe_train_goodput_mbps"] = 0
+    if fault:
+        with pytest.raises(ValueError, match="peer (observation|rate)"):
+            rows()
+        return
+    ab, ba = rows()
+    assert (ab["rtt_initiator"], ab["rtt_ms"], ab["rtt_digest"]) == ("b", 2, "rb")
+    assert (ab["data_mbps"], ab["bound_mbps"], ab["train_digest"]) == (78, None, "ga")
+    assert (ba["rtt_ms"], ba["data_mbps"], ba["bound_mbps"]) == (9, None, 17)
+    samples.pop(1)
+    samples[1]["row"]["probe_rate_status"] = "UNKNOWN"
+    ab, ba = rows()
+    assert ab["rtt_status"] == "MISSING" and ab["rtt_ms"] is None
+    assert ab["data_mbps"] is None and ab["bound_mbps"] is None
+    assert ba["rtt_ms"] == 9
+    samples.clear()
+    inputs["offers"].pop("b")
+    single, = rows()
+    assert single["dst"] is None and single["rtt_status"] == "NOT_APPLICABLE"
+    assert single["rate_status"] == "NOT_APPLICABLE"

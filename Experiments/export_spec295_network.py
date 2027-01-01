@@ -99,20 +99,46 @@ def _paths(record, graph, common):
              if p.get("site") and p["site"] != "LOCAL"}
     for i, turn in enumerate(record["turns"], 1):
         inputs = turn["network_inputs"]
-        observations = {u["row"]["source_digest"]: u["row"] for u in inputs["observations"]}
+        # Each entry in the sealed snapshot retains its original probe direction.
+        offers = inputs["offers"]
+        observations = {}
+        seen_digests = set()
+        for sample in inputs["observations"]:
+            row = sample["row"]
+            kind = row["kind"]
+            if kind not in ("ACTIVE_PROBE_RTT", "ACTIVE_PROBE_GOODPUT"):
+                continue
+            src, dst = row["src_peer"], row["dst_peer"]
+            reporter = src if kind == "ACTIVE_PROBE_RTT" else dst
+            key = src, dst, kind
+            direction = ("REQUESTER_RESPONDER_ROUND_TRIP" if kind == "ACTIVE_PROBE_RTT"
+                         else "PAYLOAD_SOURCE_TO_RECEIVER")
+            if (key in observations or not row.get("source_digest") or
+                    row["source_digest"] in seen_digests or row.get("direction_semantics") != direction or
+                    src == dst or sample["reported_by"] != reporter or
+                    not row["captured_at_ms"] <= inputs["captured_at_ms"] < row["expires_at_ms"] or
+                    any(peer not in offers or str(offers[peer]["boot"]) != str(row[side + "_boot_epoch"])
+                        for side, peer in (("src", src), ("dst", dst)))):
+                raise ValueError("invalid or repeated peer observation")
+            seen_digests.add(row["source_digest"])
+            observations[key] = row
         action = turn["receipt"]["action"]
         ends, weights = action[2]
         counts = [end - start for start, end in zip([0] + ends, ends)]
-        paths = inputs["paths"]
-        if not paths:
-            src, = inputs["resources"]
-            paths = [dict(src=src, dst=None, rtt=[], goodput=[])]
-        for path in paths:
-            def values(kind, field):
-                rows = [observations[k] for k in path[kind]]
-                return "|".join(str(row[field]) for row in rows if row.get(field) is not None)
-
-            src = path["src"]
+        directions = [(s, d) for s in offers for d in offers if s != d]
+        if not directions:
+            src, = offers
+            directions = [(src, None)]
+        for src, dst in directions:
+            # For Data S -> D, D sends the Interest and measures the round trip to S.
+            rtt = observations.get((dst, src, "ACTIVE_PROBE_RTT"), {})
+            train = observations.get((src, dst, "ACTIVE_PROBE_GOODPUT"), {})
+            missing = "MISSING" if dst else "NOT_APPLICABLE"
+            status = train.get("probe_rate_status", missing)
+            rate = train.get("probe_train_goodput_mbps")
+            if status in ("MEASURED_GOODPUT", "CONSERVATIVE_BOUND") and not (rate and rate > 0):
+                raise ValueError("invalid peer rate")
+            delay = rtt.get("rtt_ms")
             resources = inputs["resources"][src] or {}
             limits = resources.get("limits", {})
             nic = resources.get("network_interface") or {}
@@ -132,11 +158,15 @@ def _paths(record, graph, common):
                 physical_capacity_mbps="UNKNOWN" if graph.get("gateway") else "",
                 requester_elapsed_ms=turn["elapsed_ms"],
                 selection_to_terminal_ms=turn["selection_to_terminal_ms"],
-                src=src, dst=path["dst"], rtt_ms=values("rtt", "rtt_ms"),
-                data_mbps=values("goodput", "probe_train_goodput_mbps"),
-                rate_status=values("goodput", "probe_rate_status") or
-                ("UNKNOWN" if path["dst"] else "NOT_APPLICABLE"),
-                reason=values("goodput", "probe_rate_reason"),
+                src=src, dst=dst, rtt_initiator=dst,
+                rtt_ms=delay if delay and delay > 0 else None,
+                rtt_status=("MEASURED" if delay and delay > 0 else "UNKNOWN") if rtt else missing,
+                rtt_digest=rtt.get("source_digest"), train_digest=train.get("source_digest"),
+                rtt_age_ms=inputs["captured_at_ms"] - rtt["captured_at_ms"] if rtt else None,
+                train_age_ms=inputs["captured_at_ms"] - train["captured_at_ms"] if train else None,
+                data_mbps=rate if status == "MEASURED_GOODPUT" else None,
+                bound_mbps=rate if status == "CONSERVATIVE_BOUND" else None,
+                rate_status=status, reason=train.get("probe_rate_reason"),
                 source_nic_limit_mbps=_mbps(limits.get("nic_bytes_per_second")),
                 source_nic_link_mbps=_mbps(nic.get("link_bytes_per_second")),
                 source_cpu_millicores=limits.get("cpu_millicores"),
@@ -265,7 +295,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path, help="network-evidence.jsonl.gz")
     view = parser.add_mutually_exclusive_group()
-    view.add_argument("--paths", action="store_true", help="one row per decision-time direction")
+    view.add_argument("--paths", action="store_true", help="one row per Data direction with receiver-initiated RTT")
     view.add_argument("--observations", action="store_true", help="individual samples and missing paths")
     view.add_argument("--intervals", action="store_true", help="one row per directed tc interval")
     view.add_argument("--benchmarks", action="store_true", help="per-offer compute measurements")
