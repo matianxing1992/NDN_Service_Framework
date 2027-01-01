@@ -531,3 +531,56 @@ def test_native_repo_outcomes_require_the_verified_fetch_interval():
     row, = _results(dict(turns=[turn], scope="mechanism"), graph, {})
     assert json.loads(row["native_bundle_delivery"]) == {"/worker": data}
     assert row["repo_observations"] == ""
+
+
+@pytest.mark.parametrize("fault", [
+    None, "missing", "redraw", "duplicate", "duration", "control", "no-parent", "parent-id"])
+def test_video_has_one_parent_label_and_child_path_measurements(fault):
+    from export_spec295_network import _paths, _results
+
+    turns = []
+    for part, phase in (("umt5", "text/positive"), ("umt5", "text/negative"),
+                        ("dit", "denoise/0/positive"), ("dit", "denoise/0/negative"),
+                        ("vae", "decode")):
+        replay = any(t["component"] == part for t in turns)
+        candidate = "sha256:" + hashlib.sha256(part.encode()).hexdigest()
+        action = ["PP", [1, 1], candidate, [["a", "cpu", "cpu"], ["b", "cpu", "cpu"]]]
+        receipt = dict(action=action, replay=replay, prepared_candidate=candidate,
+                       purpose="primary" if part == "dit" else "control")
+        if not replay and part == "dit":
+            receipt["probability"] = [1, 4]
+        inputs = dict(offers={"a": {}, "b": {}}, resources={"a": {}, "b": {}},
+                      observations=[], captured_at_ms=7)
+        turns.append(dict(phase=phase, component=part, request_id=str(len(turns)),
+                          network_inputs=inputs, elapsed_ms=2, selection_to_terminal_ms=1,
+                          snapshot_digest="s", receipt=receipt))
+    record = dict(environment="toy", purpose="primary", scope="mechanism", focus="dit",
+                  video=dict(generationId="video1", elapsedMs=12, steps=1), turns=turns,
+                  request_id="2", receipt=turns[2]["receipt"])
+    graph = {"sites": {}}
+    if fault == "missing":
+        turns.pop(1)
+    elif fault == "redraw":
+        turns[3]["receipt"]["replay"] = False
+    elif fault == "duplicate":
+        turns[3]["request_id"] = "2"
+    elif fault == "duration":
+        record["video"]["elapsedMs"] = 6
+    elif fault == "control":
+        turns[0]["receipt"]["purpose"] = "primary"
+    elif fault == "no-parent":
+        del record["video"]
+    elif fault == "parent-id":
+        record["video"]["generationId"] = "3"
+    if fault:
+        with pytest.raises(ValueError, match="video"):
+            list(_results(record, graph, {}))
+        return
+    result, = _results(record, graph, {})
+    assert result["request"] == "video1" and result["elapsed_ms"] == 12
+    assert result["decision_request"] == "2" and result["focus"] == "dit"
+    assert len(json.loads(result["execution"])) == 5
+    paths = list(_paths(record, graph, {}))
+    assert len(paths) == 10 and all(not x["layer_counts"] for x in paths)
+    assert paths[4]["prepared_candidate"] == turns[2]["receipt"]["action"][2]
+    assert paths[4]["request"] == "2" and paths[4]["phase"] == "denoise/0/positive"

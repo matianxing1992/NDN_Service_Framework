@@ -1204,7 +1204,12 @@ def _translate_native(config, by_kind, resolve):
         if "sampling" in request:
             field = "requester.request.sampling"
             sampling = request["sampling"]
-            if (not adaptive or advisor != "off" or
+            wan_sampling = ("wan_generation" in requester and
+                            isinstance(splitter_config, dict) and
+                            splitter_config.get("kind") == "ONNX_SOURCE" and
+                            not requester["wan_generation"].get("single_request", False) and
+                            "fixed_placement" not in requester)
+            if (not (adaptive or wan_sampling) or advisor != "off" or
                     request.get("placement_strategy") != "native-observation-aware-v4" or
                     request.get("require_resource_evidence") is not True or
                     not isinstance(sampling, dict) or

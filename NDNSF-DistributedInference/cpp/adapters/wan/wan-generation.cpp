@@ -3,6 +3,7 @@
 #include "wan-unipc.hpp"
 
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "ndn-service-framework/RequestConfidentiality.hpp"
 
@@ -16,9 +17,38 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <set>
 #include <stdexcept>
 
 namespace ndnsf::di::wan {
+
+bool
+compatibleVideoPlacement(const std::array<ComponentPlacement, 3>& components)
+{
+  const std::vector<std::uint64_t> single{1}, tp{2}, pp{1, 1};
+  const std::vector<std::uint64_t> ppTp{1, 2}, tpPp{2, 1}, vaePp{1, 1, 1};
+  for (std::size_t i = 0; i < components.size(); ++i) {
+    const auto& [degrees, providers] = components[i];
+    if (degrees != single && degrees != tp && degrees != pp &&
+        !(i == 1 && (degrees == ppTp || degrees == tpPp)) &&
+        !(i == 2 && degrees == vaePp))
+      return false;
+    std::size_t expected = 0;
+    for (const auto degree : degrees) expected += degree;
+    if (providers.size() != expected) return false;
+    std::set<std::string> unique;
+    for (const auto& provider : providers) {
+      if (provider.empty() || !unique.insert(provider).second) return false;
+    }
+  }
+  const auto& [text, dit, vae] = components;
+  if (text.degrees == single && dit.degrees == single && vae.degrees == single)
+    return dit.providers == vae.providers;
+  if (text.degrees == tp && dit.degrees == tp && vae.degrees == tp)
+    return text.providers == dit.providers && text.providers == vae.providers;
+  return true;
+}
+
 namespace {
 
 constexpr std::size_t TEXT_TOKEN_LIMIT = 512;
@@ -287,6 +317,7 @@ runWanGenerationImpl(const User& user, const PreparedModel& textEncoder,
                     "remaining generation deadline cannot cover child admission");
     request.applicationRequestId = identity;
     const auto modelIntent = model.modelIntentDigest();
+    const auto started = std::chrono::steady_clock::now();
     auto handle = user.request(model, Input::inlineBytes(std::move(payload)), request);
     try {
       const auto id = handle.id();
@@ -333,6 +364,16 @@ runWanGenerationImpl(const User& user, const PreparedModel& textEncoder,
               child.modelDigest != modelIntent || child.planDigest.empty())
             throw DiError("WAN_CHILD_RESULT_BINDING", "local", "wan-result",
                           "child result does not match its request and model");
+          if (isRuntimeEvidenceEnabled()) {
+            const auto elapsed = std::chrono::steady_clock::now() - started;
+            const auto drained = handle.diagnostics().leaseDrainConfirmed;
+            logRuntimeEvidence("NDNSF_DI_WAN_CHILD " + nativeCanonicalJson(NativeJson{
+              {"generationId", options.generationId}, {"phase", label}, {"requestId", id},
+              {"planDigest", child.planDigest}, {"inputDigest", inputDigest},
+              {"elapsedMs", std::chrono::duration<double, std::milli>(elapsed).count()},
+              {"leaseDrainConfirmed", drained ? NativeJson(*drained) : NativeJson(nullptr)},
+              {"status", "executed"}, {"responseStatus", true}, {"error", ""}}));
+          }
           result.children.push_back({label, child.requestId, child.planDigest, inputDigest});
           return child;
         }

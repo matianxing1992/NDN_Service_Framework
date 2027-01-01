@@ -15,6 +15,16 @@
 
 namespace ndnsf::di::wan {
 
+struct ComponentPlacement
+{
+  std::vector<std::uint64_t> degrees;
+  std::vector<std::string> providers;
+};
+
+/** Ordered UMT5, DiT and VAE assignments of the same video operation. */
+bool
+compatibleVideoPlacement(const std::array<ComponentPlacement, 3>& components);
+
 inline constexpr std::uint64_t WAN_FIXTURE_TRACE_MAX_BYTES = 1U << 20;
 inline constexpr std::uint64_t WAN_TRACE_HARD_MAX_BYTES = 2ULL << 30;
 

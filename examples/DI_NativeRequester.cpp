@@ -1075,45 +1075,26 @@ void
 validateWanPlacement(const ptree& text, const ptree& denoiser, const ptree& decoder,
                      const std::map<std::string, std::string>& providerByRole)
 {
-  const std::vector<std::size_t> single{1}, tp{2}, pp{1, 1};
-  const std::vector<std::size_t> ppTp{1, 2}, tpPp{2, 1}, vaePp{1, 1, 1};
   const std::array<const ptree*, 3> components{&text, &denoiser, &decoder};
-  std::array<std::vector<std::size_t>, 3> allDegrees;
-  std::array<std::vector<ndn::Name>, 3> allProviders;
+  std::array<wan::ComponentPlacement, 3> placement;
   for (std::size_t i = 0; i < components.size(); ++i) {
-    std::vector<std::size_t> degrees;
-    std::vector<ndn::Name> providers;
-    std::set<ndn::Name> unique;
     for (const auto& stage : components[i]->get_child(
            "catalog.splitter.step_template_v2.stage_layout")) {
       const auto& roles = stage.second.get_child("unit_role_ids");
-      degrees.push_back(roles.size());
+      placement[i].degrees.push_back(roles.size());
       for (const auto& role : roles) {
         const auto mapping = providerByRole.find(role.second.get_value<std::string>());
         if (mapping == providerByRole.end())
           throw std::invalid_argument("Wan fixed placement is missing a component role");
         ndn::Name provider(mapping->second);
-        if (provider.empty() || !unique.insert(provider).second)
-          throw std::invalid_argument("Wan component requires distinct Provider identities");
-        providers.push_back(std::move(provider));
+        if (provider.empty())
+          throw std::invalid_argument("Wan component requires a Provider identity");
+        placement[i].providers.push_back(provider.toUri());
       }
     }
-    if (degrees != single && degrees != tp && degrees != pp &&
-        !(i == 1 && (degrees == ppTp || degrees == tpPp)) &&
-        !(i == 2 && degrees == vaePp))
-      throw std::invalid_argument(
-        "Wan component placements do not form a supported generation layout");
-    allDegrees[i] = std::move(degrees);
-    allProviders[i] = std::move(providers);
   }
-  // Single-role DiT and VAE share one Provider. The Requester consumes the
-  // text result before invoking DiT, so UMT5 may use a separate Provider.
-  if (allDegrees[0] == single && allDegrees[1] == single && allDegrees[2] == single &&
-      allProviders[1] != allProviders[2])
-    throw std::invalid_argument("Wan single layout requires the same DiT and VAE Provider");
-  if (allDegrees[0] == tp && allDegrees[1] == tp && allDegrees[2] == tp &&
-      (allProviders[0] != allProviders[1] || allProviders[0] != allProviders[2]))
-    throw std::invalid_argument("Wan component placements must share the same Provider identities");
+  if (!wan::compatibleVideoPlacement(placement))
+    throw std::invalid_argument("incompatible Wan component placement");
 }
 
 PreparedModel
@@ -1229,6 +1210,7 @@ runWanRequester(const ptree& config, const std::filesystem::path& base, Runtime&
     decoder.emplace(prepareWanComponent(user, "wan-decoder",
       componentConfigs.at("wan-decoder"), target, preparationTimeout, options.deadline,
       runtime, current));
+    const auto videoStart = std::chrono::steady_clock::now();
     auto video = user.request(wan::VideoRequest{textEncoder, *denoiser, *decoder,
       prompts[0], prompts[1], options, destination, framesPerSecond, traceMaxBytes != 0});
     for (;;) {
@@ -1241,7 +1223,14 @@ runWanRequester(const ptree& config, const std::filesystem::path& base, Runtime&
         logRequestProgress(video.id(), progress, "wan-progress");
       }
       try {
-        (void)video.result(Milliseconds{10});
+        const auto result = video.result(Milliseconds{10});
+        if (isRuntimeEvidenceEnabled()) {
+          const auto elapsed = std::chrono::steady_clock::now() - videoStart;
+          logRuntimeEvidence("NDNSF_DI_WAN_VIDEO " + nativeCanonicalJson(NativeJson{
+            {"generationId", result.requestId}, {"modelDigest", result.modelDigest},
+            {"planDigest", result.planDigest},
+            {"elapsedMs", std::chrono::duration<double, std::milli>(elapsed).count()}}));
+        }
       }
       catch (const DiError& error) {
         if (error.code() == "WAIT_TIMEOUT")
@@ -1672,8 +1661,9 @@ run(int argc, char** argv, bool& drainFailed)
   if (wanConfig && (legacyArgs || (prepareOnly && !localWanCache) ||
                    config.get_child_optional("turns") ||
                    config.get_child_optional("conversation") ||
-                   !config.get_child_optional("fixed_placement")))
-    throw std::invalid_argument("Wan generation requires fixed placement and its own clip options");
+                   (static_cast<bool>(config.get_child_optional("fixed_placement")) ==
+                    static_cast<bool>(request.get_child_optional("sampling")))))
+    throw std::invalid_argument("Wan generation requires fixed placement or component sampling");
   // An independent-request round runs the same PreparedModel twice with no
   // conversation checkpoint between the requests.  The flag is an inference
   // option: a prepare-only invocation carries no turns and ignores it.

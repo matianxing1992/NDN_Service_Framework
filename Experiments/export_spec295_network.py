@@ -4,6 +4,7 @@ import argparse
 import csv
 import gzip
 import json
+import math
 from pathlib import Path
 import sys
 
@@ -52,11 +53,48 @@ def _shared_acquisitions(graph, rid):
     return result
 
 
+def _video_result(record):
+    """Only the first decision for the sampled component supplies placement features."""
+    video, turns, focus = record["video"], record["turns"], record["focus"]
+    steps = video["steps"]
+    if not (isinstance(steps, int) and steps > 0 and 2 * steps + 3 == len(turns)):
+        raise ValueError("incomplete video")
+    expected = [("umt5", "text/positive"), ("umt5", "text/negative")]
+    expected.extend(("dit", f"denoise/{i}/{branch}")
+                    for i in range(steps) for branch in ("positive", "negative"))
+    expected.append(("vae", "decode"))
+    first, children = {}, {}
+    for turn, (part, phase) in zip(turns, expected):
+        receipt, rid = turn["receipt"], turn["request_id"]
+        fresh = part not in first
+        if (rid in children or turn["phase"] != phase or turn["component"] != part or
+                receipt["replay"] != (not fresh) or
+                receipt["purpose"] != (record["purpose"] if part == focus else "control") or
+                ("probability" in receipt) != (fresh and part == focus) or
+                receipt["action"][2] != receipt["prepared_candidate"] or
+                first.setdefault(part, turn)["receipt"]["action"] != receipt["action"] or
+                not (math.isfinite(turn["elapsed_ms"]) and turn["elapsed_ms"] > 0)):
+            raise ValueError("inconsistent video child")
+        children[rid] = dict(phase=phase, elapsed_ms=turn["elapsed_ms"],
+                             execution=turn.get("execution"), action=receipt["action"])
+    if (not video.get("generationId") or video["generationId"] in children or
+            focus not in first or first[focus]["request_id"] != record["request_id"] or
+            first[focus]["receipt"] != record["receipt"] or
+            not math.isfinite(video["elapsedMs"]) or
+            video["elapsedMs"] < math.fsum(t["elapsed_ms"] for t in turns)):
+        raise ValueError("inconsistent video decision or duration")
+    return dict(first[focus], elapsed_ms=video["elapsedMs"], execution=children)
+
+
 def _results(record, graph, common):
     gateway = graph.get("gateway") or {}
     traffic = gateway.get("endpoints", {}).get("local", {}).get("delta") or {}
     rows = (record.get("turns") or record.get("requests") or
             record.get("measurement", {}).get("turns") or [])
+    if "video" in record:
+        rows = [_video_result(record)]
+    elif any("component" in t and "prepared_candidate" in t.get("receipt", {}) for t in rows):
+        raise ValueError("missing video parent")
     failures = {k: owner["failure"] for k, owner in record.get("owners", {}).items()
                 if owner.get("failure")}
     for i, turn in enumerate(rows or [{}], 1):
@@ -73,7 +111,8 @@ def _results(record, graph, common):
         yield dict(
             **common, environment=record.get("environment", record.get("scenario_id")),
             scope=record["scope"], purpose=record.get("purpose"), turn=i if rows else "",
-            request=rid, mode=action[0] if action else record.get("layout"),
+            request=record.get("video", {}).get("generationId", rid), decision_request=rid,
+            focus=record.get("focus"), mode=action[0] if action else record.get("layout"),
             assignment=_encode(action or turn.get("roles")), execution=_encode(turn.get("execution")),
             model=(record.get("initial") or {}).get("model"),
             workload=_encode((record.get("initial") or {}).get("workload")),
@@ -141,7 +180,13 @@ def _paths(record, graph, common):
             seen_digests.add(row["source_digest"])
             observations[key] = row
         action = turn["receipt"]["action"]
-        ends, weights = action[2]
+        candidate = turn["receipt"].get("prepared_candidate")
+        if candidate:
+            if action[2] != candidate:
+                raise ValueError("inconsistent prepared candidate")
+            ends, weights = [], []
+        else:
+            ends, weights = action[2]
         counts = [end - start for start, end in zip([0] + ends, ends)]
         directions = [(s, d) for s in offers for d in offers if s != d]
         if not directions:
@@ -163,6 +208,7 @@ def _paths(record, graph, common):
             devices = inputs["offers"][src].get("devices") or []
             yield dict(
                 **common, environment=record["environment"], purpose=record["purpose"],
+                phase=turn.get("phase"), prepared_candidate=candidate,
                 turn=i, request=turn["request_id"], mode=action[0], end_layers="/".join(map(str, ends)),
                 layer_counts="/".join(map(str, counts)), stage_degrees="/".join(map(str, action[1])),
                 tp_splits=_encode(weights), ordered_placement=",".join(p[0]+" "+p[1] for p in action[3]),

@@ -7337,6 +7337,32 @@ BOOST_AUTO_TEST_CASE(GenerationTraceBudgetUsesEncodedBoundsWithoutModelWeights)
   BOOST_CHECK_THROW(planWanGenerationTraceBytes(options, 512, 512), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(OnlyCompatibleComponentPlacementsEnterTheVideoPool)
+{
+  const ComponentPlacement single{{1}, {"/a"}};
+  const ComponentPlacement tp{{2}, {"/a", "/b"}};
+  const ComponentPlacement pp{{1, 1}, {"/b", "/a"}};
+  const ComponentPlacement hybrid{{1, 2}, {"/b", "/a", "/c"}};
+  const ComponentPlacement vaePp{{1, 1, 1}, {"/a", "/b", "/c"}};
+  const ComponentPlacement repeated{{2}, {"/a", "/a"}};
+  auto other = single;
+  other.providers.front() = "/b";
+  BOOST_CHECK(compatibleVideoPlacement({other, single, single}));
+  BOOST_CHECK(!compatibleVideoPlacement({single, other, single}));
+  BOOST_CHECK(compatibleVideoPlacement({tp, tp, tp}));
+  auto swapped = tp;
+  std::reverse(swapped.providers.begin(), swapped.providers.end());
+  BOOST_CHECK(!compatibleVideoPlacement({tp, swapped, tp}));
+  BOOST_CHECK(compatibleVideoPlacement({tp, pp, swapped}));
+  BOOST_CHECK(compatibleVideoPlacement({pp, hybrid, vaePp}));
+  BOOST_CHECK(!compatibleVideoPlacement({hybrid, pp, vaePp}));
+  BOOST_CHECK(!compatibleVideoPlacement({pp, vaePp, pp}));
+  BOOST_CHECK(!compatibleVideoPlacement({pp, repeated, pp}));
+  auto missing = pp;
+  missing.providers.pop_back();
+  BOOST_CHECK(!compatibleVideoPlacement({missing, tp, tp}));
+}
+
 BOOST_AUTO_TEST_CASE(Wan22LongClipGeometryUsesItsVaeStride)
 {
   const auto geometry = planVideoGeometry(361, 704, 1280, 3072, 16);

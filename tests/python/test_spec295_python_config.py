@@ -279,6 +279,16 @@ def test_sampling_checks_role_order_snapshot_boot_and_release():
                               completionAdmitted=True, failureReason="", epochsExecuted=1))
     outcome = collection.verify_turn(log, request, providers, options)
     assert outcome["selection_to_terminal_ms"] == 1
+    children = [dict(r, epochsExecuted=0, hasEpochStatistics=False, attemptEpoch=1,
+                     sealedComputeEntries=["part"], finalExecutionEvidence=dict(
+                         r["finalExecutionEvidence"], attemptEpoch="1", planDigest="plan",
+                         loadCompleted="true", exactForwardCacheHit="false")) for r in providers]
+    with pytest.raises(ValueError, match="EXECUTION"):
+        collection.verify_turn(log, request, children, options)
+    assert collection.verify_turn(log, request, children, options, stateless=True) == outcome
+    children[0]["finalExecutionEvidence"]["attemptEpoch"] = "2"
+    with pytest.raises(ValueError, match="EXECUTION"):
+        collection.verify_turn(log, request, children, options, stateless=True)
     control = dict(options, purpose="control", mode="FIXED_CONTROL", split="control",
                    control_action=action)
     pinned = dict(receipt, purpose="control", split="control")

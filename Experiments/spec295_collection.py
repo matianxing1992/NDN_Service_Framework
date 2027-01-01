@@ -103,7 +103,7 @@ def _event(lines, event, field):
     return dict(re.findall(r"(\w+)=(\S+)", head)), value, wire[:length]
 
 
-def verify_turn(log, request, providers, options, *, previous=None):
+def verify_turn(log, request, providers, options, *, previous=None, stateless=False):
     """Join the pre-draw snapshot to the committed placement and completed workers."""
     rid = request["requestId"]
     lines = [line for line in log.splitlines() if " requestId=" + rid + " " in line]
@@ -154,8 +154,16 @@ def verify_turn(log, request, providers, options, *, previous=None):
     for r in completed:
         final = r["finalExecutionEvidence"]
         _require(str(admitted[r["provider"]]) == str(r["providerBootId"]), "RESTART")
+        # A stateless CALL_SUBGRAPH bypasses NativeEpochCoordinator. Its final
+        # runner evidence must belong to this admitted attempt and sealed plan.
+        ran = r["epochsExecuted"] > 0
+        if stateless:
+            ran = (r.get("hasEpochStatistics") is False and r["epochsExecuted"] == 0 and
+                   bool(r.get("sealedComputeEntries")) and final.get("planDigest") == r["planDigest"] and
+                   final.get("attemptEpoch") == str(r["attemptEpoch"]) and
+                   final.get("loadCompleted") == "true" and final.get("exactForwardCacheHit") == "false")
         _require(r["planDigest"] == request["planDigest"] and r["completionAdmitted"] and
-                 not r["failureReason"] and r["epochsExecuted"] > 0 and
+                 not r["failureReason"] and ran and
                  final["providerBootId"] == r["providerBootId"] and r["role"] in final["roles"] and
                  final["providerName"] == r["provider"] and final["requestId"] == rid and
                  final["realCompute"] == final["executionCompleted"] == "true" and

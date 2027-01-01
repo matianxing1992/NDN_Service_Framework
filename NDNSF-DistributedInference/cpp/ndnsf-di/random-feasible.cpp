@@ -579,6 +579,15 @@ NativeFeasibleSampler::choose(NativeJointSplitPlacementRequest request, bool pip
   return *m_draw;
 }
 
+void
+NativeFeasibleSampler::bindPreparedFilter(PreparedFilter filter)
+{
+  std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
+  if (!lock || m_filter || m_draw || !filter)
+    throw std::invalid_argument("DI_SAMPLING_ATTEMPT_ALREADY_BOUND");
+  m_filter = std::move(filter);
+}
+
 NativeFeasibleSampler::Draw
 NativeFeasibleSampler::choosePrepared(
   const std::vector<NativePreparedPlanningCandidate>& layouts,
@@ -613,6 +622,7 @@ NativeFeasibleSampler::choosePrepared(
       requireActive();
       if (++checked > budget)
         throw std::runtime_error("DI_SAMPLING_CHECK_BUDGET_EXHAUSTED");
+      if (m_filter && !m_filter(degrees, owners)) return;
       auto accepted = admit(i, owners);
       if (!accepted) return;
       require(accepted->size() == order.size());

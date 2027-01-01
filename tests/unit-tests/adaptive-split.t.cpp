@@ -836,6 +836,15 @@ BOOST_AUTO_TEST_CASE(PreparedCollectionAdmitsAllPermutationsAndPinsEachChild)
   BOOST_CHECK_THROW(sampler.choosePrepared(changed, peers, admit, [] {}), std::runtime_error);
   BOOST_CHECK_EQUAL(calls, 14U);
 
+  NativeFeasibleSampler filtered(config);
+  filtered.bindPreparedFilter([](const auto&, const auto& owners) {
+    return owners[0] == "/a" && owners[1] == "/b";
+  });
+  const auto conditional = filtered.choosePrepared(layouts, peers, admit, [] {}).receipt;
+  BOOST_CHECK(conditional.at("unique") == 2);
+  BOOST_CHECK(conditional.at("probability") == NativeJson::array({1, 2}));
+  BOOST_CHECK_THROW(filtered.bindPreparedFilter([](const auto&, const auto&) { return true; }),
+                    std::invalid_argument);
   auto fixed = config;
   fixed["mode"] = "FIXED_CONTROL";
   fixed["purpose"] = fixed["split"] = "control";

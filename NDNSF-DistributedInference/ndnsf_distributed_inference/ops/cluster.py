@@ -1540,8 +1540,9 @@ def _up(source, root, timeout, debug=False, timing=False, prepare_only=False, re
                         time.sleep(0.1)
             guard()
             state['status'] = 'SERVICES_READY'
-            snapshot = (facility is not None and
-                        config['requester'].get('request', {}).get('workload'))
+            request = config['requester'].get('request', {})
+            # Sampled stateless operations (e.g. Wan) have no token workload loop.
+            snapshot = facility is not None and ('workload' in request or 'sampling' in request)
             if snapshot or edge:
                 facility.snapshot(directory, guard, 'before')
             if pending == [] and any(a['kind'] in ('provider', 'artifact-authority', 'repo')

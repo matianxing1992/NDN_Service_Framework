@@ -31,6 +31,19 @@ public:
   choose(NativeJointSplitPlacementRequest request, bool pipelineOnly,
          const std::function<void()>& requireActive);
 
+  /** An application may constrain a draw by the other components of its operation. */
+  using PreparedFilter = std::function<bool(const std::vector<std::uint64_t>&,
+                                            const std::vector<std::string>&)>;
+
+  void
+  bindPreparedFilter(PreparedFilter filter);
+
+  const NativeJson*
+  controlAction() const
+  {
+    return m_config.contains("control_action") ? &m_config.at("control_action") : nullptr;
+  }
+
   /** Admit a distinct Provider per ordered role against the current ACK closure. */
   using PreparedAdmission = std::function<std::optional<std::vector<NativeJointRolePlacement>>(
     std::size_t, const std::vector<std::string>&)>;
@@ -44,6 +57,7 @@ private:
   NativeJson m_config;
   std::mutex m_mutex;
   std::optional<Draw> m_draw;
+  PreparedFilter m_filter;
 };
 
 } // namespace ndnsf::di

@@ -521,7 +521,8 @@ readDeployment(const NativeJson& state, const NativeJson& configuration, const f
 
 void
 verifyRoles(const std::string& phase, const NativeJson& receipt, const NativeJson& mode,
-            const NativeJson& placement, DeploymentEvidence& observed, bool checkPipeline = false)
+            const NativeJson& placement, DeploymentEvidence& observed, bool checkPipeline = false,
+            bool requireCrossHost = true)
 {
   const auto id = receipt.at("request_id").get<std::string>();
   const auto component = phase.compare(0, 5, "text/") == 0 ? "umt5" :
@@ -596,7 +597,8 @@ verifyRoles(const std::string& phase, const NativeJson& receipt, const NativeJso
     }
     require(handoff, "missing paired pipeline dependency: " + phase);
   }
-  if (checkPipeline && component == std::string_view("dit") && !observed.cudaHosts.empty()) {
+  if (checkPipeline && requireCrossHost && component == std::string_view("dit") &&
+      !observed.cudaHosts.empty()) {
     require(crossHost, "missing cross-physical CUDA dependency: " + phase);
   }
   require(wanted.size() == actual.size(), "unexpected Provider completion: " + phase);
@@ -1272,6 +1274,89 @@ validateExternalFixture(const fs::path& allocation, const fs::path& fixtureFile,
   std::cout << "Wan workstation CPU and Tiger CUDA fixture verified\n";
 }
 
+/** Match the Requester draw to a separately recorded binding and actual ORT calls. */
+struct SampledVideo
+{
+  std::map<std::string, NativeJson> draws;
+  std::map<std::string, NativeJson> bindings;
+  std::map<std::string, NativeJson> first;
+
+  void
+  read(const fs::path& path)
+  {
+    std::ifstream log(path);
+    require(log.is_open(), "missing Wan sampling log");
+    std::string line;
+    while (std::getline(log, line)) {
+      constexpr std::string_view DRAW = "NDNSF_DI_SAMPLING_DRAW requestId=";
+      constexpr std::string_view BOUND = "NDNSF_DI_SAMPLING_BOUND requestId=";
+      const auto pos = line.find(DRAW);
+      const bool draw = pos != std::string::npos;
+      const auto marker = draw ? pos : line.find(BOUND);
+      if (marker == std::string::npos) continue;
+      const auto begin = marker + (draw ? DRAW : BOUND).size();
+      const auto end = line.find(' ', begin);
+      require(end != std::string::npos && end > begin, "missing sampling request ID");
+      const auto id = line.substr(begin, end - begin);
+      if (draw) {
+        const auto json = line.find(" receiptJson=", end);
+        require(json != std::string::npos &&
+                draws.emplace(id, nativeParseJson(line.substr(json + 13))).second,
+                "missing or duplicate sampling receipt");
+      }
+      else {
+        const auto candidate = line.find(" candidate=", end);
+        const auto order = line.find(" order=", end);
+        const auto roles = line.find(" roles=", end);
+        require(candidate != std::string::npos && candidate + 11 < order &&
+                order < roles && roles != std::string::npos, "malformed sampling binding");
+        NativeJson binding = {{"digest", line.substr(candidate + 11, order - candidate - 11)},
+                              {"order", nativeParseJson(line.substr(order + 7, roles - order - 7))},
+                              {"roles", nativeParseJson(line.substr(roles + 7))}};
+        require(bindings.emplace(id, std::move(binding)).second, "duplicate sampling binding");
+      }
+    }
+    require(draws.size() == 9 && bindings.size() == draws.size(), "incomplete Wan sampling log");
+  }
+
+  void
+  verify(const std::string& phase, const NativeJson& receipt, const NativeJson& fixtureInput,
+         DeploymentEvidence& observed)
+  {
+    const auto id = receipt.at("request_id").get<std::string>();
+    const std::string component = phase.compare(0, 5, "text/") == 0 ? "umt5" :
+                                  phase == "decode" ? "vae" : "dit";
+    const auto& draw = draws.at(id);
+    const auto& binding = bindings.at(id);
+    const auto& action = draw.at("action");
+    const auto [previous, fresh] = first.emplace(component, draw);
+    require(draw.at("replay") == !fresh && previous->second.at("action") == action &&
+            previous->second.at("pool_digest") == draw.at("pool_digest") &&
+            draw.at("prepared_candidate") == binding.at("digest") &&
+            action.at(2) == binding.at("digest"), "changed Wan action or component");
+    require(draw.contains("probability") == (fresh && draw.at("purpose") != "control"),
+            "Wan replay or fixed control has a draw probability");
+    // The two-Provider toy fixture has one known cut per shape. Its role IDs
+    // and order come from the source fixture, independently of the planner.
+    require(action.at(0) == "PP" || action.at(0) == "TP", "unsupported toy video shape");
+    const auto& mode = fixtureInput.at("modes").at(action.at(0) == "PP" ? "pp" : "tp");
+    auto order = NativeJson::array();
+    auto degrees = NativeJson::array();
+    auto placement = NativeJson::object();
+    for (const auto& stage : mode.at(component).at("stages")) {
+      degrees.push_back(stage.size());
+      for (const auto& role : stage) {
+        placement[role.get<std::string>()] = action.at(3).at(order.size()).at(0);
+        order.push_back(role);
+      }
+    }
+    require(order == binding.at("order") && action.at(1) == degrees &&
+            action.at(3).size() == order.size() && placement == binding.at("roles"),
+            "Wan sampled assignment differs from the fixture");
+    verifyRoles(phase, receipt, mode, placement, observed, true, false);
+  }
+};
+
 void
 validate(const fs::path& operation, const fs::path& fixtureFile)
 {
@@ -1295,15 +1380,26 @@ validate(const fs::path& operation, const fs::path& fixtureFile)
   for (const auto* key : {"latent_shape", "seed", "shift", "guidance", "text_width",
                           "padded_video_tokens", "steps", "positive_tokens", "negative_tokens"})
     require(options.at(key) == fixtureInput.at(key), std::string("fixture input: ") + key);
-  const auto& mode = fixtureInput.at("modes").at(deployment.substr(10));
-  const auto& placement = requester.at("fixed_placement").at("role_providers");
+  const bool sampled = requester.at("request").contains("sampling");
+  SampledVideo collection;
+  if (sampled) collection.read(root / "requester.log");
   const fs::path clip = options.at("output_directory").get<std::string>();
   const bool providerLoop = options.value("single_request", false);
   require(observed.requests.size() == (providerLoop ? 4 : 9),
           "missing or surplus Provider requests");
   validateFixtureClip(clip, fixtureInput, [&](const auto& phase, const auto& receipt) {
-    verifyRoles(phase, receipt, mode, placement, observed);
+    if (sampled)
+      collection.verify(phase, receipt, fixtureInput, observed);
+    else
+      verifyRoles(phase, receipt, fixtureInput.at("modes").at(deployment.substr(10)),
+                  requester.at("fixed_placement").at("role_providers"), observed);
   }, providerLoop);
+  if (sampled) {
+    require(collection.first.size() == 3 &&
+            std::count_if(collection.first.begin(), collection.first.end(), [](const auto& entry) {
+              return entry.second.at("purpose") == "control";
+            }) == 2, "expected one sampled component and two controls");
+  }
   if (providerLoop) {
     const auto manifest = readJson(clip / "manifest.json");
     const auto appId = options.at("generation_id");
