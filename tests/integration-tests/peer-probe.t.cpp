@@ -1796,6 +1796,30 @@ BOOST_AUTO_TEST_CASE(ShortTrainUsesAuthorizedDirectionAndExactlyFiveSignedReplie
     BOOST_CHECK_GT(row.probeDataWireBytes[3], 2048U);
     BOOST_CHECK_EQUAL(row.probeDataWireBytes[4], 0U);
   }
+  // A startup RTT may still be cached when a request confirms the same
+  // Repo boot. A short pair needs its own RTT for the subsequent model read.
+  const std::string secondScope = "sha256:" + std::string(64, 'b');
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  for (auto* actor : {&source, &receiver}) {
+    BOOST_REQUIRE(actor->authorizeCandidatePeerObservationScope(
+      secondScope, roster, rtt, edges, deadline, NetworkProbeTrain::SHORT));
+  }
+  std::set<ndn::Name> previous;
+  for (const auto& row : result->observations)
+    previous.insert(row.dataName);
+  replies.clear();
+  result.reset();
+  receiver.collectCandidatePeerObservations(roster, rtt, edges, secondScope, deadline, nullptr,
+    [&](auto collection) { result = std::move(collection); }, true,
+    {{src, source.getProviderBootEpoch()}});
+  env.pumpUntil([&] { return result.has_value(); });
+  BOOST_REQUIRE(result);
+  BOOST_CHECK_EQUAL(replies.size(), 5U);
+  BOOST_REQUIRE_EQUAL(result->observations.size(), 2U);
+  for (const auto& row : result->observations) {
+    BOOST_CHECK(!row.dataName.empty() && !previous.count(row.dataName));
+    BOOST_CHECK_EQUAL(row.peerBootEpoch, source.getProviderBootEpoch());
+  }
   BOOST_CHECK_EQUAL(ServiceProviderTestAccess::pendingSourceTrains(source), 0U);
 }
 

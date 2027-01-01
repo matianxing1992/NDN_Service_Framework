@@ -2445,20 +2445,28 @@ namespace ndn_service_framework
                         return;
                     }
                     auto* const provider = lease.get();
-                    const auto reusable = [&](ndn_service_framework::NetworkTelemetrySampleKind kind) {
+                    // Check the same reuse policy on entry and when the RTT queue drains.
+                    // A short train needs a fresh RTT to bind the subsequent fetch to this boot.
+                    const auto reusableRtt = [observerProvider, target, requestScopeDigest,
+                                              deadline, cancelled, confirmedBootEpoch]
+                                             (ServiceProvider& owner)
+                                             -> std::optional<NetworkTelemetrySnapshot> {
+                        const auto& store = owner.m_networkTelemetry;
                         const auto active = [&] {
                             return !confirmedBootEpoch.empty() &&
                               std::chrono::steady_clock::now() < deadline &&
                               !(cancelled && cancelled->load(std::memory_order_relaxed)) &&
-                              provider->m_networkTelemetry.isActiveProbeCollectionOpen(requestScopeDigest) &&
-                              (kind == ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt
-                                ? provider->m_networkTelemetry.isActiveProbeAuthorized(
-                                    requestScopeDigest, observerProvider, target)
-                                : provider->m_networkTelemetry.isActiveProbeGoodputAuthorized(
-                                    requestScopeDigest, target, observerProvider));
+                              store.isActiveProbeCollectionOpen(requestScopeDigest) &&
+                              store.isActiveProbeAuthorized(requestScopeDigest, observerProvider,
+                                                            target);
                         };
-                        if (!active()) return std::optional<NetworkTelemetrySnapshot>{};
-                        auto sample = provider->m_networkTelemetry.getReusableActiveProbe(
+                        if (!active()) return std::nullopt;
+                        const auto shape = store.activeProbeShape(requestScopeDigest);
+                        if (!shape || std::string_view(shape->digest) !=
+                                        NETWORK_PROBE_TRAIN_PROFILE_DIGEST)
+                            return std::nullopt;
+                        constexpr auto kind = NetworkTelemetrySampleKind::ActiveProbeRtt;
+                        auto sample = store.getReusableActiveProbe(
                             observerProvider, target, kind, confirmedBootEpoch);
                         if (!active()) return std::optional<NetworkTelemetrySnapshot>{};
                         if (sample) {
@@ -2550,8 +2558,7 @@ namespace ndn_service_framework
                         RttFirstPhase::launchNext(rttPhase);
                     }
                     if (requireRtt) {
-                        auto sample = reusable(
-                            ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt);
+                        auto sample = reusableRtt(*provider);
                         if (sample) {
                             (*finishOne)(ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt,
                                          std::move(sample));
@@ -2560,7 +2567,7 @@ namespace ndn_service_framework
                         else {
                             auto startRtt = [callbackState, observerProvider, target,
                                              requestScopeDigest, deadline, cancelled,
-                                             confirmedBootEpoch, finishOne]
+                                             reusableRtt, finishOne]
                                             (std::function<void()> onDone) {
                                 PeerProbeCallbackLease rttLease(callbackState);
                                 if (!rttLease) {
@@ -2571,35 +2578,7 @@ namespace ndn_service_framework
                                     return;
                                 }
                                 auto* const rttProvider = rttLease.get();
-                                const auto active = [&] {
-                                    return !confirmedBootEpoch.empty() &&
-                                      std::chrono::steady_clock::now() < deadline &&
-                                      !(cancelled && cancelled->load(std::memory_order_relaxed)) &&
-                                      rttProvider->m_networkTelemetry.isActiveProbeCollectionOpen(
-                                          requestScopeDigest) &&
-                                      rttProvider->m_networkTelemetry.isActiveProbeAuthorized(
-                                          requestScopeDigest, observerProvider, target);
-                                };
-                                std::optional<NetworkTelemetrySnapshot> cached;
-                                if (active()) {
-                                    cached = rttProvider->m_networkTelemetry.getReusableActiveProbe(
-                                        observerProvider, target,
-                                        ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt,
-                                        confirmedBootEpoch);
-                                    if (!active()) {
-                                        cached.reset();
-                                    }
-                                }
-                                if (cached) {
-                                    NDN_LOG_WARN("NDNSF_DI_PROVIDER_PEER_PROBE_CACHE"
-                                                 << " observerProvider=" << observerProvider.toUri()
-                                                 << " targetProvider=" << target.toUri()
-                                                 << " requestScope=" << requestScopeDigest
-                                                 << " kind="
-                                                 << ndn_service_framework::toString(
-                                                      ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt)
-                                                 << " observedAtMs=" << cached->lastUpdatedMs
-                                                 << " status=hit");
+                                if (auto cached = reusableRtt(*rttProvider)) {
                                     (*finishOne)(
                                       ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt,
                                       std::move(cached));
