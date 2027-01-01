@@ -2788,7 +2788,7 @@ void dispatchPlacementProbeIntentOnce(
             continue;
           }
           sendProbe(std::move(cachedBoots), true,
-            [operation, sourceAttempt, cacheContext, requested, nonce, requestId,
+            [operation, user, sourceAttempt, cacheContext, requested, nonce, requestId,
              observer, completeOne, fallback](std::optional<NativeJson> response) mutable {
               bool stale;
               {
@@ -2808,8 +2808,18 @@ void dispatchPlacementProbeIntentOnce(
                 *cacheContext, requested, nonce, *response, now);
               logRuntimeEvidence("NDNSF_DI_NATIVE_PLACEMENT_CACHE_RESULT requestId=" +
                 requestId + " observer=" + observer + (hit ? " status=hit" : " status=miss"));
-              if (hit) completeOne(std::move(response));
-              else fallback();
+              if (hit) {
+                completeOne(std::move(response));
+                return;
+              }
+              // Cache replies can run on different Core workers. Only the Face I/O
+              // thread may issue grants and update ServiceUser's pending calls.
+              try {
+                user->postToIo(std::move(fallback));
+              }
+              catch (const std::exception&) {
+                completeOne(std::nullopt);
+              }
             });
         }
         catch (const std::exception&) {
