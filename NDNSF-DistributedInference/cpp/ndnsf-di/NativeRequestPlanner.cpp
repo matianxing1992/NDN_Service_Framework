@@ -2775,7 +2775,9 @@ NativePlannedRequest planNativeRequestImpl(
     }
     return std::nullopt;
   };
+  std::string drawSnapshot;
   const auto logSamplingInput = [&] {
+    drawSnapshot = context.placementObservationSnapshotDigest;
     if (isRuntimeEvidenceEnabled()) {
       logRuntimeEvidence("NDNSF_DI_SAMPLING_INPUT requestId=" + control.requestId +
         " snapshot=" + context.placementObservationSnapshotDigest + " snapshotJson=" +
@@ -4223,6 +4225,24 @@ NativePlannedRequest planNativeRequestImpl(
       result.adaptiveLayout = std::make_shared<const NativePreparedPlanningCandidate>(
         NativePreparedPlanningCandidate{candidate,
           std::move(dynamicRolesByCandidate.at(candidate.candidateDigest))});
+    }
+    if (sampled && !runtime.sampling->controlAction()) {
+      const auto rounds = placementProbeRound ? placementProbeRound->roundCount : 0;
+      NativeJson paths;
+      auto follow = sampledDependencyProbes(core.executionPlan, core.assignment, context,
+                                          snapshotCheckedAtMs, rounds < 2, paths);
+      if (!paths.empty()) {
+        NativeJson evidence{{"snapshot", drawSnapshot}, {"plan", result.sealed.planDigest},
+                            {"paths", std::move(paths)}, {"prior_rounds", rounds},
+                            {"observations", NativeJson::array()}};
+        if (!follow.observers.empty()) {
+          validatePlacementProbeIntent(follow, context);
+          result.placementProbeCacheContext =
+            std::make_shared<const NativeOfferBindingContext>(std::move(context));
+        }
+        result.followUp.emplace(NativePlannedRequest::FollowUp{
+          std::move(follow), std::move(evidence)});
+      }
     }
     plan.participantSelector = nativeFrozenParticipantSelection(std::move(selected));
     control.requireActive();

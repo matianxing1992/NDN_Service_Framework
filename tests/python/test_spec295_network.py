@@ -584,3 +584,53 @@ def test_video_has_one_parent_label_and_child_path_measurements(fault):
     assert len(paths) == 10 and all(not x["layer_counts"] for x in paths)
     assert paths[4]["prepared_candidate"] == turns[2]["receipt"]["action"][2]
     assert paths[4]["request"] == "2" and paths[4]["phase"] == "denoise/0/positive"
+
+
+def test_post_draw_probes_are_bound_and_never_fill_decision_inputs(tmp_path):
+    import export_spec295_network as export
+
+    topo, signature = fixture(tmp_path)
+    site = network.site_record(tmp_path, topo, boot="boot", config_digest=signature)
+    snap = dict(request_id="r", captured_at_ms=3, provider_roster=["/a", "/b"],
+                provider_offers=[dict(provider=p, boot_epoch=1, values={"resources": {}})
+                                 for p in ("/a", "/b")], requester_provider_samples=[],
+                ineligible_link_observation_count=0, eligible_link_observations=[])
+    wire = json.dumps(snap)
+    fingerprint = "sha256:" + hashlib.sha256(wire.encode()).hexdigest()
+    turn = dict(request_id="r", snapshot_digest=fingerprint, plan="p", roles={"0": "/a", "1": "/b"})
+    attempt = dict(attempt_id="run", config={"local": signature}, boots={"local": "boot"},
+                   turns=[turn])
+    log = "NDNSF_DI_SAMPLING_INPUT requestId=r snapshotJson=" + wire
+    marker = "\nNDNSF_DI_SAMPLING_FOLLOWUP requestId=r evidenceJson="
+    row = dict(kind="ACTIVE_PROBE_RTT", src_peer="/b", dst_peer="/a", src_boot_epoch=1,
+               dst_boot_epoch=1, captured_at_ms=5, expires_at_ms=9, rtt_ms=1, source_digest="id",
+               direction_semantics="REQUESTER_RESPONDER_ROUND_TRIP")
+    sample = dict(reported_by="/b", source_kind="TARGETED_RESPONSE", row=row)
+    event = dict(snapshot=fingerprint, plan="p", prior_rounds=1, started_at_ms=4,
+                 finished_at_ms=6, status="RETURNED", observations=[sample],
+                 paths=[dict(src="/a", dst="/b", had_rtt=False, had_rate=False, status="REQUESTED")])
+
+    def bind(*events):
+        return network.bind_network(attempt, {"local": site},
+                                    log + "".join(marker + json.dumps(e) for e in events))
+
+    before, after = bind(), bind(event)
+    network.verify_network(after)
+    assert before["network"]["request_inputs"] == after["network"]["request_inputs"]
+    assert after["turns"][0]["network_inputs"]["observations"] == []
+    result, = export._followups(after["network"], {})
+    assert (result["src"], result["dst"]) == ("/a", "/b")
+    assert json.loads(result["samples"]) == [sample]
+    with pytest.raises(ValueError, match="FOLLOWUP_DUPLICATE"):
+        bind(event, event)
+    for invalid in [dict(plan="wrong"), dict(snapshot="wrong"), dict(prior_rounds=2),
+                    dict(started_at_ms=2), dict(status="NO_RESPONSE"), dict(observations=[sample] * 2),
+                    dict(observations=[dict(sample, reported_by="/a")]),
+                    dict(observations=[dict(sample, row=dict(row, captured_at_ms=3))]),
+                    dict(observations=[dict(sample, row=dict(row, direction_semantics="wrong"))]),
+                    dict(observations=[dict(sample, row=dict(row, dst_boot_epoch=2))]),
+                    dict(observations=[dict(sample, row=dict(row, src_peer="/a", dst_peer="/b"))])]:
+        with pytest.raises(ValueError, match="FOLLOWUP"):
+            bind(dict(event, **invalid))
+    for status in ("EXPIRED", "REJECTED", "NO_RESPONSE"):
+        network.verify_network(bind(dict(event, status=status, observations=[])))

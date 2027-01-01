@@ -3755,10 +3755,10 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
       }
       const auto ackClosed = [operation, sourceAttempt, coreRequestId](const ndn_service_framework::CollaborationAckClosure& closure) {
         const auto decodeCache = std::make_shared<NativeOfferDecodeCache>();
-        auto resume = std::make_shared<std::function<void(
-          std::shared_ptr<NativePlacementProbeRoundV1>)>>();
-        const std::weak_ptr<std::function<void(
-          std::shared_ptr<NativePlacementProbeRoundV1>)>> weakResume = resume;
+        using Resume = std::function<void(std::shared_ptr<NativePlacementProbeRoundV1>,
+                                          std::shared_ptr<NativePlannedRequest>)>;
+        auto resume = std::make_shared<Resume>();
+        const std::weak_ptr<Resume> weakResume = resume;
         struct OfferFetchState
         {
           std::mutex mutex;
@@ -3770,11 +3770,12 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
         auto offerFetches = std::make_shared<OfferFetchState>();
         *resume = [operation, sourceAttempt, coreRequestId, closure, weakResume, decodeCache,
                    offerFetches](
-            std::shared_ptr<NativePlacementProbeRoundV1> probeRound) {
+            std::shared_ptr<NativePlacementProbeRoundV1> probeRound,
+            std::shared_ptr<NativePlannedRequest> frozen) {
           const auto continuation = weakResume.lock();
           if (!continuation) return;
           enqueueOperation(operation, [operation, sourceAttempt, coreRequestId,
-                                       closure, probeRound, continuation, decodeCache,
+                                       closure, probeRound, frozen, continuation, decodeCache,
                                        offerFetches] {
           std::shared_ptr<const NativeRequestRuntime> runtime;
           NativeRequestOptions coreOptions;
@@ -3834,8 +3835,10 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
             {"conversationId", phaseConversationId},
             {"contextEpoch", phaseContextEpoch},
             {"inferenceEpoch", std::to_string(sourceAttempt)}};
-          logRuntimePhase("di-cli", "planBegin", operation->requestId,
-                          std::to_string(sourceAttempt), planPhaseFields);
+          if (!frozen) {
+            logRuntimePhase("di-cli", "planBegin", operation->requestId,
+                            std::to_string(sourceAttempt), planPhaseFields);
+          }
           const auto encoded = [&] {
             std::lock_guard<std::mutex> lock(operation->mutex);
             if (operation->cancelled->load() || operation->attempt != sourceAttempt ||
@@ -3865,13 +3868,16 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
               planningRuntime->placementOfferObjects = offerFetches->objects;
             }
           }
-          auto planned = planNativeRequestCooperative(planningRuntime ? *planningRuntime : *runtime,
+          auto planned = frozen ? std::move(*frozen) : planNativeRequestCooperative(
+            planningRuntime ? *planningRuntime : *runtime,
             coreOptions, *inspected, encoded,
             *cooperativeSplitter, *cooperativePlacement, *preparation, *admission,
             closure, control, operation->wireDeadlineMs, operation->cancelled,
             conversationTurn ? &*conversationTurn : nullptr, probeRound.get(), decodeCache.get());
-          logRuntimePhase("di-cli", "planEnd", operation->requestId,
-                          std::to_string(sourceAttempt), planPhaseFields);
+          if (!frozen) {
+            logRuntimePhase("di-cli", "planEnd", operation->requestId,
+                            std::to_string(sourceAttempt), planPhaseFields);
+          }
           if (planned.placementProbeIntent) {
             const std::uint32_t nextRound = !planned.placementProbeIntent->repoSource.empty()
               ? 0 : probeRound ? probeRound->roundCount + 1 : 1;
@@ -3895,9 +3901,68 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
                 round.previousRound = previous;
                 round.roundCount = nextRound;
                 (*continuation)(std::make_shared<NativePlacementProbeRoundV1>(
-                  std::move(round)));
+                  std::move(round)), nullptr);
               });
             return;
+          }
+          if (planned.followUp) {
+            using namespace std::chrono;
+            auto& follow = *planned.followUp;
+            const auto now = steady_clock::now();
+            const auto timestamp = static_cast<std::uint64_t>(duration_cast<milliseconds>(
+              system_clock::now().time_since_epoch()).count());
+            if (!frozen && !follow.intent.observers.empty()) {
+              // Use the existing ACK deadline. A slow peer must not hold Selection open.
+              const auto end = [&] {
+                std::lock_guard<std::mutex> lock(operation->mutex);
+                return operation->selectionProbeDeadline;
+              }();
+              const auto deadline = std::min(end, now + milliseconds(250));
+              if (now < deadline) {
+                follow.evidence["started_at_ms"] = timestamp;
+                auto saved = std::make_shared<NativePlannedRequest>(std::move(planned));
+                dispatchPlacementProbeIntentOnce(operation, saved->followUp->intent,
+                  saved->placementProbeCacheContext, deadline, sourceAttempt, true,
+                  [continuation, saved](NativePlacementProbeRoundV1 measured) {
+                    (*continuation)(std::make_shared<NativePlacementProbeRoundV1>(
+                      std::move(measured)), saved);
+                  });
+                return;
+              }
+              follow.evidence["status"] = "DEADLINE";
+            }
+            else if (frozen) {
+              const auto& ctx = *planned.placementProbeCacheContext;
+              const auto& snapshot = ctx.placementObservationSnapshot;
+              NativePlacementObservationSnapshotV4 separate;
+              separate.value = {{"provider_offers", snapshot.at("provider_offers")},
+                                {"eligible_link_observations", NativeJson::array()}};
+              separate.expiresAtMs = snapshot.at("expires_at_ms").get<std::uint64_t>();
+              if (separate.expiresAtMs <= timestamp) {
+                follow.evidence["status"] = "EXPIRED";
+              }
+              else {
+                try {
+                  const auto admitted = mergeNativePlacementProbeRoundV1(
+                    separate, *probeRound, ctx, timestamp);
+                  follow.evidence["observations"] = admitted.value.at("eligible_link_observations");
+                  follow.evidence["status"] = probeRound->responseByObserver.empty()
+                    ? "NO_RESPONSE" : "RETURNED";
+                }
+                catch (const std::invalid_argument&) {
+                  // No samples from an invalid round enter either snapshot.
+                  follow.evidence["status"] = "REJECTED";
+                }
+              }
+            }
+            else {
+              follow.evidence["status"] = "NOT_REQUESTED";
+            }
+            follow.evidence["finished_at_ms"] = timestamp;
+            logRuntimeEvidence("NDNSF_DI_SAMPLING_FOLLOWUP requestId=" + control.requestId +
+              " evidenceJson=" + nativeCanonicalJson(follow.evidence));
+            planned.followUp.reset();
+            planned.placementProbeCacheContext.reset();
           }
           std::shared_ptr<NativeExecutionLeaseTransaction> executionLeases;
           if (!planned.executionLeaseBootByProvider.empty() || runtime->conflictAdmission) {
@@ -4080,7 +4145,7 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
             }
           }
           if (start)
-            (*resume)(nullptr);
+            (*resume)(nullptr, nullptr);
         };
         for (const auto& candidate : closure.candidates) {
           if (!candidate.ack.hasProviderCapabilityOffer())

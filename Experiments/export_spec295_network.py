@@ -323,7 +323,25 @@ def _benchmarks(record, common):
                               "threads", "cpu_millicores")})
 
 
-def export_rows(entries, *, intervals=False, paths=False, observations=False, benchmarks=False):
+def _followups(graph, common):
+    for rid, event in graph.get("sampling_followups", {}).items():
+        by_edge = {}
+        for sample in event["observations"]:
+            row = sample["row"]
+            edge = row["src_peer"], row["dst_peer"]
+            if row["kind"] == "ACTIVE_PROBE_RTT":
+                edge = edge[::-1]
+            by_edge.setdefault(edge, []).append(sample)
+        for path in event["paths"]:
+            edge = path["src"], path["dst"]
+            yield dict(**common, request_id=rid, snapshot=event["snapshot"], plan=event["plan"],
+                       prior_rounds=event["prior_rounds"], round_status=event["status"],
+                       started_at_ms=event.get("started_at_ms"), finished_at_ms=event["finished_at_ms"],
+                       **path, samples=_encode(by_edge.get(edge, [])))
+
+
+def export_rows(entries, *, intervals=False, paths=False, observations=False, benchmarks=False,
+                followups=False):
     seen = set()
     for entry in entries:
         idx, record = entry["index"], entry["record"]
@@ -344,6 +362,8 @@ def export_rows(entries, *, intervals=False, paths=False, observations=False, be
                 if not site.get("missing"):
                     for row in direction_rows(site):
                         yield dict(**common, site=name, **row)
+        elif followups:
+            yield from _followups(graph, common)
         elif benchmarks:
             if "network" in record:
                 yield from _benchmarks(record, common)
@@ -365,11 +385,13 @@ if __name__ == "__main__":
     view.add_argument("--observations", action="store_true", help="individual samples and missing paths")
     view.add_argument("--intervals", action="store_true", help="one row per directed tc interval")
     view.add_argument("--benchmarks", action="store_true", help="per-offer compute measurements")
+    view.add_argument("--followups", action="store_true", help="post-draw dependency measurements")
     args = parser.parse_args()
     with gzip.open(args.archive) as stream:
         writer = None
         for row in export_rows(map(json.loads, stream), intervals=args.intervals, paths=args.paths,
-                               observations=args.observations, benchmarks=args.benchmarks):
+                               observations=args.observations, benchmarks=args.benchmarks,
+                               followups=args.followups):
             if writer is None:
                 writer = csv.DictWriter(sys.stdout, fieldnames=list(row))
                 writer.writeheader()

@@ -475,6 +475,57 @@ def gateway_record(sites, uplink):
                 physical_capacity_mbps=None, scope="NFD_FORWARDING_SNAPSHOTS")
 
 
+def _verify_followup(turn, inputs, evidence):
+    """A second measurement window belongs to the chosen action only."""
+    _check(evidence["snapshot"] == turn["snapshot_digest"] and evidence["plan"] == turn["plan"],
+           "FOLLOWUP_BINDING")
+    actors = set(turn["roles"].values())
+    offers = inputs["offers"]
+    start = evidence.get("started_at_ms")
+    end = evidence["finished_at_ms"]
+    rounds = evidence["prior_rounds"]
+    status = evidence["status"]
+    _check(rounds in (0, 1, 2) and inputs["captured_at_ms"] <= end and
+           (start is None or inputs["captured_at_ms"] <= start <= end), "FOLLOWUP_TIME")
+    edges = {}
+    expected = set()
+    for path in evidence["paths"]:
+        src, dst = edge = path["src"], path["dst"]
+        tag = path["status"]
+        _check(src != dst and edge not in edges and {src, dst} <= actors.intersection(offers)
+               and tag in ("COVERED", "BUDGET", "OUT_OF_SCOPE", "REQUESTED")
+               and type(path["had_rate"]) is bool and type(path["had_rtt"]) is bool
+               and (tag == "COVERED") == (path["had_rate"] and path["had_rtt"]), "FOLLOWUP_PATH")
+        edges[edge] = path
+        if tag == "REQUESTED":
+            if not path["had_rate"]:
+                expected.add(("ACTIVE_PROBE_GOODPUT", src, dst))
+            if not path["had_rtt"]:
+                expected.add(("ACTIVE_PROBE_RTT", dst, src))
+    _check(edges and list(edges) == sorted(edges) and len(expected) <= 16 and
+           (not expected or rounds < 2) and
+           ((not expected and status == "NOT_REQUESTED" and start is None) or
+            (expected and status == "DEADLINE" and start is None) or
+            (expected and status in ("RETURNED", "NO_RESPONSE", "EXPIRED", "REJECTED")
+             and start is not None)), "FOLLOWUP_SCOPE")
+    seen = {sample["row"].get("source_digest") for sample in inputs["observations"]}
+    for observation in evidence["observations"]:
+        row = observation["row"]
+        kind, src, dst = key = row["kind"], row["src_peer"], row["dst_peer"]
+        direction = ("REQUESTER_RESPONDER_ROUND_TRIP" if kind == "ACTIVE_PROBE_RTT"
+                     else "PAYLOAD_SOURCE_TO_RECEIVER")
+        observer = src if kind == "ACTIVE_PROBE_RTT" else dst
+        _check(status == "RETURNED" and key in expected and
+               observation["source_kind"] == "TARGETED_RESPONSE" and
+               observation["reported_by"] == observer and row["source_digest"] and
+               row["source_digest"] not in seen and row["direction_semantics"] == direction and
+               start <= row["captured_at_ms"] <= end < row["expires_at_ms"] and
+               all(str(row[side + "_boot_epoch"]) == str(offers[p]["boot"])
+                   for side, p in (("src", src), ("dst", dst))), "FOLLOWUP_SAMPLE")
+        seen.add(row["source_digest"])
+        expected.remove(key)
+
+
 def bind_network(record, sites, log, *, uplink=None, verified=None, shared_logs=None,
                  native_logs=None):
     """Bind each outcome to its own network, even when successive runs share a design."""
@@ -515,6 +566,13 @@ def bind_network(record, sites, log, *, uplink=None, verified=None, shared_logs=
             turn = dict(turn, execution=result["roles"])
         inputs = decision_network(log, turn, devices=devices, repo=repos[0] if repos else None)
         rid = turn["request_id"]
+        marker = "NDNSF_DI_SAMPLING_FOLLOWUP requestId=" + rid + " evidenceJson="
+        rows = [line.split(marker, 1)[1] for line in log.splitlines() if marker in line]
+        if rows:
+            _check(len(rows) == 1, "FOLLOWUP_DUPLICATE")
+            evidence, _ = json.JSONDecoder().raw_decode(rows[0])
+            _verify_followup(turn, inputs, evidence)
+            graph.setdefault("sampling_followups", {})[rid] = evidence
         if shared_logs is not None or native_logs is not None:
             _check(set(turn["roles"].values()) <= sources, "REPO_LOG")
         if shared_logs:
@@ -556,8 +614,12 @@ def verify_network(record):
                (site["directions"] or (site.get("kind") == "slurm" and site["forwarding"])) and
                site["topology"], "SITE")
     _check(len(graph["request_inputs"]) == len(record["turns"]), "TURN_COUNT")
+    followups = graph.get("sampling_followups", {})
+    _check(followups.keys() <= graph["request_inputs"].keys(), "FOLLOWUP_REQUEST")
     for turn in record["turns"]:
         inputs = turn["network_inputs"]
+        if turn["request_id"] in followups:
+            _verify_followup(turn, inputs, followups[turn["request_id"]])
         _check(turn["network_digest"] == record["network_digest"] and
                graph["request_inputs"].get(turn["request_id"]) == digest(inputs) and
                inputs["request_id"] == turn["request_id"] and

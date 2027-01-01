@@ -1751,6 +1751,66 @@ BOOST_AUTO_TEST_CASE(FourNodeBindJointPlacementLinksCoversAllEdgesInTwoRounds)
     for (const auto& o : intent.observers) n += o.rttPairs.size() + o.goodputEdges.size();
     return n;
   };
+  {
+    const auto saved = context;
+    NativeProviderAssignment placement;
+    placement.providerByRole = {{"first", "/a"}, {"last", "/b"}, {"local", "/a"}};
+    NativeExecutionPlan plan;
+    auto& forward = plan.dependencies.emplace_back();
+    forward.producers = {"first", "local"};
+    forward.consumers = {"last", "local"};
+    NativeJson paths;
+    const auto measure = [&](bool available) {
+      return sampledDependencyProbes(plan, placement, context, 100, available, paths);
+    };
+    BOOST_CHECK(measure(false).observers.empty());
+    BOOST_REQUIRE_EQUAL(paths.size(), 1U);
+    BOOST_CHECK(paths.at(0).at("status") == "BUDGET");
+    const auto intent = measure(true);
+    BOOST_REQUIRE_EQUAL(countItems(intent), 2U);
+    BOOST_REQUIRE_EQUAL(intent.observers.size(), 1U);
+    const auto& observer = intent.observers.front();
+    BOOST_CHECK_EQUAL(observer.observerProvider, "/b");
+    BOOST_CHECK_EQUAL(observer.rttPairs.at(0).destinationProvider, "/a");
+    BOOST_CHECK_EQUAL(observer.goodputEdges.at(0).sourceProvider, "/a");
+    BOOST_CHECK(saved.placementObservationSnapshot == context.placementObservationSnapshot);
+    mergeIntent(intent);
+    BOOST_CHECK(measure(true).observers.empty());
+    BOOST_CHECK(paths.at(0).at("status") == "COVERED");
+    auto& rows = context.placementObservationSnapshot.at("eligible_link_observations");
+    const auto rate = rows.front();
+    rows.erase(rows.begin());
+    const auto rateOnly = measure(true);
+    BOOST_REQUIRE_EQUAL(countItems(rateOnly), 1U);
+    BOOST_CHECK_EQUAL(rateOnly.observers.at(0).goodputEdges.size(), 1U);
+    BOOST_CHECK(paths.at(0).at("had_rtt") == true);
+    rows.push_back(rate);
+    BOOST_CHECK_EQUAL(countItems(measure(true)), 0U);
+    auto& feedback = plan.dependencies.emplace_back();
+    feedback.producers = {"last"};
+    feedback.consumers = {"first"};
+    BOOST_CHECK_EQUAL(countItems(measure(true)), 2U);
+    context.allowedRttPairs.clear();
+    BOOST_CHECK(measure(true).observers.empty());
+    BOOST_CHECK(paths.at(1).at("status") == "OUT_OF_SCOPE");
+    for (unsigned n : {2, 3, 4, 6, 10}) {
+      context = saved;
+      plan.dependencies.clear();
+      auto& reduce = plan.dependencies.emplace_back();
+      for (unsigned i = 0; i < n; ++i) {
+        auto role = std::to_string(i);
+        placement.providerByRole[role] = "/" + std::string(1, static_cast<char>('a' + i));
+        reduce.producers.push_back(role);
+        reduce.consumers.push_back(role);
+      }
+      const auto probes = measure(true);
+      BOOST_CHECK_EQUAL(paths.size(), n * (n - 1));
+      BOOST_CHECK_EQUAL(countItems(probes), std::min(16U, 2 * n * (n - 1)));
+      if (n > 4)
+        BOOST_CHECK(paths.back().at("status") == "OUT_OF_SCOPE");
+    }
+    context = saved;
+  }
   const auto round1 = bindJointPlacementLinks(req, context, 100);
   BOOST_CHECK_EQUAL(countItems(round1), 16U);
   mergeIntent(round1);

@@ -1585,6 +1585,7 @@ constexpr std::uint64_t V4_PROBE_SEGMENT_PAYLOAD_BYTES = 4096;
 
 struct V4MeasuredRate
 {
+  bool isPoint = false;
   double mbps = 0.0;
   std::string method;
   std::uint64_t capturedAtMs = 0;
@@ -1861,6 +1862,7 @@ std::optional<V4MeasuredRate> findV4MeasuredRateV2(
     else {
       candidate.mbps = *spanRate;
       candidate.method = "DATA_FETCH";
+      candidate.isPoint = true;
       if (!bestFetch || v4NewerObservation(candidate, *bestFetch))
         bestFetch = std::move(candidate);
     }
@@ -1982,6 +1984,7 @@ std::optional<V4MeasuredRate> findV4MeasuredRate(
       V4MeasuredRate candidate;
       candidate.mbps = *rate;
       candidate.method = wantedKind;
+      candidate.isPoint = row.value("probe_rate_status", NativeJson(nullptr)) == "MEASURED_GOODPUT";
       candidate.capturedAtMs = *captured;
       candidate.sampleDigest = digestValue;
       if (!best || candidate.capturedAtMs > best->capturedAtMs ||
@@ -2931,6 +2934,56 @@ bindJointPlacementLinks(NativeJointSplitPlacementRequest& request,
   }
   for (const auto& pair : remaining)
     selected.include(pair);
+  return selected.intent();
+}
+
+NativePlacementProbeIntentV1
+sampledDependencyProbes(const NativeExecutionPlan& plan, const NativeProviderAssignment& assignment,
+                        const NativeOfferBindingContext& context, std::uint64_t nowMs,
+                        bool roundAvailable, NativeJson& paths)
+{
+  using Bundle = detail::PlacementProbeBundle;
+  const auto& snapshot = context.placementObservationSnapshot;
+  std::set<Bundle::Edge> required;
+  for (const auto& dependency : plan.dependencies) {
+    for (const auto& producer : dependency.producers) {
+      const auto& source = assignment.providerByRole.at(producer);
+      for (const auto& consumer : dependency.consumers) {
+        const auto& destination = assignment.providerByRole.at(consumer);
+        if (source != destination)
+          required.emplace(source, destination);
+      }
+    }
+  }
+  const auto allowed = [](const auto& edges, const auto& src, const auto& dst) {
+    return std::any_of(edges.begin(), edges.end(), [&](const auto& row) {
+      return row.at("src_provider") == src && row.at("dst_provider") == dst;
+    });
+  };
+  Bundle selected;
+  paths = NativeJson::array();
+  for (const auto& edge : required) {
+    const auto& [src, dst] = edge;
+    // A conservative bound can inform placement, but still lacks a measured point.
+    const auto sample = findV4MeasuredRate(snapshot, src, dst, nowMs, true);
+    const bool rate = sample && sample->isPoint;
+    const bool rtt = bool(findV4MeasuredRtt(snapshot, src, dst, nowMs));
+    const char* status = "COVERED";
+    if (!rate || !rtt) {
+      Bundle missing;
+      if (!rate) missing.rates.insert(edge);
+      if (!rtt) missing.rtts.insert(edge);
+      if ((!rate && !allowed(context.allowedGoodputEdges, src, dst)) ||
+          (!rtt && !allowed(context.allowedRttPairs, dst, src)))
+        status = "OUT_OF_SCOPE";
+      else if (!roundAvailable || !selected.include(missing))
+        status = "BUDGET";
+      else
+        status = "REQUESTED";
+    }
+    paths.push_back({{"src", src}, {"dst", dst}, {"had_rtt", rtt}, {"had_rate", rate},
+                     {"status", status}});
+  }
   return selected.intent();
 }
 

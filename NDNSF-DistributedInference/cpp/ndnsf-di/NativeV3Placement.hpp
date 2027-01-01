@@ -44,6 +44,12 @@ bindJointPlacementLinks(NativeJointSplitPlacementRequest& request,
                         bool collectUnpriced = false,
                         const std::vector<NativePlacementProbeEdgeV1>& preferred = {});
 
+/** Audit the chosen Data directions separately from the frozen decision inputs. */
+NativePlacementProbeIntentV1
+sampledDependencyProbes(const NativeExecutionPlan& plan, const NativeProviderAssignment& assignment,
+                        const NativeOfferBindingContext& context, std::uint64_t nowMs,
+                        bool roundAvailable, NativeJson& paths);
+
 /** One source, CPU profile and input/context bucket, indexed by stage degree.
  *
  * Two schemas are accepted by parse():

@@ -166,6 +166,13 @@ struct NativePlannedRequest
   std::optional<NativePlacementProbeIntentV1> placementProbeIntent;
   /** Owned admission result for a cache read; never supplied by the strategy. */
   std::shared_ptr<const NativeOfferBindingContext> placementProbeCacheContext;
+  // Sampling only. A follow-up can measure the chosen dependencies, never replan.
+  struct FollowUp
+  {
+    NativePlacementProbeIntentV1 intent;
+    NativeJson evidence;
+  };
+  std::optional<FollowUp> followUp;
   std::chrono::steady_clock::time_point placementDeadline{};
   // Keep source serving pins alive through this operation and replacements.
   std::vector<std::shared_ptr<const NativeFixedRoleSourceV1>> fixedRoleSources;
