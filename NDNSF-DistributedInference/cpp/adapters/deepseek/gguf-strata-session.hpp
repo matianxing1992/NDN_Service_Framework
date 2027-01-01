@@ -14,7 +14,7 @@
 
 namespace ndnsf::di::deepseek {
 
-/** Preserve the Provider's driver lookup and CUDA allocation for its Strata children. */
+/** Preserve the CUDA allocation and deployment identity used to audit the process group. */
 std::vector<std::string>
 strataChildEnvironment();
 

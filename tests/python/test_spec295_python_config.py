@@ -1517,3 +1517,20 @@ def test_strata_reference_requires_matching_material_and_turn(tmp_path):
         hybrid.reference_rounds(tmp_path, ref, catalog)
     with pytest.raises(ValueError, match="independent oracle"):
         hybrid.reference_rounds(tmp_path, ref, None)
+
+
+def test_strata_range_comes_from_this_provider_selection(tmp_path):
+    from run_spec295_hybrid_minindn_tiger import provider_evidence
+
+    log = tmp_path / "provider-0.log"
+    row = ("runtime NDNSF_DI_NATIVE_SELECTION_ACCEPTED requestId=r planDigest=p provider=/gpu "
+           "providerBootId=b role=/stage artifactDigest=a layerBegin=15 layerEnd=40\n")
+    other = row.replace("requestId=r", "requestId=s").replace("layerBegin=15", "layerBegin=4")
+    log.write_text(row + other)
+    assert provider_evidence(tmp_path, strata=True)[0] == {
+        ("r", "p", "/gpu", "b", "/stage", "a"): (15, 40),
+        ("s", "p", "/gpu", "b", "/stage", "a"): (4, 40),
+    }
+    log.write_text(row + row.replace("layerBegin=15", "layerBegin=4"))
+    with pytest.raises(ValueError, match="inconsistent role range"):
+        provider_evidence(tmp_path, strata=True)

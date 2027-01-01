@@ -4664,7 +4664,7 @@ while True:
   return runner;
 }
 
-BOOST_AUTO_TEST_CASE(StrataChildKeepsOnlyDriverAndAllocationSettings)
+BOOST_AUTO_TEST_CASE(StrataChildKeepsOnlyDriverAllocationAndDeploymentBindings)
 {
   const auto environment = strataChildEnvironment();
   const auto contains = [&] (const std::string& field) {
@@ -4675,7 +4675,8 @@ BOOST_AUTO_TEST_CASE(StrataChildKeepsOnlyDriverAndAllocationSettings)
   std::size_t expected = 2;
   for (const auto* name : {"LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
                            "CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE",
-                           "CUDA_MPS_PINNED_DEVICE_MEM_LIMIT"}) {
+                           "CUDA_MPS_PINNED_DEVICE_MEM_LIMIT", "NDNSF_DEPLOYMENT_ACTOR_ID",
+                           "NDNSF_DEPLOYMENT_BOOT_ID", "NDNSF_DEPLOYMENT_CONFIG_SHA256"}) {
     if (const auto* value = std::getenv(name)) {
       BOOST_CHECK(contains(std::string(name) + "=" + value));
       ++expected;

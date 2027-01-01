@@ -663,7 +663,7 @@ def run_site(root, prefix, ssh, deadline):
                 forward.unlink()
 
 
-def provider_evidence(folder):
+def provider_evidence(folder, *, strata=False):
     ranges = {}
     offers = {}
     for log in folder.glob("provider-*.log"):
@@ -674,11 +674,18 @@ def provider_evidence(folder):
                     if offer.get("schema") == "DI_PLACEMENT_V3":
                         offers.setdefault(offer["request_id"], {})[offer["provider"]] = dict(
                             boot=offer["boot_epoch"], devices=offer["resources"])
-                if " NDNSF_DI_RUNNER_REUSE_KEY " not in line:
+                # Strata stages can execute without registering a reusable ONNX runner.
+                event = "NATIVE_SELECTION_ACCEPTED" if strata else "RUNNER_REUSE_KEY"
+                if " NDNSF_DI_" + event + " " not in line:
                     continue
                 fields = dict(t.split("=", 1) for t in line.split() if "=" in t)
-                key = (fields["provider"], fields["bootId"], fields["role"], fields["artifact"])
-                bounds = tuple(map(int, fields["layers"].split("-")))
+                if strata:
+                    key = (fields["requestId"], fields["planDigest"], fields["provider"],
+                           fields["providerBootId"], fields["role"], fields["artifactDigest"])
+                    bounds = int(fields["layerBegin"]), int(fields["layerEnd"])
+                else:
+                    key = (fields["provider"], fields["bootId"], fields["role"], fields["artifact"])
+                    bounds = tuple(map(int, fields["layers"].split("-")))
                 require(len(bounds) == 2 and 0 <= bounds[0] < bounds[1] and
                         ranges.setdefault(key, bounds) == bounds, "inconsistent role range")
     return ranges, offers
@@ -803,9 +810,9 @@ def verify_turns(folder, reference, *, external, fixed, deployment=None):
     def records(path):
         return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
-    layers, offers = provider_evidence(folder)
     catalog = (deployment or {}).get("requester", {}).get("catalog", {})
     strata = catalog.get("recipe", {}).get("backend_abi") == "ndnsf-di-gguf-strata-greedy-v1"
+    layers, offers = provider_evidence(folder, strata=strata)
     oracle = reference_rounds(folder, reference, catalog if strata else None)
     requests = records(folder / "requester-statistics.jsonl")
     roles = [r for path in folder.glob("provider-*-statistics.jsonl")
@@ -872,8 +879,12 @@ def verify_turns(folder, reference, *, external, fixed, deployment=None):
             else:
                 require(external and not strata and device == "cpu" and ev["runnerKind"] == "onnxruntime-cpu"
                         and ev["cpuFallbackUsed"] == "false", "unexpected device")
-            bounds = layers[(role["provider"], role["providerBootId"], role["role"],
-                             role["admittedArtifactDigest"])]
+            key = (role["provider"], role["providerBootId"], role["role"],
+                   role["admittedArtifactDigest"])
+            if strata:
+                key = (req["requestId"], req["planDigest"]) + key
+            require(key in layers, "missing verified stage range")
+            bounds = layers[key]
             execution.append(dict(provider=role["provider"], role=role["role"], layers=bounds,
                                   device=device, uuid=ev.get("gpuUuid"),
                                   cpuMs=(role["finishedProcessCpuNs"] -
