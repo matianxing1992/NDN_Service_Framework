@@ -14,6 +14,10 @@
 
 namespace ndnsf::di::deepseek {
 
+/** Preserve the Provider's driver lookup and CUDA allocation for its Strata children. */
+std::vector<std::string>
+strataChildEnvironment();
+
 /** Read a required single-valued option from the bound backend arguments. */
 const std::string&
 requireStrataOption(const std::vector<std::string>& args, std::string_view name);

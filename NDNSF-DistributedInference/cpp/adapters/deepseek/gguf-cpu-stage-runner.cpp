@@ -406,7 +406,7 @@ public:
             m_strata->totalLayers, m_strata->vocabularySize,
             m_strata->prefillWidth, m_strata->verifyWidth,
             NATIVE_PREFILL_CHUNK_TOKENS_V1},
-            std::vector<std::string>{"STRATA_NO_ARENA_THP=1", "STRATA_PREFILL_CPU_SHARE=0"});
+            strataChildEnvironment());
         });
       }
       else {
@@ -423,7 +423,7 @@ public:
           requireDeviceCapacity(m_role->requiredDeviceMemoryMb);
           return std::make_unique<GgufStrataSession>(args, m_contextTokens,
             m_strata->vocabularySize, std::chrono::milliseconds(timeout),
-            std::vector<std::string>{"STRATA_NO_ARENA_THP=1", "STRATA_PREFILL_CPU_SHARE=0"});
+            strataChildEnvironment());
         });
       }
       budget.requireHeadroom();

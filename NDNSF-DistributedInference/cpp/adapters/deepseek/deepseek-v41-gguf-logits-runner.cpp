@@ -471,7 +471,8 @@ GgufServeBackend::Process::readStageLine()
   while (true) {
     const auto remaining =
       std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now());
-    if (remaining.count() <= 0 || !waitFd(output, POLLIN, remaining.count()))
+    // A closed pipe is readable as EOF even when poll only reports POLLHUP.
+    if (remaining.count() <= 0 || !waitFd(output, POLLIN | POLLHUP, remaining.count()))
       failStage("GGUF_STRATA_STAGE_TIMEOUT");
     char byte = 0;
     const auto got = read(output, &byte, 1);

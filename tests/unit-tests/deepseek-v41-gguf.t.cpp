@@ -4651,6 +4651,43 @@ while True:
   return runner;
 }
 
+BOOST_AUTO_TEST_CASE(StrataChildKeepsOnlyDriverAndAllocationSettings)
+{
+  const auto environment = strataChildEnvironment();
+  const auto contains = [&] (const std::string& field) {
+    return std::find(environment.begin(), environment.end(), field) != environment.end();
+  };
+  BOOST_CHECK(contains("STRATA_NO_ARENA_THP=1"));
+  BOOST_CHECK(contains("STRATA_PREFILL_CPU_SHARE=0"));
+  std::size_t expected = 2;
+  for (const auto* name : {"LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
+                           "CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE",
+                           "CUDA_MPS_PINNED_DEVICE_MEM_LIMIT"}) {
+    if (const auto* value = std::getenv(name)) {
+      BOOST_CHECK(contains(std::string(name) + "=" + value));
+      ++expected;
+    }
+  }
+  BOOST_CHECK_EQUAL(environment.size(), expected);
+}
+
+BOOST_AUTO_TEST_CASE(StrataStageDistinguishesEarlyExitFromTimeout)
+{
+  GgufStrataStageProtocol protocol;
+  protocol.contextTokens = 4;
+  protocol.timeoutMs = 2000;
+  protocol.layers = {0, 1};
+  protocol.totalLayers = 2;
+  protocol.vocabularySize = 7;
+  protocol.prefillWidth = 3;
+  protocol.verifyWidth = 2;
+  protocol.maxPrefillChunk = 2;
+  BOOST_CHECK_EXCEPTION(GgufServeBackend({"/bin/false"}, protocol),
+                        std::runtime_error, [] (const auto& error) {
+    return std::string_view(error.what()) == "GGUF_STRATA_STAGE_EOF";
+  });
+}
+
 BOOST_AUTO_TEST_CASE(StrataStageProtocolCarriesPrefillStepResetAndBoundaries)
 {
   TempDirectory directory;
