@@ -9,6 +9,8 @@
 
 namespace ndnsf::di {
 
+struct NativePreparedPlanningCandidate;
+
 /** One explicitly configured collection attempt. Subsequent turns revalidate its action. */
 class NativeFeasibleSampler
 {
@@ -28,6 +30,15 @@ public:
   Draw
   choose(NativeJointSplitPlacementRequest request, bool pipelineOnly,
          const std::function<void()>& requireActive);
+
+  /** Admit a distinct Provider per ordered role against the current ACK closure. */
+  using PreparedAdmission = std::function<std::optional<std::vector<NativeJointRolePlacement>>(
+    std::size_t, const std::vector<std::string>&)>;
+
+  Draw
+  choosePrepared(const std::vector<NativePreparedPlanningCandidate>& layouts,
+                 std::vector<std::string> providers, const PreparedAdmission& admit,
+                 const std::function<void()>& requireActive);
 
 private:
   NativeJson m_config;

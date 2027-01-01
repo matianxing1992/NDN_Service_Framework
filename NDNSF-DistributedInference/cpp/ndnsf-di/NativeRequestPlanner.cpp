@@ -2721,22 +2721,16 @@ NativePlannedRequest planNativeRequestImpl(
       return deferred;
     }
   }
-  if (runtime.sampling && (!adaptiveDynamic || conversationTurn ||
+  const bool preparedSampling = runtime.sampling && stateless && !trainingRequest &&
+    !encoded.recovery && !adaptiveDynamic && closure.invocationV3 &&
+    ports.splitterIdentity.name == "native-wan-canonical" &&
+    context.placementObservationSnapshot.is_object() && context.preparedPlanningTemplate;
+  if (runtime.sampling && ((!adaptiveDynamic && !preparedSampling) || conversationTurn ||
       ports.placementIdentity.name != "native-observation-aware-v4"))
     throw std::invalid_argument("DI_SAMPLING_REQUIRES_ADAPTIVE_V4");
   std::optional<NativeFeasibleSampler::Draw> sampled;
-  bool dynamicCandidates = false;
-  std::map<std::string, std::vector<NativeSelectionRoleV3>> dynamicRolesByCandidate;
-  if (adaptiveDynamic) {
-    const auto adaptiveStart = planPhaseStarted();
-    const auto remainingPolicyMs = strategyDeadline == std::chrono::steady_clock::time_point{} ?
-      static_cast<double>(runtime.budget.maxPolicyMs) :
-      std::max<double>(0.0, static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
-        strategyDeadline - std::chrono::steady_clock::now()).count()));
-    if (remainingPolicyMs <= 0.0)
-      throw std::runtime_error("DI_NATIVE_POLICY_BUDGET_EXCEEDED");
-    auto jointRequest = buildJointSplitPlacementRequest(
-      runtime, model.descriptor, context, encoded, options, offers, remainingPolicyMs);
+  const auto probePeers = [&](NativeJointSplitPlacementRequest& jointRequest)
+    -> std::optional<NativePlannedRequest> {
     auto linkContext = context;
     if (jointRequest.providers.size() >= 4 && placementProbeRound &&
         placementProbeRound->roundCount < 2 && !observationFallback)
@@ -2755,23 +2749,57 @@ NativePlannedRequest planNativeRequestImpl(
         std::make_shared<const NativeOfferBindingContext>(std::move(context));
       return deferred;
     }
+    return std::nullopt;
+  };
+  const auto logSamplingInput = [&] {
+    if (isRuntimeEvidenceEnabled()) {
+      logRuntimeEvidence("NDNSF_DI_SAMPLING_INPUT requestId=" + control.requestId +
+        " snapshot=" + context.placementObservationSnapshotDigest + " snapshotJson=" +
+        nativePlacementObservationCanonicalJson(context.placementObservationSnapshot,
+                                                 context.preparedPlanningTemplate.get()));
+    }
+  };
+  const auto logSamplingDraw = [&] {
+    logRuntimeEvidence("NDNSF_DI_SAMPLING_DRAW requestId=" + control.requestId +
+      " snapshot=" + context.placementObservationSnapshotDigest +
+      " receiptJson=" + nativeCanonicalJson(sampled->receipt));
+  };
+  const auto bindCandidate = [&](const NativeSplitCandidate& candidate) {
+    context.requiredExecutionCapabilities = nativePlanRequiredCapabilities(candidate);
+    context.requireTensorRecipient = closure.invocationV3 &&
+      (!candidate.executionPlan.dependencies.empty() || !stateless || context.storedAcquisition);
+    context.distinctProviderPairs = nativeDistinctProviderPairs(candidate);
+    context.placementCandidateDigest = candidate.candidateDigest;
+  };
+  const auto roleOrder = [](const NativeSplitCandidate& candidate) {
+    std::vector<std::string> order;
+    for (const auto& stage : candidate.executionPlan.stageLayout)
+      order.insert(order.end(), stage.unitRoleIds.begin(), stage.unitRoleIds.end());
+    return order;
+  };
+  bool dynamicCandidates = false;
+  std::map<std::string, std::vector<NativeSelectionRoleV3>> dynamicRolesByCandidate;
+  if (adaptiveDynamic) {
+    const auto adaptiveStart = planPhaseStarted();
+    const auto remainingPolicyMs = strategyDeadline == std::chrono::steady_clock::time_point{} ?
+      static_cast<double>(runtime.budget.maxPolicyMs) :
+      std::max<double>(0.0, static_cast<double>(std::chrono::duration_cast<std::chrono::milliseconds>(
+        strategyDeadline - std::chrono::steady_clock::now()).count()));
+    if (remainingPolicyMs <= 0.0)
+      throw std::runtime_error("DI_NATIVE_POLICY_BUDGET_EXCEEDED");
+    auto jointRequest = buildJointSplitPlacementRequest(
+      runtime, model.descriptor, context, encoded, options, offers, remainingPolicyMs);
+    if (auto deferred = probePeers(jointRequest)) return std::move(*deferred);
     NativeJointSplitPlacementCoordinator coordinator;
     NativeJointSplitPlacementResult jointResult;
     if (runtime.sampling) {
-      if (isRuntimeEvidenceEnabled()) {
-        logRuntimeEvidence("NDNSF_DI_SAMPLING_INPUT requestId=" + control.requestId +
-          " snapshot=" + context.placementObservationSnapshotDigest + " snapshotJson=" +
-          nativePlacementObservationCanonicalJson(context.placementObservationSnapshot,
-                                                   context.preparedPlanningTemplate.get()));
-      }
+      logSamplingInput();
       sampled = runtime.sampling->choose(std::move(jointRequest),
         model.descriptor.adapterId == GGUF_FOLDER_ADAPTER, [&] {
           extensionControl.requireActive();
           requireFreshObservation();
         });
-      logRuntimeEvidence("NDNSF_DI_SAMPLING_DRAW requestId=" + control.requestId +
-        " snapshot=" + context.placementObservationSnapshotDigest +
-        " receiptJson=" + nativeCanonicalJson(sampled->receipt));
+      logSamplingDraw();
       jointResult.candidates.push_back(sampled->candidate);
     }
     else {
@@ -2899,6 +2927,54 @@ NativePlannedRequest planNativeRequestImpl(
     logRuntimeEvidence("NDNSF_DI_NATIVE_PLANNING_TEMPLATE requestId=" + control.requestId +
       " reused=1 candidates=" + std::to_string(candidateCount));
 
+  if (preparedSampling) {
+    if (!preparedTemplate || candidateCount != preparedTemplate->candidates().size())
+      throw std::invalid_argument("DI_SAMPLING_INCOMPLETE_CATALOG");
+    const auto& layouts = preparedTemplate->candidates();
+    std::vector<std::string> providers;
+    NativeJointSplitPlacementRequest peers;
+    for (const auto& offer : offers) {
+      providers.push_back(offer.observation().provider);
+      peers.providers.emplace_back().provider = providers.back();
+    }
+    if (auto deferred = probePeers(peers)) return std::move(*deferred);
+    logSamplingInput();
+    const auto admit = [&](std::size_t index, const std::vector<std::string>& owners)
+      -> std::optional<std::vector<NativeJointRolePlacement>> {
+      const auto& layout = layouts.at(index);
+      const auto order = roleOrder(layout.candidate);
+      std::map<std::string, std::string> fixed;
+      for (std::size_t i = 0; i < order.size(); ++i)
+        fixed.emplace(order[i], owners.at(i));
+      bindCandidate(layout.candidate);
+      try {
+        auto proposal = NativeFixedProviderPlacement(fixed).proposeRoles(
+          context, closure.digest, layout.roles, offers, epochMs(), extensionControl);
+        validateNativeRolePlacement(proposal, layout.roles, offers, epochMs());
+        std::vector<NativeJointRolePlacement> result;
+        for (const auto& name : order) {
+          const auto role = std::find_if(proposal.roles.begin(), proposal.roles.end(),
+            [&](const auto& item) { return item.selectedRole == name; });
+          if (role == proposal.roles.end() || role->deviceSet.size() > 1)
+            throw std::invalid_argument("DI_SAMPLING_PLACEMENT_MISMATCH");
+          auto& assignment = result.emplace_back();
+          assignment.role = name;
+          assignment.provider = proposal.providerByRole.at(name);
+          assignment.backend = role->backend;
+          assignment.deviceId = role->deviceSet.empty() ? "cpu" : role->deviceSet.front();
+        }
+        return result;
+      }
+      catch (const NativeNoFeasiblePlacement&) {
+        return std::nullopt;
+      }
+    };
+    sampled = runtime.sampling->choosePrepared(layouts, std::move(providers), admit, [&] {
+      extensionControl.requireActive();
+      requireFreshObservation();
+    });
+    logSamplingDraw();
+  }
   const bool compareCandidates = !sampled && runtime.budget.maxCandidates > 1 &&
     !reusePinnedConversationPlacement &&
     ports.placementIdentity.name != "native-fixed-provider-map";
@@ -2948,6 +3024,9 @@ NativePlannedRequest planNativeRequestImpl(
     control.requireActive();
     if (compareCandidates && std::chrono::steady_clock::now() >= strategyDeadline)
       break;
+    if (preparedSampling && preparedTemplate->candidates()[candidateIndex].candidate.candidateDigest
+        != sampled->receipt.at("prepared_candidate"))
+      continue;
     const auto candidateCopyTiming = planPhaseStarted();
     // Keep one request-local candidate before handing it to publication
     // callbacks. Their mutable aliases must never poison the static template.
@@ -2995,11 +3074,7 @@ NativePlannedRequest planNativeRequestImpl(
     if (compareCandidates && std::chrono::steady_clock::now() >= strategyDeadline)
       break;
     logPlanPhase(control.requestId, "candidate_role_copy", candidateCopyTiming);
-    context.requiredExecutionCapabilities = nativePlanRequiredCapabilities(candidate);
-    context.requireTensorRecipient = closure.invocationV3 &&
-      (!candidate.executionPlan.dependencies.empty() || !stateless || context.storedAcquisition);
-    context.distinctProviderPairs = nativeDistinctProviderPairs(candidate);
-    context.placementCandidateDigest = candidate.candidateDigest;
+    bindCandidate(candidate);
     if (trainingRequest) {
       if (!candidate.executionPlan.training)
         throw std::invalid_argument("DI_TRAINING_CANDIDATE_REQUIRED");
@@ -3097,9 +3172,7 @@ NativePlannedRequest planNativeRequestImpl(
       if (sampled) {
         const auto& plan = candidate.executionPlan;
         const auto& assignment = sampled->candidate.roles;
-        std::vector<std::string> order;
-        for (const auto& stage : plan.stageLayout)
-          order.insert(order.end(), stage.unitRoleIds.begin(), stage.unitRoleIds.end());
+        auto order = roleOrder(candidate);
         if (order.empty()) order = plan.roles;
         if (order.size() != assignment.size() || roles.size() != order.size())
           throw std::invalid_argument("DI_SAMPLING_ROLE_COUNT_MISMATCH");

@@ -777,6 +777,98 @@ BOOST_AUTO_TEST_CASE(FixedControlChecksExactPlacementWhenDomainIsTruncated)
   reject();
 }
 
+BOOST_AUTO_TEST_CASE(PreparedCollectionAdmitsAllPermutationsAndPinsEachChild)
+{
+  std::vector<NativePreparedPlanningCandidate> layouts(2);
+  for (std::size_t i = 0; i < layouts.size(); ++i) {
+    auto& layout = layouts[i];
+    layout.candidate.candidateDigest = nativePlanningDigest("cut-" + std::to_string(i));
+    layout.candidate.executionPlan.stageLayout = {{"first", "left", {"r1"}},
+                                                    {"last", "right", {"r0"}}};
+    layout.roles.resize(2);
+  }
+  const std::vector<std::string> peers{"/c", "/a", "/b"};
+  auto config = samplingConfig();
+  config["primary_cap"] = 2;
+  std::size_t calls = 0;
+  std::string device = "cuda:0";
+  const NativeFeasibleSampler::PreparedAdmission admit =
+    [&](std::size_t, const auto& owners) -> std::optional<std::vector<NativeJointRolePlacement>> {
+      ++calls;
+      BOOST_REQUIRE_EQUAL(owners.size(), 2U);
+      BOOST_CHECK_NE(owners.front(), owners.back());
+      if (owners.front() == "/c") return std::nullopt;
+      std::vector<NativeJointRolePlacement> result(2);
+      for (std::size_t i = 0; i < owners.size(); ++i) {
+        result[i].role = i == 0 ? "r1" : "r0";
+        result[i].provider = owners[i];
+        result[i].backend = "onnxruntime-cuda";
+        result[i].deviceId = device;
+      }
+      return result;
+    };
+  NativeFeasibleSampler sampler(config);
+  auto first = sampler.choosePrepared(layouts, peers, admit, [] {}).receipt;
+  BOOST_CHECK_EQUAL(calls, 12U);
+  BOOST_CHECK(first.at("unique") == 8);
+  BOOST_CHECK(first.at("rejected") == 4);
+  BOOST_CHECK(first.at("probability") == NativeJson::array({1, 8}));
+  BOOST_CHECK(first.at("branch_counts") == NativeJson::array({1, 1, 2, 4}));
+  BOOST_CHECK(first.at("action").at(0) == "PP");
+  BOOST_CHECK(first.at("prepared_candidate") == first.at("action").at(2));
+  BOOST_CHECK(!first.contains("layers"));
+  const auto replay = sampler.choosePrepared(layouts, peers, admit, [] {}).receipt;
+  BOOST_CHECK_EQUAL(calls, 13U);
+  BOOST_CHECK(replay.at("replay") == true);
+  BOOST_CHECK(replay.at("action") == first.at("action"));
+  BOOST_CHECK(!replay.contains("probability"));
+  device = "cuda:1";
+  BOOST_CHECK_EXCEPTION(sampler.choosePrepared(layouts, peers, admit, [] {}),
+    std::runtime_error, [](const auto& e) {
+      return std::string(e.what()) == "DI_SAMPLING_REPLAY_INFEASIBLE";
+    });
+  device = "cuda:0";
+  BOOST_CHECK_THROW(sampler.choosePrepared(layouts, {"/other", "/extra"}, admit, [] {}),
+                    std::runtime_error);
+  auto changed = layouts;
+  for (auto& item : changed)
+    item.candidate.candidateDigest += "other";
+  BOOST_CHECK_THROW(sampler.choosePrepared(changed, peers, admit, [] {}), std::runtime_error);
+  BOOST_CHECK_EQUAL(calls, 14U);
+
+  auto fixed = config;
+  fixed["mode"] = "FIXED_CONTROL";
+  fixed["purpose"] = fixed["split"] = "control";
+  fixed["control_action"] = first.at("action");
+  const auto control =
+    NativeFeasibleSampler(fixed).choosePrepared(layouts, peers, admit, [] {}).receipt;
+  BOOST_CHECK(control.at("action") == first.at("action"));
+  BOOST_CHECK(!control.contains("probability"));
+  auto partial = config;
+  partial["check_budget"] = 11;
+  BOOST_CHECK_EXCEPTION(NativeFeasibleSampler(partial).choosePrepared(layouts, peers, admit, [] {}),
+    std::runtime_error, [](const auto& e) {
+      return std::string(e.what()) == "DI_SAMPLING_CHECK_BUDGET_EXHAUSTED";
+    });
+
+  config["draw"] = 1;
+  config["history"].push_back(first.at("action"));
+  config["pool_digest"] = first.at("pool_digest");
+  const auto next = NativeFeasibleSampler(config).choosePrepared(
+    layouts, {"/b", "/a", "/c"}, admit, [] {}).receipt;
+  BOOST_CHECK(next.at("action") != first.at("action"));
+  config["prior_attempts"] = 2;
+  config["purpose"] = "change_split";
+  auto split = NativeFeasibleSampler(config).choosePrepared(layouts, peers, admit, [] {}).receipt;
+  BOOST_CHECK(split.at("action")[2] != first.at("action")[2]);
+  BOOST_CHECK(split.at("action")[3] == first.at("action")[3]);
+  config["purpose"] = "change_placement";
+  auto moved = NativeFeasibleSampler(config).choosePrepared(layouts, peers, admit, [] {}).receipt;
+  BOOST_CHECK(moved.at("action")[2] == first.at("action")[2]);
+  BOOST_CHECK(moved.at("action")[3] != first.at("action")[3]);
+  BOOST_CHECK(moved.at("probability") == NativeJson::array({1, 3}));
+}
+
 BOOST_AUTO_TEST_CASE(RandomCollectionPairsDriftAndExhaustion)
 {
   auto request = samplingToy();

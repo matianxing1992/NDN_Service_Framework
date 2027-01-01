@@ -1,6 +1,7 @@
 #include "random-feasible.hpp"
 
 #include "NativePlanning.hpp"
+#include "NativeRequestCatalog.hpp"
 
 #include <algorithm>
 #include <array>
@@ -183,8 +184,7 @@ families(const Menu& menu, std::uint64_t layers, std::size_t peers, bool pipelin
 }
 
 NativeJson
-action(const NativeJointCandidate& candidate, const Counts& cuts,
-       const std::vector<Counts>& axes, const Counts& degrees)
+action(const NativeJointCandidate& candidate, const NativeJson& partition, const Counts& degrees)
 {
   NativeJson placement = NativeJson::array();
   for (const auto& role : candidate.roles)
@@ -192,7 +192,7 @@ action(const NativeJointCandidate& candidate, const Counts& cuts,
   const auto mode = candidate.mode == Mode::SINGLE ? "Single" :
     candidate.mode == Mode::PIPELINE ? "PP" :
     candidate.mode == Mode::TENSOR_PARALLEL ? "TP" : "Hybrid";
-  return NativeJson::array({mode, degrees, NativeJson::array({cuts, axes}), placement});
+  return NativeJson::array({mode, degrees, partition, placement});
 }
 
 bool
@@ -266,6 +266,48 @@ pick(const Pool& pool, const NativeJson& history, const std::string& purpose,
   receipt["branch_counts"] = {anchors.size(), choices.size()};
   receipt["probability"] = {numerator / divisor, denominator / divisor};
   return *selected;
+}
+
+NativeJson
+replayReceipt(NativeJson receipt, std::size_t providers)
+{
+  for (auto field : {"branch_counts", "probability", "anchor", "domain_size", "complete"})
+    receipt.erase(field);
+  receipt.update(NativeJson{{"replay", true}, {"providers", providers}, {"checked", 1},
+    {"rejected", 0}, {"incompatible", 0}, {"duplicates", 0}, {"unique", 1}});
+  return receipt;
+}
+
+NativeFeasibleSampler::Draw
+selectAction(const NativeJson& c, Pool& pool, const std::string& digest,
+             std::size_t providerCount, bool complete, std::size_t checks,
+             std::size_t rejected, std::size_t incompatible, NativeJson receipt)
+{
+  const auto seed = c.at("seed_hex").get<std::string>();
+  const auto purpose = c.at("purpose").get<std::string>();
+  const auto prior = c.value("prior_attempts", c.at("history").size());
+  receipt.update(NativeJson{
+    {"version", 1}, {"environment", c.at("environment")}, {"group", c.at("group")},
+    {"prior_attempts", prior},
+    {"split", c.at("split")}, {"initial_digest", c.at("initial_digest")}, {"purpose", purpose},
+    {"draw", c.at("draw")}, {"seed_hex", seed}, {"pool_digest", digest},
+    {"order_seed_hex", c.at("order_seed_hex")}, {"batch", c.value("batch", 0U)},
+    {"check_budget", c.at("check_budget")},
+    {"providers", providerCount}, {"complete", complete}, {"checked", checks},
+    {"rejected", rejected}, {"incompatible", incompatible}, {"unique", pool.size()},
+    {"duplicates", checks - rejected - incompatible - pool.size()}, {"replay", false}});
+  if (c.contains("pool_digest") && c.at("pool_digest") != digest)
+    throw std::runtime_error("DI_SAMPLING_SNAPSHOT_DRIFT");
+  Random draw(seed, purpose + "/" + std::to_string(prior));
+  // No draw probability is defined for an action assigned by the experiment.
+  auto selected = purpose == "control" ? c.at("control_action") :
+    pick(pool, c.at("history"), purpose, draw, receipt);
+  if (pool.count(selected) == 0)
+    throw std::runtime_error(complete ? "DI_CONTROL_ACTION_INFEASIBLE" :
+                                        "DI_CONTROL_ACTION_NOT_COVERED");
+  auto candidate = std::move(pool.at(selected));
+  receipt["action"] = std::move(selected);
+  return {std::move(candidate), std::move(receipt)};
 }
 
 } // namespace
@@ -378,6 +420,7 @@ NativeFeasibleSampler::choose(NativeJointSplitPlacementRequest request, bool pip
   if (m_draw) {
     // A changed roster must not reshuffle a truncated pool under a warm
     // request. Recheck only the admitted action against this ACK closure.
+    require(!m_draw->receipt.contains("prepared_candidate"));
     const auto& original = m_draw->candidate;
     const auto& key = m_draw->receipt.at("action");
     NativeJointSkeleton shape{original.mode, original.stageLayers.size(),
@@ -395,15 +438,9 @@ NativeFeasibleSampler::choose(NativeJointSplitPlacementRequest request, bool pip
     }
     auto candidate = coordinator.admit(request, shape, key.at(2).at(0).get<Counts>(), owners);
     if (!candidate) throw std::runtime_error("DI_SAMPLING_REPLAY_INFEASIBLE");
-    auto replay = m_draw->receipt;
-    replay.erase("branch_counts");
-    replay.erase("probability");
-    replay.erase("anchor");
-    replay.erase("domain_size");
-    replay.erase("complete");
-    replay.update(NativeJson{{"replay", true}, {"providers", providers.size()}, {"checked", 1},
-      {"rejected", 0}, {"incompatible", 0}, {"duplicates", 0}, {"unique", 1},
-      {"input_tokens", request.inputTokens}, {"generated_tokens", request.generatedTokens}});
+    auto replay = replayReceipt(m_draw->receipt, providers.size());
+    replay.update(NativeJson{{"input_tokens", request.inputTokens},
+                             {"generated_tokens", request.generatedTokens}});
     requireActive();
     return Draw{std::move(*candidate), std::move(replay)};
   }
@@ -438,7 +475,7 @@ NativeFeasibleSampler::choose(NativeJointSplitPlacementRequest request, bool pip
         ++rejected;
         return;
       }
-      const auto key = action(*admitted, cuts, axes, shape.stageTensorDegrees);
+      const auto key = action(*admitted, NativeJson::array({cuts, axes}), shape.stageTensorDegrees);
       pool.emplace(key, std::move(*admitted));
     }
     catch (const std::invalid_argument&) {
@@ -531,32 +568,101 @@ NativeFeasibleSampler::choose(NativeJointSplitPlacementRequest request, bool pip
   for (const auto& item : pool) inventory.push_back(item.first);
   const auto digest = nativePlanningDigest(nativeCanonicalJson(NativeJson::array({
     c.at("initial_digest"), layers, request.inputTokens, request.generatedTokens, inventory})));
-  const auto prior = c.value("prior_attempts", c.at("history").size());
   NativeJson receipt = {
-    {"version", 1}, {"environment", c.at("environment")}, {"group", c.at("group")},
-    {"prior_attempts", prior},
-    {"split", c.at("split")}, {"initial_digest", c.at("initial_digest")}, {"purpose", purpose},
-    {"draw", c.at("draw")}, {"seed_hex", seed}, {"pool_digest", digest},
-    {"order_seed_hex", c.at("order_seed_hex")}, {"batch", c.value("batch", 0U)},
     {"domain_size", knownSize ? NativeJson(total) : NativeJson(nullptr)},
-    {"check_budget", budget}, {"input_tokens", request.inputTokens},
-    {"generated_tokens", request.generatedTokens}, {"layers", layers},
-    {"providers", providers.size()}, {"complete", complete}, {"checked", checks},
-    {"rejected", rejected}, {"incompatible", incompatible}, {"unique", pool.size()},
-    {"duplicates", checks - rejected - incompatible - pool.size()}, {"replay", false}};
-  if (c.contains("pool_digest") && c.at("pool_digest") != digest)
-    throw std::runtime_error("DI_SAMPLING_SNAPSHOT_DRIFT");
-  Random draw(seed, purpose + "/" + std::to_string(prior));
-  // No draw probability is defined for an action assigned by the experiment.
-  auto selected = purpose == "control" ? c.at("control_action") :
-    pick(pool, c.at("history"), purpose, draw, receipt);
-  if (pool.count(selected) == 0)
-    throw std::runtime_error(complete ? "DI_CONTROL_ACTION_INFEASIBLE" :
-                                        "DI_CONTROL_ACTION_NOT_COVERED");
-  auto candidate = std::move(pool.at(selected));
-  receipt["action"] = std::move(selected);
+    {"input_tokens", request.inputTokens}, {"generated_tokens", request.generatedTokens},
+    {"layers", layers}};
+  auto result = selectAction(c, pool, digest, providers.size(), complete, checks,
+                             rejected, incompatible, std::move(receipt));
   requireActive();
-  m_draw.emplace(Draw{std::move(candidate), std::move(receipt)});
+  m_draw.emplace(std::move(result));
+  return *m_draw;
+}
+
+NativeFeasibleSampler::Draw
+NativeFeasibleSampler::choosePrepared(
+  const std::vector<NativePreparedPlanningCandidate>& layouts,
+  std::vector<std::string> providers, const PreparedAdmission& admit,
+  const std::function<void()>& requireActive)
+{
+  std::unique_lock<std::mutex> lock(m_mutex, std::try_to_lock);
+  if (!lock) throw std::runtime_error("DI_SAMPLING_CONCURRENT_DRAW");
+  requireActive();
+  if (providers.empty()) throw std::runtime_error("DI_SAMPLING_NO_ADMITTED_ACK");
+  std::sort(providers.begin(), providers.end());
+  require(providers.size() <= 16 && !layouts.empty() &&
+          std::adjacent_find(providers.begin(), providers.end()) == providers.end());
+  const auto budget = m_config.at("check_budget").get<std::size_t>();
+  Pool pool;
+  std::size_t checked = 0;
+  std::vector<std::string> owners;
+  for (std::size_t i = 0; i < layouts.size(); ++i) {
+    requireActive();
+    const auto& layout = layouts[i].candidate;
+    if (m_draw && m_draw->receipt.at("prepared_candidate") != layout.candidateDigest)
+      continue;
+    Counts degrees;
+    std::vector<std::string> order;
+    for (const auto& stage : layout.executionPlan.stageLayout) {
+      degrees.push_back(stage.degree());
+      order.insert(order.end(), stage.unitRoleIds.begin(), stage.unitRoleIds.end());
+    }
+    require(!order.empty() && order.size() == layouts[i].roles.size());
+    if (order.size() > providers.size()) continue;
+    auto check = [&] {
+      requireActive();
+      if (++checked > budget)
+        throw std::runtime_error("DI_SAMPLING_CHECK_BUDGET_EXHAUSTED");
+      auto accepted = admit(i, owners);
+      if (!accepted) return;
+      require(accepted->size() == order.size());
+      for (std::size_t r = 0; r < order.size(); ++r)
+        require(accepted->at(r).role == order[r] && accepted->at(r).provider == owners[r]);
+      NativeJointCandidate placement;
+      placement.roles = std::move(*accepted);
+      placement.mode = degrees.size() == 1 ?
+        (degrees.front() == 1 ? Mode::SINGLE : Mode::TENSOR_PARALLEL) :
+        (order.size() == degrees.size() ? Mode::PIPELINE : Mode::HYBRID);
+      auto key = action(placement, layout.candidateDigest, degrees);
+      require(pool.emplace(std::move(key), std::move(placement)).second);
+    };
+    if (m_draw) {
+      for (const auto& role : m_draw->candidate.roles) {
+        if (!std::binary_search(providers.begin(), providers.end(), role.provider))
+          throw std::runtime_error("DI_SAMPLING_REPLAY_INFEASIBLE");
+        owners.push_back(role.provider);
+      }
+      if (owners.size() == order.size()) check();
+      break;
+    }
+    // Enumerate only injections, never all permutations of unused Providers.
+    const auto visit = [&](const auto& self) -> void {
+      if (owners.size() == order.size()) return check();
+      for (const auto& provider : providers) {
+        if (std::find(owners.begin(), owners.end(), provider) != owners.end()) continue;
+        owners.push_back(provider);
+        self(self);
+        owners.pop_back();
+      }
+    };
+    visit(visit);
+  }
+  requireActive();
+  if (m_draw) {
+    const auto selected = pool.find(m_draw->receipt.at("action"));
+    if (selected == pool.end()) throw std::runtime_error("DI_SAMPLING_REPLAY_INFEASIBLE");
+    return {std::move(selected->second), replayReceipt(m_draw->receipt, providers.size())};
+  }
+  if (pool.empty()) throw std::runtime_error("DI_SAMPLING_NO_FEASIBLE_ACTION");
+  auto inventory = NativeJson::array();
+  for (const auto& item : pool) inventory.push_back(item.first);
+  const auto digest = nativePlanningDigest(nativeCanonicalJson(NativeJson::array({
+    m_config.at("initial_digest"), "prepared-v1", inventory})));
+  auto result = selectAction(m_config, pool, digest, providers.size(), true, checked,
+                             checked - pool.size(), 0, {{"domain_size", checked}});
+  result.receipt["prepared_candidate"] = result.receipt.at("action").at(2);
+  requireActive();
+  m_draw.emplace(std::move(result));
   return *m_draw;
 }
 
