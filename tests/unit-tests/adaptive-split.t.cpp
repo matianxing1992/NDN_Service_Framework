@@ -2311,6 +2311,8 @@ BOOST_AUTO_TEST_CASE(AdaptiveGgufFolderDynamicSingleAndPp2AndCoordinator)
 
   auto cudaJson = catalogJson;
   auto cudaModel = model;
+  const std::string ggufQuantization = "UD-IQ4_XS";
+  cudaJson["recipe"]["quantization"] = ggufQuantization;
   cudaModel.adapter.abi = GGUF_STRATA_WHOLE_ABI;
   cudaModel.adapter.backends = {GGUF_STRATA_CUDA_BACKEND};
   auto cudaResource = resource;
@@ -2324,6 +2326,31 @@ BOOST_AUTO_TEST_CASE(AdaptiveGgufFolderDynamicSingleAndPp2AndCoordinator)
     {jointLayout({{0, 3}, {3, 8}}, {1, 1}, {NativeJson::array(), NativeJson::array()}), 2},
     reqControl);
   BOOST_REQUIRE(cudaCut);
+  const auto path = nativeModelPathFacts(
+    cuda.model.descriptor, cudaCut->candidate.executionPlan.modelFamily,
+    cudaCut->roles.front().quantization);
+  BOOST_CHECK_EQUAL(path.quantization, ggufQuantization);
+  using ndn_service_framework::PublishedContentName;
+  PublishedContentName content;
+  content.kind = ndn_service_framework::ContentDataKind::ModelFile;
+  content.semanticRole = ndn_service_framework::ContentSemanticRole::ModelManifest;
+  content.label = "manifest";
+  content.modelName = cudaModel.modelName;
+  content.modelIdentity = cudaModel.contentDigest.substr(7);
+  content.modelFamily = path.family;
+  content.modelSize = path.size;
+  content.quantization = path.quantization;
+  content.sourceRevisionLabel = path.revisionLabel;
+  const auto restored = PublishedContentName::decode(content.encode());
+  const auto components = restored.modelPathComponents();
+  BOOST_CHECK_EQUAL(components.at(2), ggufQuantization);
+  content.quantization = "UD-IQ4-XS";
+  BOOST_CHECK_NE(restored.objectIdentity(), content.objectIdentity());
+  content.quantization = "UD-IQ4/XS";
+  BOOST_CHECK_THROW(content.encode(), std::invalid_argument);
+  content.quantization = path.quantization;
+  content.modelFamily = "invalid_family";
+  BOOST_CHECK_THROW(content.encode(), std::invalid_argument);
   const auto cudaBinding = bind(cuda, *cudaCut);
   BOOST_CHECK_EQUAL(cudaBinding.recipeDigest, cudaCut->roles.front().recipeDigest);
   BOOST_CHECK_NE(cudaBinding.recipeDigest, pp35Res->roles.front().recipeDigest);
