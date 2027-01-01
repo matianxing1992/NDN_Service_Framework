@@ -65,6 +65,7 @@ def make_adaptive_profile(
     adaptive: bool = True,
     expected_turns: int = 2,
     prefix: Optional[Path] = None,
+    input_family: str = "v13-hybrid-shared",
 ) -> Path:
     """Build a valid ndnsf-experiment-local-profile-v1 reusing s295.build_profile."""
     import run_qwen06b_spec295_suite as s295
@@ -133,10 +134,9 @@ def make_adaptive_profile(
     )
     for name, content in artifacts.items():
         (profile_dir / name).write_bytes(content)
-    # Pin identical turn token IDs across H1-H5 so greedy token parity can be
-    # verified directly across CUDA, CPU, mixed PP-2, and multi-GPU runs.
+    # Only H1-H5 parity checks share the legacy fixture. Field groups supply their own seed.
     for turn_index, turn in enumerate(profile.get("fixture", {}).get("turns", [])):
-        turn["input_tokens"] = s295.synthetic_tokens("v13-hybrid-shared", turn_index, 16)
+        turn["input_tokens"] = s295.synthetic_tokens(input_family, turn_index, 16)
     profile_path = profile_dir / "profile.json"
     write_json(profile_path, profile)
     return profile_path

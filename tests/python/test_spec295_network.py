@@ -634,3 +634,41 @@ def test_post_draw_probes_are_bound_and_never_fill_decision_inputs(tmp_path):
             bind(dict(event, **invalid))
     for status in ("EXPIRED", "REJECTED", "NO_RESPONSE"):
         network.verify_network(bind(dict(event, status=status, observations=[])))
+
+
+def test_partition_inputs_join_across_groups_and_turns_without_relabeling():
+    from export_spec295_network import partition_rows
+
+    def row(group, split, *inputs):
+        return dict(attempt=group, group=group, split=split, inputs=inputs)
+
+    entries = [row("L5", "val", "x", "y"), row("L1", "train", "x"),
+               row("L2", "train", "y"), row("hold", "test", "z", "y"),
+               row("independent", "val", "i"), row("blind", "test", "j")]
+    rows = {r["group"]: r for r in partition_rows(entries)}
+    assert rows["L1"]["unit"] == rows["L2"]["unit"] == rows["L5"]["unit"]
+    assert rows["L5"]["split"] == "val" and rows["L5"]["eligible_split"] is None
+    assert rows["hold"]["eligible_split"] is None
+    assert rows["independent"]["eligible_split"] == "val"
+    assert rows["blind"]["eligible_split"] == "test"
+    merged = {r["group"]: r for r in partition_rows(entries, {"x": "seed", "i": "seed"})}
+    assert merged["independent"]["eligible_split"] is None
+    assert rows["L1"]["eligible_split"] == rows["L2"]["eligible_split"] == "train"
+    assert rows == {r["group"]: r for r in partition_rows(entries[::-1])}
+    with pytest.raises(ValueError, match="group"):
+        list(partition_rows(entries + [row("L1", "test", "new")]))
+    with pytest.raises(ValueError, match="input"):
+        list(partition_rows([row("unbound", "train")]))
+
+
+def test_text_profiles_pair_roles_within_an_input_family(tmp_path):
+    from run_spec295_hybrid_minindn_tiger import make_adaptive_profile
+
+    def tokens(name, family):
+        root = tmp_path / name
+        path = make_adaptive_profile(root, name, 2, 16, {}, root / "topo.conf",
+                                     input_family=family)
+        return [turn["input_tokens"] for turn in json.loads(path.read_text())["fixture"]["turns"]]
+
+    assert tokens("a", "L4-B") == tokens("b", "L4-B")
+    assert tokens("c", "L5-B") != tokens("d", "L4-B")

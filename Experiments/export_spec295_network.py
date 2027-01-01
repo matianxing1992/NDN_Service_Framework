@@ -340,9 +340,46 @@ def _followups(graph, common):
                        **path, samples=_encode(by_edge.get(edge, [])))
 
 
+def partition_rows(rows, families=None):
+    """Join text groups sharing any input, keeping later splits out of earlier cohorts."""
+    priority = ("train", "val", "test")
+    splits, by_input, by_group = {}, {}, {}
+    for row in rows:
+        group, split = row["group"], row["split"]
+        if not group or split not in priority or splits.setdefault(group, split) != split:
+            raise ValueError("invalid or conflicting group split")
+        if not row["inputs"]:
+            raise ValueError("missing text input identity")
+        keys = set(row["inputs"])
+        if families:
+            keys.update(("family", families[key]) for key in row["inputs"] if key in families)
+        for key in keys:
+            by_input.setdefault(key, set()).add(group)
+            by_group.setdefault(group, set()).add(key)
+
+    units = {}
+    for start in sorted(splits):
+        if start in units:
+            continue
+        todo, members = {start}, set()
+        while todo:
+            group = todo.pop()
+            members.add(group)
+            for key in by_group[group]:
+                todo.update(by_input.pop(key, set()) - members)
+        first = min((splits[g] for g in members), key=priority.index)
+        for group in members:
+            units[group] = (start, first)
+    for row in rows:
+        unit, first = units[row["group"]]
+        yield dict(row, inputs=_encode(row["inputs"]), unit=unit,
+                   eligible_split=first if row["split"] == first else None)
+
+
 def export_rows(entries, *, intervals=False, paths=False, observations=False, benchmarks=False,
-                followups=False):
+                followups=False, partitions=False, families=None):
     seen = set()
+    cohort = []
     for entry in entries:
         idx, record = entry["index"], entry["record"]
         key = record["attempt_id"]
@@ -357,7 +394,19 @@ def export_rows(entries, *, intervals=False, paths=False, observations=False, be
         common = dict(attempt=key, evidence=idx["path"], record_digest=idx["sha256"],
                       network_evidence=idx["network_digest"], missing_evidence=_encode(idx["missing"]),
                       diagnostic_only=bool(idx.get("diagnostic_only")))
-        if intervals:
+        if partitions:
+            if record["scope"] != "field" or record.get("video") or "network" not in record:
+                continue
+            initial = record["initial"]
+            inputs = initial.get("inputs")
+            if (digest(initial) != record["initial_digest"] or not isinstance(inputs, list)
+                    or not all(isinstance(v, str) and v for v in inputs)):
+                raise ValueError("invalid text input binding for " + key)
+            cohort.append(dict(**common, group=record["group"], split=record["split"],
+                               environment=record["environment"], purpose=record["purpose"],
+                               failed=bool(record.get("failure") or record.get("censored")),
+                               inputs=inputs))
+        elif intervals:
             for name, site in graph["sites"].items():
                 if not site.get("missing"):
                     for row in direction_rows(site):
@@ -375,6 +424,8 @@ def export_rows(entries, *, intervals=False, paths=False, observations=False, be
                 yield from _paths(record, graph, common)
         else:
             yield from _results(record, graph, common)
+    if partitions:
+        yield from partition_rows(cohort, families)
 
 
 if __name__ == "__main__":
@@ -386,12 +437,20 @@ if __name__ == "__main__":
     view.add_argument("--intervals", action="store_true", help="one row per directed tc interval")
     view.add_argument("--benchmarks", action="store_true", help="per-offer compute measurements")
     view.add_argument("--followups", action="store_true", help="post-draw dependency measurements")
+    view.add_argument("--partitions", action="store_true", help="audit text field input overlap across splits")
+    parser.add_argument("--input-families", type=Path, help="JSON mapping input hashes to shared sources")
     args = parser.parse_args()
+    families = None
+    if args.input_families:
+        families = json.loads(args.input_families.read_bytes())
+        if (not args.partitions or not isinstance(families, dict)
+                or not all(isinstance(v, str) and v for v in families.values())):
+            parser.error("--input-families requires --partitions and a hash-to-family mapping")
     with gzip.open(args.archive) as stream:
         writer = None
         for row in export_rows(map(json.loads, stream), intervals=args.intervals, paths=args.paths,
                                observations=args.observations, benchmarks=args.benchmarks,
-                               followups=args.followups):
+                               followups=args.followups, partitions=args.partitions, families=families):
             if writer is None:
                 writer = csv.DictWriter(sys.stdout, fieldnames=list(row))
                 writer.writeheader()
