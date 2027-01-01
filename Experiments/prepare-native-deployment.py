@@ -264,17 +264,22 @@ def policy_text(identities, network, provider_roles, *, selection_providers=()):
     def rule(kind, identity, services):
         return "{}-policy {{ for {} allow {{ {} }} }}".format(kind, identity, "\n".join(services))
     probe = ["/NDNSF/Network/Probe/v1"]
-    providers = [rule("provider", identities["repo"], repo_services + probe)] if repo_services else []
+    # Every deployment identity may measure its own path to the Repo. Keep this
+    # grant separate from storage operations and delegated peer measurements.
+    repo_probe = [network["repo_service"] + "/PROBE"] if repo_services else []
+    providers = ([rule("provider", identities["repo"], repo_services + probe + repo_probe)]
+                 if repo_services else [])
     providers.append(rule("provider", identities["authority"], [network["artifact_service"]]))
     lease_services = ["/Inference/Control/Lease"]
     for actor in provider_roles:
         providers.append(rule("provider", identities[actor], [network["service"]] +
             probe + (lease_services if actor in selection_providers else [])))
-    users = [rule("user", identities["requester"], repo_services + [
+    users = [rule("user", identities["requester"], repo_services + repo_probe + [
         network["service"], network["artifact_service"]] + probe +
         (lease_services if selection_providers else []))]
     if repo_services:
-        users += [rule("user", identities[actor], repo_services) for actor in provider_roles]
+        users += [rule("user", identity, (repo_services if actor in provider_roles else []) +
+                       repo_probe) for actor, identity in identities.items() if actor != "requester"]
     return ("name " + identities["controller"] + "/NDNSF/ControllerPolicy/v1\n" +
             "provider-policies {\n" + "\n".join(providers) + "\n}\n" +
             "user-policies {\n" + "\n".join(users) + "\n}\n")

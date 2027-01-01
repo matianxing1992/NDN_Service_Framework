@@ -17,6 +17,12 @@ public:
   static constexpr auto MAX_WAIT = std::chrono::seconds(5);
 
   bool
+  occupied() const noexcept
+  {
+    return !m_owner.empty();
+  }
+
+  bool
   acquire(const ndn::Name& key)
   {
     if (!m_owner.empty() || key.empty()) {

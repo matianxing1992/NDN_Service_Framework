@@ -1720,6 +1720,13 @@ namespace ndn_service_framework{
              *  A shutdown path uses it to keep processing events until queued completions have run:
              *  the destructor waits for this count, and a stopped executor never runs them. */
             bool hasPendingOwnerTokens() const noexcept;
+            /** Defer optional measurements while holding an offer or executing a request. */
+            bool hasPendingOfferOrExecution() const
+            {
+                std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
+                return m_exclusiveAck.occupied() ||
+                       m_selectedOutstandingRequests.load(std::memory_order_relaxed) != 0;
+            }
             /** Refuse new owner-token acquisitions and close existing registrations.
              *  A shutdown path calls this before draining queued completions so new
              *  work cannot keep extending the drain. Idempotent; the destructor

@@ -65,9 +65,9 @@ makePlacementProbeCall(const ndn::Name& requester,
                         uint64_t scopeBudgetMs = 2000,
                         const std::string& noncePrefix = {})
 {
-  std::sort(roster.begin(), roster.end());
   std::vector<std::string> rosterUris;
   for (const auto& provider : roster) rosterUris.push_back(provider.toUri());
+  std::sort(rosterUris.begin(), rosterUris.end());
   const std::string requestId = "/spec196/placement/request/" + probeSequence;
   const std::string intentNonce = noncePrefix +
     ndnsf::di::nativePlanningDigest(probeSequence).substr(7, 32);
@@ -630,6 +630,45 @@ BOOST_AUTO_TEST_CASE(UnregisteredRequestScopeEmitsNoPeerProbeInterests)
     }));
 }
 
+BOOST_AUTO_TEST_CASE(RepoProbeOnlyCallerCanAuthorizeItsOwnPath)
+{
+  BootstrapProfile profile;
+  profile.serviceName = ndn::Name("/test/repo-service/PROBE");
+  NdnsfIntegrationEnvironment env(profile);
+  env.bootstrap();
+  BOOST_REQUIRE_MESSAGE(env.status() == EnvironmentStatus::Ready, env.failureReason());
+  env.pumpUntilReady();
+  installSignedFixtureStatus(env);
+  env.enableProductionIngressForTest();
+  env.pumpUntilReady();
+
+  const auto caller = env.user().getName();
+  const auto repo = env.provider(0).getName();
+  const auto grants = env.user().getAllowedServices();
+  BOOST_REQUIRE_EQUAL(grants.size(), 1);
+  BOOST_CHECK_EQUAL(ndn::Name(std::get<1>(grants.front())), profile.serviceName);
+  auto registration = env.provider(0).addScopedTargetedService(
+    profile.serviceName, ndnsf::di::makeNativePlacementMeasurementSourceHandler(
+                           env.provider(0), profile.serviceName));
+  const auto proposal = makePlacementProbeCall(caller, caller, repo,
+                                                profile.serviceName, {caller, repo});
+  std::optional<ResponseMessage> response;
+  bool timedOut = false;
+  const auto id = env.user().RequestServiceTargeted(
+    repo, profile.serviceName, makePlacementScopeAuthorizationRequest(proposal, repo), 3000,
+    [&](const ndn::Name&) { timedOut = true; },
+    [&](const ResponseMessage& reply) { response = reply; });
+  BOOST_REQUIRE(!id.empty());
+  env.pumpUntil([&] { return timedOut || response.has_value(); });
+  BOOST_REQUIRE(response);
+  BOOST_REQUIRE_MESSAGE(response->getStatus(), response->getErrorInfo());
+  const auto& wire = response->getPayload();
+  const auto ack = ndnsf::di::nativeParseJson(std::string(wire.begin(), wire.end()));
+  BOOST_CHECK(ack.at("scope_digest") == proposal.scopeDigest);
+  BOOST_CHECK(ack.at("observer_provider") == caller.toUri());
+  BOOST_CHECK(ack.at("boot_epoch") == env.provider(0).getProviderBootEpoch());
+}
+
 BOOST_AUTO_TEST_CASE(TargetedPlacementMeasurementUsesOnlyRequestedProviderEdge)
 {
   BootstrapProfile profile;
@@ -699,6 +738,25 @@ BOOST_AUTO_TEST_CASE(TargetedPlacementMeasurementUsesOnlyRequestedProviderEdge)
     probeService, std::move(handler));
   auto targetMeasurementHandler =
     ndnsf::di::makeNativePlacementMeasurementSourceHandler(targetProvider);
+  const ndn::Name repoProbe("/test/repo-service/PROBE");
+  auto directHandler =
+    ndnsf::di::makeNativePlacementMeasurementSourceHandler(targetProvider, repoProbe);
+  auto directGrant = [&] (const ndn::Name& caller, const ndn::Name& endpoint,
+                          const ndn::Name& scopeService, const std::vector<ndn::Name>& peers) {
+    const auto proposal = makePlacementProbeCall(caller, observer, target, scopeService, peers);
+    auto request = makePlacementScopeAuthorizationRequest(proposal, target);
+    std::optional<ResponseMessage> reply;
+    directHandler(caller, target, endpoint, ndn::Name("/probe/direct"), request,
+                  [&](ResponseMessage value) { reply = std::move(value); });
+    BOOST_REQUIRE(reply);
+    return reply->getStatus();
+  };
+  const std::vector<ndn::Name> pair{observer, target};
+  BOOST_CHECK(!directGrant(requester, repoProbe, repoProbe, pair));
+  BOOST_CHECK(!directGrant(observer, probeService, repoProbe, pair));
+  BOOST_CHECK(!directGrant(observer, repoProbe, service, pair));
+  BOOST_CHECK(!directGrant(observer, repoProbe, repoProbe, roster));
+  BOOST_CHECK(directGrant(observer, repoProbe, repoProbe, pair));
   // The source may authorize the observer below but cannot initiate outbound
   // measurements or expose its history as an observer.
   const auto reverse = makePlacementProbeCall(requester, target, observer, service, roster);

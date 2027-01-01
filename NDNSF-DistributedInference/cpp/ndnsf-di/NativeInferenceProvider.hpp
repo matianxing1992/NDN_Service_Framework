@@ -17,6 +17,10 @@
 #include <string>
 #include <vector>
 
+namespace ndn_service_framework {
+class ServiceUser;
+}
+
 namespace ndnsf::di {
 
 // Internal host singleton state. Its definition lives in
@@ -157,6 +161,20 @@ makeNativePlacementMeasurementTargetedHandler(
 ndn_service_framework::ServiceProvider::AsyncTargetedRequestHandler
 makeNativePlacementMeasurementSourceHandler(
   ndn_service_framework::ServiceProvider& provider);
+
+/** Authorize the caller's own path to a Repo under its dedicated probe grant. */
+ndn_service_framework::ServiceProvider::AsyncTargetedRequestHandler
+makeNativePlacementMeasurementSourceHandler(
+  ndn_service_framework::ServiceProvider& provider, const ndn::Name& repoProbeService);
+
+class NativeRepoPathProbe;
+
+/** Start on the Provider Face. Release on that same Face before closing its services. */
+std::shared_ptr<NativeRepoPathProbe>
+startNativeRepoPathProbe(ndn::Face& face,
+                         const std::shared_ptr<ndn_service_framework::ServiceProvider>& provider,
+                         const std::shared_ptr<ndn_service_framework::ServiceUser>& user,
+                         const ndn::Name& repo, const ndn::Name& service);
 
 // Move-only per-service registration handle. close() is idempotent: it first
 // raises the target's draining fence (the fixed lease entry rejects new

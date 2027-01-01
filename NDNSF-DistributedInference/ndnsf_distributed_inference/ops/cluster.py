@@ -437,6 +437,9 @@ def _native_launch(config, actor, directory, state, *, visible_devices=None, rep
                      '--tokenizer-json', config['model']['tokenizer']]
         if 'repo_service' in network:
             argv += ['--repo-service', network['repo_service']]
+            repos = [a['identity'] for a in config['actors'] if a['kind'] == 'repo']
+            if len(repos) == 1:
+                argv += ['--repo-probe-provider', repos[0]]
         if params.get('enable-segment-manifest') is False:
             params.pop('enable-segment-manifest')
             argv.append('--disable-segment-manifest')

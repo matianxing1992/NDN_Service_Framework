@@ -94,7 +94,7 @@ class NativePreparationBoundaryTest(unittest.TestCase):
             {'provider': ['umt5-single']})
         self.assertEqual(policy, other)
 
-    def test_repo_is_a_probe_source_without_inference_or_observer_grants(self):
+    def test_repo_probe_is_available_to_all_without_granting_other_services(self):
         identities = dict(controller='/controller', authority='/authority', requester='/user',
                           repo='/repository', provider='/worker')
         network = dict(service='/infer', artifact_service='/grant', repo_service='/store')
@@ -102,9 +102,21 @@ class NativePreparationBoundaryTest(unittest.TestCase):
         repo = policy.split('provider-policy { for /repository allow { ', 1)[1].split(' } }', 1)[0]
         self.assertIn('/NDNSF/Network/Probe/v1', repo.splitlines())
         self.assertNotIn('/infer', repo)
-        self.assertNotIn('user-policy { for /repository ', policy)
+        self.assertIn('/store/PROBE', repo.splitlines())
+        for identity in identities.values():
+            marker = 'user-policy { for ' + identity + ' allow { '
+            self.assertEqual(policy.count(marker), 1)
+            grants = policy.split(marker, 1)[1].split(' } }', 1)[0].splitlines()
+            self.assertEqual(grants.count('/store/PROBE'), 1)
+            if identity not in ('/user', '/worker'):
+                self.assertEqual(grants, ['/store/PROBE'])
+            if identity != '/user':
+                self.assertNotIn('/NDNSF/Network/Probe/v1', grants)
+                self.assertNotIn('/infer', grants)
         del identities['repo']
-        self.assertNotIn('/repository', prepare.policy_text(identities, network, {'provider': ['one']}))
+        local = prepare.policy_text(identities, network, {'provider': ['one']})
+        self.assertNotIn('/repository', local)
+        self.assertNotIn('/store/PROBE', local)
 
     def test_explicit_profile_binds_portable_inputs_and_native_roles(self):
         with tempfile.TemporaryDirectory() as tmp:

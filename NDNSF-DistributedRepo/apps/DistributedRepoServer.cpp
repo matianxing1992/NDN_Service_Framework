@@ -349,6 +349,10 @@ main(int argc, char* argv[])
     auto probeRegistration = provider.addScopedTargetedService(
       ndn::Name(ndn_service_framework::NETWORK_PROBE_SERVICE),
       ndnsf::di::makeNativePlacementMeasurementSourceHandler(provider));
+    const auto directProbe = ndnsf_distributed_repo::makeRepoServiceName(config.servicePrefix,
+                                                                         "PROBE");
+    auto directRegistration = provider.addScopedTargetedService(
+      directProbe, ndnsf::di::makeNativePlacementMeasurementSourceHandler(provider, directProbe));
 #endif
     repo->registerOriginalDataServing(face, config.groupPrefix);
     provider.init();

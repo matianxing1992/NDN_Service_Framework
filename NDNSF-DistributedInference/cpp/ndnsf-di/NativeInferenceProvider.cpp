@@ -10,7 +10,12 @@
 #include "ndn-service-framework/NetworkProbeCachePolicy.hpp"
 #include "ndn-service-framework/OperationRuntime.hpp"
 
+#include "ndn-service-framework/ServiceUser.hpp"
+
+#include <boost/asio/steady_timer.hpp>
 #include <ndn-cxx/name.hpp>
+#include <ndn-cxx/security/certificate.hpp>
+#include <ndn-cxx/util/random.hpp>
 #include <openssl/rand.h>
 
 #include <algorithm>
@@ -2645,11 +2650,15 @@ makeLeaseRouter(const std::shared_ptr<HostState>& host)
 } // namespace
 
 static ServiceProvider::AsyncTargetedRequestHandler
-makePlacementMeasurementHandler(ServiceProvider& provider, bool sourceOnly)
+makePlacementMeasurementHandler(ServiceProvider& provider, bool sourceOnly,
+                                const ndn::Name& directService = {})
 {
   // Shared across all requesters of this registration, never across Provider boots.
   auto budget = std::make_shared<detail::PlacementRefreshBudget>();
-  return [&provider, budget, sourceOnly](const ndn::Name& requesterIdentity,
+  const auto probeService = directService.empty()
+    ? ndn::Name(ndn_service_framework::NETWORK_PROBE_SERVICE) : directService;
+  return [&provider, budget, sourceOnly, probeService, direct = !directService.empty()](
+                     const ndn::Name& requesterIdentity,
                      const ndn::Name& providerName,
                      const ndn::Name& serviceName,
                      const ndn::Name&,
@@ -2713,7 +2722,10 @@ makePlacementMeasurementHandler(ServiceProvider& provider, bool sourceOnly)
           !isCanonicalProviderName(observer) ||
           (action != "authorize" && ndn::Name(observer) != providerName) ||
           (action == "authorize" && ndn::Name(observer) == providerName) ||
-          serviceName != ndn::Name(ndn_service_framework::NETWORK_PROBE_SERVICE) ||
+          serviceName != probeService ||
+          (direct && (ndn::Name(observer) != requesterIdentity ||
+                      ndn::Name(service) != probeService ||
+                      decoded.at("provider_roster").size() != 2)) ||
           !isCanonicalProviderName(service) ||
           attempt == 0 || intentNonce.size() < 16 || intentNonce.size() > 128 ||
           !isSha256Digest(rosterDigest) || !isSha256Digest(scopeDigest) ||
@@ -3025,6 +3037,226 @@ ServiceProvider::AsyncTargetedRequestHandler
 makeNativePlacementMeasurementSourceHandler(ServiceProvider& provider)
 {
   return makePlacementMeasurementHandler(provider, true);
+}
+
+ServiceProvider::AsyncTargetedRequestHandler
+makeNativePlacementMeasurementSourceHandler(ServiceProvider& provider,
+                                           const ndn::Name& repoProbeService)
+{
+  if (repoProbeService.empty())
+    throw std::invalid_argument("missing Repo probe service");
+  return makePlacementMeasurementHandler(provider, true, repoProbeService);
+}
+
+// One timer per configured Provider, and only one outstanding grant or train.
+// The ServiceUser checks the Controller's current permission on every request.
+class NativeRepoPathProbe : public std::enable_shared_from_this<NativeRepoPathProbe>
+{
+  using Clock = std::chrono::steady_clock;
+  using User = ndn_service_framework::ServiceUser;
+  using Edge = ndn_service_framework::NetworkTelemetryDataEdge;
+  static constexpr int BUDGET_MS = 2000;
+
+public:
+  NativeRepoPathProbe(ndn::Face& face, const std::shared_ptr<ServiceProvider>& provider,
+                      const std::shared_ptr<User>& user, ndn::Name repo, ndn::Name service)
+    : m_timer(face.getIoContext())
+    , m_provider(provider)
+    , m_user(user)
+    , m_observer(provider->getName())
+    , m_repo(std::move(repo))
+    , m_service(std::move(service))
+  {
+    if (m_repo.empty() || m_service.empty() || m_repo == m_observer ||
+        m_observer != user->getName())
+      throw std::invalid_argument("invalid direct Repo probe endpoints");
+  }
+
+  ~NativeRepoPathProbe()
+  {
+    m_cancelled->store(true);
+  }
+
+  void
+  schedule(int delayMs)
+  {
+    const auto jitter = ndn::random::generateSecureWord64() % 250;
+    m_timer.expires_after(std::chrono::milliseconds(delayMs + jitter));
+    m_timer.async_wait([weak = weak_from_this()] (const boost::system::error_code& error) {
+      if (error) return;
+      if (auto self = weak.lock()) {
+        try {
+          self->begin();
+        }
+        catch (const std::exception&) {
+          self->retry("dispatch_failed");
+        }
+      }
+    });
+  }
+
+private:
+  void
+  retry(const std::string& status)
+  {
+    logRuntimeEvidence("NDNSF_DI_REPO_PROBE observer=" + m_observer.toUri() +
+                       " repo=" + m_repo.toUri() + " status=" + status);
+    schedule(m_backoff);
+    m_backoff = std::min(30000, m_backoff * 2);
+  }
+
+  void
+  begin()
+  {
+    auto user = m_user.lock();
+    auto provider = m_provider.lock();
+    if (!provider || !user) return;
+    if (provider->hasPendingOfferOrExecution()) {
+      schedule(1000);
+      return;
+    }
+    const auto permissions = user->getAllowedServices();
+    if (std::none_of(permissions.begin(), permissions.end(), [this](const auto& entry) {
+          return ndn::Name(std::get<1>(entry)) == m_service;
+        })) {
+      retry("permission_pending");
+      return;
+    }
+    const auto observer = m_observer.toUri();
+    const auto repo = m_repo.toUri();
+    std::vector<std::string> roster{observer, repo};
+    std::sort(roster.begin(), roster.end());
+    const auto nonce = nativePlanningDigest(std::to_string(ndn::random::generateSecureWord64()) +
+                                           "-" + provider->getProviderBootEpoch()).substr(7);
+    const auto deadline = Clock::now() + std::chrono::milliseconds(BUDGET_MS);
+    const auto wall = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+    auto payload = placementProbeScopeIdentity(
+      "/NDNSF/DI/REPO-PROBE/" + nonce, 1, observer, observer, m_service.toUri(), roster,
+      nativePlanningDigest(nativeCanonicalJson(roster)), {{observer, repo}}, {{repo, observer}},
+      wall + BUDGET_MS, nonce);
+    payload["train_profile_digest"] = ndn_service_framework::NETWORK_PROBE_SHORT_PROFILE_DIGEST;
+    const auto digest = nativePlanningDigest(nativeCanonicalJson(payload));
+    payload["scope_digest"] = digest;
+    payload["measurement_kinds"] = {"active_probe_goodput", "active_probe_rtt"};
+    payload["action"] = "authorize";
+    payload["schema"] = "ndnsf-di-placement-probe-request-v1";
+    const auto wire = nativeCanonicalJson(payload);
+    ndn_service_framework::RequestMessage request;
+    request.setTargetProvider(m_repo);
+    ndn::Buffer body(reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size());
+    request.setPayload(body, body.size());
+    auto once = std::make_shared<std::atomic<bool>>(false);
+    const auto weak = weak_from_this();
+    auto timeout = [weak, once](const ndn::Name&) {
+      if (once->exchange(true)) return;
+      if (auto self = weak.lock()) self->retry("grant_unavailable");
+    };
+    auto response = [weak, once, owner = m_user, digest, deadline](const auto& reply) {
+      if (once->exchange(true)) return;
+      if (auto user = owner.lock()) {
+        user->postToIo([weak, digest, deadline, reply] {
+          if (auto self = weak.lock()) {
+            try {
+              self->measure(reply, digest, deadline);
+            }
+            catch (const std::exception&) {
+              self->retry("invalid_grant");
+            }
+          }
+        });
+      }
+    };
+    if (user->RequestServiceTargeted(m_repo, m_service, std::move(request), BUDGET_MS,
+                                     timeout, response).empty())
+      timeout(ndn::Name());
+  }
+
+  void
+  measure(const ndn_service_framework::ResponseMessage& response, const std::string& digest,
+          Clock::time_point deadline)
+  {
+    auto provider = m_provider.lock();
+    if (!provider) return;
+    const auto& wire = response.getPayload();
+    if (!response.getStatus() || wire.empty() || wire.size() > 512 ||
+        response.getWireDigest().empty() || response.getDataName().empty() ||
+        ndn::security::extractIdentityFromCertName(ndn::Name(response.getSignerCertificate())) !=
+          m_repo) {
+      retry("rejected");
+      return;
+    }
+    const auto ack = nativeParseJson(std::string(wire.begin(), wire.end()));
+    const auto epoch = readPlacementProbeString(ack, "boot_epoch");
+    if (ack.at("schema") != "ndnsf-di-placement-probe-scope-ack-v1" ||
+        ack.at("status") != "authorized" || ack.at("scope_digest") != digest ||
+        ack.at("provider") != m_repo.toUri() || ack.at("observer_provider") != m_observer.toUri() ||
+        epoch.empty() || Clock::now() >= deadline) {
+      retry("scope_mismatch");
+      return;
+    }
+    if (provider->hasPendingOfferOrExecution()) {
+      schedule(1000);
+      return;
+    }
+    const std::vector<ndn::Name> endpoints{m_observer, m_repo};
+    const std::vector<Edge> rtt{{m_observer, m_repo}};
+    const std::vector<Edge> train{{m_repo, m_observer}};
+    if (!provider->authorizeCandidatePeerObservationScope(
+          digest, endpoints, rtt, train, deadline, ndn_service_framework::NetworkProbeTrain::SHORT)) {
+      retry("scope_unavailable");
+      return;
+    }
+    provider->collectCandidatePeerObservations(
+      endpoints, rtt, train, digest, deadline, m_cancelled,
+      [weak = weak_from_this(), epoch](ServiceProvider::PeerProbeCollection rows) {
+        if (auto self = weak.lock()) self->finish(rows, epoch);
+      }, true, {{m_repo, epoch}});
+  }
+
+  void
+  finish(const ServiceProvider::PeerProbeCollection& rows, const std::string& epoch)
+  {
+    using Kind = ndn_service_framework::NetworkTelemetrySampleKind;
+    bool rtt = false, train = false;
+    for (const auto& sample : rows.observations) {
+      if (sample.peerBootEpoch != epoch || sample.peerName != m_repo ||
+          sample.providerName != m_observer || !sample.targetSignatureValidated)
+        continue;
+      rtt |= sample.kind == Kind::ActiveProbeRtt && sample.rttMs > 0;
+      train |= sample.kind == Kind::ActiveProbeGoodput && sample.probeComplete &&
+               sample.probeSignatureValid;
+      logRuntimeEvidence("NDNSF_DI_REPO_PROBE observer=" + m_observer.toUri() +
+        " repo=" + m_repo.toUri() + " boot=" + epoch + " observation=" +
+        nativeCanonicalJson(placementProbeObservationJson(sample, sample.lastUpdatedMs + 5000)));
+    }
+    if (!rtt || !train) {
+      retry("incomplete");
+      return;
+    }
+    m_backoff = 500;
+    schedule(4000);
+  }
+
+private:
+  boost::asio::steady_timer m_timer;
+  std::weak_ptr<ServiceProvider> m_provider;
+  std::weak_ptr<User> m_user;
+  ndn::Name m_observer;
+  ndn::Name m_repo;
+  ndn::Name m_service;
+  int m_backoff = 500;
+  std::shared_ptr<std::atomic<bool>> m_cancelled = std::make_shared<std::atomic<bool>>(false);
+};
+
+std::shared_ptr<NativeRepoPathProbe>
+startNativeRepoPathProbe(ndn::Face& face, const std::shared_ptr<ServiceProvider>& provider,
+                         const std::shared_ptr<ndn_service_framework::ServiceUser>& user,
+                         const ndn::Name& repo, const ndn::Name& service)
+{
+  auto probe = std::make_shared<NativeRepoPathProbe>(face, provider, user, repo, service);
+  probe->schedule(0);
+  return probe;
 }
 
 NativeServiceRegistration::NativeServiceRegistration(std::shared_ptr<State> state,

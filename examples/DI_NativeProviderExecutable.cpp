@@ -266,6 +266,7 @@ struct Options
   std::string kvHandoffConfigPath;
   bool checkKvHandoffConfig = false;
   std::string repoServiceName = "/NDNSF/DistributedRepo";
+  std::string repoProbeProvider;
   int repoFetchTimeoutMs = 30000;
   // This is the complete post-Selection material-fetch plus native-worker
   // budget.  Keep it separate from dependency/readiness/control budgets.
@@ -996,6 +997,9 @@ parseArgs(int argc, char** argv)
     }
     else if (arg == "--repo-service") {
       options.repoServiceName = readValue();
+    }
+    else if (arg == "--repo-probe-provider") {
+      options.repoProbeProvider = readValue();
     }
     else if (arg == "--repo-fetch-timeout-ms") {
       options.repoFetchTimeoutMs = parsePositiveInt(readValue(), "--repo-fetch-timeout-ms");
@@ -2520,7 +2524,17 @@ main(int argc, char** argv)
         {}, resourceConfig.limits.cpuMillicores, resourceConfig.limits.nicBytesPerSecond};
       nativeService.executionResourceProbe = resourceProbe;
       nativeService.executionDeviceSampler = std::move(executionDeviceSampler);
-      std::shared_ptr<ndn_service_framework::ServiceUser> handoffWriter;
+      std::shared_ptr<ndn_service_framework::ServiceUser> repoUser;
+      std::optional<ndn::security::Certificate> repoSigningCert;
+      if (kvHandoff || !options.repoProbeProvider.empty()) {
+        const auto signer = provider->getSigningCertificateName();
+        repoSigningCert = keyChain.getPib().getIdentity(providerIdentity)
+          .getKey(ndn::security::extractKeyNameFromCertName(signer)).getCertificate(signer);
+        repoUser = std::make_shared<ndn_service_framework::ServiceUser>(face,
+          ndn::Name(options.groupName),
+          tensorRecipient,
+          *repoSigningCert, controllerCert, options.trustSchema, keyChain);
+      }
       NativeWithdrawalOptionsV1 withdrawalOptions;
       bool withdrawProviderScope = false;
       std::chrono::milliseconds withdrawalSaveTimeout{120000};
@@ -2628,14 +2642,8 @@ main(int argc, char** argv)
             throw std::invalid_argument("KV Owner certificate does not match its unique identity and issuer trust pin");
           ownerIdentities.push_back(certificate->getIdentity());
         }
-        const auto signer = provider->getSigningCertificateName();
-        const auto signingCert = keyChain.getPib().getIdentity(providerIdentity)
-          .getKey(ndn::security::extractKeyNameFromCertName(signer)).getCertificate(signer);
-        handoffWriter = std::make_shared<ndn_service_framework::ServiceUser>(face,
-          ndn::Name(options.groupName),
-          tensorRecipient,
-          signingCert, controllerCert, options.trustSchema, keyChain);
-        contextTemplate.publication.storageWriter = handoffWriter;
+        const auto& signingCert = *repoSigningCert;
+        contextTemplate.publication.storageWriter = repoUser;
         contextTemplate.publication.signingCertificate = signingCert;
         contextTemplate.publication.workspace = policy.scratchRoot;
         contextTemplate.publication.repoNode = target.repoNode;
@@ -3888,9 +3896,9 @@ main(int argc, char** argv)
         // unobservable to everything else in the run - including the reads that must still succeed.
       });
       provider->fetchPermissionsFromController(controllerIdentity);
-      if (handoffWriter) {
-        handoffWriter->fetchPermissionsFromController(controllerIdentity);
-        handoffWriter->init();
+      if (repoUser) {
+        repoUser->fetchPermissionsFromController(controllerIdentity);
+        repoUser->init();
       }
       {
         std::ostringstream record;
@@ -3899,6 +3907,12 @@ main(int argc, char** argv)
         logRuntimeEvidence(record.str());
       }
       provider->init();
+      std::shared_ptr<ndnsf::di::NativeRepoPathProbe> repoProbe;
+      if (!options.repoProbeProvider.empty()) {
+        const auto service = ndn::Name(options.repoServiceName).append("PROBE");
+        repoProbe = ndnsf::di::startNativeRepoPathProbe(
+          face, provider, repoUser, ndn::Name(options.repoProbeProvider), service);
+      }
       logRuntimeEvidence("NDNSF_DI_NATIVE_PROVIDER_INIT_DONE");
       provider->setNdnsdMeta({{"runtimeStatus", "installing"}});
       provider->startNdnsdPeriodicPublish(10);
@@ -3927,6 +3941,7 @@ main(int argc, char** argv)
           return true;
         };
         provider->stopNdnsdPeriodicPublish();
+        repoProbe.reset();
         networkProbeRegistration.close();
         while (!provisioningDone->load(std::memory_order_acquire))
           pump(100);
