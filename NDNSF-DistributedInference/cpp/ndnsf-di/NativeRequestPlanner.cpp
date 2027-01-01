@@ -205,6 +205,33 @@ coalesceSharedTensorPartials(NativeExecutionPlan& plan)
   plan.validateSteps();
 }
 
+bool
+bindJointCudaDevice(NativeJointProviderProfile& profile, const NativeObservedProviderOfferV3& offer,
+                    const std::string& backend)
+{
+  if (!isCudaBackend(backend) ||
+      std::find(offer.backends.begin(), offer.backends.end(), backend) == offer.backends.end())
+    return false;
+  constexpr std::uint64_t MIB = 1ULL << 20;
+  const NativeDeviceResourceObservationV3* best = nullptr;
+  for (const auto& res : offer.resources) {
+    if (res.device.rfind("cuda:", 0) != 0 || !res.freeMemoryMb ||
+        res.freeMemoryMb > res.totalMemoryMb || res.totalMemoryMb > UINT64_MAX / MIB ||
+        std::find(offer.devices.begin(), offer.devices.end(), res.device) == offer.devices.end())
+      continue;
+    if (!best || res.freeMemoryMb > best->freeMemoryMb)
+      best = &res;
+  }
+  if (!best)
+    return false;
+  profile.backend = backend;
+  profile.deviceId = best->device;
+  profile.deviceMemoryBytes = best->freeMemoryMb * MIB;
+  profile.totalDeviceMemoryBytes = best->totalMemoryMb * MIB;
+  profile.roleCpuMillicores = roleCpuMillicores(backend, 1);
+  return true;
+}
+
 } // namespace detail
 
 // Only this translation unit can construct the process-local scope snapshot.
@@ -2031,7 +2058,8 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
   const std::string preferredBackend = isGgufFolder && !model.adapter.backends.empty()
     ? model.adapter.backends.front()
     : std::string("onnxruntime-cpu");
-  const bool catalogAllowsCuda = !isGgufFolder &&
+  const std::string cudaBackend = isGgufFolder ? preferredBackend : "onnxruntime-cuda";
+  const bool catalogAllowsCuda = isGgufFolder ? detail::isCudaBackend(preferredBackend) :
     std::any_of(model.adapter.backends.begin(), model.adapter.backends.end(),
       [](const std::string& b) { return b == "onnxruntime" || b == "onnxruntime-cuda"; });
   std::map<std::string, const NativeObservedProviderOfferV3*> offerByProvider;
@@ -2057,31 +2085,13 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
     const auto& obs = *admitted->second;
     profile.cpuMillicores = detail::advertisedCpuMillicores(row).value_or(0);
     const auto* calibration = runtime.placementCalibration.get();
-    bool useCuda = false;
-    std::string selectedDevice = "cpu";
-    std::uint64_t bestFreeMb = 0;
-    std::uint64_t bestTotalMb = 0;
-    if (catalogAllowsCuda &&
-        (runtime.sampling || (calibration && calibration->supportsBackend("onnxruntime-cuda"))) &&
-        std::find(obs.backends.begin(), obs.backends.end(), "onnxruntime-cuda") !=
-          obs.backends.end()) {
-      for (const auto& res : obs.resources) {
-        if (res.device.rfind("cuda:", 0) == 0 && res.freeMemoryMb > 0 &&
-            res.totalMemoryMb >= res.freeMemoryMb && res.freeMemoryMb > bestFreeMb) {
-          useCuda = true;
-          selectedDevice = res.device;
-          bestFreeMb = res.freeMemoryMb;
-          bestTotalMb = res.totalMemoryMb;
-        }
-      }
-    }
+    const bool useCuda = catalogAllowsCuda &&
+      (runtime.sampling || (calibration && calibration->supportsBackend(cudaBackend))) &&
+      detail::bindJointCudaDevice(profile, obs, cudaBackend);
+    if (isGgufFolder && catalogAllowsCuda && !useCuda)
+      continue;
     std::uint32_t threads = obs.onnxCpuThreads;
     if (useCuda) {
-      profile.backend = "onnxruntime-cuda";
-      profile.deviceId = selectedDevice;
-      profile.deviceMemoryBytes = bestFreeMb * 1048576ULL;
-      profile.totalDeviceMemoryBytes = bestTotalMb * 1048576ULL;
-      profile.roleCpuMillicores = detail::roleCpuMillicores("onnxruntime-cuda", 1);
       threads = 1;
     }
     else {
@@ -2134,9 +2144,7 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
     }
     // Calibration v2 / hetero-v1 supplies three-state preparation and per-layer compute.
     if (calibration) {
-      const auto* timing = useCuda
-        ? calibration->timingFor("onnxruntime-cuda", 1, 1)
-        : calibration->timingFor(preferredBackend, 1, threads);
+      const auto* timing = calibration->timingFor(profile.backend, 1, threads);
       if (timing) {
         if (!profile.cpuMillicores) continue;
         const double scale = useCuda ? 1.0 : detail::effectiveCpuQuotaScale(
@@ -2170,9 +2178,7 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
             " decode_ms_per_layer=" + std::to_string(profile.decodeMsPerLayer));
         }
         for (std::uint64_t d = 2; d <= 4; ++d) {
-          const auto* degTiming = useCuda
-            ? calibration->timingFor("onnxruntime-cuda", d, 1)
-            : calibration->timingFor(preferredBackend, d, threads);
+          const auto* degTiming = calibration->timingFor(profile.backend, d, threads);
           if (degTiming) {
             if (useCuda) ++cudaPeersByDegree[d];
             else ++cpuPeersByDegree[d];
@@ -2225,9 +2231,9 @@ buildJointSplitPlacementRequest(const NativeRequestRuntime& runtime,
         if (useCuda) {
           if (!(tier == detail::RoleResidencyTier::COLD && devArr.empty()) &&
               (devArr.size() != 1 || !devArr.at(0).is_string() ||
-               devArr.at(0).get<std::string>() != selectedDevice))
+               devArr.at(0).get<std::string>() != profile.deviceId))
             continue;
-          if (backend != "onnxruntime" && backend != "onnxruntime-cuda")
+          if (backend != profile.backend && (isGgufFolder || backend != "onnxruntime"))
             continue;
         }
         else {
@@ -2405,8 +2411,17 @@ NativePlannedRequest planNativeRequestImpl(
   const bool ggufGeneration = model.descriptor.modelFormat == "gguf" &&
     (model.descriptor.adapterId == "deepseek-v41" ||
      model.descriptor.adapterId == GGUF_FOLDER_ADAPTER);
-  if (ggufGeneration && (!options.generation || !options.generation->enabled || !options.stream)) {
-    throw std::invalid_argument("DI_GGUF_REQUIRES_STREAMING_GENERATION");
+  if (ggufGeneration && (!options.generation || !options.generation->enabled))
+    throw std::invalid_argument("DI_GGUF_REQUIRES_GENERATION");
+  if (options.generation) {
+    const auto& generation = *options.generation;
+    const bool finalOnly = runtime.contract.generationMode == "TOKEN_FINAL";
+    if (!generation.enabled || generation.mode != runtime.contract.generationMode ||
+        (finalOnly ? (!closure.invocationV3 || options.stream || options.outputMode != "FULL" ||
+                      !generation.committedPrefixTokenIds.empty() || options.conversation ||
+                      conversationTurn)
+                   : (closure.invocationV3 || !options.stream || generation.mode != "TOKEN_STREAMING")))
+      throw std::invalid_argument("generation mode differs from request delivery");
   }
   // The prepared model owns the token, position and context contract. Check
   // it before the Planner admits any offers or allocates a grant.
@@ -3545,13 +3560,6 @@ NativePlannedRequest planNativeRequestImpl(
     }
     auto generationContract = options.generation;
     if (generationContract) {
-      const bool finalOnly = runtime.contract.generationMode == "TOKEN_FINAL";
-      if (!generationContract->enabled ||
-          generationContract->mode != runtime.contract.generationMode ||
-          (finalOnly ? (!closure.invocationV3 || options.stream || options.outputMode != "FULL" ||
-                        !generationContract->committedPrefixTokenIds.empty() || conversationTurn)
-                     : (!options.stream || generationContract->mode != "TOKEN_STREAMING")))
-        throw std::invalid_argument("generation mode differs from request delivery");
       if (selectedProvidersSupportCapability(proposal, offers,
                                               NATIVE_SHARED_TP_PARTIAL_CAPABILITY_V1)) {
         if (selectedProvidersSupportCapability(proposal, offers,

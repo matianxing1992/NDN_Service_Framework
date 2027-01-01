@@ -365,6 +365,10 @@ validateNativeProviderExecutionBinding(
   const std::string& expectedPlanDigest,
   ExecutionAttemptAuthority& authority);
 
+/** Compare inline TOKEN_FINAL options with the authenticated role projection. */
+bool
+matchesFinalGeneration(const std::string& wire, const NativeSelectionProjectionV3& projection);
+
 std::optional<std::string>
 validateNativeProviderRuntimeReadiness(
   const ExecutionEvidence& evidence,

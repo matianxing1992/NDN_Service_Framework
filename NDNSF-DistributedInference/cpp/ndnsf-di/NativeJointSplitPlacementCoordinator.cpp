@@ -86,9 +86,9 @@ NativeJointLayerResourceProfile::mayFitRole(const NativeJointProviderProfile& p)
       !p.hostMemoryBytes || !p.stagingBytes ||
       !(p.prefillMsPerLayer > 0) || !(p.decodeMsPerLayer > 0))
     return false;
-  const bool isCuda = p.backend == "onnxruntime-cuda";
+  const bool isCuda = detail::isCudaBackend(p.backend);
   if (isCuda) {
-    if (p.deviceId.empty() || p.deviceId == "cpu" || p.deviceMemoryBytes == 0 ||
+    if (p.deviceId.rfind("cuda:", 0) != 0 || p.deviceMemoryBytes == 0 ||
         p.totalDeviceMemoryBytes < p.deviceMemoryBytes)
       return false;
   }
@@ -101,7 +101,8 @@ NativeJointLayerResourceProfile::mayFitRole(const NativeJointProviderProfile& p)
   // Even a fractional tensor rank stages the source. Zero consumed weights
   // give a lower bound without assuming a cut, rank ratio or endpoint role.
   const auto minimumPeak = pipelineMemory ? runtimeFixedDeviceBytes : runtimePeakBytes;
-  const auto floor = detail::roleMaxAssembledBytes(0, minimumPeak, assemblyLimitBytes);
+  const auto floor = pipelineMemory && !assemblyLimitBytes ? 0 :
+    detail::roleMaxAssembledBytes(0, minimumPeak, assemblyLimitBytes);
   return p.stagingBytes >= floor && p.hostMemoryBytes >= sourceLimitBytes &&
          p.hostMemoryBytes - sourceLimitBytes >= floor;
 }
@@ -561,7 +562,7 @@ struct Solver
           detail::roleMaxAssembledBytes(consumed, peak, layerProfile.assemblyLimitBytes);
       }
       const auto material = checkedAdd(source, assembled, "joint rank host bytes");
-      const bool isCuda = profile.backend == "onnxruntime-cuda";
+      const bool isCuda = detail::isCudaBackend(profile.backend);
       constexpr auto mib = 1ULL << 20;
       const auto peakMiB = peak / mib + (peak % mib != 0);
       if (exact && peakMiB > std::numeric_limits<std::uint64_t>::max() / mib)
@@ -570,7 +571,9 @@ struct Solver
         const auto vramBytes = exact ? peakMiB * mib : layerProfile.deviceBytes(
           layers, static_cast<std::uint64_t>(std::ceil(contextTokens)),
           isFirst, isLast, fraction);
-        if (vramBytes > profile.deviceMemoryBytes || vramBytes > profile.totalDeviceMemoryBytes)
+        if (profile.deviceId.rfind("cuda:", 0) != 0 || !profile.deviceMemoryBytes ||
+            profile.deviceMemoryBytes > profile.totalDeviceMemoryBytes ||
+            vramBytes > profile.deviceMemoryBytes)
           return false;
       }
       // Match detail::roleHostMemoryCharge: CUDA runtime memory lives in VRAM,

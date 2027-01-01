@@ -512,25 +512,6 @@ decodeInlineBytes(const std::string& encoded)
 }
 
 bool
-matchesFinalGeneration(const std::string& wire, const NativeSelectionProjectionV3& projection)
-{
-  const auto root = parseNativeRequestEnvelope(wire);
-  if (!root || root->at("task").value("generation_mode", "") != "TOKEN_FINAL" ||
-      root->value("options_transport", "INLINE") != "INLINE" ||
-      projection.conversationTurnBinding || projection.attempt != 1)
-    return false;
-  const auto& generation = projection.generationContract;
-  const auto bytes = decodeInlineBytes(root->at("options_payload_b64").get<std::string>());
-  const auto options = nativeParseJson(std::string(bytes.begin(), bytes.end()));
-  if (options.value("generationId", "") != generation.generationId)
-    return false;
-  auto expected = nativeGenerationFromOptions(
-    {bytes.begin(), bytes.end()}, generation.generationId);
-  expected.streamingOperationStride = generation.streamingOperationStride;
-  return nativeGenerationJson(expected) == nativeGenerationJson(generation);
-}
-
-bool
 nativeGenerationIdMatchesStreamOptions(
   const std::string& generationId,
   const ndn_service_framework::StreamGenerationId& expected)
@@ -1974,6 +1955,37 @@ executeLocalPlanAndFinalPayload(NativeProviderHandlerState& state,
 }
 
 } // namespace
+
+bool
+matchesFinalGeneration(const std::string& wire, const NativeSelectionProjectionV3& projection)
+{
+  const auto root = parseNativeRequestEnvelope(wire);
+  if (!root || root->at("task").value("generation_mode", "") != "TOKEN_FINAL" ||
+      root->value("options_transport", "INLINE") != "INLINE" ||
+      projection.conversationTurnBinding || projection.attempt != 1)
+    return false;
+  const auto& generation = projection.generationContract;
+  const auto bytes = decodeInlineBytes(root->at("options_payload_b64").get<std::string>());
+  const auto options = nativeParseJson(std::string(bytes.begin(), bytes.end()));
+  if (options.value("generationId", "") != generation.generationId)
+    return false;
+  const bool gguf = !projection.assemblyContract().ggufMaterialIndexDigest.empty();
+  auto expected = nativeGenerationFromOptions(
+    {bytes.begin(), bytes.end()}, generation.generationId, gguf);
+  if (gguf) {
+    // The prepared catalog owns one state pair per stage. Check this role's
+    // ports against the cut before comparing the caller-owned options.
+    if (generation.stateInputNames.size() != projection.plan.roles.size() ||
+        generation.stateOutputNames.size() != projection.plan.roles.size())
+      return false;
+    localGenerationStateNames(projection);
+    expected.stateInputNames = generation.stateInputNames;
+    expected.stateOutputNames = generation.stateOutputNames;
+    expected.stateSuccessorMap = generation.stateSuccessorMap;
+  }
+  expected.streamingOperationStride = generation.streamingOperationStride;
+  return nativeGenerationJson(expected) == nativeGenerationJson(generation);
+}
 
 NativeProviderTimeoutBudget
 nativeProviderTimeoutBudget(const NativeProviderHandlerConfig& config)

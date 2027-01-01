@@ -157,6 +157,18 @@ std::map<std::string, NativeRoleResourceRequirement>
 resourceProfilesFromCatalog(const NativeJson& split, const std::vector<std::string>& roles,
                             const std::vector<std::string>& allowedBackends);
 
+std::uint64_t
+scaleUp(std::uint64_t value, std::uint64_t num, std::uint64_t den);
+
+NativeRoleResourceRequirement
+ggufStageResources(NativeRoleResourceRequirement resources, std::uint64_t span,
+                   std::uint64_t layers)
+{
+  if (resources.weightBytes)
+    resources.weightBytes = scaleUp(*resources.weightBytes, span, layers);
+  return resources;
+}
+
 /** Adaptive whole-model GGUF folder splitter supporting SINGLE and dynamic PP-2. */
 class AdaptiveGgufFolderSplitStrategy final : public CooperativeModelSplitStrategy
 {
@@ -287,11 +299,7 @@ public:
       std::map<std::string, NativeRoleResourceRequirement> stageResourceMap;
       for (std::size_t i = 0; i < 2; ++i) {
         const std::uint64_t span = ranges[i].second - ranges[i].first;
-        auto req = baseResources;
-        if (req.weightBytes && *req.weightBytes > 0) {
-          req.weightBytes = std::max<std::uint64_t>(
-            1, (*req.weightBytes * span + m_totalLayers - 1) / m_totalLayers);
-        }
+        auto req = ggufStageResources(baseResources, span, m_totalLayers);
         auto reqJson = baseResourceJson;
         if (reqJson.is_object() && reqJson.contains("weight_bytes") &&
             req.weightBytes && *req.weightBytes > 0)
@@ -1196,6 +1204,13 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       result.jointLayerProfile = ggufProfile->toJointProfile();
       result.jointLayerProfile.sourceLimitBytes = result.model.canonicalSourceBytes;
       result.jointLayerProfile.assemblyLimitBytes = 0;
+      result.jointLayerProfile.pipelineMemory =
+        [baseResources, totalLayers](std::uint64_t begin, std::uint64_t end) {
+          // The runner reads the original folder. There is no assembled graph.
+          const auto stage = ggufStageResources(baseResources, end - begin, totalLayers);
+          return NativeJointLayerResourceProfile::PipelineMemory{
+            0, stage.estimatedPeakGpuMemoryBytes().value()};
+        };
       result.jointLayerProfile.runtimePeakBytes =
         baseResources.estimatedPeakGpuMemoryBytes().value();
       result.dynamicLayoutMaterializer =
@@ -1208,7 +1223,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     result.preparation = std::shared_ptr<const NativeCanonicalPreparationCatalog>(
       new const NativeCanonicalPreparationCatalog(result.model, layout.candidate.candidateDigest,
         layout.roles, std::move(layout.recipeDigest),
-        root.at("max_payload_bytes").get<std::size_t>()));
+        root.at("max_payload_bytes").get<std::size_t>(), result.dynamicLayoutMaterializer));
     if (!splitter)
       splitter = std::make_shared<PreparedGgufPipelineSplit>(layout.candidate);
     result.cooperativeSplitter = splitter;

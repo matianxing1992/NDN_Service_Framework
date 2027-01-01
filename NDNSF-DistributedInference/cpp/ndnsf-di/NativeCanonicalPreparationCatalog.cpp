@@ -7,6 +7,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <limits>
 
@@ -18,6 +19,7 @@ struct NativeCanonicalPreparationCatalog::State
     std::string candidateDigest;
     std::vector<NativeSelectionRoleV3> roles;
     std::string recipeDigest;
+    DynamicLayoutMaterializer materialize;
   };
 
   struct Record {
@@ -46,9 +48,24 @@ struct NativeCanonicalPreparationCatalog::State
       control.requireActive();
       if (!localPipeline)
         return requireOnnx().prepare(model, candidate, control);
-      if (candidate.candidateDigest != localPipeline->candidateDigest)
-        throw std::invalid_argument("DI_GGUF_PIPELINE_CATALOG_CANDIDATE_MISMATCH");
-      return localPipeline->roles;
+      if (candidate.candidateDigest == localPipeline->candidateDigest)
+        return localPipeline->roles;
+
+      // Only the adaptive folder catalog can authorize a new two-stage cut. Rebuild
+      // it from the layer assignment, even if its materialization has left the cache.
+      const auto& stages = candidate.executionPlan.roles;
+      if (localPipeline->materialize && stages.size() == 2) {
+        const auto cut = std::count_if(candidate.nodeRoles.begin(), candidate.nodeRoles.end(),
+          [&](const auto& node) { return node.second == stages.front(); });
+        NativeDynamicLayoutRequest request;
+        request.layout = {{"schema", "ndnsf-di-joint-layout-v1"},
+                          {"stage_layers", {{0, cut}, {cut, model.graph.nodes.size()}}},
+                          {"tensor_degrees", {1, 1}}};
+        auto layout = localPipeline->materialize(request, control);
+        if (layout && layout->candidate.candidateDigest == candidate.candidateDigest)
+          return std::move(layout->roles);
+      }
+      throw std::invalid_argument("DI_GGUF_PIPELINE_CATALOG_CANDIDATE_MISMATCH");
     }
   };
   mutable std::map<std::string, Record> records;
@@ -242,7 +259,8 @@ NativeCanonicalPreparationCatalog::NativeCanonicalPreparationCatalog(
 
 NativeCanonicalPreparationCatalog::NativeCanonicalPreparationCatalog(
   NativeInspectedModel model, std::string candidateDigest,
-  std::vector<NativeSelectionRoleV3> roles, std::string recipeDigest, std::size_t maxPayloadBytes)
+  std::vector<NativeSelectionRoleV3> roles, std::string recipeDigest, std::size_t maxPayloadBytes,
+  DynamicLayoutMaterializer materialize)
 {
   model.validate();
   auto state = std::make_shared<State>();
@@ -256,7 +274,8 @@ NativeCanonicalPreparationCatalog::NativeCanonicalPreparationCatalog(
   state->records.emplace(key, State::Record{
     std::make_shared<const NativeInspectedModel>(std::move(model)), {}, {}, {}, {},
     maxPayloadBytes, NativeStateContractBinding::DECLARED,
-    State::LocalPipeline{std::move(candidateDigest), std::move(roles), std::move(recipeDigest)}});
+    State::LocalPipeline{std::move(candidateDigest), std::move(roles), std::move(recipeDigest),
+                         std::move(materialize)}});
   m_state = std::move(state);
 }
 
@@ -526,11 +545,23 @@ NativeCanonicalPreparationCatalog::makePreparation(
       control.requireActive();
       const auto& record = state->find(model);
       if (record.localPipeline) {
-        if (candidate.candidateDigest != record.localPipeline->candidateDigest)
-          throw std::invalid_argument("DI_GGUF_PIPELINE_CATALOG_CANDIDATE_MISMATCH");
         NativeArtifactBinding binding;
         binding.manifestDigest = record.model->modelManifestDigest;
         binding.recipeDigest = record.localPipeline->recipeDigest;
+        if (candidate.candidateDigest != record.localPipeline->candidateDigest) {
+          auto prepared = record.prepareRoles(model, candidate, control);
+          for (auto& expected : prepared) {
+            const auto selected = std::find_if(roles.begin(), roles.end(),
+              [&](const auto& role) { return role.role == expected.role; });
+            if (selected == roles.end())
+              throw std::invalid_argument("DI_GGUF_PIPELINE_CATALOG_CANDIDATE_MISMATCH");
+            // Device assignment is the only part supplied by placement.
+            expected.deviceSet = selected->deviceSet;
+            if (!nativeSelectionRoleContractsEqualV3(expected, *selected))
+              throw std::invalid_argument("DI_GGUF_PIPELINE_CATALOG_CANDIDATE_MISMATCH");
+          }
+          binding.recipeDigest = prepared.at(0).recipeDigest;
+        }
         binding.artifactPrefetchRequired = false;
         binding.modelObjectKeyIndex = modelObjectKeyIndex;
         const auto& source = modelObjectKeyIndex ? modelObjectKeyIndex->ggufFolderIndexName :

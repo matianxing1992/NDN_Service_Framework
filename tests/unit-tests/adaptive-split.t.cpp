@@ -4,11 +4,14 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeJointSplitPlacementCoordinator.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeOfferAdmission.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderHandler.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/random-feasible.hpp"
@@ -2107,7 +2110,9 @@ BOOST_AUTO_TEST_CASE(AdaptiveGgufFolderDynamicSingleAndPp2AndCoordinator)
   model.adapter.graphSchemaDigest = model.adapter.splitSchemaDigest = model.semanticsDigest;
   model.adapter.stateSchemaDigest = model.semanticsDigest;
 
-  const NativeRoleResourceRequirement resource{{GGUF_FOLDER_CPU_BACKEND}, 8, 0, 0, 0, 0, 1.0};
+  constexpr std::uint64_t MIB = 1ULL << 20;
+  const NativeRoleResourceRequirement resource{
+    {GGUF_FOLDER_CPU_BACKEND}, 8 * MIB, 0, 0, 0, 0, 1.0};
   const std::string baseRole = "/LLM/GGUF/Stage/0";
   const NativeJson catalogJson{
     {"schema", "ndnsf-di-native-request-catalog-v1"},
@@ -2153,6 +2158,84 @@ BOOST_AUTO_TEST_CASE(AdaptiveGgufFolderDynamicSingleAndPp2AndCoordinator)
   BOOST_CHECK(tmpl->ggufGeneration() != nullptr);
 
   const auto reqControl = requestControl();
+  // Exercise delivery before ACK admission. This toy request has no grant client.
+  std::ifstream offers(ndnsf::test::testFixturePath("spec182/signed-offer-oracle.json"));
+  BOOST_REQUIRE(offers);
+  const auto offer = NativeJson::parse(offers);
+  NativeOfferAdmission admission(offer.at("policy").dump(),
+    {{offer.at("key_id").get<std::string>(), offer.at("public_pem").get<std::string>()}},
+    offer.at("candidate").get<std::string>());
+  NativeRequestRuntime runtime;
+  runtime.contract = {"/inference", model.adapter.tasks.front(), model.adapterId,
+    model.adapter.descriptorDigest(), nativePlanningDigest("composition"),
+    nativePlanningDigest("task"), "TOKEN_FINAL", manifest.at("tokenizerDigest").get<std::string>()};
+  runtime.planningCache = loaded.planningCache;
+  const auto preparation = loaded.preparation->makePreparation({}, "/inference");
+  const auto inspected = loaded.preparation->modelRefFor(model);
+  NativePreSplitFirstPlacement placement;
+  ndn_service_framework::CollaborationAckClosure closure;
+  closure.invocationV3 = true;
+  closure.requestId = ndn::Name(reqControl.requestId);
+  closure.digest = nativePlanningDigest("fixture-ack");
+  NamedTensor ids;
+  ids.name = "input_ids";
+  ids.elementType = TensorElementType::Int64;
+  ids.shape = {1, 2};
+  ids.payload.resize(2 * sizeof(std::int64_t));
+  NativeApplicationInput app;
+  app.taskName = runtime.contract.taskName;
+  app.inputSchemaDigest = model.adapter.inputSchemaDigest;
+  app.optionsSchemaDigest = model.adapter.optionsSchemaDigest;
+  app.payload = encodeTensorBundle({std::move(ids)});
+  const auto json = nativeCanonicalJson(NativeJson{
+    {"useCache", true}, {"outputMode", "FULL"}, {"maxNewTokens", 2},
+    {"generationId", std::string(32, 'a')},
+    {"tokenizerDigest", runtime.contract.tokenizerDigest}, {"eosTokenIds", {1}}});
+  app.options.assign(json.begin(), json.end());
+  constexpr std::uint64_t DEADLINE_MS = 2000000000000ULL;
+  const auto encoded = encodeNativeRequestEnvelope(model, app, runtime.contract,
+    reqControl.requestId, reqControl.attempt, DEADLINE_MS);
+  NativeRequestOptions final;
+  final.generation = nativeGenerationFromOptions(app.options, std::string(32, 'a'), true);
+  BOOST_REQUIRE_EQUAL(final.generation->mode, "TOKEN_FINAL");
+  const auto check = [&](const NativeRequestOptions& options, const std::string& reason) {
+    BOOST_CHECK_EXCEPTION(planNativeRequestCooperative(runtime, options, *inspected, encoded,
+      *loaded.cooperativeSplitter, placement, *preparation, admission, closure, reqControl,
+      DEADLINE_MS, nullptr), std::invalid_argument,
+      [&](const auto& e) {
+        BOOST_TEST_MESSAGE("Expected " << reason << ", got " << e.what());
+        return std::string(e.what()).find(reason) != std::string::npos;
+      });
+  };
+  const std::string mismatch = "generation mode differs from request delivery";
+  check(final, "native request runtime/ACK binding is incomplete");
+  closure.invocationV3 = false;
+  check(final, mismatch);
+  closure.invocationV3 = true;
+  auto bad = final;
+  bad.stream.emplace();
+  bad.stream->allowReplacement = true;
+  check(bad, mismatch);
+  bad = final;
+  bad.conversation.emplace();
+  check(bad, mismatch);
+  bad = final;
+  bad.outputMode = "TOKEN_STREAMING";
+  check(bad, mismatch);
+  bad = final;
+  bad.generation->committedPrefixTokenIds = {2};
+  check(bad, mismatch);
+  bad = final;
+  bad.generation->tokenizerDigest = nativePlanningDigest("wrong-tokenizer");
+  check(bad, "request tokenizer differs from the frozen decoder");
+  bad = final;
+  bad.generation->stateInputNames = {"foreign"};
+  check(bad, "DI_GGUF_GENERATION_STATE_FROM_CATALOG");
+  bad = final;
+  bad.generation->maxGeneratedTokens = 63;
+  check(bad, "prefill plus generation budget exceeds the frozen context limit");
+  check({}, "DI_GGUF_REQUIRES_GENERATION");
+
   const auto singleRes = loaded.dynamicLayoutMaterializer(
     {jointLayout({{0, 8}}, {1}, {NativeJson::array()}), 2}, reqControl);
   BOOST_REQUIRE(singleRes);
@@ -2185,6 +2268,94 @@ BOOST_AUTO_TEST_CASE(AdaptiveGgufFolderDynamicSingleAndPp2AndCoordinator)
   BOOST_CHECK_NO_THROW(
     NativeRequestPreparation::validateRoles(loaded.model, pp53Res->candidate, pp53Res->roles));
 
+  // An ACK-selected cut must survive the same artifact port as the original whole model.
+  const auto bind = [&](const NativeRequestCatalog& catalog,
+                        const NativeDynamicLayoutResult& layout) {
+    const auto& source = catalog.model;
+    NativeRolePlacementProposalV3 proposal;
+    proposal.context.requestId = reqControl.requestId;
+    proposal.context.attempt = reqControl.attempt;
+    proposal.context.modelDigest = source.descriptor.intentDigest();
+    proposal.context.graphDigest = source.graph.graphDigest;
+    proposal.context.serviceName = "/inference";
+    proposal.context.deadlineMs = DEADLINE_MS;
+    proposal.ackClosedDigest = closure.digest;
+    proposal.strategy = placement.identity();
+    proposal.roles = layout.roles;
+    for (auto& role : proposal.roles) {
+      if (role.backend == GGUF_STRATA_CUDA_BACKEND)
+        role.deviceSet = {"cuda:0"};
+      const auto provider = "/test/p" + std::to_string(role.layerBegin);
+      proposal.providerByRole.emplace(role.selectedRole, provider);
+      proposal.offerDigestByProvider.emplace(provider, nativePlanningDigest(provider));
+    }
+    const auto port = catalog.preparation->makePreparation({}, "/inference");
+    return port->ensureArtifacts(source, layout.candidate, proposal, reqControl);
+  };
+  for (const auto* layout : {&*singleRes, &*pp35Res, &*pp53Res}) {
+    const auto binding = bind(loaded, *layout);
+    BOOST_CHECK_EQUAL(binding.recipeDigest, layout->roles.front().recipeDigest);
+    const auto roles = preparation->prepareRoles(*inspected, layout->candidate, reqControl);
+    BOOST_REQUIRE_EQUAL(roles.size(), layout->roles.size());
+    for (const auto& role : roles) {
+      BOOST_CHECK_EQUAL(binding.artifactDigestByRole.at(role.selectedRole), role.artifactDigest);
+      BOOST_CHECK_EQUAL(binding.sourceByRole.at(role.selectedRole), inspected->canonicalSourceName);
+    }
+  }
+  auto stale = *pp35Res;
+  stale.candidate.candidateDigest = pp53Res->candidate.candidateDigest;
+  BOOST_CHECK_THROW(bind(loaded, stale), std::exception);
+  stale = *pp35Res;
+  stale.roles.front().recipeDigest = singleRes->roles.front().recipeDigest;
+  BOOST_CHECK_THROW(bind(loaded, stale), std::exception);
+
+  auto cudaJson = catalogJson;
+  auto cudaModel = model;
+  cudaModel.adapter.abi = GGUF_STRATA_WHOLE_ABI;
+  cudaModel.adapter.backends = {GGUF_STRATA_CUDA_BACKEND};
+  auto cudaResource = resource;
+  cudaResource.backends = cudaModel.adapter.backends;
+  cudaJson["model"] = nativeParseJson(cudaModel.canonicalJson());
+  cudaJson["splitter"]["resources_by_role"][baseRole] =
+    nativeParseJson(cudaResource.canonicalJson());
+  cudaJson["recipe"]["backend_abi"] = GGUF_STRATA_WHOLE_ABI;
+  const auto cuda = NativeRequestCatalog::load(nativeCanonicalJson(cudaJson), {}, control);
+  const auto cudaCut = cuda.dynamicLayoutMaterializer(
+    {jointLayout({{0, 3}, {3, 8}}, {1, 1}, {NativeJson::array(), NativeJson::array()}), 2},
+    reqControl);
+  BOOST_REQUIRE(cudaCut);
+  const auto cudaBinding = bind(cuda, *cudaCut);
+  BOOST_CHECK_EQUAL(cudaBinding.recipeDigest, cudaCut->roles.front().recipeDigest);
+  BOOST_CHECK_NE(cudaBinding.recipeDigest, pp35Res->roles.front().recipeDigest);
+  BOOST_CHECK_THROW(bind(cuda, *pp35Res), std::exception);
+
+  const std::string wire(encoded.wire.begin(), encoded.wire.end());
+  for (const auto* layout : {&*singleRes, &*pp35Res, &*pp53Res}) {
+    NativeSelectionProjectionV3 projection;
+    projection.attempt = 1;
+    projection.plan = layout->candidate.executionPlan;
+    auto& generation = projection.generationContract;
+    generation = *final.generation;
+    for (const auto& role : layout->roles) {
+      const auto key = std::to_string(role.layerBegin);
+      generation.stateInputNames.push_back("gguf_state_in." + key);
+      generation.stateOutputNames.push_back("gguf_state_out." + key);
+      if (!generation.stateSuccessorMap.empty())
+        generation.stateSuccessorMap += ',';
+      generation.stateSuccessorMap += generation.stateInputNames.back() + "=" +
+                                      generation.stateOutputNames.back();
+    }
+    for (const auto& role : layout->roles) {
+      projection.assembly = role;
+      BOOST_CHECK(matchesFinalGeneration(wire, projection));
+      ++generation.maxGeneratedTokens;
+      BOOST_CHECK(!matchesFinalGeneration(wire, projection));
+      --generation.maxGeneratedTokens;
+      ++projection.assembly.layerBegin;
+      BOOST_CHECK_THROW(matchesFinalGeneration(wire, projection), std::invalid_argument);
+    }
+  }
+
   // Unsupported PP-3 and TP-2 return nullopt cleanly.
   BOOST_CHECK(!loaded.dynamicLayoutMaterializer(
     {jointLayout({{0, 2}, {2, 5}, {5, 8}}, {1, 1, 1},
@@ -2192,11 +2363,71 @@ BOOST_AUTO_TEST_CASE(AdaptiveGgufFolderDynamicSingleAndPp2AndCoordinator)
   BOOST_CHECK(!loaded.dynamicLayoutMaterializer(
     {jointLayout({{0, 8}}, {2}, {NativeJson::array({1, 1})}), 2}, reqControl));
 
-  // Coordinator decisions restricted to SINGLE + PP-2 skeletons (matching GGUF_FOLDER).
   NativeJointSplitPlacementCoordinator coordinator(2, 2);
+  // Keep the catalog's source and assembly limits in the sampling path.
+  auto gpu = samplingToy();
+  gpu.providers.resize(2);
+  gpu.layerProfile = loaded.jointLayerProfile;
+  NativeObservedProviderOfferV3 offerGpu;
+  offerGpu.backends = {GGUF_STRATA_CUDA_BACKEND};
+  offerGpu.devices = {"cuda:0"};
+  NativeDeviceResourceObservationV3 device;
+  device.device = "cuda:0";
+  device.totalMemoryMb = device.freeMemoryMb = 5;
+  for (auto& p : gpu.providers) {
+    offerGpu.resources.clear();
+    BOOST_CHECK(!detail::bindJointCudaDevice(p, offerGpu, GGUF_STRATA_CUDA_BACKEND));
+    offerGpu.resources.push_back(device);
+    BOOST_CHECK(!detail::bindJointCudaDevice(p, offerGpu, "onnxruntime-cuda"));
+    BOOST_REQUIRE(detail::bindJointCudaDevice(p, offerGpu, GGUF_STRATA_CUDA_BACKEND));
+    BOOST_CHECK_EQUAL(p.deviceMemoryBytes, 5 * MIB);
+    p.cpuMillicores = 1000;
+    p.hostMemoryBytes = gpu.layerProfile.sourceLimitBytes;
+    p.stagingBytes = 1;
+    p.prefillMsPerLayer = p.decodeMsPerLayer = 1;
+  }
+  BOOST_CHECK_EQUAL(gpu.providers.front().roleCpuMillicores, 1000U);
+  BOOST_CHECK(gpu.layerProfile.mayFitRole(gpu.providers.front()));
+  const NativeJointSkeleton single{NativeJointSkeletonMode::SINGLE, 1, {1}, {{1}}};
+  const NativeJointSkeleton pp{NativeJointSkeletonMode::PIPELINE, 2, {1, 1}, {{1}, {1}}};
+  BOOST_CHECK(!coordinator.admit(gpu, single, {8}, {0}));
+  BOOST_CHECK(!coordinator.admit(gpu, single, {8}, {1}));
+  for (std::size_t first : {0, 1}) {
+    const auto selected = coordinator.admit(gpu, pp, {3, 8}, {first, 1 - first});
+    BOOST_REQUIRE(selected);
+    BOOST_REQUIRE_EQUAL(selected->roles.size(), 2U);
+    for (std::size_t i = 0; i < 2; ++i) {
+      const auto& placed = selected->roles[i];
+      BOOST_CHECK_EQUAL(placed.provider, gpu.providers[i ? 1 - first : first].provider);
+      BOOST_CHECK_EQUAL(placed.deviceId, "cuda:0");
+      auto role = pp35Res->roles[i];
+      role.backend = GGUF_STRATA_CUDA_BACKEND;
+      role.deviceSet = {"cuda:0"};
+      const auto lease = nativeLeaseResourceCharge(role, 0);
+      BOOST_CHECK_EQUAL(lease.deviceMemoryMiB.at("cuda:0"), i ? 5U : 3U);
+      BOOST_CHECK_EQUAL(placed.hostBytes, lease.hostBytes);
+      BOOST_CHECK_EQUAL(placed.stagingBytes, lease.stagingBytes);
+      BOOST_CHECK_EQUAL(placed.cpuMillicores, lease.cpuMillicores);
+    }
+  }
+  const auto draw = NativeFeasibleSampler(samplingConfig()).choose(gpu, true, [] {}).receipt;
+  BOOST_CHECK_EQUAL(draw.at("unique").get<unsigned>(), 6U);
+  auto& second = gpu.providers.back();
+  --second.deviceMemoryBytes;
+  BOOST_CHECK(!coordinator.admit(gpu, pp, {3, 8}, {0, 1}));
+  BOOST_CHECK(coordinator.admit(gpu, pp, {3, 8}, {1, 0}));
+  second.deviceId = "cpu";
+  BOOST_CHECK(!coordinator.admit(gpu, pp, {3, 8}, {1, 0}));
+  second.deviceId = "cuda:0";
+  --second.hostMemoryBytes;
+  BOOST_CHECK(!coordinator.admit(gpu, pp, {3, 8}, {1, 0}));
+
+  // Coordinator decisions restricted to SINGLE + PP-2 skeletons (matching GGUF_FOLDER).
   constexpr std::uint64_t GiB = 1ULL << 30;
   NativeJointSplitPlacementRequest req;
   req.layerProfile = loaded.jointLayerProfile;
+  // The synthetic cases below replace the tiny folder with 1 GiB per layer.
+  req.layerProfile.pipelineMemory = {};
   req.layerProfile.weightBytesPerLayer = 1ULL << 30;
   req.layerProfile.hiddenBytes = 4096 * sizeof(float);
   req.layerProfile.sourceLimitBytes = 0;

@@ -30,6 +30,11 @@ struct NativeTrainingRequestBinding;
 namespace detail {
 struct ConflictAdmissionConfig;
 
+/** Bind the advertised CUDA backend and a single matching memory observation. */
+bool
+bindJointCudaDevice(NativeJointProviderProfile& profile, const NativeObservedProviderOfferV3& offer,
+                    const std::string& backend);
+
 /** Merge compatible partial edges after the Planner has admitted all participating offers. */
 void
 coalesceSharedTensorPartials(NativeExecutionPlan& plan);

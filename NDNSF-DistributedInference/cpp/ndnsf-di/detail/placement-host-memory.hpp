@@ -109,11 +109,19 @@ roleMaxAssembledBytes(std::uint64_t consumedBytes, std::uint64_t runtimePeakByte
   return bounded;
 }
 
+inline bool
+isCudaBackend(std::string_view backend)
+{
+  return backend.size() > 5 && backend.substr(backend.size() - 5) == "-cuda";
+}
+
 /** CPU sessions run sequentially within a role. Charge concurrent roles separately. */
 inline std::uint64_t
 roleCpuMillicores(std::string_view backend, std::uint32_t threads = ONNX_RUNTIME_ROLE_THREADS)
 {
-  if (backend == "llama-server-cpu" || backend == "onnxruntime-cuda") return 1000U;
+  if (backend == "llama-server-cpu" || backend == "onnxruntime-cuda" ||
+      (backend.substr(0, 5) == "gguf-" && isCudaBackend(backend)))
+    return 1000U;
   if (backend != "onnxruntime" && backend != "onnxruntime-cpu") return 0U;
   if (!threads || threads > 4096)
     throw std::invalid_argument("invalid ONNX CPU thread budget");
