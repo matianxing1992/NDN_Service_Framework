@@ -659,6 +659,9 @@ BOOST_AUTO_TEST_CASE(RepoProbeHistoryIsPassiveAndCannotSupplyPeerEdges)
   BOOST_CHECK_EQUAL(store.getCachedActiveProbeSamples(observer, {repo}).size(), 1U);
   auto samples = store.getCachedActiveProbeSamples(observer, {repo}, train);
   BOOST_REQUIRE_EQUAL(samples.size(), 2U);
+  // A refresh may have collected its RTT while the previous train is still fresh.
+  store.updateActiveProbe(observer, repo, "next", "boot1", ndn::Name("/repo/rtt2"), 9);
+  BOOST_CHECK(store.getCachedActiveProbeSamples(observer, {repo}, train).empty());
   int queries = 0;
   config.repoProbeHistory = [&](const std::string&, std::uint64_t now, std::uint64_t expires) {
     ++queries;

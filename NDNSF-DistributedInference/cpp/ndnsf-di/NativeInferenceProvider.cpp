@@ -3056,6 +3056,7 @@ class NativeRepoPathProbe : public std::enable_shared_from_this<NativeRepoPathPr
   using User = ndn_service_framework::ServiceUser;
   using Edge = ndn_service_framework::NetworkTelemetryDataEdge;
   static constexpr int BUDGET_MS = 2000;
+  static constexpr int JITTER_MS = 250;
 
 public:
   NativeRepoPathProbe(ndn::Face& face, const std::shared_ptr<ServiceProvider>& provider,
@@ -3080,7 +3081,7 @@ public:
   void
   schedule(int delayMs)
   {
-    const auto jitter = ndn::random::generateSecureWord64() % 250;
+    const auto jitter = ndn::random::generateSecureWord64() % JITTER_MS;
     m_timer.expires_after(std::chrono::milliseconds(delayMs + jitter));
     m_timer.async_wait([weak = weak_from_this()] (const boost::system::error_code& error) {
       if (error) return;
@@ -3235,7 +3236,8 @@ private:
       return;
     }
     m_backoff = 500;
-    schedule(4000);
+    // Leave room for jitter and the next grant before cache admission closes.
+    schedule(ndn_service_framework::NETWORK_PROBE_CACHE_MAX_AGE_MS - 2 * JITTER_MS);
   }
 
 private:

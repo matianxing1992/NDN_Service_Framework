@@ -5,6 +5,7 @@
 #include <cmath>
 #include <limits>
 #include <set>
+#include <string_view>
 #include <tuple>
 
 namespace ndn_service_framework {
@@ -500,6 +501,7 @@ NetworkTelemetryStore::getCachedActiveProbeSamples(
   const auto now = nowMs();
   struct Selection {
     const NetworkTelemetrySnapshot* sample = nullptr;
+    std::string_view scope;
     bool ambiguous = false;
   };
   std::map<std::pair<ndn::Name, NetworkTelemetrySampleKind>, Selection> newest;
@@ -515,10 +517,12 @@ NetworkTelemetryStore::getCachedActiveProbeSamples(
     // latest train is invalid or the tied samples describe different boots.
     if (!selected.sample || sample.lastUpdatedMs > selected.sample->lastUpdatedMs) {
       selected.sample = &sample;
+      selected.scope = key.edgeName;
       selected.ambiguous = !isReusableActiveProbeSample(sample, now, train);
     }
     else if (sample.lastUpdatedMs == selected.sample->lastUpdatedMs &&
-             (sample.peerBootEpoch != selected.sample->peerBootEpoch ||
+             ((train == NetworkProbeTrain::SHORT && selected.scope != key.edgeName) ||
+              sample.peerBootEpoch != selected.sample->peerBootEpoch ||
               !isReusableActiveProbeSample(sample, now, train))) {
       selected.ambiguous = true;
     }
@@ -530,6 +534,17 @@ NetworkTelemetryStore::getCachedActiveProbeSamples(
   for (const auto& entry : newest) {
     const auto& sample = *entry.second.sample;
     if (entry.second.ambiguous || !isReusableActiveProbeSample(sample, now, train)) continue;
+    if (train == NetworkProbeTrain::SHORT) {
+      // Do not combine an in-flight refresh RTT with an earlier train.
+      using Kind = NetworkTelemetrySampleKind;
+      const auto other = sample.kind == Kind::ActiveProbeRtt ? Kind::ActiveProbeGoodput
+                                                             : Kind::ActiveProbeRtt;
+      const auto match = newest.find({sample.peerName, other});
+      if (match == newest.end() || match->second.ambiguous ||
+          match->second.scope != entry.second.scope ||
+          match->second.sample->peerBootEpoch != sample.peerBootEpoch)
+        continue;
+    }
     const auto expiry = sample.lastUpdatedMs > std::numeric_limits<uint64_t>::max() - lifetimeMs
       ? std::numeric_limits<uint64_t>::max() : sample.lastUpdatedMs + lifetimeMs;
     if (expiry <= now) continue;
