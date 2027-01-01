@@ -3,6 +3,7 @@
 
 #include "NativeCanonicalJson.hpp"
 #include "NativeJointSplitPlacementCoordinator.hpp"
+#include "NativePlanning.hpp"
 
 #include <mutex>
 
@@ -13,6 +14,10 @@ class NativeFeasibleSampler
 {
 public:
   explicit NativeFeasibleSampler(NativeJson config);
+
+  /** Bidirectional measurement priorities known before ACK only for fixed controls. */
+  std::vector<NativePlacementProbeEdgeV1>
+  fixedProbePairs() const;
 
   struct Draw
   {

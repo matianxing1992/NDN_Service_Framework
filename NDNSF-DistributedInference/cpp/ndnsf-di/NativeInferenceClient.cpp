@@ -12,6 +12,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeRequestOptionsTransport.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-cancellation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
+#include "random-feasible.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderResidencyV4.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-training-session.hpp"
@@ -755,7 +756,9 @@ candidateProbeAllowlistFor(const NativeRequestRuntime* runtime,
     return std::nullopt;
   return buildNativePlacementProbeAllowlistV4(
     *runtime->planningCache, runtime->budget.maxCandidates,
-    candidateProviderUris(providers), runtime->adaptiveSplitter);
+    candidateProviderUris(providers), runtime->adaptiveSplitter,
+    runtime->sampling ? runtime->sampling->fixedProbePairs()
+                      : std::vector<NativePlacementProbeEdgeV1>{});
 }
 
 std::string

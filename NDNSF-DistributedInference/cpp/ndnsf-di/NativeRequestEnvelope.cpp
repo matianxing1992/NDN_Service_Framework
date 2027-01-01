@@ -709,7 +709,8 @@ buildNativePlacementProbeAllowlistV4(
   const NativePreparedPlanningCache& planningCache,
   std::size_t maxCandidates,
   const std::vector<std::string>& candidateProviders,
-  bool adaptive)
+  bool adaptive,
+  const std::vector<NativePlacementProbeEdgeV1>& preferred)
 {
   if (maxCandidates == 0 || planningCache.candidates.empty() ||
       candidateProviders.empty() || candidateProviders.size() > 16)
@@ -762,6 +763,12 @@ buildNativePlacementProbeAllowlistV4(
         scope.insert({roster[j], roster[i]});
       }
     };
+    for (const auto& pair : preferred) {
+      const auto a = std::find(roster.begin(), roster.end(), pair.sourceProvider);
+      const auto b = std::find(roster.begin(), roster.end(), pair.destinationProvider);
+      if (a != roster.end() && b != roster.end() && a != b)
+        add(a - roster.begin(), b - roster.begin());
+    }
     const auto n = roster.size();
     for (std::size_t i = 0; i < n; i += 2)
       add(i, (i + 1) % n);

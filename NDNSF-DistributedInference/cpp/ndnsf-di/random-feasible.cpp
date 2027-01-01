@@ -317,6 +317,47 @@ NativeFeasibleSampler::NativeFeasibleSampler(NativeJson config)
           c.at("check_budget") <= 4096);
 }
 
+std::vector<NativePlacementProbeEdgeV1>
+NativeFeasibleSampler::fixedProbePairs() const
+{
+  if (!m_config.contains("control_action"))
+    return {};
+  const auto& key = m_config.at("control_action");
+  const auto& widths = key.at(1);
+  const auto& roles = key.at(3);
+  require(roles.is_array() && !roles.empty() && roles.size() <= 16 &&
+          widths.is_array() && !widths.empty() && widths.size() <= roles.size());
+  std::vector<std::string> peers;
+  for (const auto& role : roles) {
+    require(role.is_array() && role.size() == 3 && role.at(0).is_string());
+    peers.push_back(role.at(0).get<std::string>());
+  }
+
+  // Each pair covers both Data directions. Include token feedback, TP ranks
+  // in the same stage and the transfers across adjacent pipeline stages.
+  std::vector<NativePlacementProbeEdgeV1> pairs;
+  auto add = [&](std::size_t i, std::size_t j) {
+    if (i != j && peers[i] != peers[j])
+      pairs.push_back({peers[i], peers[j]});
+  };
+  std::size_t previous = 0;
+  std::size_t first = 0;
+  for (const auto& width : widths) {
+    require(width.is_number_integer() && width > 0 && width <= peers.size() - first);
+    const auto end = first + width.get<std::size_t>();
+    for (auto i = first; i < end; ++i) {
+      for (auto j = previous; j < i; ++j)
+        add(j, i);
+    }
+    previous = first;
+    first = end;
+  }
+  require(first == peers.size());
+  if (widths.size() > 2)
+    add(first - 1, 0);
+  return pairs;
+}
+
 NativeFeasibleSampler::Draw
 NativeFeasibleSampler::choose(NativeJointSplitPlacementRequest request, bool pipelineOnly,
                               const std::function<void()>& requireActive)

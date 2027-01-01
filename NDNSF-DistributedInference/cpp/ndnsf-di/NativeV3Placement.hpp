@@ -41,7 +41,8 @@ inline constexpr std::uint64_t MAX_REQUESTER_SAMPLE_AGE_MS = 15000;
 NativePlacementProbeIntentV1
 bindJointPlacementLinks(NativeJointSplitPlacementRequest& request,
                         const NativeOfferBindingContext& context, std::uint64_t nowMs,
-                        bool collectUnpriced = false);
+                        bool collectUnpriced = false,
+                        const std::vector<NativePlacementProbeEdgeV1>& preferred = {});
 
 /** One source, CPU profile and input/context bucket, indexed by stage degree.
  *

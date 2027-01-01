@@ -660,6 +660,79 @@ BOOST_AUTO_TEST_CASE(FixedControlUsesAdmittedPoolAndRechecksReplay)
     });
 }
 
+BOOST_AUTO_TEST_CASE(FixedProbeIncludesBothRemoteStagesBeforeFillingTheRing)
+{
+  auto f = makeFixture();
+  const auto loaded = NativeRequestCatalog::load(nativeCanonicalJson(f.configuration),
+                                                 f.source, f.control);
+  auto req = samplingToy();
+  req.generatedTokens = 16;
+  auto provider = req.providers.front();
+  req.providers.clear();
+  std::vector<std::string> roster;
+  for (unsigned i = 0; i < 10; ++i) {
+    provider.provider = "/p" + std::to_string(i);
+    req.providers.push_back(provider);
+    roster.push_back(provider.provider);
+  }
+  auto config = samplingConfig();
+  config["mode"] = "FIXED_CONTROL";
+  config["purpose"] = config["split"] = "control";
+  config["control_action"] = NativeJson::array({
+    "PP", {1, 1}, {{1, 3}, {NativeJson::array(), NativeJson::array()}},
+    {{"/p0", "onnxruntime-cpu", "cpu"}, {"/p9", "onnxruntime-cpu", "cpu"}}});
+  NativeFeasibleSampler sampler(config);
+  BOOST_CHECK(NativeFeasibleSampler(samplingConfig()).fixedProbePairs().empty());
+  auto preferred = sampler.fixedProbePairs();
+  BOOST_REQUIRE_EQUAL(preferred.size(), 1U);
+  preferred.insert(preferred.begin(), {"/outside", "/p9"});
+  const auto scope = buildNativePlacementProbeAllowlistV4(*loaded.planningCache, 8, roster,
+                                                          true, preferred);
+  BOOST_REQUIRE(scope);
+  BOOST_CHECK_EQUAL(scope->goodputEdges.size(), 16U);
+  NativeOfferBindingContext context;
+  context.placementObservationSnapshot =
+    NativeJson{{"eligible_link_observations", NativeJson::array()}};
+  for (const auto& pair : scope->goodputEdges)
+    context.allowedGoodputEdges.push_back(NativeJson{{"src_provider", pair.sourceProvider},
+                                                     {"dst_provider", pair.destinationProvider}});
+  context.allowedRttPairs = context.allowedGoodputEdges;
+  for (const auto& pair : scope->goodputEdges) {
+    BOOST_CHECK(pair.sourceProvider != "/outside");
+    BOOST_CHECK(pair.destinationProvider != "/outside");
+  }
+  const auto intent = bindJointPlacementLinks(req, context, 100, true, preferred);
+  std::size_t total = 0;
+  std::size_t hits = 0;
+  for (const auto& observer : intent.observers) {
+    total += observer.rttPairs.size() + observer.goodputEdges.size();
+    for (const auto* rows : {&observer.rttPairs, &observer.goodputEdges}) {
+      for (const auto& edge : *rows) {
+        if ((edge.sourceProvider == "/p0" && edge.destinationProvider == "/p9") ||
+            (edge.sourceProvider == "/p9" && edge.destinationProvider == "/p0"))
+          ++hits;
+      }
+    }
+  }
+  BOOST_CHECK_EQUAL(total, 16U);
+  BOOST_CHECK_EQUAL(hits, 4U);
+  context.allowedRttPairs.clear();
+  BOOST_CHECK(bindJointPlacementLinks(req, context, 100, true, preferred).observers.empty());
+
+  auto& key = config["control_action"];
+  key[3].push_back(NativeJson::array({"/p4", "onnxruntime-cpu", "cpu"}));
+  key[3].push_back(NativeJson::array({"/p5", "onnxruntime-cpu", "cpu"}));
+  const auto countPairs = [&](const std::string& mode, NativeJson widths) {
+    key[0] = mode;
+    key[1] = std::move(widths);
+    return NativeFeasibleSampler(config).fixedProbePairs().size();
+  };
+  BOOST_CHECK_EQUAL(countPairs("TP", {4}), 6U);
+  BOOST_CHECK_EQUAL(countPairs("PP", {1, 1, 1, 1}), 4U);
+  BOOST_CHECK_EQUAL(countPairs("Hybrid", {1, 2, 1}), 6U);
+  BOOST_CHECK_THROW(countPairs("TP", {5}), std::invalid_argument);
+}
+
 BOOST_AUTO_TEST_CASE(FixedControlChecksExactPlacementWhenDomainIsTruncated)
 {
   auto request = samplingToy();

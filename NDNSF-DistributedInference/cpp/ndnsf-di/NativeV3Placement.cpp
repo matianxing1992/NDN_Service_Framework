@@ -2819,7 +2819,8 @@ NativeJson v4ProbeTrainEstimates(const NativeJson& snapshot)
 NativePlacementProbeIntentV1
 bindJointPlacementLinks(NativeJointSplitPlacementRequest& request,
                         const NativeOfferBindingContext& context, std::uint64_t nowMs,
-                        bool collectUnpriced)
+                        bool collectUnpriced,
+                        const std::vector<NativePlacementProbeEdgeV1>& preferred)
 {
   using Bundle = detail::PlacementProbeBundle;
   std::set<Bundle::Edge> rates, rtts;
@@ -2870,7 +2871,10 @@ bindJointPlacementLinks(NativeJointSplitPlacementRequest& request,
     peers.emplace_back(cost, p.provider);
   }
   std::sort(peers.begin(), peers.end());
-  // Cover a bidirectional ring first. A 4-node ring fits the 16-item
+  // Reserve space for known dependencies before filling the normal ring.
+  // The roster, pair permissions and per-round limit apply to both groups.
+  std::vector<Bundle> remaining;
+  // A 4-node ring fits the 16-item
   // rate + RTT budget. Both directions are needed for token feedback.
   for (std::size_t offset = 1; offset <= peers.size() / 2; ++offset) {
     for (std::size_t i = 0; i < peers.size(); ++i) {
@@ -2912,10 +2916,21 @@ bindJointPlacementLinks(NativeJointSplitPlacementRequest& request,
           pair.rtts.insert(edge);
         }
       }
-      if (permitted && !context.placementProbeRoundCompleted)
+      if (!permitted || context.placementProbeRoundCompleted ||
+          (pair.rates.empty() && pair.rtts.empty()))
+        continue;
+      if (preferred.empty() || std::any_of(preferred.begin(), preferred.end(),
+          [&](const auto& edge) {
+            return (edge.sourceProvider == a && edge.destinationProvider == b) ||
+                   (edge.sourceProvider == b && edge.destinationProvider == a);
+          }))
         selected.include(pair);
+      else
+        remaining.push_back(std::move(pair));
     }
   }
+  for (const auto& pair : remaining)
+    selected.include(pair);
   return selected.intent();
 }
 

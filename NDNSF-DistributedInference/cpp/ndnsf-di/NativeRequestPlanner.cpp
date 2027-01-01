@@ -2741,8 +2741,10 @@ NativePlannedRequest planNativeRequestImpl(
     if (jointRequest.providers.size() >= 4 && placementProbeRound &&
         placementProbeRound->roundCount < 2 && !observationFallback)
       linkContext.placementProbeRoundCompleted = false;
+    const auto preferred = runtime.sampling ? runtime.sampling->fixedProbePairs()
+                                            : std::vector<NativePlacementProbeEdgeV1>{};
     auto missing = bindJointPlacementLinks(jointRequest, linkContext, snapshotCheckedAtMs,
-                                           runtime.sampling != nullptr);
+                                           runtime.sampling != nullptr, preferred);
     if (!missing.observers.empty()) {
       requireFreshObservation();
       validatePlacementProbeIntent(missing, context);

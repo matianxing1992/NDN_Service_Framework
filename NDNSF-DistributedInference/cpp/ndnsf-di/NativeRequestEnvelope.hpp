@@ -47,14 +47,15 @@ struct NativePlacementProbeAllowlistV4
 };
 
 /** Derive the deterministic bounded Provider pair scope from the prepared
- * prefix. If the graph needs more than the one-shot cap, the canonical roster
- * order selects the first pairs and every omitted pair remains unknown. */
+ * prefix. Prioritize known dependencies within the roster, then fill the
+ * remaining budget in canonical order. Omitted pairs remain unknown. */
 std::optional<NativePlacementProbeAllowlistV4>
 buildNativePlacementProbeAllowlistV4(
   const NativePreparedPlanningCache& planningCache,
   std::size_t maxCandidates,
   const std::vector<std::string>& candidateProviders,
-  bool adaptive = false);
+  bool adaptive = false,
+  const std::vector<NativePlacementProbeEdgeV1>& preferred = {});
 
 struct NativeGenerationRecovery
 {
