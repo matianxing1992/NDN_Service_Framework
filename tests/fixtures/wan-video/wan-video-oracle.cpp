@@ -1338,8 +1338,12 @@ struct SampledVideo
             "Wan replay or fixed control has a draw probability");
     // The two-Provider toy fixture has one known cut per shape. Its role IDs
     // and order come from the source fixture, independently of the planner.
-    require(action.at(0) == "PP" || action.at(0) == "TP", "unsupported toy video shape");
-    const auto& mode = fixtureInput.at("modes").at(action.at(0) == "PP" ? "pp" : "tp");
+    const auto& shape = action.at(0);
+    require(shape == "Single" || shape == "PP" || shape == "TP", "unsupported toy video shape");
+    const auto& mode = fixtureInput.at("modes").at(
+      shape == "Single" ? "single" : shape == "PP" ? "pp" : "tp");
+    if (shape == "Single")
+      require(action.at(1) == NativeJson::array({1}), "invalid single-Provider degree");
     auto order = NativeJson::array();
     auto degrees = NativeJson::array();
     auto placement = NativeJson::object();
