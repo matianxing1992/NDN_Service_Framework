@@ -11338,6 +11338,35 @@ def test_repo_probe_target_is_bound_to_the_deployed_repo_actor(ops, deployment):
     argv, _ = cluster._native_launch(frozen, provider, root, state)
     assert argv[argv.index('--repo-probe-provider') + 1] == repo['identity']
     assert argv[argv.index('--repo-service') + 1] == frozen['network']['repo_service']
+    assert '--experiment-repo-probe' not in argv
     frozen['actors'].remove(repo)
     argv, _ = cluster._native_launch(frozen, provider, root, state)
     assert '--repo-probe-provider' not in argv
+    host = next(a for a in config['actors'] if a['kind'] == 'provider')
+    host['parameters']['experiment-repo-probe'] = 'startup'
+    with pytest.raises(ValueError, match='experiment-repo-probe'):
+        module.load_deployment(write_config(root, config))
+
+
+@pytest.mark.parametrize('mode', ['request-only', 'startup', 'periodic', 'disabled', False])
+def test_minindn_repo_probe_schedule(ops, minindn_deployment, mode):
+    module = importlib.import_module('_spec217_ops.deployment_config')
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    root, config = minindn_deployment
+    provider = next(a for a in config['actors'] if a['kind'] == 'provider')
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({provider['identity']: 'key.pem'}))
+    provider.setdefault('parameters', {}).update(
+        {'grant-authority-public-key': 'key.pem', 'recipient-key-map': 'recipients.json',
+         'experiment-repo-probe': mode})
+    if mode in ('disabled', False):
+        with pytest.raises(ValueError, match='experiment-repo-probe'):
+            module.load_deployment(write_config(root, config))
+        return
+    frozen = module.load_deployment(write_config(root, config))
+    provider = next(a for a in frozen['actors'] if a['kind'] == 'provider')
+    repo = next(a for a in frozen['actors'] if a['kind'] == 'repo')
+    state = dict(boot_id='a' * 32, configuration_sha256='b' * 64, runtime_timing=True)
+    argv, _ = cluster._native_launch(frozen, provider, root, state)
+    assert argv[argv.index('--experiment-repo-probe') + 1] == mode
+    assert argv[argv.index('--repo-probe-provider') + 1] == repo['identity']

@@ -174,7 +174,7 @@ std::shared_ptr<NativeRepoPathProbe>
 startNativeRepoPathProbe(ndn::Face& face,
                          const std::shared_ptr<ndn_service_framework::ServiceProvider>& provider,
                          const std::shared_ptr<ndn_service_framework::ServiceUser>& user,
-                         const ndn::Name& repo, const ndn::Name& service);
+                         const ndn::Name& repo, const ndn::Name& service, bool refresh = true);
 
 // Move-only per-service registration handle. close() is idempotent: it first
 // raises the target's draining fence (the fixed lease entry rejects new

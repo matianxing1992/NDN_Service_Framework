@@ -1375,7 +1375,12 @@ def _translate_native(config, by_kind, resolve):
                 "grant-authority-public-key", "recipient-key-map", "repo-fetch-timeout-ms",
                 "assembly-timeout-ms", "core-work-timeout-ms", "core-svs-periodic-sync-ms",
                 "conversation-retention-ms", "kv-handoff-config",
-                "wan-denoise-loop"})
+                "wan-denoise-loop", "experiment-repo-probe"})
+            if "experiment-repo-probe" in parameters and (
+                    config["platform"]["kind"] != "minindn" or len(by_kind["repo"]) != 1 or
+                    parameters["experiment-repo-probe"] not in ("request-only", "startup", "periodic")):
+                _fail("provider.parameters.experiment-repo-probe",
+                      "expected request-only, startup or periodic on MiniNDN with one Repo")
             if "wan-denoise-loop" in parameters:
                 # The DiT Provider owns the whole denoise schedule, so its
                 # bounded loop is part of the sealed configuration rather than

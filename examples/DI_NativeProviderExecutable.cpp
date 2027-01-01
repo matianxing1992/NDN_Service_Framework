@@ -270,6 +270,7 @@ struct Options
   bool checkKvHandoffConfig = false;
   std::string repoServiceName = "/NDNSF/DistributedRepo";
   std::string repoProbeProvider;
+  std::string experimentRepoProbe;
   int repoFetchTimeoutMs = 30000;
   // This is the complete post-Selection material-fetch plus native-worker
   // budget.  Keep it separate from dependency/readiness/control budgets.
@@ -1007,6 +1008,12 @@ parseArgs(int argc, char** argv)
     else if (arg == "--repo-probe-provider") {
       options.repoProbeProvider = readValue();
     }
+    else if (arg == "--experiment-repo-probe") {
+      options.experimentRepoProbe = readValue();
+      if (options.experimentRepoProbe != "request-only" &&
+          options.experimentRepoProbe != "startup" && options.experimentRepoProbe != "periodic")
+        throw std::invalid_argument("invalid Repo probe schedule");
+    }
     else if (arg == "--repo-fetch-timeout-ms") {
       options.repoFetchTimeoutMs = parsePositiveInt(readValue(), "--repo-fetch-timeout-ms");
     }
@@ -1168,6 +1175,8 @@ parseArgs(int argc, char** argv)
     }
   }
 
+  if (!options.experimentRepoProbe.empty() && (!options.serve || options.repoProbeProvider.empty()))
+    throw std::invalid_argument("Repo probe experiment requires a serving Provider and Repo");
   if (!options.benchmark.suite.empty()) {
     if (options.checkOnly || options.serve != options.selectionProvisioned ||
         !options.planPath.empty() || !options.manifestPath.empty() ||
@@ -3960,10 +3969,11 @@ main(int argc, char** argv)
       }
       provider->init();
       std::shared_ptr<ndnsf::di::NativeRepoPathProbe> repoProbe;
-      if (!options.repoProbeProvider.empty()) {
+      if (!options.repoProbeProvider.empty() && options.experimentRepoProbe != "request-only") {
         const auto service = ndn::Name(options.repoServiceName).append("PROBE");
         repoProbe = ndnsf::di::startNativeRepoPathProbe(
-          face, provider, repoUser, ndn::Name(options.repoProbeProvider), service);
+          face, provider, repoUser, ndn::Name(options.repoProbeProvider), service,
+          options.experimentRepoProbe != "startup");
       }
       logRuntimeEvidence("NDNSF_DI_NATIVE_PROVIDER_INIT_DONE");
       provider->setNdnsdMeta({{"runtimeStatus", "installing"}});

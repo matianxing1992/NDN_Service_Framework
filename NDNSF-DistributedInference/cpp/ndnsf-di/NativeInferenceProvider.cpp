@@ -3060,13 +3060,15 @@ class NativeRepoPathProbe : public std::enable_shared_from_this<NativeRepoPathPr
 
 public:
   NativeRepoPathProbe(ndn::Face& face, const std::shared_ptr<ServiceProvider>& provider,
-                      const std::shared_ptr<User>& user, ndn::Name repo, ndn::Name service)
+                      const std::shared_ptr<User>& user, ndn::Name repo, ndn::Name service,
+                      bool refresh)
     : m_timer(face.getIoContext())
     , m_provider(provider)
     , m_user(user)
     , m_observer(provider->getName())
     , m_repo(std::move(repo))
     , m_service(std::move(service))
+    , m_refresh(refresh)
   {
     if (m_repo.empty() || m_service.empty() || m_repo == m_observer ||
         m_observer != user->getName())
@@ -3235,6 +3237,8 @@ private:
       retry("incomplete");
       return;
     }
+    // Startup-only still retries incomplete probes, but never renews a completed sample.
+    if (!m_refresh) return;
     m_backoff = 500;
     // Leave room for jitter and the next grant before cache admission closes.
     schedule(ndn_service_framework::NETWORK_PROBE_CACHE_MAX_AGE_MS - 2 * JITTER_MS);
@@ -3247,6 +3251,7 @@ private:
   ndn::Name m_observer;
   ndn::Name m_repo;
   ndn::Name m_service;
+  const bool m_refresh;
   int m_backoff = 500;
   std::shared_ptr<std::atomic<bool>> m_cancelled = std::make_shared<std::atomic<bool>>(false);
 };
@@ -3254,9 +3259,9 @@ private:
 std::shared_ptr<NativeRepoPathProbe>
 startNativeRepoPathProbe(ndn::Face& face, const std::shared_ptr<ServiceProvider>& provider,
                          const std::shared_ptr<ndn_service_framework::ServiceUser>& user,
-                         const ndn::Name& repo, const ndn::Name& service)
+                         const ndn::Name& repo, const ndn::Name& service, bool refresh)
 {
-  auto probe = std::make_shared<NativeRepoPathProbe>(face, provider, user, repo, service);
+  auto probe = std::make_shared<NativeRepoPathProbe>(face, provider, user, repo, service, refresh);
   probe->schedule(0);
   return probe;
 }
