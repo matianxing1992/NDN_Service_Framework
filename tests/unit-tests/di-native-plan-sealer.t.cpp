@@ -2,6 +2,7 @@
 #include "tests/fixtures/spec182/native-sealing-fixture.hpp"
 #include "tests/fixtures/spec182/native-model-fixture.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/step-cardinality.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include <fstream>
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
@@ -141,6 +142,24 @@ std::string sealedEncodeBytes(const NativeSealedPlan& sealed,
 } // namespace
 
 BOOST_AUTO_TEST_SUITE(Spec182PlanSealer)
+
+BOOST_AUTO_TEST_CASE(AnonymousReshapeCardinalityIsScopedToOneEdgeAndPrompt)
+{
+  NativeSplitCandidate candidate;
+  auto& fact = candidate.estimatedCosts["elements_per_token/position"];
+  fact = std::uint64_t{1};
+  BOOST_CHECK_EQUAL(detail::stepElements(candidate, "position", 128), 128);
+  BOOST_CHECK_EQUAL(detail::stepElements(candidate, "position", 1), 1);
+  BOOST_CHECK_EQUAL(detail::stepElements(candidate, "position", 0), 0);
+  BOOST_CHECK_EQUAL(detail::stepElements(candidate, "other", 128), 0);
+  fact = std::int64_t{-1};
+  BOOST_CHECK_EQUAL(detail::stepElements(candidate, "position", 128), 0);
+  fact = std::uint64_t{0};
+  BOOST_CHECK_EQUAL(detail::stepElements(candidate, "position", 128), 0);
+  fact = std::uint64_t{1} << 56;
+  BOOST_CHECK_EQUAL(detail::stepElements(candidate, "position", 128), 0);
+}
+
 
 BOOST_AUTO_TEST_CASE(GgufPipelinePreparationBindsDecoderOwnershipAndLocalArtifacts)
 {

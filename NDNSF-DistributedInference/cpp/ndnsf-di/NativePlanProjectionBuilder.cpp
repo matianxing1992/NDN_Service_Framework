@@ -1,5 +1,6 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanProjectionBuilder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeGenerationLimits.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/step-cardinality.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePhaseTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-generation-feedback.hpp"
@@ -300,6 +301,23 @@ generationLineageMember(const NativeTensorEndpointV3& endpoint,
 }
 
 std::uint64_t
+stepBundleBytes(const NativeStepSlotSpec& output, const NativeTensorEndpointV3& endpoint,
+                const NativeGenerationExecutionContractV1& generation, std::size_t newTokens,
+                const char* transition, const std::vector<std::int64_t>& shape)
+{
+  try {
+    const auto bytes = tensorStorageByteSize(tensorElementTypeFromName(output.dtype), shape);
+    const auto& name = endpoint.bundleTensorNames.empty()
+      ? output.slotId : endpoint.bundleTensorNames.front();
+    return tensorBundleEncodedSize({{name.size(), output.shape.size(), bytes},
+      generationLineageMember(endpoint, generation, static_cast<std::uint32_t>(newTokens),
+                              transition)});
+  }
+  catch (const std::invalid_argument&) { return 0; }
+  catch (const std::length_error&) { return 0; }
+}
+
+std::uint64_t
 generationStepBytes(const NativeStepSlotSpec& output, const NativeTensorEndpointV3& endpoint,
                        const NativeGenerationExecutionContractV1& generation,
                        std::size_t newTokens, const char* transition)
@@ -319,16 +337,7 @@ generationStepBytes(const NativeStepSlotSpec& output, const NativeTensorEndpoint
       return 0;
     }
   }
-  try {
-    const auto bytes = tensorStorageByteSize(tensorElementTypeFromName(output.dtype), shape);
-    const auto& name = endpoint.bundleTensorNames.empty()
-      ? output.slotId : endpoint.bundleTensorNames.front();
-    return tensorBundleEncodedSize({{name.size(), shape.size(), bytes},
-      generationLineageMember(endpoint, generation, static_cast<std::uint32_t>(newTokens),
-                              transition)});
-  }
-  catch (const std::invalid_argument&) { return 0; }
-  catch (const std::length_error&) { return 0; }
+  return stepBundleBytes(output, endpoint, generation, newTokens, transition, shape);
 }
 
 std::optional<TensorSegmentManifestGeometry>
@@ -814,6 +823,24 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
                                       std::max(decode, finalize) > chunk->second)))
           throw std::invalid_argument("missing required TP continuation proof");
         if (e.segmentManifest) e.inlineFirstSegment = false;
+        // A Reshape may lose axis names. Its input cardinality sizes payload storage
+        // only. Keep the output rank on wire and leave all packet proofs unchanged.
+        if (!firstBytes && !laterBytes && dependency.operationKind == "ACTIVATION" &&
+            core.generationContract.mode == "TOKEN_FINAL" && e.bundleTensorNames.size() <= 1 &&
+            context.prefillTokenCount && context.prefillTokenCount <= UINT32_MAX) {
+          const auto total = detail::stepElements(candidate, e.dependencyId, context.prefillTokenCount);
+          if (total) {
+            const auto perToken = total / static_cast<std::int64_t>(context.prefillTokenCount);
+            firstBytes = stepBundleBytes(*output, e, core.generationContract,
+                                         context.prefillTokenCount, GenerationEpochLineageV1::PREFILL,
+                                         {total});
+            laterBytes = std::max(
+              stepBundleBytes(*output, e, core.generationContract, 1,
+                              GenerationEpochLineageV1::DECODE, {perToken}),
+              stepBundleBytes(*output, e, core.generationContract, 1,
+                              GenerationEpochLineageV1::CHECKPOINT_FINALIZE, {perToken}));
+          }
+        }
       }
       else if (sizeGeneration && e.operation == "PIPELINE" &&
                dependency.redistributions.empty() && dependency.producers.size() == 1 &&
