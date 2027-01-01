@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 import re
 import xml.etree.ElementTree as ET
 
@@ -244,11 +245,28 @@ def shared_transfers(log, request, roles):
 
 def native_bundle_bytes(log, turn, provider):
     """Count decrypted material bundles once. Unpacked slices share their bytes."""
+    return _native_bundles(log, turn, provider, None)[0]
+
+
+def native_bundle_delivery(log, turn, provider, repo):
+    """Post-execution encoded transfer rate, including retries and excluding assembly."""
+    return _native_bundles(log, turn, provider, repo)[1]
+
+
+def _native_bundles(log, turn, provider, repo):
     roles = {role for role, actor in turn["roles"].items() if actor == provider}
     hits = set()
     objects = {}
     epochs = set()
+    active = {}
+    deliveries = {}
     for line in log.splitlines():
+        if active and "NDNSF_NETWORK_TELEMETRY event=large_data_fetch " in line:
+            sample = dict(re.findall(r"(\w+)=([^ ]+)", line))
+            name = sample.get("dataName")
+            if name in active:
+                deliveries[active[name]].append(sample)
+            continue
         fetch = "NDNSF_DI_PROVIDER_MATERIAL_FETCH " in line and " kind=material-bundle " in line
         if not fetch and "NDNSF_DI_PROVIDER_PREPARATION phase=RUNNER_REUSE_HIT " not in line:
             continue
@@ -262,20 +280,51 @@ def native_bundle_bytes(log, turn, provider):
         if not fetch:
             hits.add(role)
             continue
-        parts = objects.setdefault((role, row["name"]), [])
+        name = row["name"]
+        key = role, name
+        parts = objects.setdefault(key, [])
         _check(len(parts) < 3 and row["status"] == ("begin", "returned", "verified")[len(parts)],
                "REPO_SEQUENCE")
         if parts:
             _check(row["digest"] == row["expectedDigest"] == parts[0]["expectedDigest"]
                    and int(row["bytes"]) > 0, "REPO_DIGEST")
+        if repo and row["status"] == "begin":
+            active[name] = key
+            deliveries[key] = []
+        elif row["status"] == "returned":
+            active.pop(name, None)
         parts.append(row)
     fetched = {role for role, _ in objects}
     _check(len(epochs) <= 1 and not hits & fetched, "REPO_CONFLICT")
     _check(all(len(parts) == 3 and parts[1]["bytes"] == parts[2]["bytes"]
                for parts in objects.values()), "REPO_BYTES")
     if not roles or hits | fetched != roles:
-        return None
-    return sum(int(parts[2]["bytes"]) for parts in objects.values())
+        return None, None
+    plain = sum(int(parts[2]["bytes"]) for parts in objects.values())
+    # The telemetry event precedes decryption. Count only complete, verified
+    # bundles and never turn a cache hit or a partial trace into a rate.
+    if not deliveries or any(len(samples) != 1 for samples in deliveries.values()):
+        return plain, None
+    size = timeouts = nacks = 0
+    elapsed = 0.0
+    for (_, name), (sample,) in deliveries.items():
+        producer = sample.get("producerProvider")
+        if (not producer or not name.startswith(producer + "/") or
+                sample.get("consumerProvider") != provider or sample.get("forwardingHint") != repo):
+            return plain, None
+        try:
+            ms, count = float(sample["elapsed_ms"]), int(sample["encoded_bytes"])
+            late, nack = int(sample["segment_timeouts"]), int(sample["nacks"])
+        except (KeyError, ValueError):
+            return plain, None
+        if not math.isfinite(ms) or ms <= 0 or count <= 0 or min(late, nack) < 0:
+            return plain, None
+        size += count
+        elapsed += ms
+        timeouts += late
+        nacks += nack
+    return plain, dict(repo=repo, objects=len(deliveries), encoded_bytes=size, fetch_ms=elapsed,
+                       fetch_mbps=size * 8 / (elapsed * 1000), segment_timeouts=timeouts, nacks=nacks)
 
 
 def decision_network(log, turn, *, devices=None, repo=None):
@@ -475,9 +524,13 @@ def bind_network(record, sites, log, *, uplink=None, verified=None, shared_logs=
                 transfers[provider] = shared_transfers(trace, rid, roles)
             graph.setdefault("shared_transfers", {})[rid] = transfers
         if native_logs:
-            counts = {p: native_bundle_bytes(trace, turn, p) for p, trace in native_logs.items()}
+            bundles = {p: _native_bundles(trace, turn, p, repos[0])
+                       for p, trace in native_logs.items()}
             graph.setdefault("native_bundle_bytes", {})[rid] = {
-                p: count for p, count in counts.items() if count is not None}
+                p: count for p, (count, _) in bundles.items() if count is not None}
+            rates = {p: rate for p, (_, rate) in bundles.items() if rate is not None}
+            if rates:
+                graph.setdefault("native_bundle_delivery", {})[rid] = rates
         providers = {a["identity"] for site in sites.values() for a in site["actors"]
                      if a["kind"] == "provider"}
         _check(set(inputs["roster"]) == providers, "PROVIDERS")

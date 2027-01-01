@@ -315,6 +315,10 @@ def test_mixed_repo_paths_separate_plaintext_from_shared_ciphertext(tmp_path):
                  native_bundle_bytes={"r": {"/b": read(trace)}})
     row, = _results(dict(turns=[turn], scope="mechanism"), graph, {})
     assert json.loads(row["verified_download_bytes"]) == {"/a": 0}
+    assert row["shared_acquisition"] == ""
+    graph["shared_transfers"]["r"]["/a"]["/cpu"] = dict(verified_bytes=2000, acquisition_us=8000)
+    row, = _results(dict(turns=[turn], scope="mechanism"), graph, {})
+    assert json.loads(row["shared_acquisition"])["/a"]["/cpu"]["acquisition_mbps"] == 2
     assert json.loads(row["native_bundle_plaintext_bytes"]) == {"/b": 64}
 
 
@@ -491,3 +495,39 @@ def test_export_data_direction_uses_receiver_rtt_and_separates_bounds(fault):
     single, = rows()
     assert single["dst"] is None and single["rtt_status"] == "NOT_APPLICABLE"
     assert single["rate_status"] == "NOT_APPLICABLE"
+
+
+def test_native_repo_outcomes_require_the_verified_fetch_interval():
+    from export_spec295_network import _results
+
+    turn = dict(request_id="r", plan="p", roles={"/rank": "/worker"})
+    event = ("NDNSF_DI_PROVIDER_MATERIAL_FETCH requestId=r provider=/worker role=/rank "
+             "planDigest=p attemptEpoch=1 kind=material-bundle name=/owner/b1 expectedDigest=h")
+    start = event + " status=begin\n"
+    end = "".join(event + f" status={s} digest=h bytes=972\n" for s in ("returned", "verified"))
+    read = ("NDNSF_NETWORK_TELEMETRY event=large_data_fetch consumerProvider=/worker "
+            "producerProvider=/owner forwardingHint=/repo dataName=/owner/b1 "
+            "encoded_bytes=1000 elapsed_ms=2 segment_timeouts=1 nacks=0\n")
+
+    def stats(log):
+        return network.native_bundle_delivery(log, turn, "/worker", "/repo")
+
+    valid = start + read + end
+    data = stats(valid + valid.replace("b1", "b2").replace("elapsed_ms=2", "elapsed_ms=6"))
+    assert data == dict(repo="/repo", objects=2, encoded_bytes=2000, fetch_ms=8,
+                        fetch_mbps=2, segment_timeouts=2, nacks=0)
+    for other in (read + start + end, start + read + read + end,
+                  valid + (start + end).replace("b1", "b2"),
+                  valid.replace("forwardingHint=/repo", "forwardingHint=/other"),
+                  valid.replace("consumerProvider=/worker", "consumerProvider=/other"),
+                  valid.replace("producerProvider=/owner", "producerProvider=/other"),
+                  valid.replace("dataName=/owner/b1", "dataName=/owner/b11"),
+                  valid.replace("elapsed_ms=2", "elapsed_ms=nan")):
+        assert stats(other) is None
+    with pytest.raises(ValueError, match="REPO_DIGEST"):
+        stats(valid.replace("digest=h", "digest=x"))
+
+    graph = dict(sites={}, native_bundle_delivery={"r": {"/worker": data}})
+    row, = _results(dict(turns=[turn], scope="mechanism"), graph, {})
+    assert json.loads(row["native_bundle_delivery"]) == {"/worker": data}
+    assert row["repo_observations"] == ""

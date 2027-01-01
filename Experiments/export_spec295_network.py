@@ -39,6 +39,19 @@ def _downloads(graph, turn, rid):
         return totals
 
 
+def _shared_acquisitions(graph, rid):
+    """Include verification and staging in the shared-source acquisition interval."""
+    result = {}
+    for provider, stages in graph.get("shared_transfers", {}).get(rid, {}).items():
+        for role, stage in stages.items():
+            size = stage["verified_bytes"]
+            elapsed = stage.get("acquisition_us")
+            if size > 0 and elapsed and elapsed > 0:
+                result.setdefault(provider, {})[role] = dict(
+                    verified_bytes=size, acquisition_us=elapsed, acquisition_mbps=8 * size / elapsed)
+    return result
+
+
 def _results(record, graph, common):
     gateway = graph.get("gateway") or {}
     traffic = gateway.get("endpoints", {}).get("local", {}).get("delta") or {}
@@ -81,6 +94,8 @@ def _results(record, graph, common):
             repo_missing=_encode({p: path["missing"] for p, path in inputs.get("repo_paths", {}).items()}),
             planned_network=_encode((record.get("initial") or {}).get("network")),
             repo_observations=_encode(repo), verified_download_bytes=_encode(_downloads(graph, turn, rid)),
+            shared_acquisition=_encode(_shared_acquisitions(graph, rid)),
+            native_bundle_delivery=_encode(graph.get("native_bundle_delivery", {}).get(rid)),
             native_bundle_plaintext_bytes=_encode(graph.get("native_bundle_bytes", {}).get(rid)),
             participants=_sites(graph, "actors"), hosts=_sites(graph, "nodes"),
             provider_resources=_encode(inputs.get("resources")), boots=_sites(graph, "boot_id"),
