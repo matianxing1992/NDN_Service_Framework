@@ -1254,8 +1254,10 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   }
   if (layouts != nullptr && route != CatalogRoute::ONNX_SOURCE)
     throw std::invalid_argument("tensor layout preflight requires ONNX_SOURCE");
+  NativeCandidateBudget preparationBudget{1024, 60'000, 16};
+  const bool groupedWan = route == CatalogRoute::ONNX_SOURCE && split.contains("layouts");
   const bool canonicalSteps = route == CatalogRoute::ONNX_SOURCE &&
-    split.contains("step_template_v2");
+    (split.contains("step_template_v2") || groupedWan);
   const bool sourceTensor = route == CatalogRoute::ONNX_SOURCE && !canonicalSteps &&
     split.contains("selection_mode") && split.at("selection_mode") == "tensor_parallel";
   std::vector<NativeOnnxNodeLayout> sourceTensorLayouts;
@@ -1265,7 +1267,11 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     throw std::invalid_argument("rank_source requires a DeepSeek FP32 catalog");
   const bool sourceDefined = route == CatalogRoute::QWEN || route == CatalogRoute::LLAMA;
   const auto alternativeLayouts = split.find("layouts");
-  const bool groupedTransformer = alternativeLayouts != split.end();
+  if (groupedWan &&
+      (split.size() != 3 || !split.contains("service_name") || !alternativeLayouts->is_array() ||
+       alternativeLayouts->size() < 2 || alternativeLayouts->size() > preparationBudget.maxCandidates))
+    throw std::invalid_argument("Wan layout set requires one service and bounded alternatives");
+  const bool groupedTransformer = !groupedWan && alternativeLayouts != split.end();
   if (groupedTransformer &&
       (route != CatalogRoute::QWEN || !alternativeLayouts->is_array() ||
        split.size() != 2 || root.contains("state_inputs") || root.contains("state_outputs")))
@@ -1576,31 +1582,47 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     detail::logNativeWorkPhase(preparationId, "catalog-graph-inspection", graphWork);
     const auto candidateWork = detail::nativePhaseStarted();
     model.graph = inspection.graph;
-    wan::OnnxParallelPlan layout;
-    layout.plan = nativeCanonicalOnnxStepPlanFromJson(split.at("step_template_v2"),
-                                                       split.at("dependencies"));
-    const auto ports = [] (const auto& slots) {
-      std::vector<NativeAssemblyTensorContractV3> result;
-      for (const auto& slot : slots)
-        result.push_back({slot.slotId, slot.dtype, slot.shape});
-      return result;
-    };
-    for (const auto& step : layout.plan.steps) {
-      if (step.operation != "CALL_SUBGRAPH") continue;
-      if (!layout.entries.emplace(step.artifactEntry, wan::OnnxEntryCut{
-            step.onnxNodeIndices, ports(step.inputSlots), ports(step.outputSlots)}).second)
-        throw std::invalid_argument("canonical ONNX step graph repeats a CALL entry id");
-    }
     const NativeRequestControl planningControl{
       preparationId, 1, control.deadline,
       [&control] { control.requireActive(); return false; }};
-    auto resources = resourceProfilesFromCatalog(split, layout.plan.roles,
-                                                  model.descriptor.adapter.backends);
-    auto candidate = wan::makeWanSplitCandidate(model, inspection, layout,
-      split.at("service_name").get<std::string>(), std::move(resources), planningControl);
+    const auto service = split.at("service_name").get<std::string>();
+    std::vector<NativeSplitCandidate> candidates;
+    const auto prepare = [&](const NativeJson& record) {
+      control.requireActive();
+      if (groupedWan && (!record.is_object() || record.size() != 3 ||
+          !record.contains("step_template_v2") || !record.contains("dependencies") ||
+          !record.contains("resources_by_role")))
+        throw std::invalid_argument("Wan layout requires steps, dependencies and role resources");
+      wan::OnnxParallelPlan layout;
+      layout.plan = nativeCanonicalOnnxStepPlanFromJson(record.at("step_template_v2"),
+                                                       record.at("dependencies"));
+      const auto ports = [] (const auto& slots) {
+        std::vector<NativeAssemblyTensorContractV3> result;
+        for (const auto& slot : slots)
+          result.push_back({slot.slotId, slot.dtype, slot.shape});
+        return result;
+      };
+      for (const auto& step : layout.plan.steps) {
+        if (step.operation != "CALL_SUBGRAPH") continue;
+        if (!layout.entries.emplace(step.artifactEntry, wan::OnnxEntryCut{
+              step.onnxNodeIndices, ports(step.inputSlots), ports(step.outputSlots)}).second)
+          throw std::invalid_argument("canonical ONNX step graph repeats a CALL entry id");
+      }
+      auto resources = resourceProfilesFromCatalog(record, layout.plan.roles,
+                                                   model.descriptor.adapter.backends);
+      candidates.push_back(wan::makeWanSplitCandidate(model, inspection, layout, service,
+                                                      std::move(resources), planningControl));
+    };
+    if (groupedWan) {
+      for (const auto& record : *alternativeLayouts)
+        prepare(record);
+    }
+    else {
+      prepare(split);
+    }
+    result.cooperativeSplitter =
+      std::make_shared<wan::NativeWanSplitStrategy>(std::move(candidates));
     detail::logNativeWorkPhase(preparationId, "catalog-split-candidate", candidateWork);
-    auto strategy = std::make_shared<wan::NativeWanSplitStrategy>(std::move(candidate));
-    result.cooperativeSplitter = std::move(strategy);
   }
   else if (route == CatalogRoute::ONNX_SOURCE) {
     if (split.contains("mode"))
@@ -2268,7 +2290,6 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     control.deadline, [&control] { control.requireActive(); return false; }};
   detail::logNativeWorkPhase(planningControl.requestId, "catalog-material-preparation", materialWork);
   const auto rolesWork = detail::nativePhaseStarted();
-  NativeCandidateBudget preparationBudget{1024, 60'000, 16};
   ExtensionControl extensionControl{
     control.deadline, [&control] { control.requireActive(); return false; }};
   // C12: the adaptive splitter keeps the whole-model fallback for requests that
@@ -2840,7 +2861,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       for (auto& row : rows) {
         if (!row.contains("layout_index")) continue;
         const auto& index = row.at("layout_index");
-        if ((!groupedTransformer && preparedCandidates.size() != 1) ||
+        if ((!groupedTransformer && !groupedWan && preparedCandidates.size() != 1) ||
             !index.is_number_unsigned() || index.get<std::uint64_t>() >= preparedCandidates.size() ||
             row.contains("candidate_digest"))
           throw std::invalid_argument("invalid transfer profile layout index");
