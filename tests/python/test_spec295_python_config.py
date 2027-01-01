@@ -1400,3 +1400,45 @@ def test_tiger_requester_keeps_native_sampling_without_local_cpu_calibration(tmp
         placement_strategy="native-observation-aware-v4", sampling=sampling)
     assert result["requester"]["turns"][0]["output_file"] == "/project/demo/test/outputs/turn-0-output.json"
     assert result["actors"][0]["resources"]["gpu_devices"] == ["allocated:0"]
+
+
+@pytest.mark.parametrize("cpus", [(8, 8), (2, 6)])
+def test_tiger_projection_respects_each_provider_allocation(tmp_path, cpus):
+    import run_spec295_hybrid_minindn_tiger as hybrid
+
+    base = tmp_path / "base"
+    (base / "inputs").mkdir(parents=True)
+    (base / "inputs/trust-schema.conf").write_text("trust")
+    actors = []
+    for index, cores in enumerate(cpus):
+        home = base / f"gpu-{index}"
+        home.mkdir()
+        hybrid.write_json(home / "map.json", {})
+        actors.append(dict(id=home.name, kind="provider", credential_home=str(home),
+                           resources=dict(cpus=cores), parameters={
+                               "recipient-key-map": str(home / "map.json"),
+                               "limit-memory-mib": 131072,
+                               "limit-cpu-millicores": cores * 1000 - index * 500}))
+    source = dict(mode="source-cache", source_directory="/local/cache/ns",
+                  source_namespace="sha256:ns")
+    requester = dict(model_input=source, request=dict(sampling=dict(use_policy_scores=False)),
+                     turns=[{}])
+    hybrid.write_json(base / "deployment.json", dict(requester=requester, storage={}, actors=actors))
+    result = hybrid.project_tiger(base, tmp_path / "bundle", "/project/demo/test", "compute",
+                                  "192.0.2.1", 6444, "h100_80gb",
+                                  {"gpu-0": 24576, "gpu-1": 40960},
+                                  cache="/project/demo/cache/ns")
+    slurm = result["platform"]["slurm"]
+    assert slurm["cpusPerTask"] == result["nodes"][0]["cpus"] == sum(cpus) + 4
+    assert slurm["memory"] == "272G"
+    for original, projected in zip(actors, result["actors"]):
+        assert projected["resources"]["cpus"] == original["resources"]["cpus"]
+        for limit in ("limit-cpu-millicores", "limit-memory-mib"):
+            assert projected["parameters"][limit] == original["parameters"][limit]
+    actors[0]["parameters"]["limit-cpu-millicores"] += 1
+    hybrid.write_json(base / "deployment.json", dict(requester=requester, storage={}, actors=actors))
+    with pytest.raises(ValueError, match="invalid Tiger Provider allocation"):
+        hybrid.project_tiger(base, tmp_path / "invalid", "/project/demo/test", "compute",
+                             "192.0.2.1", 6444, "h100_80gb",
+                             {"gpu-0": 24576, "gpu-1": 40960}, cache="/project/demo/cache/ns")
+    assert not (tmp_path / "invalid").exists()

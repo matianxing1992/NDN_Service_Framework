@@ -405,13 +405,26 @@ def project_tiger(base, bundle, remote, node, address, port, gpu_type, budgets, 
     config["release"] = dict(prefix=release, manifest=str(remote.parent / "ledger.json"))
     config["storage"].update(actor_log_root=str(remote / "logs"),
                              scratch_root=str(tmp / "scratch"), max_bytes=32 * 1024**3)
-    cpus = 8 + 4 * (len(budgets) - 1)
+    # Reserve four CPUs and 16 GiB for the node's non-Provider processes.
+    cpus, memory_mib = 4, 16 * 1024
+    for actor in config["actors"]:
+        if actor["kind"] != "provider" or actor["id"] not in budgets:
+            continue
+        cores = actor["resources"].setdefault("cpus", 4)
+        require(type(cores) is int and cores > 0, "invalid Tiger Provider CPUs")
+        params = actor["parameters"]
+        limit = params.setdefault("limit-cpu-millicores", cores * 1000)
+        ram = params.setdefault("limit-memory-mib", 16 * 1024)
+        require(type(limit) is int and 0 < limit <= cores * 1000
+                and type(ram) is int and ram > 0, "invalid Tiger Provider allocation")
+        cpus += cores
+        memory_mib += ram
     config["platform"] = dict(
         kind="slurm-apptainer", sif=sif, build_record=str(Path(sif).with_name("build-record.json")),
         sif_sha256=sif_sha256,
         apptainer=apptainer,
         slurm=dict(partition="bigTiger", account="devs", wallTime="00:15:00",
-                   tasksPerNode=1, cpusPerTask=cpus, memory="32G",
+                   tasksPerNode=1, cpusPerTask=cpus, memory=f"{(memory_mib + 1023) // 1024}G",
                    gpu=dict(type=gpu_type, count=len(budgets))))
     devices = {actor: f"allocated:{index}" for index, actor in enumerate(budgets)}
     config["nodes"] = [dict(id="edge", host=node, cpus=cpus, gpu_devices=list(devices.values()),
@@ -441,9 +454,7 @@ def project_tiger(base, bundle, remote, node, address, port, gpu_type, budgets, 
         if kind == "provider":
             params = actor["parameters"]
             params.pop("nic-interface", None)
-            params.update({"limit-memory-mib": 16384, "limit-nic-mbps": 10000,
-                           "limit-cpu-millicores": 4000})
-            actor["resources"]["cpus"] = 4
+            params.setdefault("limit-nic-mbps", 10000)
             bind_qwen_cuda(actor, config["nodes"][0], devices[name], budgets[name])
             path = bundle / Path(params["recipient-key-map"]).relative_to(base)
             write_json(path, rewrite_paths(load_json(path), substitutions), 0o600)
