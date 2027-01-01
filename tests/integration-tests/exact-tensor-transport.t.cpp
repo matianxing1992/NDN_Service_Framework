@@ -1,4 +1,5 @@
 #include "tests/boost-test.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/tensor-read-transport.hpp"
 #include "tests/fixtures/expert-backend-child.hpp"
 #include "tests/fixtures/service-provider-test-access.hpp"
 #include "exact-publication-oracle.hpp"
@@ -3584,6 +3585,62 @@ BOOST_AUTO_TEST_CASE(AuthenticatedMemberContentChargesFullWire)
   checkRead(bytes - 1, false);
   checkRead(bytes, false);
   checkRead(bytes, true);
+}
+
+BOOST_AUTO_TEST_CASE(CollaborationReadStreamPreservesPartialPacketAcrossIdle)
+{
+  using Stream = boost::asio::local::stream_protocol;
+  boost::asio::io_context io;
+  const auto path = std::filesystem::temp_directory_path() /
+    ("di-reader-" + std::to_string(ndn::random::generateWord64()) + ".sock");
+  Stream::acceptor server(io, Stream::endpoint(path.string()));
+  const auto cleanup = ndn::make_scope_exit([&] { ::unlink(path.c_str()); });
+  Stream::socket peer(io);
+  bool connected = false;
+  server.async_accept(peer, [&](const auto& ec) { connected = !ec; });
+  std::vector<ndn::Block> received;
+  ndnsf::di::detail::TensorReadTransport reader(path.string());
+  reader.connect(io, [&](const auto& wire) { received.push_back(wire); });
+  const auto close = ndn::make_scope_exit([&] { reader.close(); });
+  io.run_for(1s);
+  BOOST_REQUIRE(connected);
+  io.restart();
+  reader.resume();
+
+  // One socket read can include the last matching Data and the beginning of
+  // a late duplicate. The next Interest resumes the Face at that byte offset.
+  ndn::KeyChain keys("pib-memory:", "tpm-memory:");
+  const auto packet = [&](const char* name) {
+    ndn::Data data{ndn::Name(name)};
+    keys.sign(data, ndn::signingWithSha256());
+    return data.wireEncode();
+  };
+  const auto data = packet("/tensor/previous");
+  const auto next = packet("/tensor/next");
+  boost::asio::write(peer, boost::asio::buffer(data.data(), data.size()));
+  boost::asio::write(peer, boost::asio::buffer(data.data(), 1));
+  io.run_for(30ms);
+  BOOST_REQUIRE_EQUAL(received.size(), 1U);
+  reader.pause();
+  reader.resume();
+  boost::asio::write(peer, boost::asio::buffer(data.data() + 1, data.size() - 1));
+  boost::asio::write(peer, boost::asio::buffer(next.data(), next.size()));
+  io.run_for(30ms);
+  BOOST_REQUIRE_EQUAL(received.size(), 3U);
+  BOOST_CHECK(received[1] == data);
+  BOOST_CHECK(received[2] == next);
+
+  reader.pause();
+  reader.pause();
+  boost::asio::write(peer, boost::asio::buffer(data.data(), data.size()));
+  io.run_for(30ms);
+  BOOST_CHECK_EQUAL(received.size(), 3U);
+  reader.resume();
+  reader.resume();
+  boost::asio::write(peer, boost::asio::buffer(next.data(), next.size()));
+  io.run_for(30ms);
+  BOOST_REQUIRE_EQUAL(received.size(), 4U);
+  BOOST_CHECK(received.back() == next);
 }
 
 BOOST_AUTO_TEST_CASE(ExactBatchReadFacesPreserveOrderValidationAndCancellation)

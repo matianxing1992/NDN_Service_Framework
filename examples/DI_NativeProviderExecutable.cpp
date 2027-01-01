@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeRequestOptionsTransport.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/tensor-read-transport.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/llama/llama-cache-hint.hpp"
 #include "ndn-service-framework/configured-actor-name.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/deployment-readiness.hpp"
@@ -56,6 +57,7 @@
 #include "ndn-service-framework/controller-certificate.hpp"
 
 #include <ndn-cxx/face.hpp>
+#include <ndn-cxx/net/face-uri.hpp>
 #include <ndn-cxx/security/certificate.hpp>
 #include <ndn-cxx/security/key-chain.hpp>
 #include <ndn-cxx/security/key-params.hpp>
@@ -2384,11 +2386,20 @@ main(int argc, char** argv)
         std::string("NDNSF_DI_NETWORK_PROBE_REGISTERED service=") +
         ndn_service_framework::NETWORK_PROBE_SERVICE);
       provider->setUseTokens(!options.disableTokens);
-      ndn_service_framework::ServiceProvider::CollaborationReadFaces readFaces;
-      for (auto& reader : readFaces) {
-        reader = std::make_shared<ndn::Face>(nullptr, face.getIoContext(), keyChain);
+      // The deployment owner supplies the local NFD socket. Other transports
+      // use the registered service Face, which stays active between batches.
+      if (const char* uri = std::getenv("NDN_CLIENT_TRANSPORT"); uri && *uri) {
+        const ndn::FaceUri endpoint(uri);
+        if (endpoint.getScheme() == "unix" && !endpoint.getPath().empty()) {
+          ndn_service_framework::ServiceProvider::CollaborationReadFaces readFaces;
+          for (auto& reader : readFaces) {
+            auto socket = std::make_shared<ndnsf::di::detail::TensorReadTransport>(
+              endpoint.getPath());
+            reader = std::make_shared<ndn::Face>(socket, face.getIoContext(), keyChain);
+          }
+          provider->setCollaborationReadFaces(std::move(readFaces));
+        }
       }
-      provider->setCollaborationReadFaces(std::move(readFaces));
       provider->setHandlerThreads(options.handlerThreads);
       provider->setAckThreads(options.ackThreads);
       const bool shareCompletions = options.handlerThreads == 1 && options.ackThreads == 0;
