@@ -207,6 +207,22 @@ struct Fixture
     return context;
   }
 
+  ndn_service_framework::NetworkTelemetrySnapshot rttSample() const
+  {
+    ndn_service_framework::NetworkTelemetrySnapshot sample;
+    sample.providerName = ndn::Name(roster[0]);
+    sample.peerName = ndn::Name(roster[1]);
+    sample.kind = ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt;
+    sample.rttMs = 2.5;
+    sample.wireBytes = 196;
+    sample.encodedBytes = 140;
+    sample.receivedSegments = 1;
+    sample.sampleCount = 1;
+    sample.lastUpdatedMs = 2990;
+    sample.peerBootEpoch = "boot-provider-b-1";
+    return sample;
+  }
+
   NativeJson rttPairs() const
   {
     return NativeJson::array({
@@ -1202,17 +1218,7 @@ BOOST_AUTO_TEST_CASE(ProbePairScopeDeterministicallyTruncatesAndKeepsUnknownPair
 BOOST_AUTO_TEST_CASE(CoreRttSampleBecomesFreshDirectedV4LinkRow)
 {
   Fixture f;
-  ndn_service_framework::NetworkTelemetrySnapshot sample;
-  sample.providerName = ndn::Name(f.roster[0]);
-  sample.peerName = ndn::Name(f.roster[1]);
-  sample.kind = ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt;
-  sample.rttMs = 2.5;
-  sample.wireBytes = 196;
-  sample.encodedBytes = 140;
-  sample.receivedSegments = 1;
-  sample.sampleCount = 1;
-  sample.lastUpdatedMs = 2990;
-  sample.peerBootEpoch = "boot-provider-b-1";
+  const auto sample = f.rttSample();
   const auto topology = nativePlanningDigest("provider-a-topology");
   const auto telemetry = f.measuredTelemetry(
     f.roster[0], "boot-provider-a-1", topology);
@@ -3115,6 +3121,32 @@ BOOST_AUTO_TEST_CASE(FreezesWholeRosterSnapshotWithBootTopologyAndLifetimeBindin
       {sampleA, sampleB}, cache, 1, 3200);
   }();
   BOOST_CHECK_EQUAL(staleLink.expiresAtMs, 5950U);
+
+  // A warm ACK may contain an old RTT while the offer itself remains valid.
+  const auto rttRows = makeNativeProviderLinkObservationsV4(
+    {f.rttSample()}, f.roster[0], "boot-provider-a-1", topologyA, 3000, 7990);
+  BOOST_REQUIRE_EQUAL(rttRows.size(), 1U);
+  const auto cached = issueNativeProviderOfferV4(
+    payload, configA, f.measuredTelemetry(f.roster[0], "boot-provider-a-1", topologyA),
+    3000, rttRows);
+  BOOST_REQUIRE(cached);
+  const std::vector<NativeAdmittedOfferV4> withRtt{
+    admission.verifyV4(f.ackFor(cached->capabilityFieldValue, f.roster[0]), binding, 3100),
+    admission.verifyV4(f.ackFor(issuedB->capabilityFieldValue, f.roster[1]), binding, 3100)};
+  const auto snapshotAt = [&](std::uint64_t now) {
+    return buildNativePlacementObservationSnapshotV4(
+      binding, nativePlanningDigest("closed-ack-roster"), withRtt,
+      {sampleA, sampleB}, cache, 1, now);
+  };
+  const auto fresh = snapshotAt(6989);
+  BOOST_CHECK_EQUAL(fresh.value.at("eligible_link_observations").size(), 1U);
+  BOOST_CHECK_EQUAL(fresh.expiresAtMs, 7990U);
+  for (const auto now : {6990U, 7872U}) {
+    const auto old = snapshotAt(now);
+    BOOST_CHECK(old.value.at("eligible_link_observations").empty());
+    BOOST_CHECK_EQUAL(old.value.at("ineligible_link_observation_count").get<std::size_t>(), 1U);
+    BOOST_CHECK_EQUAL(old.expiresAtMs, 10000U);
+  }
 
   auto staleResidencyRow = f.residencyRow();
   staleResidencyRow["process_epoch"] = "boot-provider-b-1";

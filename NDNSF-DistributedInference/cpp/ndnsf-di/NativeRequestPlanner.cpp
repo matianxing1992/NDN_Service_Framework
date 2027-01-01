@@ -5052,6 +5052,14 @@ buildNativePlacementObservationSnapshotV4(
           rowCapturedAt > std::numeric_limits<std::uint64_t>::max() -
             MAX_PROVIDER_OBSERVATION_AGE_MS)
         throw std::invalid_argument("V4 link sample time is invalid");
+      // Apply the targeted probe cache age limit before ACK history can
+      // shorten the whole snapshot or suppress a new directed measurement.
+      const auto& kind = row.at("kind");
+      if ((kind == "ACTIVE_PROBE_RTT" || kind == "ACTIVE_PROBE_GOODPUT") &&
+          nowMs - rowCapturedAt >= ndn_service_framework::NETWORK_PROBE_CACHE_MAX_AGE_MS) {
+        ++ineligibleLinkObservationCount;
+        continue;
+      }
       eligibleLinkObservations.push_back(NativeJson{
         {"reported_by", offer.provider}, {"source_kind", "ACK_CACHE"}, {"row", row}});
       expiresAtMs = std::min(expiresAtMs,
