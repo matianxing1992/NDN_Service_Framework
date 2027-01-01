@@ -4247,6 +4247,9 @@ beginCoreRequest(const std::shared_ptr<NativeInferenceHandle::Operation>& operat
         capabilities.setField("DI_PLACEMENT_V4", "optional");
         capabilities.setField(NATIVE_COMPUTE_BENCHMARK_V1, "optional");
         operation->encodedRequest->computeBenchmarkRequested = true;
+        const auto& acquisition = operation->runtime->storedAcquisition;
+        if (acquisition && !acquisition->repoProvider.empty())
+          capabilities.setField(NATIVE_REPO_PROBE_V1, ndn::Name(acquisition->repoProvider).toUri());
       }
       const auto streamEvent = [operation, sourceAttempt](const ndn::Buffer& bytes) {
         bool overflow = false;

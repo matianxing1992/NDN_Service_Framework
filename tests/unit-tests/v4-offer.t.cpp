@@ -632,6 +632,71 @@ BOOST_AUTO_TEST_CASE(LinuxProviderResourceProbeReportsOptionalCgroupV2Throttling
   BOOST_CHECK(!snapshot.cpuThrottledRatio);
 }
 
+BOOST_AUTO_TEST_CASE(RepoProbeHistoryIsPassiveAndCannotSupplyPeerEdges)
+{
+  using namespace ndn_service_framework;
+  Fixture f;
+  auto config = f.offerConfig();
+  auto telemetry = f.measuredTelemetry(f.roster[0], config.bootEpoch, nativePlanningDigest("cpu"));
+  const ndn::Name observer(config.provider), repo("/repo");
+  NetworkTelemetryStore store;
+  NetworkProbePacketTimes rtt{};
+  NetworkProbeArrivalGaps interests{}, arrivals{};
+  NetworkProbeSourceGaps sends{};
+  NetworkProbeWireSizes sizes{};
+  const auto train = NetworkProbeTrain::SHORT;
+  const auto shape = networkProbeShape(train);
+  for (std::size_t i = 0; i < shape.segments; ++i) {
+    rtt[i] = 10;
+    sizes[i] = 2500;
+    if (i > 0) interests[i - 1] = arrivals[i - 1] = 1.0;
+    if (i > 1) sends[i - 2] = 0.1;
+  }
+  store.updateActiveProbe(observer, repo, "scope", "boot1", ndn::Name("/repo/rtt"), 10);
+  store.updateActiveProbeGoodput(observer, repo, "scope", "boot1", ndn::Name("/repo/train"),
+    shape.segments * shape.payloadBytes, 10000, shape.segments, 1, 12, shape.digest,
+    true, rtt, interests, arrivals, sizes, sends, true);
+  BOOST_CHECK_EQUAL(store.getCachedActiveProbeSamples(observer, {repo}).size(), 1U);
+  auto samples = store.getCachedActiveProbeSamples(observer, {repo}, train);
+  BOOST_REQUIRE_EQUAL(samples.size(), 2U);
+  int queries = 0;
+  config.repoProbeHistory = [&](const std::string&, std::uint64_t now, std::uint64_t expires) {
+    ++queries;
+    auto first = samples[0].first;
+    auto second = samples[1].first;
+    first.lastUpdatedMs = second.lastUpdatedMs = 2950;
+    return makeNativeProviderLinkObservationsV4({first, second}, config.provider,
+      config.bootEpoch, {}, now, std::min<std::uint64_t>(expires, 7950), train);
+  };
+  auto issue = [&](const std::string& target) {
+    return issueNativeProviderOfferV4(f.requestPayload(), config, telemetry, 3000,
+                                      {}, {}, false, target).value();
+  };
+  const auto legacy = issue("");
+  BOOST_CHECK_EQUAL(queries, 0);
+  const auto issued = issue("/repo");
+  BOOST_REQUIRE(!issued.fallbackCapabilityFieldValues.empty());
+  BOOST_CHECK_EQUAL(legacy.capabilityFieldValue, issued.fallbackCapabilityFieldValues.front());
+  const auto& wire = issued.capabilityFieldValue;
+  const auto decoded = decodeNativeProviderOfferV4(wire);
+  BOOST_CHECK(decoded.values.at("link_observations").empty());
+  const auto& history = decoded.values.at("repo_probe_v1");
+  BOOST_CHECK(history[0].at("src_peer") == config.provider);
+  BOOST_CHECK(history[1].at("src_peer") == "/repo");
+  BOOST_CHECK_EQUAL(history[1].at("probe_rtt_ms").size(), 4U);
+  auto verifier = f.makeAdmission();
+  auto binding = f.binding();
+  BOOST_CHECK_THROW(verifier.verifyV4(f.ackFor(wire), binding, 3100), std::exception);
+  auto acquisition = std::make_shared<NativeStoredModelAcquisition>();
+  binding.storedAcquisition = acquisition;
+  acquisition->repoProvider = "/other";
+  BOOST_CHECK_THROW(verifier.verifyV4(f.ackFor(wire), binding, 3100), std::exception);
+  acquisition->repoProvider = "/repo";
+  BOOST_CHECK_NO_THROW(verifier.verifyV4(f.ackFor(wire), binding, 3100));
+  samples[1].first.peerBootEpoch = "boot2";
+  BOOST_CHECK_EQUAL(issue("/repo").capabilityFieldValue, legacy.capabilityFieldValue);
+}
+
 BOOST_AUTO_TEST_CASE(ComputeBenchmarkIsNegotiatedAndBoundToTheSignedOffer)
 {
   Fixture f;

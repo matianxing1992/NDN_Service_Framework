@@ -209,6 +209,33 @@ def test_slurm_forwarding_bound_to_owner_and_gateway(tmp_path):
         network.slurm_site_record(tmp_path, job)
 
 
+def test_repo_ack_is_history_and_cannot_fill_a_missing_request_probe():
+    common = dict(captured_at_ms=4, expires_at_ms=8, observer_peer="/a", observer_boot_epoch=1)
+    rtt = dict(common, src_peer="/a", dst_peer="/repo", src_boot_epoch=1, dst_boot_epoch=9,
+               kind="ACTIVE_PROBE_RTT", rtt_ms=3)
+    train = dict(common, src_peer="/repo", dst_peer="/a", src_boot_epoch=9, dst_boot_epoch=1,
+                 kind="ACTIVE_PROBE_GOODPUT", probe_signature_valid=True, probe_segments_sent=4,
+                 probe_rate_status="UNKNOWN", probe_train_goodput_mbps=None)
+    offers = {"/a": dict(boot_epoch=1, values=dict(repo_probe_v1=[rtt, train]))}
+
+    def read(now, live=None):
+        snap = dict(captured_at_ms=now, repo_path_observations=[])
+        if live is not None:
+            snap["repo_path_observations"].append(dict(
+                row=dict(rtt, dst_boot_epoch=live), reported_by="/a", source_kind="TARGETED_RESPONSE"))
+        return network._repo_paths(snap, offers, "/repo")["repo_paths"]["/a"]
+
+    assert read(5)["missing"] == ["rtt", "train", "prior_read"]
+    assert read(5)["history_status"] == "BOOT_UNCONFIRMED"
+    assert read(5, 9)["history_status"] == "BOOT_CONFIRMED"
+    assert read(5, 9)["history"][1]["source_kind"] == "ACK_HISTORY"
+    assert read(5, 10)["history_status"] == "BOOT_CHANGED" and "history" not in read(5, 10)
+    assert read(8)["history_status"] == "EXPIRED" and "history" not in read(8)
+    train["src_peer"] = "/b"
+    with pytest.raises(ValueError, match="REPO_ACK_BINDING"):
+        read(5)
+
+
 def test_repo_observations_bind_both_endpoints_and_keep_missing_distinct():
     offers = {"/a": dict(boot_epoch=1), "/b": dict(boot_epoch=2)}
     src = dict(src_peer="/repo", dst_peer="/a", src_boot_epoch=9, dst_boot_epoch=1,

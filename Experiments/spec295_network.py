@@ -156,7 +156,9 @@ def direction_rows(site):
 def _repo_paths(snap, offers, repo):
     """Keep short trains and previous verified transfers distinct from this run's outcomes."""
     rows = snap.get("repo_path_observations", [])
-    _check(repo or not rows, "REPO_OWNER")
+    history = {p: o["values"]["repo_probe_v1"] for p, o in offers.items()
+               if "repo_probe_v1" in o.get("values", {})}
+    _check(repo or not (rows or history), "REPO_OWNER")
     if not repo:
         return {}
     result = {p: dict(repo=repo, provider=p, observations=[], missing=[])
@@ -187,6 +189,28 @@ def _repo_paths(snap, offers, repo):
             _check(row["kind"] == "DATA_FETCH" and row["goodput_mbps"] > 0 and
                    row["encoded_bytes"] > row["tail_bytes"] > 0, "REPO_READ")
             available.add((provider, "prior_read"))
+    for p, pair in history.items():
+        _check(isinstance(pair, list) and len(pair) == 2, "REPO_ACK_SHAPE")
+        rtt, train = pair
+        epoch = rtt["dst_boot_epoch"]
+        now = snap["captured_at_ms"]
+        _check(rtt["kind"] == "ACTIVE_PROBE_RTT" and train["kind"] == "ACTIVE_PROBE_GOODPUT"
+               and (rtt["src_peer"], rtt["dst_peer"]) == (p, repo)
+               and (train["src_peer"], train["dst_peer"]) == (repo, p)
+               and epoch and epoch == train["src_boot_epoch"]
+               and rtt["src_boot_epoch"] == train["dst_boot_epoch"] == offers[p]["boot_epoch"]
+               and train["probe_segments_sent"] == 4 and train["probe_signature_valid"]
+               and all(row["observer_peer"] == p and row["observer_boot_epoch"] == offers[p]["boot_epoch"]
+                       and 0 < row["captured_at_ms"] <= now
+                       and 0 < row["expires_at_ms"] - row["captured_at_ms"] <= 5000
+                       for row in pair), "REPO_ACK_BINDING")
+        status = ("EXPIRED" if any(row["expires_at_ms"] <= now for row in pair) else
+                  "BOOT_CHANGED" if boot is not None and epoch != boot else
+                  "BOOT_CONFIRMED" if boot is not None else "BOOT_UNCONFIRMED")
+        result[p]["history_status"] = status
+        if status not in ("EXPIRED", "BOOT_CHANGED"):
+            result[p]["history"] = [dict(source_kind="ACK_HISTORY", reported_by=p, row=row)
+                                    for row in pair]
     for p, path in result.items():
         path["missing"] = [k for k in ("rtt", "train", "prior_read") if (p, k) not in available]
     return dict(repo_paths=result)

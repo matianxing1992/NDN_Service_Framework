@@ -50,7 +50,8 @@ def _results(record, graph, common):
         rid = turn.get("request_id") or turn.get("requestId")
         inputs = turn.get("network_inputs") or {}
         action = turn.get("receipt", {}).get("action")
-        repo = {p: path["observations"] for p, path in inputs.get("repo_paths", {}).items()}
+        repo = {p: path["observations"] + path.get("history", [])
+                for p, path in inputs.get("repo_paths", {}).items()}
         for obs in record.get("observations") or []:
             if rid and obs["request_id"] == rid:
                 for row in obs.get("repoPathRows", []):
@@ -75,6 +76,8 @@ def _results(record, graph, common):
             physical_path=gateway.get("physical_path", "UNKNOWN" if len(graph["sites"]) > 1 else ""),
             ack_rtt_ms=_encode({a["provider"]: (a["sample"] or {}).get("rtt_ms") for a in samples}),
             path_missing=_encode([p for p in inputs.get("paths", []) if p["missing"]]),
+            repo_history_status=_encode({p: path.get("history_status", "NOT_REPORTED")
+                                         for p, path in inputs.get("repo_paths", {}).items()}),
             repo_missing=_encode({p: path["missing"] for p, path in inputs.get("repo_paths", {}).items()}),
             planned_network=_encode((record.get("initial") or {}).get("network")),
             repo_observations=_encode(repo), verified_download_bytes=_encode(_downloads(graph, turn, rid)),
@@ -196,6 +199,7 @@ def _observations(record, graph, common):
             expected.update([(p, repo, "ACTIVE_PROBE_RTT"), (repo, p, "ACTIVE_PROBE_GOODPUT"),
                              (repo, p, "DATA_FETCH")])
             samples.extend(path["observations"])
+            samples.extend(path.get("history", []))
         for sample in inputs["requester_samples"]:
             row = sample["sample"]
             if row:
@@ -223,7 +227,8 @@ def _observations(record, graph, common):
         for item in samples:
             row = item["row"]
             key = row["src_peer"], row["dst_peer"], row["kind"]
-            expected.discard(key)
+            if item["source_kind"] != "ACK_HISTORY":
+                expected.discard(key)
             yield observation(*key, item)
         for key in sorted(expected):
             yield observation(*key, {})

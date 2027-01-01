@@ -568,8 +568,11 @@ validateLinkObservation(const NativeJson& row,
                         const std::vector<std::string>& roster,
                         std::uint64_t nowMs,
                         std::uint64_t expiresAtMs,
-                        std::uint64_t maxAgeMs)
+                        std::uint64_t maxAgeMs,
+                        ndn_service_framework::NetworkProbeTrain train =
+                          ndn_service_framework::NetworkProbeTrain::WARMED)
 {
+  const auto shape = ndn_service_framework::networkProbeShape(train);
   std::set<std::string> allowed{
     "src_peer", "dst_peer", "direction_semantics", "kind", "observer_peer",
     "observer_boot_epoch", "src_boot_epoch", "dst_boot_epoch", "topology_digest", "captured_at_ms",
@@ -688,14 +691,14 @@ validateLinkObservation(const NativeJson& row,
     if (!row.at("probe_complete").is_boolean() ||
         !row.at("probe_complete").get<bool>() ||
         !isUnsignedInteger(row.at("probe_segments_sent")) ||
-        row.at("probe_segments_sent").get<std::uint64_t>() != ndn_service_framework::NETWORK_PROBE_WARMED_SEGMENTS ||
+        row.at("probe_segments_sent").get<std::uint64_t>() != shape.segments ||
         !profile.is_string())
       throw std::invalid_argument("V4 goodput probe is incomplete");
     const auto& rtts = row.at("probe_rtt_ms");
     const auto& sends = row.at("probe_interest_gaps_ms");
     const auto& arrivals = row.at("probe_data_arrival_gaps_ms");
     const auto& bytes = row.at("probe_data_wire_bytes");
-    constexpr auto segments = ndn_service_framework::NETWORK_PROBE_WARMED_SEGMENTS;
+    const auto segments = shape.segments;
     if (!rtts.is_array() || rtts.size() != segments || !sends.is_array() || sends.size() != segments - 1 ||
         !arrivals.is_array() || arrivals.size() != segments - 1 || !bytes.is_array() || bytes.size() != segments)
       throw std::invalid_argument("V4 goodput probe arrays have invalid lengths");
@@ -711,7 +714,7 @@ validateLinkObservation(const NativeJson& row,
           !std::isfinite(arrivals[i].get<double>()) || arrivals[i].get<double>() < 0)
         throw std::invalid_argument("V4 goodput probe gap is invalid");
     }
-    if (profile.get<std::string>() == ndn_service_framework::NETWORK_PROBE_TRAIN_PROFILE_DIGEST &&
+    if (profile.get<std::string>() == shape.digest &&
         trainFieldCount != 5)
       throw std::invalid_argument("V4 burst profile lacks source timing metadata");
     if (trainFieldCount == 5) {
@@ -721,20 +724,20 @@ validateLinkObservation(const NativeJson& row,
         throw std::invalid_argument("V4 source timing shape is invalid");
       ndn_service_framework::NetworkProbeSourceGaps source{};
       ndn_service_framework::NetworkProbeArrivalGaps arrival{};
-      for (std::size_t i = 0; i < source.size(); ++i) {
+      for (std::size_t i = 0; i < segments - 2; ++i) {
         if (!sourceGaps[i].is_number() || !std::isfinite(sourceGaps[i].get<double>()) ||
             sourceGaps[i].get<double>() < 0 || sourceGaps[i].get<double>() > 500)
           throw std::invalid_argument("V4 source timing is outside profile bounds");
         source[i] = sourceGaps[i].get<double>();
       }
-      for (std::size_t i = 0; i < arrival.size(); ++i)
+      for (std::size_t i = 0; i < segments - 1; ++i)
         arrival[i] = arrivals[i].get<double>();
       const bool trusted = sourceValid.get<bool>() &&
         row.at("probe_signature_valid").is_boolean() &&
         row.at("probe_signature_valid").get<bool>() &&
-        profile.get<std::string>() == ndn_service_framework::NETWORK_PROBE_TRAIN_PROFILE_DIGEST;
-      const auto estimate = ndn_service_framework::estimateWarmedNetworkProbeTrainRate(
-        arrival, source, ndn_service_framework::NETWORK_PROBE_WARMED_PAYLOAD_BYTES, trusted);
+        profile.get<std::string>() == shape.digest;
+      const auto estimate = ndn_service_framework::estimateActiveNetworkProbeRate(
+        train, arrival, source, trusted);
       const bool measured = estimate.status == ndn_service_framework::NetworkProbeRateStatus::MeasuredGoodput;
       if (row.at("probe_rate_status") != (measured ? "MEASURED_GOODPUT" : "UNKNOWN") ||
           row.at("probe_rate_reason") != estimate.reason ||
@@ -766,6 +769,33 @@ validateLinkObservation(const NativeJson& row,
   source.erase("source_digest");
   if (nativePlanningDigest(nativeCanonicalJson(source)) != sourceDigest)
     throw std::invalid_argument("V4 source digest does not match normalized sample");
+}
+
+// Repo history is signed by the receiver. It cannot supply inference edges or
+// replace a request-scoped confirmation of the current Repo boot.
+void
+validateRepoHistory(const NativeJson& rows, const std::string& provider,
+                    const std::string& boot, std::uint64_t now, std::uint64_t expires)
+{
+  using namespace ndn_service_framework;
+  if (!rows.is_array() || rows.size() != 2 || rows[0].at("kind") != "ACTIVE_PROBE_RTT" ||
+      rows[1].at("kind") != "ACTIVE_PROBE_GOODPUT" ||
+      rows[0].at("dst_peer") != rows[1].at("src_peer") ||
+      rows[0].at("dst_boot_epoch") != rows[1].at("src_boot_epoch") ||
+      rows[1].at("probe_profile_digest") != NETWORK_PROBE_SHORT_PROFILE_DIGEST ||
+      rows[1].at("probe_signature_valid") != true ||
+      rows[1].at("probe_source_timing_validated") != true ||
+      rows[1].at("received_segments") != networkProbeShape(NetworkProbeTrain::SHORT).segments)
+    throw std::invalid_argument("V4 Repo history requires a matching RTT and short train");
+  std::vector<std::string> endpoints{provider, rows[0].at("dst_peer").get<std::string>()};
+  std::sort(endpoints.begin(), endpoints.end());
+  for (const auto& row : rows) {
+    validateLinkObservation(row, provider, boot, endpoints, now, expires,
+                            MAX_TELEMETRY_AGE_MS, NetworkProbeTrain::SHORT);
+    if (row.at("expires_at_ms").get<std::uint64_t>() -
+        row.at("captured_at_ms").get<std::uint64_t>() > MAX_TELEMETRY_AGE_MS)
+      throw std::invalid_argument("V4 Repo history exceeds the original sample lifetime");
+  }
 }
 
 } // namespace
@@ -951,8 +981,10 @@ makeNativeProviderLinkObservationsV4(
   const std::string& bootEpoch,
   const std::string& topologyDigest,
   std::uint64_t nowMs,
-  std::uint64_t expiresAtMs)
+  std::uint64_t expiresAtMs,
+  ndn_service_framework::NetworkProbeTrain train)
 {
+  const auto shape = ndn_service_framework::networkProbeShape(train);
   if (!isCanonicalName(localProvider) || bootEpoch.empty() ||
       bootEpoch.size() > 128 || expiresAtMs <= nowMs)
     return {};
@@ -960,10 +992,10 @@ makeNativeProviderLinkObservationsV4(
   const auto nullableString = [] (const std::string& value) -> NativeJson {
     return value.empty() ? NativeJson(nullptr) : NativeJson(value);
   };
-  const auto asJson = [] (const auto& values) {
+  const auto asJson = [] (const auto& values, std::size_t count) {
     NativeJson result = NativeJson::array();
-    for (const auto value : values)
-      result.push_back(value);
+    for (std::size_t i = 0; i < count; ++i)
+      result.push_back(values[i]);
     return result;
   };
 
@@ -1013,8 +1045,8 @@ makeNativeProviderLinkObservationsV4(
                     !std::isfinite(observation.goodputMbps) ||
                     observation.goodputMbps <= 0.0)) ||
         (isActiveGoodput && (!observation.probeComplete ||
-                              observation.probeSegmentsSent != ndn_service_framework::NETWORK_PROBE_WARMED_SEGMENTS ||
-                              observation.receivedSegments != ndn_service_framework::NETWORK_PROBE_WARMED_SEGMENTS ||
+                              observation.probeSegmentsSent != shape.segments ||
+                              observation.receivedSegments != shape.segments ||
                              observation.probeProfileDigest.empty())))
       continue;
 
@@ -1048,13 +1080,13 @@ makeNativeProviderLinkObservationsV4(
       {"probe_signature_valid", isActiveGoodput
         ? NativeJson(observation.probeSignatureValid) : NativeJson(nullptr)},
       {"probe_rtt_ms", isActiveGoodput
-        ? asJson(observation.probeRttMs) : NativeJson(nullptr)},
+        ? asJson(observation.probeRttMs, shape.segments) : NativeJson(nullptr)},
       {"probe_interest_gaps_ms", isActiveGoodput
-        ? asJson(observation.probeInterestGapsMs) : NativeJson(nullptr)},
+        ? asJson(observation.probeInterestGapsMs, shape.segments - 1) : NativeJson(nullptr)},
       {"probe_data_arrival_gaps_ms", isActiveGoodput
-        ? asJson(observation.probeDataArrivalGapsMs) : NativeJson(nullptr)},
+        ? asJson(observation.probeDataArrivalGapsMs, shape.segments - 1) : NativeJson(nullptr)},
       {"probe_data_wire_bytes", isActiveGoodput
-        ? asJson(observation.probeDataWireBytes) : NativeJson(nullptr)},
+        ? asJson(observation.probeDataWireBytes, shape.segments) : NativeJson(nullptr)},
       {"timeout_count", observation.timeoutCount}, {"nack_count", observation.nackCount},
       {"goodput_mbps", isRtt ? NativeJson(nullptr) : NativeJson(observation.goodputMbps)}};
     row.update(nativeProbeTrainRateMetadataV4(observation));
@@ -1253,7 +1285,9 @@ makeNativeProviderObservationAckHandlerV4(
       const auto v4 = issueNativeProviderOfferV4(
         payload, config, telemetry, nowMs, linkRows, residency,
         request.getRequestCapabilities().hasField(NATIVE_COMPUTE_BENCHMARK_V1) &&
-        request.getRequestCapabilities().getField(NATIVE_COMPUTE_BENCHMARK_V1) == "optional");
+        request.getRequestCapabilities().getField(NATIVE_COMPUTE_BENCHMARK_V1) == "optional",
+        request.getRequestCapabilities().hasField(NATIVE_REPO_PROBE_V1)
+          ? request.getRequestCapabilities().getField(NATIVE_REPO_PROBE_V1) : std::string{});
       detail::logNativeWorkPhase(context.requestId, "ack_offer_issue", phaseStarted);
       if (v4) {
         std::optional<std::string> offerRef;
@@ -1311,7 +1345,8 @@ issueNativeProviderOfferV4(const std::vector<std::uint8_t>& requestPayload,
                            std::uint64_t nowMs,
                            const std::vector<NativeJson>& linkObservations,
                            const NativeProviderResidencySnapshotV4& residency,
-                           bool benchmarkRequested)
+                           bool benchmarkRequested,
+                           const std::string& repoTarget)
 {
   if (!isCanonicalName(config.provider) || !isCanonicalName(config.service) ||
       config.bootEpoch.empty() || !isDigest(config.signerKeyId) || !config.signDigest ||
@@ -1545,6 +1580,19 @@ issueNativeProviderOfferV4(const std::vector<std::uint8_t>& requestPayload,
   if (haveCapacity)
     validateCapacityValue(offer.at("capacity"));
 
+  if (!repoTarget.empty() && config.repoProbeHistory && haveResources) {
+    try {
+      auto history = config.repoProbeHistory(repoTarget, nowMs, expiresAtMs);
+      if (!history.empty()) {
+        validateRepoHistory(history, config.provider, config.bootEpoch, nowMs, expiresAtMs);
+        if (history.front().at("dst_peer") == repoTarget)
+          offer["repo_probe_v1"] = std::move(history);
+      }
+    }
+    catch (const std::exception&) {
+      logRuntimeEvidence("NDNSF_DI_REPO_HISTORY_REJECT provider=" + config.provider);
+    }
+  }
   if (benchmarkRequested && haveResources && !config.computeBenchmarks.empty()) {
     NativeJson scores = NativeJson::array();
     for (const auto& row : config.computeBenchmarks) {
@@ -1616,7 +1664,8 @@ issueNativeProviderOfferV4(const std::vector<std::uint8_t>& requestPayload,
       }
       wires.push_back(wire);
     }
-    // Preserve the original offer as the first fallback, including all network rows.
+    // Drop optional history before benchmarks and request-scoped observations.
+    if (offer.erase("repo_probe_v1")) continue;
     if (offer.erase("compute_benchmark_v1")) continue;
     if (!rows.empty()) {
       rows.pop_back();
@@ -1663,7 +1712,7 @@ decodeNativeProviderOfferV4(const std::string& wire)
     "capacity_state", "capacity", "queue_depth", "estimated_wait_ms",
     "estimated_wait_bound_ms", "residency_state",
     "residency", "observations_truncated", "link_observations", "signer_key_id", "signature",
-    "training", "compute_benchmark_v1"});
+    "training", "compute_benchmark_v1", "repo_probe_v1"});
   if (value.contains("training"))
     throw std::invalid_argument("V4 Provider offer cannot carry a training block");
   if (required<std::string>(value, "schema") != "DI_PLACEMENT_V4" ||
@@ -1786,6 +1835,9 @@ decodeNativeProviderOfferV4(const std::string& wire)
     previous = &row;
   }
 
+  if (value.contains("repo_probe_v1"))
+    validateRepoHistory(value.at("repo_probe_v1"), result.provider, result.bootEpoch,
+                        result.capturedAtMs, result.expiresAtMs);
   if (value.contains("compute_benchmark_v1"))
     validateComputeBenchmarks(value.at("compute_benchmark_v1"), value.at("resources"));
   result.offerDigest = nativePlanningDigest(canonicalOfferWithoutSignature(wire, result.signature));

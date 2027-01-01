@@ -2369,9 +2369,10 @@ namespace ndn_service_framework{
             /** Read historical dedicated-probe facts without probing peers or
              * changing their timestamps. Consumers check current peer boots. */
             std::vector<std::pair<NetworkTelemetrySnapshot, uint64_t>>
-            getCachedPeerProbeSamples(const std::vector<ndn::Name>& allowedPeers) const
+            getCachedPeerProbeSamples(const std::vector<ndn::Name>& allowedPeers,
+                                      NetworkProbeTrain train = NetworkProbeTrain::WARMED) const
             {
-                return m_networkTelemetry.getCachedActiveProbeSamples(identity, allowedPeers);
+                return m_networkTelemetry.getCachedActiveProbeSamples(identity, allowedPeers, train);
             }
 
             /** Probe only caller-authorized request candidates. Provider names

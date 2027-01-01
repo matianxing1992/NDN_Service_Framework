@@ -440,7 +440,8 @@ NetworkTelemetryStore::getReusableActiveProbe(
 
 bool
 NetworkTelemetryStore::isReusableActiveProbeSample(
-  const NetworkTelemetrySnapshot& sample, uint64_t now) const
+  const NetworkTelemetrySnapshot& sample, uint64_t now,
+  NetworkProbeTrain train) const
 {
   // Share the requester reuse policy without changing the original TTL.
   if (sample.lastUpdatedMs == 0 || sample.lastUpdatedMs > now ||
@@ -456,6 +457,14 @@ NetworkTelemetryStore::isReusableActiveProbeSample(
   }
   else {
     if (sample.kind != NetworkTelemetrySampleKind::ActiveProbeGoodput) return false;
+    // The four-packet Repo history retains unstable trains as evidence. Only
+    // the warmed, measured profile can satisfy an active peer probe from cache.
+    if (train == NetworkProbeTrain::SHORT) {
+      const auto shape = networkProbeShape(train);
+      return sample.probeComplete && sample.probeSignatureValid &&
+             sample.probeSourceTimingValidated && sample.probeProfileDigest == shape.digest &&
+             sample.receivedSegments == shape.segments && sample.probeSegmentsSent == shape.segments;
+    }
     const auto positive = [](double value) {
       return std::isfinite(value) && value > 0;
     };
@@ -482,7 +491,8 @@ NetworkTelemetryStore::isReusableActiveProbeSample(
 
 std::vector<std::pair<NetworkTelemetrySnapshot, uint64_t>>
 NetworkTelemetryStore::getCachedActiveProbeSamples(
-  const ndn::Name& observerProvider, const std::vector<ndn::Name>& allowedPeers) const
+  const ndn::Name& observerProvider, const std::vector<ndn::Name>& allowedPeers,
+  NetworkProbeTrain train) const
 {
   if (observerProvider.empty() || allowedPeers.empty() || allowedPeers.size() > 17) return {};
   const std::set<ndn::Name> peers(allowedPeers.begin(), allowedPeers.end());
@@ -505,11 +515,11 @@ NetworkTelemetryStore::getCachedActiveProbeSamples(
     // latest train is invalid or the tied samples describe different boots.
     if (!selected.sample || sample.lastUpdatedMs > selected.sample->lastUpdatedMs) {
       selected.sample = &sample;
-      selected.ambiguous = !isReusableActiveProbeSample(sample, now);
+      selected.ambiguous = !isReusableActiveProbeSample(sample, now, train);
     }
     else if (sample.lastUpdatedMs == selected.sample->lastUpdatedMs &&
              (sample.peerBootEpoch != selected.sample->peerBootEpoch ||
-              !isReusableActiveProbeSample(sample, now))) {
+              !isReusableActiveProbeSample(sample, now, train))) {
       selected.ambiguous = true;
     }
   }
@@ -519,7 +529,7 @@ NetworkTelemetryStore::getCachedActiveProbeSamples(
   result.reserve(newest.size());
   for (const auto& entry : newest) {
     const auto& sample = *entry.second.sample;
-    if (entry.second.ambiguous || !isReusableActiveProbeSample(sample, now)) continue;
+    if (entry.second.ambiguous || !isReusableActiveProbeSample(sample, now, train)) continue;
     const auto expiry = sample.lastUpdatedMs > std::numeric_limits<uint64_t>::max() - lifetimeMs
       ? std::numeric_limits<uint64_t>::max() : sample.lastUpdatedMs + lifetimeMs;
     if (expiry <= now) continue;

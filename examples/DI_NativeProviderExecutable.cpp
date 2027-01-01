@@ -2831,6 +2831,28 @@ main(int argc, char** argv)
         v4Config.service = nativeOfferConfig->service;
         v4Config.bootEpoch = nativeOfferConfig->bootEpoch;
         v4Config.segmentManifestEnabled = options.segmentManifestEnabled;
+        if (!options.repoProbeProvider.empty()) {
+          v4Config.repoProbeHistory = [
+            weak = std::weak_ptr<ndn_service_framework::ServiceProvider>(provider),
+            repo = ndn::Name(options.repoProbeProvider), providerBootId](
+              const std::string& target, std::uint64_t now, std::uint64_t expires) {
+            using ndn_service_framework::NetworkProbeTrain;
+            std::vector<NativeJson> rows;
+            const auto owner = weak.lock();
+            if (!owner || repo.toUri() != target) return rows;
+            constexpr auto train = NetworkProbeTrain::SHORT;
+            const auto samples = owner->getCachedPeerProbeSamples({repo}, train);
+            if (samples.size() != 2) return rows;
+            for (const auto& [sample, expiry] : samples) {
+              auto converted = makeNativeProviderLinkObservationsV4(
+                {sample}, owner->getName().toUri(), providerBootId, {}, now,
+                std::min(expires, expiry), train);
+              if (converted.empty()) return std::vector<NativeJson>{};
+              rows.push_back(std::move(converted.front()));
+            }
+            return rows;
+          };
+        }
         const auto& benchmark = options.benchmark.result;
         if (benchmark.contains("score_ms")) {
           const auto& env = benchmark.at("environment");

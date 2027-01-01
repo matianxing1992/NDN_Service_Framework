@@ -288,11 +288,13 @@ public:
    * The second value is the original validity bound, never a refreshed TTL.
    */
   std::vector<std::pair<NetworkTelemetrySnapshot, uint64_t>> getCachedActiveProbeSamples(
-    const ndn::Name& observerProvider, const std::vector<ndn::Name>& allowedPeers) const;
+    const ndn::Name& observerProvider, const std::vector<ndn::Name>& allowedPeers,
+    NetworkProbeTrain train = NetworkProbeTrain::WARMED) const;
 
 private:
   friend struct NetworkTelemetryStoreTestAccess;
-  bool isReusableActiveProbeSample(const NetworkTelemetrySnapshot& sample, uint64_t now) const;
+  bool isReusableActiveProbeSample(const NetworkTelemetrySnapshot& sample, uint64_t now,
+                                   NetworkProbeTrain train = NetworkProbeTrain::WARMED) const;
   NetworkTelemetrySnapshot makeSnapshot(const NetworkTelemetryKey& key,
                                         const NetworkTelemetrySample& sample) const;
   void refreshDerivedFields(NetworkTelemetrySnapshot& snapshot) const;
