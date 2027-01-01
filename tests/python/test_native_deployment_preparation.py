@@ -20,6 +20,31 @@ SPEC.loader.exec_module(prepare)
 
 
 class NativePreparationBoundaryTest(unittest.TestCase):
+    def test_slurm_image_scan_has_a_separate_bounded_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = root / "ledger.json"
+            ledger.write_bytes(b'{"schema":1,"files":{}}')
+            placement = {"platform": {"sif": "/project/model.sif", "build_record": "record",
+                                      "sif_sha256": "sha256:" + "a" * 64},
+                         "release": {"prefix": "/opt/native", "manifest": str(ledger)}}
+            with patch.object(prepare, "PREPARATION_RESOURCES", ()), \
+                    patch.object(prepare, "slurm_image_command", return_value=["read-ledger"]), \
+                    patch.object(prepare, "run") as run:
+                for options, bounds in [({}, [600, 60]), ({"seconds": 17}, [17, 17])]:
+                    run.reset_mock()
+                    run.side_effect = ["", ledger.read_bytes()]
+                    result = prepare.check_slurm_image_inputs(
+                        placement, root, {"TMPDIR": tmp}, **options)
+                    self.assertEqual(result, ledger)
+                    self.assertEqual([c.kwargs["seconds"] for c in run.call_args_list], bounds)
+                    self.assertIn(placement["platform"]["sif_sha256"], run.call_args_list[0].args[0])
+                run.reset_mock()
+                run.side_effect = ValueError("SIF mismatch")
+                with self.assertRaisesRegex(ValueError, "SIF mismatch"):
+                    prepare.check_slurm_image_inputs(placement, root, {"TMPDIR": tmp})
+                self.assertEqual(run.call_count, 1)
+
     def test_builtin_layouts_resolve_recipe_from_the_loaded_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()

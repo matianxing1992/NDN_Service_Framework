@@ -204,7 +204,7 @@ def slurm_image_command(placement, home, argv, read_only=(), *, env):
     return [*command, platform["sif"], *argv]
 
 
-def check_slurm_image_inputs(placement, resources, env, *, seconds=60):
+def check_slurm_image_inputs(placement, resources, env, *, seconds=None):
     """Authenticate the image and its preparation resources before creating keys."""
     platform, release = placement["platform"], placement["release"]
     prefix = Path(release["prefix"])
@@ -212,12 +212,14 @@ def check_slurm_image_inputs(placement, resources, env, *, seconds=60):
     validator = resources / "TigerCluster/adapters/slurm-apptainer/scripts/validate-local-sif-build-record.py"
     with tempfile.TemporaryDirectory(prefix="ndnsf-preparation-image-", dir=env["TMPDIR"]) as temporary:
         home = Path(temporary)
+        # The validator streams the entire multi-GiB SIF from shared storage.
+        # Keep the smaller manifest read and explicit caller deadlines unchanged.
         run([sys.executable, validator, "--record", platform["build_record"], "--sif",
              platform["sif"], "--expected-sha256", platform["sif_sha256"],
-             "--purpose", "deployment"], env, home, seconds=seconds)
+             "--purpose", "deployment"], env, home, seconds=600 if seconds is None else seconds)
         expected = run(slurm_image_command(placement, home, [
             "/bin/cat", prefix / "share/ndnsf/stack-install-manifest.json"
-        ], env=env), env, home, binary=True, seconds=seconds)
+        ], env=env), env, home, binary=True, seconds=60 if seconds is None else seconds)
     if receipt.stat().st_size != len(expected) or receipt.read_bytes() != expected:
         raise ValueError("DEPLOYMENT_IMAGE_INSTALL_RECEIPT_MISMATCH")
     ledger = json.loads(expected)
