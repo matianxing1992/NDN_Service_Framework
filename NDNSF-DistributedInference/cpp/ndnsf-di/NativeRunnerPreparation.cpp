@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage-runner.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-strata-session.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/llama/llama-server-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-io.hpp"
@@ -59,9 +60,49 @@ registerMaintainedNativeProviderBackends(RegistryNativeModelRunnerFactory& facto
   qwen::registerQwenTensorBackend(factory);
   deepseek::registerGgufProcessBackend(factory);
   deepseek::registerGgufServeBackend(factory);
-#ifdef NDNSF_DI_HAVE_GGUF_CPU_STAGE
   deepseek::registerGgufStageBackends(factory);
-#endif
+}
+
+static bool
+isDigest(const std::string& value)
+{
+  return value.size() == 71 && value.compare(0, 7, "sha256:") == 0 &&
+    std::all_of(value.begin() + 7, value.end(), [](char ch) {
+      return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
+    });
+}
+
+NativeStrataCache::NativeStrataCache(std::filesystem::path directory)
+  : root(std::move(directory))
+  , residentSlot(std::make_shared<deepseek::GgufResidentSlot>())
+{
+  if (!root.is_absolute() || !std::filesystem::is_directory(root) ||
+      std::filesystem::canonical(root) != root)
+    throw std::invalid_argument("DI_GGUF_STRATA_CACHE_DIRECTORY");
+}
+
+NativeGgufPipelineDeployment
+NativeStrataCache::resolve(const NativeSelectionRoleV3& role) const
+{
+  if (role.backend != GGUF_STRATA_CUDA_BACKEND ||
+      (role.backendAbi != GGUF_STRATA_WHOLE_ABI && role.backendAbi != GGUF_STRATA_RANGE_ABI) ||
+      !isDigest(role.modelManifestDigest) || role.ggufMaterialIndexDigest != role.modelManifestDigest ||
+      !isDigest(role.artifactProfileDigest))
+    throw std::invalid_argument("DI_GGUF_STRATA_CACHE_IDENTITY");
+
+  // Both entries are provisioned by the operator. The request supplies no executable path.
+  NativeGgufPipelineDeployment deployment;
+  deployment.backend = role.backend;
+  deployment.backendAbi = role.backendAbi;
+  deployment.modelManifestDigest = role.modelManifestDigest;
+  deployment.materialIndexDigest = role.ggufMaterialIndexDigest;
+  deployment.shardDirectory = root / role.modelManifestDigest.substr(7);
+  deployment.runnerOptions["gguf_strata_profile"] =
+    (root / "profiles" / role.artifactProfileDigest.substr(7) / "profile.json").string();
+  deployment.keepModelResident = true;
+  deployment.reportResidentDeviceMemory = role.backendAbi == GGUF_STRATA_WHOLE_ABI;
+  deployment.residentSlot = residentSlot;
+  return deployment;
 }
 
 std::map<std::string, NativeGgufPipelineDeployment>
@@ -127,12 +168,6 @@ nativeGgufPipelineDeployments(const std::map<std::string, NativeModelRunnerSpec>
              limits != spec.metadata.end()) {
       value.cpuLimits = limits->second;
     }
-    const auto isDigest = [](const std::string& value) {
-      return value.size() == 71 && value.compare(0, 7, "sha256:") == 0 &&
-        std::all_of(value.begin() + 7, value.end(), [](char ch) {
-          return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f');
-        });
-    };
     if (spec.kind != "gguf" || !spec.path.empty() || !isDigest(value.modelManifestDigest) ||
         !isDigest(value.materialIndexDigest) || !value.shardDirectory.is_absolute() ||
         (!folder && (!value.materialIndex.is_absolute() || !value.roleIndex.is_absolute())) ||
@@ -374,7 +409,7 @@ prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
   const auto configured = ggufDeployments.find(role.selectedRole);
   if (configured == ggufDeployments.end())
     throw std::runtime_error("DI_GGUF_PIPELINE_RUNNER_NOT_CONFIGURED");
-  const auto& deployment = configured->second;
+  auto deployment = configured->second;
   validateNativeAssembly(role);
   validateNativeOnnxEntrySelection(projection.plan, role);
   // Selection carries the format through the sealed assembly, not the service
@@ -406,7 +441,13 @@ prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
       throw std::invalid_argument("DI_GGUF_FOLDER_ROLE_BINDING");
     if (strata) {
       const auto& generation = projection.generationContract;
-      const auto& text = deployment.runnerOptions.at("gguf_context_tokens");
+      auto profile = openNativeGgufStrataProfile(
+        deployment.runnerOptions.at("gguf_strata_profile"), role.artifactProfileDigest,
+        folder.digest, role.maxSourceBytes, requireActive);
+      const auto& text = deepseek::requireStrataOption(profile.arguments, "--max-context");
+      const auto contextOption = deployment.runnerOptions.emplace("gguf_context_tokens", text);
+      if (contextOption.first->second != text)
+        throw std::invalid_argument("DI_GGUF_STRATA_GENERATION");
       std::uint32_t context = 0;
       const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), context);
       if (ec != std::errc{} || end != text.data() + text.size() ||
@@ -420,9 +461,6 @@ prepareMaintainedNativeRole(const NativeSelectionProjectionV3& projection,
         throw std::invalid_argument("DI_GGUF_STRATA_GENERATION");
       }
       const auto geometry = whole ? GgufStrataGeometry{} : nativeGgufStrataGeometry(folder);
-      auto profile = openNativeGgufStrataProfile(
-        deployment.runnerOptions.at("gguf_strata_profile"), role.artifactProfileDigest,
-        folder.digest, role.maxSourceBytes, requireActive);
       // The PLE table is already verified as part of the selected source.
       const auto pleOption = std::find(profile.arguments.begin(), profile.arguments.end(),
                                        "--ple-gguf");

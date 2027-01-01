@@ -1360,7 +1360,7 @@ def _translate_native(config, by_kind, resolve):
                 "statistics-file",
                 "cache-compatibility-source-dir", "experiment-shared-model",
                 "compute-benchmark", "compute-benchmark-digest", "compute-benchmark-store",
-                "gguf-chat-runtime-config",
+                "gguf-chat-runtime-config", "gguf-strata-cache-root",
                 "allow-selection-generation-options", "sample-kv-state-values",
                 "capture-ort-profiles",
                 "declared-cpu-ops", "cuda-arena-strategy", "cuda-gpu-mem-limit-mb",
@@ -1446,10 +1446,12 @@ def _translate_native(config, by_kind, resolve):
                 field = "provider.parameters.compute-benchmark"
                 gpu = actor["resources"]["gpu_devices"]
                 backend = parameters.get("offer-backend", "onnxruntime-cpu")
+                device_counts = {"onnxruntime-cpu": 0, "onnxruntime-cuda": 1,
+                                 "gguf-llama-folder-cpu": 0, "gguf-llama-folder-cuda": 1,
+                                 "gguf-strata-folder-cuda": 1}
                 if (not compute_keys <= parameters.keys() or not parameters.get("selection-provisioned")
-                        or (backend, len(gpu)) not in (("onnxruntime-cpu", 0),
-                                                       ("onnxruntime-cuda", 1))):
-                    _fail(field, "requires a suite, digest and store for a role-free ONNX device")
+                        or not isinstance(backend, str) or device_counts.get(backend) != len(gpu)):
+                    _fail(field, "requires a suite, digest and store for a matching role-free device")
                 expected = _string(parameters["compute-benchmark-digest"], field)
                 if not DIGEST.fullmatch(expected):
                     _fail(field, "invalid benchmark digest")
@@ -1616,6 +1618,13 @@ def _translate_native(config, by_kind, resolve):
             if parameters.get("execution-policy") == "LEGACY_READY_SET_V1" and not parameters.get("require-execution-lease"):
                 _fail("provider.parameters.execution-policy", "legacy policy requires execution lease")
             paths(parameters, ("selection-offer-key-file", "kv-handoff-config"), "provider.parameters")
+            strata = (parameters.get('selection-provisioned') is True and
+                      parameters.get('offer-backend') == 'gguf-strata-folder-cuda')
+            if strata != ('gguf-strata-cache-root' in parameters) or (strata and
+                    len(actor['resources']['gpu_devices']) != 1):
+                _fail('provider.parameters.gguf-strata-cache-root',
+                      'requires a selection-provisioned Strata Provider with one GPU')
+            paths(parameters, ('gguf-strata-cache-root',), 'provider.parameters', directory=True)
             paths(parameters, ('gguf-chat-runtime-config',), 'provider.parameters')
             chat_runtime = 'gguf-chat-runtime-config' in parameters
             if (parameters.get('offer-backend') == 'llama-server-cpu') != chat_runtime or (

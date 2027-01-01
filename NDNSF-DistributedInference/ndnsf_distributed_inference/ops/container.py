@@ -768,6 +768,8 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
                 add(path)
         if uses_local_gguf(requester):
             _mount_gguf_provider_material(config, actor, add)
+        if 'gguf-strata-cache-root' in params:
+            add(params['gguf-strata-cache-root'], directory=True)
         if 'gguf-chat-runtime-config' in params:
             runtime = _canonical(params['gguf-chat-runtime-config'])
             if runtime.stat().st_size > 4096:

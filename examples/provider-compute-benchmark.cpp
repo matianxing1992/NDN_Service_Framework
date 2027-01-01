@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/OnnxRuntimeModelRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ProviderResourceProbe.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 
 #include <cerrno>
 #include <chrono>
@@ -167,10 +168,13 @@ ProviderBenchmark::run(const std::string& backend, const std::vector<std::string
   const auto start = Clock::now();
   const auto deadline = start + std::chrono::seconds(15);
   NativeModelRunnerSpec spec;
-  spec.backend = backend;
+  // The model's runner and the fixed FP32 benchmark use the same device.
+  spec.backend = isGgufFolderBackend(backend)
+    ? (backend == GGUF_FOLDER_CPU_BACKEND ? "onnxruntime-cpu" : "onnxruntime-cuda")
+    : backend;
   spec.path = suite;
   spec.onnxCpuThreads = threads;
-  if (backend == "onnxruntime-cuda") {
+  if (spec.backend == "onnxruntime-cuda") {
     if (devices.size() != 1 || devices[0].rfind("cuda:", 0) != 0 || threads != 1)
       throw std::invalid_argument("benchmark requires one CUDA device");
     const auto id = devices[0].substr(5);
@@ -179,8 +183,8 @@ ProviderBenchmark::run(const std::string& backend, const std::vector<std::string
     spec.metadata["deviceId"] = id;
     if (deviceMiB) spec.metadata["gpuMemLimitMb"] = std::to_string(deviceMiB);
   }
-  else if (backend != "onnxruntime-cpu" || (!devices.empty() &&
-           devices != std::vector<std::string>{"cpu"})) {
+  else if (spec.backend != "onnxruntime-cpu" ||
+           (!devices.empty() && devices != std::vector<std::string>{"cpu"})) {
     throw std::invalid_argument("invalid benchmark backend");
   }
   if (!fs::path(suite).is_absolute() || !fs::path(store).is_absolute() ||

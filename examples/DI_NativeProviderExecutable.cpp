@@ -247,6 +247,7 @@ struct Options
   std::string cacheCompatibilitySourceDir;
   std::string sharedModelConfig;
   std::string ggufChatRuntimeConfig;
+  std::string strataCacheRoot;
   // Sealed WAN denoise loop for the DiT role. It is part of the deployment
   // configuration, so a sampled run is reproducible from its configuration
   // identity rather than an operator environment variable.
@@ -943,6 +944,9 @@ parseArgs(int argc, char** argv)
     }
     else if (arg == "--cache-compatibility-source-dir") {
       options.cacheCompatibilitySourceDir = readValue();
+    }
+    else if (arg == "--gguf-strata-cache-root") {
+      options.strataCacheRoot = readValue();
     }
     else if (arg == "--gguf-chat-runtime-config") {
       options.ggufChatRuntimeConfig = readValue();
@@ -1743,6 +1747,7 @@ printUsage(const char* program)
     << "[--artifact-cache-entries <positive-count>] "
     << "[--runner-cache-entries <count>] "
     << "[--experiment-shared-model <config>] [--cache-compatibility-source-dir <verified-cache-dir>] "
+    << "[--gguf-strata-cache-root <provider-local-directory>] "
     << "[--gguf-chat-runtime-config <provider-local-json>] "
     << "[--tokenizer-json <path>] "
     << "[--statistics-file <jsonl-path>] [--sample-kv-state-values | --capture-complete-kv-state] "
@@ -1877,6 +1882,13 @@ main(int argc, char** argv)
       std::cout << "NDNSF_DI_COMPUTE_BENCHMARK " << options.benchmark.result.dump() << std::endl;
       if (!options.serve) return 0;
     }
+    const bool dynamicStrata = options.selectionProvisioned &&
+                               options.offerBackend == GGUF_STRATA_CUDA_BACKEND;
+    if (dynamicStrata != !options.strataCacheRoot.empty())
+      throw std::invalid_argument("selection-provisioned Strata requires --gguf-strata-cache-root");
+    std::optional<NativeStrataCache> strataCache;
+    if (dynamicStrata)
+      strataCache.emplace(options.strataCacheRoot);
     const auto ggufChat = options.ggufChatRuntimeConfig.empty() ?
       std::optional<NativeGgufChatDeployment>{} :
       std::optional<NativeGgufChatDeployment>{
@@ -2316,27 +2328,27 @@ main(int argc, char** argv)
       logRuntimeEvidence(std::string("NDNSF_DI_TENSOR_AUTH_PROFILE ") + options.tensorAuth.name);
       const auto& recipientBlock = tensorRecipient.wireEncode();
       if (nativeOfferConfig) {
-        if (std::any_of(ggufDeployments.begin(), ggufDeployments.end(), [] (const auto& item) {
-              return item.second.reportResidentDeviceMemory;
-            })) {
-          if (std::any_of(ggufDeployments.begin(), ggufDeployments.end(), [] (const auto& item) {
-                return item.second.reportResidentDeviceMemory &&
-                       item.second.backend == GGUF_FOLDER_CUDA_BACKEND;
-              })) {
+        std::vector<std::shared_ptr<deepseek::GgufResidentSlot>> slots;
+        bool reportFolder = false;
+        bool reportStrata = strataCache.has_value();
+        if (strataCache)
+          slots.push_back(strataCache->residentSlot);
+        for (const auto& [role, deployment] : ggufDeployments) {
+          if (deployment.reportResidentDeviceMemory) {
+            slots.push_back(deployment.residentSlot);
+            reportFolder |= deployment.backend == GGUF_FOLDER_CUDA_BACKEND;
+            reportStrata |= deployment.backend == GGUF_STRATA_CUDA_BACKEND;
+          }
+        }
+        if (!slots.empty()) {
+          if (reportFolder)
             nativeOfferConfig->capabilities.emplace_back(NATIVE_GGUF_RESIDENT_DEVICE_MEMORY_V1);
-          }
-          if (std::any_of(ggufDeployments.begin(), ggufDeployments.end(), [] (const auto& item) {
-                return item.second.reportResidentDeviceMemory &&
-                       item.second.backend == GGUF_STRATA_CUDA_BACKEND;
-              })) {
+          if (reportStrata)
             nativeOfferConfig->capabilities.emplace_back(NATIVE_GGUF_RESIDENT_WARM_DEVICE_MEMORY_V1);
-          }
-          nativeOfferConfig->observeResidentDeviceMemory = [ggufDeployments] {
+          nativeOfferConfig->observeResidentDeviceMemory = [slots = std::move(slots)] {
             std::vector<NativeResidencyObservationV3> observations;
-            for (const auto& [role, deployment] : ggufDeployments) {
-              if (!deployment.reportResidentDeviceMemory)
-                continue;
-              const auto observed = deployment.residentSlot->observeIdleDeviceMemory();
+            for (const auto& slot : slots) {
+              const auto observed = slot->observeIdleDeviceMemory();
               if (!observed)
                 continue;
               const auto& identity = observed->identity;
@@ -3183,6 +3195,7 @@ main(int argc, char** argv)
          plan,
          specs,
          ggufDeployments,
+         strataCache,
          ggufChat,
          allowedRoles,
          providerBootId,
@@ -3386,6 +3399,7 @@ main(int argc, char** argv)
                residentSessionByRole,
                executionDelayByRole,
                ggufDeployments,
+               strataCache,
                ggufChat,
                assemblyTimeoutMs = options.assemblyTimeoutMs,
                assemblyWorkerLocation,
@@ -3400,6 +3414,11 @@ main(int argc, char** argv)
                 ndn_service_framework::ServiceProvider::CollaborationContext& ctx,
                 const NativeSelectionProjectionV3& projection,
                 const std::shared_ptr<ProtectedRuntime>& protectedRuntime) {
+                std::map<std::string, NativeGgufPipelineDeployment> selected;
+                if (strataCache) {
+                  const auto& role = projection.assemblyContract();
+                  selected.emplace(role.selectedRole, strataCache->resolve(role));
+                }
                 auto spec = prepareMaintainedNativeRole(projection, [&] {
                   NativeModelRunnerSpec spec;
                   NativeCanonicalOnnxAssemblerOptions assemblyOptions;
@@ -3572,7 +3591,7 @@ main(int argc, char** argv)
                   lifetime->plaintext = std::move(plaintextLease);
                   spec.lifetime = std::move(lifetime);
                   return spec;
-                }, ggufDeployments, [&ctx] {
+                }, strataCache ? selected : ggufDeployments, [&ctx] {
                   if (!ctx.hasCurrentWorkAuthority() ||
                       std::chrono::steady_clock::now() >= ctx.assignment().workDeadline ||
                       (ctx.isStreamed() && ctx.streamCancelled()))

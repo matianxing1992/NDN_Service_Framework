@@ -5,12 +5,12 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-supply.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-strata-session.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage-runner.hpp"
 #ifdef NDNSF_TEST_GGUF_CPU_EXPERT
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-indexer.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-kv-compressor.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-layer.hpp"
-#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-swa.hpp"
 #include "examples/onnx-kv-state-probe.hpp"
@@ -126,6 +126,23 @@ errorCode(const std::filesystem::path& path)
 }
 
 BOOST_AUTO_TEST_SUITE(Spec273DeepSeekGguf)
+
+BOOST_AUTO_TEST_CASE(FolderBackendsDoNotRequireInProcessGgml)
+{
+  RegistryNativeModelRunnerFactory factory;
+  registerMaintainedNativeProviderBackends(factory, nullptr);
+  factory.freeze();
+  BOOST_CHECK(factory.hasBackend(GGUF_STRATA_CUDA_BACKEND));
+  BOOST_CHECK(factory.hasBackend(GGUF_FOLDER_CPU_BACKEND));
+  BOOST_CHECK(factory.hasBackend(GGUF_FOLDER_CUDA_BACKEND));
+#ifdef NDNSF_TEST_GGUF_CPU_EXPERT
+  BOOST_CHECK(factory.hasBackend(GGUF_CPU_STAGE_BACKEND));
+  BOOST_CHECK(factory.hasBackend(GGUF_CUDA_STAGE_BACKEND));
+#else
+  BOOST_CHECK(!factory.hasBackend(GGUF_CPU_STAGE_BACKEND));
+  BOOST_CHECK(!factory.hasBackend(GGUF_CUDA_STAGE_BACKEND));
+#endif
+}
 
 BOOST_AUTO_TEST_CASE(PreparedGgufFolderPreservesSplitNamesAndRejectsChangedPayload)
 {
@@ -636,6 +653,52 @@ BOOST_AUTO_TEST_CASE(PreparedGgufFolderPreservesSplitNamesAndRejectsChangedPaylo
   BOOST_CHECK_EQUAL(*frontOutputWidth, std::int64_t{14});
   BOOST_CHECK_EQUAL(*backInputWidth, std::int64_t{14});
   BOOST_CHECK_EQUAL(*backLogitsWidth, std::int64_t{4});
+
+  // A role-free Provider sees only its cache root until Selection chooses a range.
+  const NativeStrataCache cache(entry.parent_path());
+  const std::string engine = "toy engine";
+  const NativeJson profile{{"schema", GGUF_STRATA_SCHEMA}, {"sourceDigest", pin},
+    {"arguments", {"{root}/engine", "--max-context", "16", "--ple-gguf", "{ple}"}},
+    {"files", {{{"path", "engine"}, {"bytes", engine.size()},
+                {"digest", nativePlanningDigest(engine)}}}}};
+  const auto profileWire = nativeCanonicalJson(profile);
+  const auto profileId = nativePlanningDigest(profileWire);
+  const auto runtime = cache.root / "profiles" / profileId.substr(7);
+  std::filesystem::create_directories(runtime);
+  std::ofstream(runtime / "profile.json") << profileWire;
+  std::ofstream(runtime / "engine") << engine;
+  for (const auto& stage : strataRoles) {
+    auto selected = projection;
+    selected.assembly = stage;
+    selected.assembly.deviceSet = {"cuda:0"};
+    selected.assembly.artifactProfileDigest = profileId;
+    auto& generation = selected.generationContract;
+    generation.maxGeneratedTokens = 2;
+    generation.samplingMode = "Greedy";
+    generation.samplingTemperature = 0;
+    generation.samplingRepetitionPenalty = 1;
+    generation.eosTokenIds = {opened.eosTokenId};
+    const auto bound = cache.resolve(selected.assembly);
+    BOOST_CHECK_EQUAL(bound.shardDirectory, entry);
+    const auto prepared = prepareMaintainedNativeRole(
+      selected, onnx, {{stage.selectedRole, bound}});
+    BOOST_REQUIRE(prepared.ggufPipelineMaterials);
+    const auto& material = *prepared.ggufPipelineMaterials;
+    BOOST_REQUIRE(material.strata);
+    BOOST_CHECK(material.residentSlot == cache.residentSlot);
+    BOOST_CHECK_EQUAL(material.strata->contextTokens, 16);
+    const auto& args = material.strata->arguments;
+    BOOST_CHECK_EQUAL(requireStrataOption(args, "--ple-gguf"), (entry / first).string());
+    BOOST_CHECK_EQUAL(requireStrataOption(args, "--ndnsf-stage-begin"),
+                      std::to_string(stage.layerBegin));
+    BOOST_CHECK_EQUAL(requireStrataOption(args, "--ndnsf-stage-end"),
+                      std::to_string(stage.layerEnd));
+    selected.assembly.artifactProfileDigest = "sha256:../outside";
+    BOOST_CHECK_THROW(cache.resolve(selected.assembly), std::invalid_argument);
+    selected.assembly = stage;
+    selected.assembly.modelManifestDigest = nativePlanningDigest("other source");
+    BOOST_CHECK_THROW(cache.resolve(selected.assembly), std::invalid_argument);
+  }
 
   auto brokenSplit = splitCatalog;
   brokenSplit["splitter"]["cuts"] = {std::uint64_t{2}};

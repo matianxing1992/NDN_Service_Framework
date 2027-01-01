@@ -1384,6 +1384,47 @@ def test_ten_provider_star_profile_preserves_all_egress_directions():
         pair for leaf in leaves for pair in [(leaf, "router"), ("router", leaf)]}
 
 
+def test_tiger_strata_projects_only_the_local_cache_root_to_providers(tmp_path):
+    import run_spec295_hybrid_minindn_tiger as hybrid
+    base = tmp_path / "base"
+    (base / "inputs").mkdir(parents=True)
+    (base / "inputs/trust-schema.conf").write_text("trust")
+    name = "a" * 64
+    catalog = dict(splitter=dict(kind="GGUF_FOLDER", adaptive=True),
+                   source=dict(digest="sha256:" + name, model_manifest_digest="sha256:" + name,
+                               gguf_folder="/local/source"),
+                   recipe=dict(backend_abi="ndnsf-di-gguf-strata-greedy-v1"))
+    sampling = dict(mode="RANDOM_FEASIBLE", use_policy_scores=False)
+    requester = dict(model_input=dict(mode="source"), request=dict(sampling=sampling),
+                     turns=[{}], catalog=catalog)
+    actors = []
+    for actor_id in ("one", "two"):
+        home = base / actor_id
+        home.mkdir()
+        mapping = home / "map.json"
+        hybrid.write_json(mapping, {})
+        actors.append(dict(id=actor_id, kind="provider", credential_home=str(home), resources={},
+                           parameters={"recipient-key-map": str(mapping), "onnx-cpu-threads": 4,
+                                       "selection-provisioned": True}))
+    hybrid.write_json(base / "deployment.json", dict(requester=requester, storage={}, actors=actors))
+    args = (base, tmp_path / "bundle", "/project/demo/test", "compute", "192.0.2.1", 6444,
+            "h100_80gb", {"one": 40960, "two": 24576})
+    root = "/project/demo/strata"
+    with pytest.raises(ValueError, match="sampled local Strata"):
+        hybrid.project_tiger(*args, cache=root, repo_site="peer")
+    result = hybrid.project_tiger(*args, cache=root)
+    output = result["requester"]
+    assert output["catalog"]["source"]["gguf_folder"] == root + "/" + name
+    assert output["request"]["sampling"] == sampling
+    for i, actor in enumerate(result["actors"]):
+        params = actor["parameters"]
+        assert params["offer-backend"] == "gguf-strata-folder-cuda"
+        assert params["gguf-strata-cache-root"] == root
+        assert "declared-cpu-ops" not in params and "onnx-cpu-threads" not in params
+        assert params["limit-device-memory-mib"] == (40960, 24576)[i]
+        assert actor["resources"]["gpu_devices"] == [f"allocated:{i}"]
+
+
 def test_tiger_requester_keeps_native_sampling_without_local_cpu_calibration(tmp_path):
     import run_spec295_hybrid_minindn_tiger as hybrid
     base = tmp_path / "base"
@@ -1452,3 +1493,27 @@ def test_tiger_projection_respects_each_provider_allocation(tmp_path, cpus):
                              "192.0.2.1", 6444, "h100_80gb",
                              {"gpu-0": 24576, "gpu-1": 40960}, cache="/project/demo/cache/ns")
     assert not (tmp_path / "invalid").exists()
+
+def test_strata_reference_requires_matching_material_and_turn(tmp_path):
+    import hashlib
+    import run_spec295_hybrid_minindn_tiger as hybrid
+    pin = lambda data: "sha256:" + hashlib.sha256(data).hexdigest()
+    catalog = dict(source=dict(model_manifest_digest=pin(b"source")),
+                   recipe=dict(artifact_profile_digest=pin(b"profile")))
+    rounds = [dict(tokenIds=[10, 20], optionsDigest=pin(b"opts"), inputDigest=pin(b"ids"))]
+    ref = tmp_path / "ref.json"
+    hybrid.write_json(ref, dict(schema="spec295-strata-whole-reference-v1",
+                                sourceDigest=pin(b"source"), profileDigest=pin(b"profile"),
+                                rounds=rounds))
+    (tmp_path / "turn-0-options.json").write_bytes(b"opts")
+    ids = tmp_path / "turn-0-input.bin"
+    ids.write_bytes(b"ids")
+    assert hybrid.reference_rounds(tmp_path, ref, catalog) == rounds
+    ids.write_bytes(b"other")
+    with pytest.raises(ValueError, match="input mismatch"):
+        hybrid.reference_rounds(tmp_path, ref, catalog)
+    catalog["recipe"]["artifact_profile_digest"] = pin(b"other")
+    with pytest.raises(ValueError, match="material mismatch"):
+        hybrid.reference_rounds(tmp_path, ref, catalog)
+    with pytest.raises(ValueError, match="independent oracle"):
+        hybrid.reference_rounds(tmp_path, ref, None)

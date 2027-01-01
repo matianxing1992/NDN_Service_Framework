@@ -241,15 +241,22 @@ def copy_published_cache(source_dir, bundle):
     shutil.copytree(packs, snapshot / "objects" / "packs")
 
 
-def bind_qwen_cuda(actor, node, device, memory_mib):
+def bind_qwen_cuda(actor, node, device, memory_mib, *, strata_cache=None):
     """Keep host quotas and model identity when assigning a CUDA execution device."""
     require(actor["kind"] == "provider" and actor["node"] == node["id"] and
             device in node["gpu_devices"] and type(memory_mib) is int and memory_mib > 0,
             "invalid CUDA assignment")
     params = actor["parameters"]
     params.pop("onnx-cpu-threads", None)
-    params.update({"offer-backend": "onnxruntime-cuda", "declared-cpu-ops": "GroupQueryAttention",
-                   "limit-device-memory-mib": memory_mib})
+    params["limit-device-memory-mib"] = memory_mib
+    if strata_cache is not None:
+        require(params.get("selection-provisioned") is True, "Strata requires a role-free Provider")
+        params.pop("declared-cpu-ops", None)
+        params.update({"offer-backend": "gguf-strata-folder-cuda",
+                       "gguf-strata-cache-root": str(strata_cache)})
+    else:
+        params.update({"offer-backend": "onnxruntime-cuda",
+                       "declared-cpu-ops": "GroupQueryAttention"})
     actor["resources"]["gpu_devices"] = [device]
 
 
@@ -366,13 +373,28 @@ def project_tiger(base, bundle, remote, node, address, port, gpu_type, budgets, 
     require(budgets and set(budgets) <= {a["id"] for a in config["actors"]
                                         if a["kind"] == "provider"}, "invalid GPU owners")
     source = config["requester"]["model_input"]
-    repo = _repo_leaf(config, "local", repo_site, repo_mbps)
+    catalog = config["requester"].get("catalog", {})
+    strata = catalog.get("splitter", {}).get("kind") == "GGUF_FOLDER"
+    if strata:
+        identity = catalog["source"]["digest"]
+        require(source == {"mode": "source"} and not peer and not publication and
+                repo_site is None and repo_mbps is None and
+                not any(a["kind"] == "repo" for a in config["actors"]) and
+                catalog["recipe"]["backend_abi"] == "ndnsf-di-gguf-strata-greedy-v1" and
+                re.fullmatch("sha256:[0-9a-f]{64}", identity) and
+                catalog["source"]["model_manifest_digest"] == identity and
+                Path(cache).is_absolute() and "sampling" in config["requester"]["request"],
+                "expected sampled local Strata deployment with a pinned folder")
+        catalog["source"]["gguf_folder"] = str(Path(cache) / identity[7:])
+        repo = None
+    else:
+        repo = _repo_leaf(config, "local", repo_site, repo_mbps)
     if source["mode"] == "source-cache":
         if peer:
             check_published_root(config, publication, Path(source["source_directory"]) / "objects/packs")
         if Path(cache).name != source["source_namespace"].split(":")[-1]:
             raise ValueError("frozen source-cache namespace differs")
-    else:
+    elif not strata:
         require(peer and repo and publication is None,
                 "a workstation Repo requires a service window without a source cache")
     remote = Path(remote)
@@ -455,7 +477,8 @@ def project_tiger(base, bundle, remote, node, address, port, gpu_type, budgets, 
             params = actor["parameters"]
             params.pop("nic-interface", None)
             params.setdefault("limit-nic-mbps", 10000)
-            bind_qwen_cuda(actor, config["nodes"][0], devices[name], budgets[name])
+            bind_qwen_cuda(actor, config["nodes"][0], devices[name], budgets[name],
+                           strata_cache=cache if strata else None)
             path = bundle / Path(params["recipient-key-map"]).relative_to(base)
             write_json(path, rewrite_paths(load_json(path), substitutions), 0o600)
     trust = bundle / "inputs/trust-schema.conf"
@@ -755,16 +778,35 @@ def verify_minindn_pair(folder, reference, *, fixed=None, allocated=(), deployme
     return dict(boots=boots, turns=turns)
 
 
+def reference_rounds(folder, reference, strata_catalog):
+    """Bind the standalone whole-model reference to the deployed Strata inputs."""
+    if strata_catalog is None:
+        line = reference.read_text().splitlines()[-1]
+        prefix = "SPEC220_CPP_MODEL_REFERENCE_PASS "
+        require(line.startswith(prefix), "independent oracle failed")
+        return json.loads(line[len(prefix):])["modelReference"]["rounds"]
+    ref = load_json(reference)
+    require(ref["schema"] == "spec295-strata-whole-reference-v1" and
+            ref["sourceDigest"] == strata_catalog["source"]["model_manifest_digest"] and
+            ref["profileDigest"] == strata_catalog["recipe"]["artifact_profile_digest"],
+            "Strata reference material mismatch")
+    for i, turn in enumerate(ref["rounds"]):
+        for kind in ("input", "options"):
+            path = folder / f"turn-{i}-{kind}.{'bin' if kind == 'input' else 'json'}"
+            require(turn[kind + "Digest"] == "sha256:" + hashlib.sha256(path.read_bytes()).hexdigest(),
+                    "Strata reference input mismatch")
+    return ref["rounds"]
+
+
 def verify_turns(folder, reference, *, external, fixed, deployment=None):
     """Use the same native role, offer, placement and token checks on both platforms."""
     def records(path):
         return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
 
     layers, offers = provider_evidence(folder)
-    line = reference.read_text().splitlines()[-1]
-    prefix = "SPEC220_CPP_MODEL_REFERENCE_PASS "
-    require(line.startswith(prefix), "independent oracle failed")
-    oracle = json.loads(line[len(prefix):])["modelReference"]["rounds"]
+    catalog = (deployment or {}).get("requester", {}).get("catalog", {})
+    strata = catalog.get("recipe", {}).get("backend_abi") == "ndnsf-di-gguf-strata-greedy-v1"
+    oracle = reference_rounds(folder, reference, catalog if strata else None)
     requests = records(folder / "requester-statistics.jsonl")
     roles = [r for path in folder.glob("provider-*-statistics.jsonl")
              for r in records(path) if r["type"] == "request"]
@@ -823,11 +865,12 @@ def verify_turns(folder, reference, *, external, fixed, deployment=None):
             if device == "cuda":
                 require(any(d["device"].startswith("cuda:") and d["free_memory_mb"] > 0
                             for d in offer["devices"]), "missing CUDA offer")
-                require(ev["runnerKind"] == "onnxruntime-cuda" and
+                expected_runner = "gguf-strata-folder-cuda" if strata else "onnxruntime-cuda"
+                require(ev["runnerKind"] == expected_runner and
                         ev["cpuFallbackUsed"] == "false",
                         "unverified CUDA execution")
             else:
-                require(external and device == "cpu" and ev["runnerKind"] == "onnxruntime-cpu"
+                require(external and not strata and device == "cpu" and ev["runnerKind"] == "onnxruntime-cpu"
                         and ev["cpuFallbackUsed"] == "false", "unexpected device")
             bounds = layers[(role["provider"], role["providerBootId"], role["role"],
                              role["admittedArtifactDigest"])]

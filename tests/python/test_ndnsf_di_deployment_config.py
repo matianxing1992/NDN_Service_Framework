@@ -4819,6 +4819,41 @@ def test_cluster_ready_record_is_bound_to_the_real_child_boot_and_name(ops, depl
             assert not cluster._ready(row, actor, state)
 
 
+@pytest.mark.parametrize('backend,gpu', [
+    ('gguf-strata-folder-cuda', True), ('gguf-llama-folder-cuda', True),
+    ('gguf-llama-folder-cpu', False),
+])
+def test_gguf_compute_benchmark_preserves_provider_backend(ops, deployment, backend, gpu):
+    parser, _ = ops
+    root, config = deployment
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({'/test/p1': 'key.pem'}))
+    (root / 'suite').mkdir()
+    (root / 'suite/suite.json').write_bytes(b'{}')
+    (root / 'measurements').mkdir(mode=0o700)
+    provider = config['actors'][-1]
+    node = next(n for n in config['nodes'] if n['id'] == provider['node'])
+    provider['parameters'] = {
+        'selection-provisioned': True, 'selection-offer-key-file': 'key.pem',
+        'grant-authority-public-key': 'key.pem', 'recipient-key-map': 'recipients.json',
+        'offer-backend': backend, 'compute-benchmark': 'suite',
+        'compute-benchmark-store': 'measurements',
+        'compute-benchmark-digest': 'sha256:' + hashlib.sha256(b'{}').hexdigest()}
+    if backend == 'gguf-strata-folder-cuda':
+        (root / 'strata-cache').mkdir()
+        provider['parameters']['gguf-strata-cache-root'] = 'strata-cache'
+    node['gpu_devices'] = provider['resources']['gpu_devices'] = ['0'] if gpu else []
+    native = parser.load_deployment(write_config(root, config))
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    state = {'boot_id': uuid.uuid4().hex, 'configuration_sha256': 'a' * 64}
+    argv, _ = cluster._native_launch(native, native['actors'][-1], root, state)
+    assert argv[argv.index('--offer-backend') + 1] == backend
+    assert argv[argv.index('--compute-benchmark') + 1] == str(root / 'suite')
+    node['gpu_devices'] = provider['resources']['gpu_devices'] = [] if gpu else ['0']
+    with pytest.raises(parser.DeploymentConfigError, match='compute-benchmark'):
+        parser.load_deployment(write_config(root, config))
+
+
 @pytest.mark.parametrize('debug', (False, True))
 @pytest.mark.parametrize('timing', (False, True))
 def test_diagnostic_log_filter_requires_explicit_diagnostic_mode(
@@ -6546,6 +6581,45 @@ def test_slurm_provider_mounts_model_files_only_for_fixed_startup(node_container
     assert mounts[Path(actor['parameters']['grant-authority-public-key'])] == 'ro'
     assert mounts[Path(container.cluster.provider_cache_path(
         config['storage']['cache_root'], actor['identity']))] == 'rw'
+
+
+def test_slurm_strata_mounts_provider_cache_read_only(node_container):
+    config, container, frozen, _, _ = node_container
+    actor = next(a for a in config['actors'] if a['kind'] == 'provider')
+    cache = frozen.parent / 'strata-material'
+    cache.mkdir()
+    actor['parameters'].update({
+        'selection-provisioned': True, 'gguf-strata-cache-root': str(cache),
+        'offer-backend': 'gguf-strata-folder-cuda',
+    })
+    container.cluster.write_json(frozen, config)
+    assert container.role_mounts(config, frozen, actor)[3][cache] == 'ro'
+
+
+def test_strata_role_free_cache_binding(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({'/test/p1': 'key.pem'}))
+    (root / 'material').mkdir()
+    provider = config['actors'][-1]
+    node = next(n for n in config['nodes'] if n['id'] == provider['node'])
+    params = provider['parameters'] = {
+        'selection-provisioned': True, 'selection-offer-key-file': 'key.pem',
+        'grant-authority-public-key': 'key.pem', 'recipient-key-map': 'recipients.json',
+        'offer-backend': 'gguf-strata-folder-cuda'}
+    node['gpu_devices'] = provider['resources']['gpu_devices'] = ['0']
+    with pytest.raises(parser.DeploymentConfigError, match='gguf-strata-cache-root'):
+        parser.load_deployment(write_config(root, config))
+    params['gguf-strata-cache-root'] = 'material'
+    native = parser.load_deployment(write_config(root, config))
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    state = {'boot_id': uuid.uuid4().hex, 'configuration_sha256': 'a' * 64}
+    argv, _ = cluster._native_launch(native, native['actors'][-1], root, state)
+    assert argv[argv.index('--gguf-strata-cache-root') + 1] == str(root / 'material')
+    params['offer-backend'] = 'onnxruntime-cuda'
+    with pytest.raises(parser.DeploymentConfigError, match='gguf-strata-cache-root'):
+        parser.load_deployment(write_config(root, config))
 
 
 def test_slurm_gguf_chat_mounts_only_provider_runtime_and_cache(node_container):

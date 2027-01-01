@@ -61,6 +61,7 @@ readLimits(const NativeModelRunnerSpec& spec)
           tier == "host" ? GgufExpertTier::HOST : GgufExpertTier::NVME};
 }
 
+#ifdef NDNSF_DI_HAVE_GGUF_CPU_STAGE
 GgufExpertBackend
 makeCudaExpertBackend(const NativeModelRunnerSpec& spec, const NativeSelectionRoleV3& role)
 {
@@ -93,6 +94,7 @@ makeCudaExpertBackend(const NativeModelRunnerSpec& spec, const NativeSelectionRo
     throw std::invalid_argument("GGUF_CUDA_RUNNER_DEVICE_BUDGET");
   return makeGgufCudaExpertBackend(slot, weights, graph);
 }
+#endif
 
 void
 requireTensor(const NamedTensorView& tensor, TensorElementType type,
@@ -320,9 +322,11 @@ public:
     , m_folderBackend(isGgufFolderBackend(spec.backend))
     , m_residentSlot(m_folderBackend && spec.ggufPipelineMaterials ?
         spec.ggufPipelineMaterials->residentSlot : nullptr)
+#ifdef NDNSF_DI_HAVE_GGUF_CPU_STAGE
     , m_stage(m_folderBackend ? nullptr :
         std::make_unique<GgufCpuStage>(spec.ggufPipelineMaterials, m_limits,
           cuda ? makeCudaExpertBackend(spec, *m_role) : GgufExpertBackend{}))
+#endif
     , m_folder(m_folderBackend && !m_residentSlot && !m_strata ?
         makeFolderBackend(spec, m_contextTokens, cuda) : nullptr)
     , m_evidence(executionEvidenceFromRunnerSpec(spec,
@@ -423,6 +427,9 @@ public:
         });
       }
       budget.requireHeadroom();
+      m_evidence->gpuUuid = queryCudaDeviceUuid(card);
+      m_evidence->gpuUuids = {m_evidence->gpuUuid};
+      m_evidence->gpuIdentitySource = "cuda-runtime-pci+driver-uuid";
     }
     else if (m_residentSlot) {
       const auto config = readFolderRunnerConfig(spec, m_contextTokens, cuda);
@@ -480,7 +487,11 @@ private:
   {
     if (ctx.executionGuard)
       ctx.executionGuard();
-    if ((!m_stage && !m_folderBackend) || !ctx.streamingStateExecution || !ctx.generationLineage ||
+#ifdef NDNSF_DI_HAVE_GGUF_CPU_STAGE
+    if (!m_stage && !m_folderBackend)
+      throw std::invalid_argument("GGUF_CPU_RUNNER_CONTEXT");
+#endif
+    if (!ctx.streamingStateExecution || !ctx.generationLineage ||
         ctx.role != m_role->selectedRole || ctx.sessionId.empty() ||
         ctx.providerBootId != m_evidence->providerBootId) {
       throw std::invalid_argument("GGUF_CPU_RUNNER_CONTEXT");
@@ -680,6 +691,7 @@ private:
         throw;
       }
     }
+#ifdef NDNSF_DI_HAVE_GGUF_CPU_STAGE
     else {
       m_stage->run(sliceBegin, tokens, std::move(boundary), ctx.executionGuard,
         [&](const GgufCpuStageResult& result) {
@@ -688,6 +700,7 @@ private:
           outputs.emplace(scope, std::move(output));
         }, ctx.observeBackendTensor, ctx.workStatistics.get());
     }
+#endif
     work.finish();
     if (chunked && !chunkTerminal) {
       m_prefill = PrefillProgression{lineage, ctx.sessionId, sliceBegin + sliceCount};
@@ -783,7 +796,9 @@ public:
     }
     m_state.reset();
     m_greedyToken.reset();
+#ifdef NDNSF_DI_HAVE_GGUF_CPU_STAGE
     m_stage.reset();
+#endif
     m_lastExecution.reset();
     m_prefill.reset();
   }
@@ -999,7 +1014,9 @@ private:
   std::uint32_t m_contextTokens;
   bool m_folderBackend;
   std::shared_ptr<GgufResidentSlot> m_residentSlot;
+#ifdef NDNSF_DI_HAVE_GGUF_CPU_STAGE
   std::unique_ptr<GgufCpuStage> m_stage;
+#endif
   std::unique_ptr<GgufServeBackend> m_folder;
   std::unique_ptr<GgufResidentLease> m_residentLease;
   std::optional<ExecutionEvidence> m_evidence;
@@ -1055,12 +1072,14 @@ makeStageRunner(const NativeModelRunnerSpec& spec, bool cuda, bool folder = fals
 void
 registerGgufStageBackends(RegistryNativeModelRunnerFactory& factory)
 {
+#ifdef NDNSF_DI_HAVE_GGUF_CPU_STAGE
   factory.registerBackend(GGUF_CPU_STAGE_BACKEND, [](const NativeModelRunnerSpec& spec) {
     return makeStageRunner(spec, false);
   });
   factory.registerBackend(GGUF_CUDA_STAGE_BACKEND, [](const NativeModelRunnerSpec& spec) {
     return makeStageRunner(spec, true);
   });
+#endif
   factory.registerBackend(GGUF_FOLDER_CPU_BACKEND, [](const NativeModelRunnerSpec& spec) {
     return makeStageRunner(spec, false, true);
   });

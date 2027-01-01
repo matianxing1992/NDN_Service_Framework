@@ -1,5 +1,6 @@
 #include "examples/provider-compute-benchmark.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-gguf-folder.hpp"
 
 #include <boost/test/unit_test.hpp>
 #include <onnx/onnx_pb.h>
@@ -114,6 +115,25 @@ BOOST_AUTO_TEST_CASE(ResidentWorkAndSharedStartup)
   auto busy = request();
   BOOST_CHECK_THROW(run(busy, true), std::runtime_error);
   BOOST_CHECK(busy.result.is_null());
+}
+
+BOOST_AUTO_TEST_CASE(GgufUsesSameBenchmarkForSameDevice)
+{
+  volatile std::sig_atomic_t stop = 0;
+  auto gguf = request();
+  gguf.run(GGUF_FOLDER_CPU_BACKEND, {}, 1, 1000, 1024, 0, false, stop);
+  BOOST_CHECK(gguf.result.at("environment").at("backend") == "onnxruntime-cpu");
+  auto onnx = request();
+  run(onnx);
+  BOOST_CHECK(onnx.result.at("measurement_id") == gguf.result.at("measurement_id"));
+  for (const auto* backend : {GGUF_FOLDER_CUDA_BACKEND, GGUF_STRATA_CUDA_BACKEND}) {
+    auto gpu = request();
+    BOOST_CHECK_EXCEPTION(gpu.run(backend, {}, 1, 1000, 1024, 0, false, stop),
+      std::invalid_argument, [](const auto& e) {
+        return std::string(e.what()) == "benchmark requires one CUDA device";
+      });
+    BOOST_CHECK(gpu.result.is_null());
+  }
 }
 
 BOOST_AUTO_TEST_CASE(NoScoreFromIncompleteOrIncorrectExecution)
