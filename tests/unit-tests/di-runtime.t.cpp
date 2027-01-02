@@ -716,6 +716,18 @@ BOOST_AUTO_TEST_CASE(StoredPreparationRequiresAFileProtectionKey)
   BOOST_CHECK(runtime->drain(std::chrono::seconds(2)));
 }
 
+BOOST_AUTO_TEST_CASE(StoredModeRejectsSourceFileBeforeCatalogPreparation)
+{
+  TempRuntimeConfig files;
+  files.makeConfig("source.json");
+  RuntimeConfig config;
+  config.nativeConfigPath = files.rewrite("source.json", "stored.json", "\"catalog\":",
+    "\"model_input\":{\"mode\":\"stored\"},\"catalog\":").string();
+  BOOST_CHECK_EXCEPTION(Runtime::open(config), DiError, [] (const DiError& error) {
+    return error.code() == "INVALID_RUNTIME_CONFIGURATION" && error.boundary() == "model-input";
+  });
+}
+
 BOOST_AUTO_TEST_CASE(PublishStoredModeDoesNotRequireInferenceKeysOrGenerationBudget)
 {
   TempRuntimeConfig files;
