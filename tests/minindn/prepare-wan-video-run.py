@@ -34,6 +34,15 @@ def max_grant_ttl_ms():
     return min(max(value, 1), 86400000)
 
 
+def bind_child_timeout(request, actors, override, checkpoint, wire_320p):
+    # The Provider also uses this lease to bound assembly after Selection.
+    budget = override or (max_grant_ttl_ms() if checkpoint else 900000 if wire_320p else 180000)
+    request['timeout_ms'] = budget
+    for actor in actors:
+        if actor['kind'] == 'provider':
+            actor['parameters']['admission-lease-ttl-ms'] = budget
+
+
 def requester_task(catalog):
     tasks = catalog['model']['adapter']['tasks']
     if (not isinstance(tasks, list) or len(tasks) != 1 or
@@ -407,9 +416,9 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
                    provider_names=[identities[role] for role in providers],
                    adapter_composition_digest=identity, task_descriptor_digest=identity,
                    input_layout_digest=identity, security_policy_digest=digest(policy.read_bytes()),
-                   timeout_ms=child_timeout_ms or (900000 if wire_320p else 180000),
                    ack_timeout_ms=2000,
                    max_candidates=1, max_policy_ms=5000)
+    bind_child_timeout(request, actors, child_timeout_ms, checkpoint_workload, wire_320p)
 
     def requester_config(component):
         catalog, base = catalogs[component]
@@ -466,11 +475,9 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
             roles = str(actor['parameters'].get('roles', '')).split(',')
             if any(role.startswith('/dit/') for role in roles):
                 actor['parameters']['wan-denoise-loop'] = json.dumps(loop, sort_keys=True)
-    if checkpoint_workload:
-        request['timeout_ms'] = child_timeout_ms or max_grant_ttl_ms()
-        if mode != 'single':
-            # A real VAE edge can exceed the default 4096 segments.
-            request['max_segments'] = 16384
+    if checkpoint_workload and mode != 'single':
+        # A real VAE edge can exceed the default 4096 segments.
+        request['max_segments'] = 16384
     for component, config_name in (('dit', 'denoiser_config_file'), ('vae', 'decoder_config_file')):
         base = workload / component if checkpoint_workload else catalogs[component][1]
         base.mkdir(mode=0o700, exist_ok=True)
