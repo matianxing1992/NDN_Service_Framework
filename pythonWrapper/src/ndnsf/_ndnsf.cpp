@@ -1,5 +1,5 @@
 #include "ndn-service-framework/CertificatePublisher.hpp"
-#include "ndn-service-framework/CertificateBootstrap.hpp"
+#include "ndn-service-framework/detail/enrollment.hpp"
 #include "ndn-service-framework/ExecutionLease.hpp"
 #include "ndn-service-framework/HybridMessageCrypto.hpp"
 #include "ndn-service-framework/ServiceProvider.hpp"
@@ -3915,6 +3915,7 @@ public:
     nsf::validateConfiguredActorName(m_controller, "controller");
     nsf::validateConfiguredActorName(m_providerPrefix, "provider_prefix");
     nsf::validateConfiguredActorName(m_providerIdentity, "provider identity");
+    nsf::detail::checkEnrollmentOption(bootstrapToken);
     const auto controllerCert = loadControllerCertificateOverride(m_controller);
     m_providerCert = getOrCreateIdentity(m_keyChain, m_providerIdentity);
     if (controllerCert) {
@@ -3924,7 +3925,7 @@ public:
       m_controllerCert = getOrCreateIdentity(m_keyChain, m_controller);
     }
     if (!bootstrapToken.empty()) {
-      m_providerCert = nsf::ensureControllerSignedCertificate(
+      m_providerCert = nsf::detail::enroll(
         m_face, m_keyChain, m_controller, m_providerIdentity,
         m_providerIdentity, bootstrapToken);
     }
@@ -4636,6 +4637,7 @@ public:
     if (m_trustSchema.empty()) {
       throw std::invalid_argument("NativeServiceController requires a trust schema with a fixed root");
     }
+    nsf::detail::checkEnrollmentOption(bootstrapTokenFile);
     m_controllerCert = getOrCreateIdentity(m_keyChain, m_controllerPrefix);
     {
       std::lock_guard<std::mutex> lock(g_keyChainMutex);
@@ -4848,6 +4850,7 @@ public:
     nsf::validateConfiguredActorName(m_group, "group");
     nsf::validateConfiguredActorName(m_controller, "controller");
     nsf::validateConfiguredActorName(m_userIdentity, "user");
+    nsf::detail::checkEnrollmentOption(bootstrapToken);
     const auto controllerCert = loadControllerCertificateOverride(m_controller);
     m_userCert = getOrCreateIdentity(m_keyChain, m_userIdentity);
     if (controllerCert) {
@@ -4857,7 +4860,7 @@ public:
       m_controllerCert = getOrCreateIdentity(m_keyChain, m_controller);
     }
     if (!bootstrapToken.empty()) {
-      m_userCert = nsf::ensureControllerSignedCertificate(
+      m_userCert = nsf::detail::enroll(
         m_face, m_keyChain, m_controller, m_userIdentity,
         m_userIdentity, bootstrapToken);
     }

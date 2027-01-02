@@ -281,6 +281,23 @@ runGroundStationApp(int argc, char** argv, bool& gtkInitialized)
     if (!runtime->waitUntilReady(std::chrono::seconds(30))) {
       throw std::runtime_error("ground-station NDNSF runtime did not become ready");
     }
+    if (trackingAutomatic) {
+      // The container can start before the first telemetry policy status arrives.
+      // Automatic tracking sends all initial telemetry requests on its first tick.
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+      const auto waitForTelemetry = [&] (const ndn::Name& provider) {
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+          deadline - std::chrono::steady_clock::now());
+        if (!runtime->waitForRequestBootstrap(provider, config.serviceTelemetryStatus, remaining)) {
+          throw std::runtime_error("tracking telemetry not ready for " + provider.toUri());
+        }
+      };
+      const auto& first = trackingDefinitions.front();
+      for (const auto& source : first.sources) {
+        waitForTelemetry(source.producerIdentity);
+      }
+      waitForTelemetry(first.computeIdentity);
+    }
     GroundStationTrackingControls trackingControls(*runtime, std::move(trackingDefinitions),
                                                    trackingAutomatic);
     if (!trackingControls.definitions().empty()) {

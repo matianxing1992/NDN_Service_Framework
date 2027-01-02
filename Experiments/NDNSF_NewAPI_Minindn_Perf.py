@@ -15,6 +15,7 @@
 import argparse
 import base64
 import csv
+from contextlib import ExitStack
 import json
 import os
 import re
@@ -114,6 +115,9 @@ def shell_quote(value):
 def build_parser():
     parser = argparse.ArgumentParser(
         description="MiniNDN performance experiment for the new NDNSF dynamic API")
+    parser.add_argument("--bootstrap", choices=("fixture", "lp"), default="fixture",
+                        help="Split ECDSA fixture or standalone LP (single RSA certificate)")
+    parser.add_argument("--lp-state", type=Path, help="Private reusable LP directory outside results")
     parser.add_argument("--duration", type=int, default=120,
                         help="Measurement duration in seconds")
     parser.add_argument("--warmup", type=int, default=10,
@@ -319,7 +323,21 @@ def ensure_binaries():
 
 def ensure_runtime(args):
     ensure_repo_root()
-    ensure_binaries()
+    if getattr(args, "bootstrap", "fixture") == "lp":
+        import lp_bootstrap
+        if (args.connectivity_check or args.svs_only_smoke or args.svs_smoke or
+                args.dk_bootstrap_check or args.dk_forwarding_check or args.serve_provider_certs):
+            raise ValueError("LP is supported for the application workload, not fixture diagnostics")
+        lp_bootstrap.lp_binary()
+        prefix = lp_bootstrap.installed_prefix()
+        args.lp_apps = {key: prefix / "bin" / path.name for key, path in APP_TARGETS.items()}
+        for path in args.lp_apps.values():
+            if not os.access(path, os.X_OK):
+                raise RuntimeError(f"Missing installed application {path}")
+    else:
+        if getattr(args, "lp_state", None):
+            raise ValueError("--lp-state requires --bootstrap lp")
+        ensure_binaries()
     if args.interval_ms <= 0 or args.duration <= 0:
         raise RuntimeError("--duration and --interval-ms must be positive")
     if args.warmup < 0 or args.max_requests <= 0:
@@ -1403,6 +1421,19 @@ def run_connectivity_smoke(ndn, args, output_dir):
     log("ndnping connectivity smoke test passed")
 
 
+def provision_workload(ndn, args, output_dir, resources):
+    import lp_bootstrap
+    nodes = {"controller": ndn.net[args.controller_node], "user": ndn.net[args.user_node]}
+    ids = {role: "/example/hello/" + role for role in nodes}
+    providers = selected_provider_ids(args)
+    for pid, node in zip(providers, selected_provider_nodes(args)):
+        nodes["provider-" + pid] = ndn.net[node]
+        ids["provider-" + pid] = provider_identity_prefix(pid)
+    args.lp_env = resources.enter_context(lp_bootstrap.provision(
+        nodes, ids, "controller", output_dir, args.lp_state))
+    args.lp_schema = lp_bootstrap.hello_schema(REPO_ROOT, output_dir, providers)
+
+
 def initialize_example_keychains(ndn, args, output_dir):
     # The App_* examples were originally exercised against one local keychain.
     # MiniNDN gives each node an isolated HOME, so pre-install the same example
@@ -1798,10 +1829,19 @@ def start_process(node, name, binary, argv, output_dir, session_base, processes,
     log("Starting {} on {} -> {}".format(name, node.name, log_path))
     log_file = log_path.open("wb")
     started_us = now_us()
-    write_app_launch_diagnostics(log_file, node, name, session_base, started_us)
+    env = app_env(output_dir, session_base, args)
+    schema = "examples/trust-schema.conf"
+    if hasattr(args, "lp_env"):
+        role = "provider" if name.startswith("provider-") else name
+        binary = args.lp_apps[role]
+        schema = str(args.lp_schema)
+        argv = [*argv, "--trust-schema", schema]
+        env.update(args.lp_env[name])
+        env["LD_LIBRARY_PATH"] = str(binary.parent.parent / "lib") + ":" + os.environ.get("LD_LIBRARY_PATH", "")
+    write_app_launch_diagnostics(log_file, node, name, session_base, started_us, env, schema)
     process = getPopen(node,
                        managed_cmd(binary, argv),
-                       envDict=app_env(output_dir, session_base, args),
+                       envDict=env,
                        shell=True,
                        stdout=log_file,
                        stderr=subprocess.STDOUT)
@@ -1809,7 +1849,7 @@ def start_process(node, name, binary, argv, output_dir, session_base, processes,
     return process, log_path
 
 
-def write_app_launch_diagnostics(log_file, node, name, session_base, started_us):
+def write_app_launch_diagnostics(log_file, node, name, session_base, started_us, env, schema):
     if name == "user":
         role = "user"
         provider_id = None
@@ -1834,12 +1874,12 @@ def write_app_launch_diagnostics(log_file, node, name, session_base, started_us)
         "[MiniNDN Harness] node/session name={} / sessionBase={}".format(node_prefix, session_base),
         "[MiniNDN Harness] data prefix={}".format(svs_data_prefix(role, provider_id)),
         "[MiniNDN Harness] signing identity={}".format(signing_identity),
-        "[MiniNDN Harness] validator config path=examples/trust-schema.conf",
+        f"[MiniNDN Harness] validator config path={schema}",
         "[MiniNDN Harness] HOME={}".format(node.params["params"]["homeDir"]),
         "[MiniNDN Harness] PIB={}".format(
-            Path(node.params["params"]["homeDir"]) / ".ndn" / "pib"),
+            env.get("NDN_CLIENT_PIB", Path(node.params["params"]["homeDir"]) / ".ndn" / "pib")),
         "[MiniNDN Harness] TPM={}".format(
-            Path(node.params["params"]["homeDir"]) / ".ndn" / "ndnsec-key-file"),
+            env.get("NDN_CLIENT_TPM", Path(node.params["params"]["homeDir"]) / ".ndn" / "ndnsec-key-file")),
     ]
     log_file.write(("\n".join(lines) + "\n").encode("utf-8"))
     log_file.flush()
@@ -1888,7 +1928,7 @@ class ProviderReadinessError(RuntimeError):
         self.readiness = readiness
 
 
-def provider_ready_state(log_path, provider_id):
+def provider_ready_state(log_path, provider_id, lp=False):
     text = log_path.read_text(errors="replace") if log_path.exists() else ""
     event_patterns = {
         "provider_process_start": r"\[MiniNDN Harness\] event=provider_process_start timestamp_us=(\d+)",
@@ -1904,13 +1944,13 @@ def provider_ready_state(log_path, provider_id):
             value = match.group(1)
             timestamps[key] = int(value) if value.isdigit() else int(float(value) * 1000000)
     checks = {
-        "split_signing_ecdsa": bool(re.search(
-            r"NDNSF_CERT_SELECTION role=provider .*splitSigning=true", text)),
+        ("lp_single_certificate" if lp else "split_signing_ecdsa"): bool(re.search(
+            r"NDNSF_CERT_SELECTION role=provider .*splitSigning=" + ("false" if lp else "true"), text)),
         "service_registered": bool(re.search(
             r"Provider {} registered service /HELLO|Registered service handler for /HELLO".format(
                 re.escape(provider_id)), text)),
         "provider_permission_installed": bool(re.search(
-            r"Installed provider permission provider=/example/hello/provider/{}/HELLO service=/HELLO".format(
+            r"Installed provider permission provider=/example/hello/provider/{}/HELLO service=/(?:8=)?HELLO(?:\s|$)".format(
                 re.escape(provider_id)), text)),
         "svs_initialized_or_subscribed": bool(re.search(
             r"Register NDNSF Messages in ndn-svs|SVS request subscription regex|"
@@ -1934,18 +1974,18 @@ def provider_ready_state(log_path, provider_id):
     }
 
 
-def wait_for_provider_ready(log_path, provider_id, timeout_s, process=None):
+def wait_for_provider_ready(log_path, provider_id, timeout_s, process=None, lp=False):
     deadline = time.time() + timeout_s
-    state = provider_ready_state(log_path, provider_id)
+    state = provider_ready_state(log_path, provider_id, lp)
     while time.time() < deadline:
-        state = provider_ready_state(log_path, provider_id)
+        state = provider_ready_state(log_path, provider_id, lp)
         if state["ready"]:
             return state
         if process is not None and process.poll() is not None:
             state["process_exit_status"] = process.returncode
             return state
         time.sleep(0.2)
-    state = provider_ready_state(log_path, provider_id)
+    state = provider_ready_state(log_path, provider_id, lp)
     if process is not None:
         state["process_exit_status"] = process.poll()
     return state
@@ -3108,6 +3148,8 @@ def parse_results(output_dir, app_csv, request_csv, args, readiness=None):
     provider_skew = selected_provider_skew(selected_distribution)
     post_ack_pipeline = collect_post_ack_pipeline(output_dir, sent.keys())
     summary = {
+        "bootstrap": getattr(args, "bootstrap", "fixture"),
+        "signing_profile": "LP single RSA" if hasattr(args, "lp_env") else "split ECDSA",
         "workload_mode": args.workload_mode,
         "workload_notes": workload_notes(
             args.workload_mode, getattr(args, "adaptive_admission_control", False)),
@@ -3736,6 +3778,7 @@ def dry_run(args):
         "controller", "user", "router"] + provider_nodes(args.providers)
     log("DRY RUN: NDNSF New API MiniNDN performance experiment")
     log("repo={}".format(REPO_ROOT))
+    log("bootstrap={}".format(args.bootstrap))
     log("output_dir={}".format(out_dir))
     log("topology={}".format(topology or "generated Topo(controller,user,router,providers)"))
     log("topology_file_loaded={}".format(bool(topology)))
@@ -3774,7 +3817,7 @@ def dry_run(args):
     else:
         log("measured_requests={}".format(measured_count(args)))
         log("warmup_requests={}".format(warmup_count(args)))
-    log("apps={}".format({name: str(path) for name, path in APP_TARGETS.items()}))
+    log("apps={}".format({name: str(path) for name, path in getattr(args, "lp_apps", APP_TARGETS).items()}))
     log("connectivity_check={}".format(args.connectivity_check))
     log("dump_nfd_state={}".format(args.dump_nfd_state))
     log("svs_smoke={}".format(args.svs_smoke))
@@ -3787,7 +3830,7 @@ def dry_run(args):
     log("provider_ready_timeout_seconds={}".format(args.provider_ready_timeout_seconds))
     log("startup_settle_seconds={}".format(args.startup_settle_seconds))
     log("nlsr_converge_seconds={}".format(args.nlsr_converge_seconds))
-    log("startup_order=MiniNDN -> NFD/NLSR -> prefix advertisement -> NLSR convergence wait -> controller -> controller settle -> sequential providers -> provider readiness logs -> post-ready settle -> user")
+    log("startup_order=MiniNDN -> NFD/NLSR -> prefix advertisement -> NLSR convergence wait -> identity provisioning -> controller -> controller settle -> sequential providers -> provider readiness logs -> post-ready settle -> user")
     log("svs_only_smoke={}".format(args.svs_only_smoke))
     log("nfd_log_level={}".format(args.nfd_log_level))
     log("debug_ack={}".format(args.debug_ack))
@@ -3828,10 +3871,11 @@ def launch_apps(ndn, args, output_dir):
             ndn.net[args.user_node], "user", APP_TARGETS["user"], app_user_argv(args, app_csv),
             output_dir, session_base, processes, args)
         if not wait_for_log(user_log,
-                            r"NDNSF_CERT_SELECTION role=user .*splitSigning=true",
+                            r"NDNSF_CERT_SELECTION role=user .*splitSigning=" +
+                            ("false" if hasattr(args, "lp_env") else "true"),
                             max(10, args.provider_ready_timeout_seconds), user_proc):
             raise RuntimeError(
-                "App_User did not select an ECDSA signing certificate; see {}".format(user_log))
+                "App_User did not select the expected signing profile; see {}".format(user_log))
         return processes, user_proc, user_log, app_csv, readiness
     except Exception:
         stop_processes(processes)
@@ -4120,6 +4164,8 @@ def write_aggregate_results(output_dir, summaries, started_at, finished_at, args
             "controller": args.controller_node,
             "providers": selected_provider_nodes(args),
         },
+        "bootstrap": getattr(args, "bootstrap", "fixture"),
+        "signing_profile": "LP single RSA" if hasattr(args, "lp_env") else "split ECDSA",
         "workload_mode": args.workload_mode,
         "workload_notes": workload_notes(
             args.workload_mode, getattr(args, "adaptive_admission_control", False)),
@@ -4327,7 +4373,7 @@ def start_controller(ndn, output_dir, session_base, processes, args):
         ["--controller-prefix", "/example/hello/controller"],
         output_dir, session_base, processes, args)
     if not wait_for_log(controller_log,
-                        r"ServiceController (listening on:|started)",
+                        "NDNSF_CONTROLLER_READY" if hasattr(args, "lp_env") else r"ServiceController (listening on:|started)",
                         20,
                         controller_proc):
         raise RuntimeError("Controller did not become ready; see {}".format(controller_log))
@@ -4406,7 +4452,7 @@ def start_providers(ndn, args, output_dir, session_base, processes, label="provi
             APP_TARGETS["provider"], provider_argv(args, provider_id, index, output_dir),
             output_dir, session_base, processes, args)
         state = wait_for_provider_ready(
-            log_path, provider_id, args.provider_ready_timeout_seconds, proc)
+            log_path, provider_id, args.provider_ready_timeout_seconds, proc, lp=hasattr(args, "lp_env"))
         state["timeout_s"] = args.provider_ready_timeout_seconds
         readiness.append(state)
         write_provider_readiness_summary(
@@ -4835,6 +4881,9 @@ def run_experiment(parser, pre_args):
     args = normalize_placement_args(ndn.args)
     if args.nlsr_converge_seconds is None:
         args.nlsr_converge_seconds = 30 if topology_file(args) else 0
+    resources = ExitStack()
+    if args.bootstrap == "lp":
+        args.lp_apps = pre_args.lp_apps
     args.experiment_started_at = experiment_started_at
     processes = []
     try:
@@ -4893,8 +4942,11 @@ def run_experiment(parser, pre_args):
             log("SVS smoke diagnostics completed; skipping performance workload")
             return
 
-        initialize_example_keychains(ndn, args, output_dir)
-        start_provider_cert_servers(ndn, args, output_dir, processes)
+        if args.bootstrap == "lp":
+            provision_workload(ndn, args, output_dir, resources)
+        else:
+            initialize_example_keychains(ndn, args, output_dir)
+            start_provider_cert_servers(ndn, args, output_dir, processes)
 
         if args.dk_forwarding_check:
             run_dk_forwarding_check(ndn, args, output_dir)
@@ -4919,9 +4971,10 @@ def run_experiment(parser, pre_args):
             dump_face_counters(ndn, output_dir, "post-workload")
             write_routing_diagnostics(ndn, output_dir, args.providers, "post-workload")
     finally:
-        stop_processes(processes)
-        ndn.stop()
-        Minindn.cleanUp()
+        with resources:
+            stop_processes(processes)
+            ndn.stop()
+            Minindn.cleanUp()
 
 
 def main():

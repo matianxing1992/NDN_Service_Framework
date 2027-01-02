@@ -47,3 +47,14 @@ ndnsf_dump_tail() {
     echo "<missing ${file}>"
   fi
 }
+
+# Isolated HELLO compatibility tests pin their own issuing Controller.
+ndnsf_prepare_hello_bootstrap() {
+  local dir="$1"
+  export NDNSF_HELLO_TRUST_SCHEMA="$dir/trust.conf"
+  ndnsec key-gen -t r /example/hello/controller >"${dir}/root.cert" || return 1
+  cat examples/hello-bootstrap.rules examples/trust-schema.conf >"${dir}/trust.conf" || return 1
+  export NDNSF_CONTROLLER_GENERATION_STATE="${dir}/epoch"
+  export NDNSF_FILE_KEYRING="${dir}/controller.keyring"
+  printf 'controller-abe %s\n' "$(openssl rand -hex 32)" >"$NDNSF_FILE_KEYRING" || return 1
+}

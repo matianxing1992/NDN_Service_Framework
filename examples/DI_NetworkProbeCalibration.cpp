@@ -2,13 +2,15 @@
 #include "DI_NetworkProbeCalibration.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeInferenceProvider.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
-#include "ndn-service-framework/CertificateBootstrap.hpp"
+#include "ndn-service-framework/detail/enrollment.hpp"
 #include "ndn-service-framework/CertificatePublisher.hpp"
 #include "ndn-service-framework/NetworkProbeRate.hpp"
 #include "ndn-service-framework/ServiceProvider.hpp"
 #include "ndn-service-framework/ServiceUser.hpp"
 
 #include <ndn-cxx/security/key-params.hpp>
+#include <ndn-cxx/security/signing-helpers.hpp>
+#include <ndn-cxx/security/verification-helpers.hpp>
 #include <ndn-cxx/util/io.hpp>
 #include <boost/asio/signal_set.hpp>
 
@@ -598,14 +600,27 @@ int main(int argc, char** argv)
       throw std::runtime_error("invalid Controller certificate");
     ndn::Face face;
     ndn::KeyChain keyChain;
-    try {
-      keyChain.getPib().getIdentity(identity);
-    }
-    catch (const std::exception&) {
-      keyChain.createIdentity(identity, ndn::RsaKeyParams(2048));
-    }
-    const auto identityCert = ensureControllerSignedCertificate(face, keyChain,
-      controller, identity, identity, config.at("bootstrap_token").get<std::string>());
+    const auto token = config.value("bootstrap_token", std::string{});
+    ndn_service_framework::detail::checkEnrollmentOption(token);
+    const auto identityCert = [&] {
+      if (!token.empty()) {
+        keyChain.createIdentity(identity, ndn::RsaKeyParams(2048));
+        return ndn_service_framework::detail::enroll(face, keyChain, controller, identity,
+                                                      identity, token);
+      }
+      const auto key = keyChain.getPib().getIdentity(identity).getDefaultKey();
+      const auto cert = key.getDefaultCertificate();
+      if (cert.getIdentity() != identity || !cert.isValid() ||
+          !ndn::security::verifySignature(cert, *controllerCert)) {
+        throw std::runtime_error("invalid prepared calibration certificate");
+      }
+      ndn::Data proof(identity);
+      keyChain.sign(proof, ndn::signingByKey(key));
+      if (!ndn::security::verifySignature(proof, cert)) {
+        throw std::runtime_error("calibration key does not match certificate");
+      }
+      return cert;
+    }();
     keyChain.setDefaultIdentity(keyChain.getPib().getIdentity(identity));
     CertificatePublisher publisher(face, keyChain, identityCert.getName());
     if (role == "user")

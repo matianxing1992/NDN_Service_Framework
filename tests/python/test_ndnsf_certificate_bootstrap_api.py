@@ -9,6 +9,17 @@ from ndnsf import ControllerConfig, ProviderConfig, UserConfig
 
 
 class CertificateBootstrapApiTest(unittest.TestCase):
+    def test_prepared_identities_need_no_enrollment_options(self) -> None:
+        apps = (
+            ControllerConfig(policy_file="example.policies"),
+            ProviderConfig(name="provider", binary="App_Provider"),
+            UserConfig(name="user", binary="App_User"),
+        )
+        for config in apps:
+            with self.subTest(config=type(config).__name__):
+                self.assertFalse(any(arg.startswith("--bootstrap-")
+                                     for arg in config.as_application().args))
+
     def test_controller_config_adds_bootstrap_token_file_flag(self) -> None:
         app = ControllerConfig(
             policy_file="examples/hello.policies",

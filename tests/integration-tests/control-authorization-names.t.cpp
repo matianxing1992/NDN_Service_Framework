@@ -6,7 +6,6 @@
 #include "ndn-service-framework/ProducerDataNaming.hpp"
 #include "ndn-service-framework/ServiceAuthorizationTable.hpp"
 #include "ndn-service-framework/CertificatePublisher.hpp"
-#include "ndn-service-framework/CertificateBootstrap.hpp"
 #include "ndn-service-framework/ServiceController.hpp"
 #include "ndn-service-framework/ProducerSignerPolicy.hpp"
 #include "tests/fixtures/naming-wire-oracle.hpp"
@@ -1707,11 +1706,18 @@ BOOST_AUTO_TEST_CASE(CertificatePublisherServesOriginalControllerIssuedSubjectWi
       ndn::security::signingByIdentity(controller.getName()));
   keys.addCertificate(subject.getDefaultKey(), certificate);
   keys.setDefaultCertificate(subject.getDefaultKey(), certificate);
-  BOOST_REQUIRE(isCertificateSignedByIdentity(certificate, controller.getName()));
+  const auto namesController = [&] (const auto& cert) {
+    const auto locator = cert.getKeyLocator();
+    const auto key = controller.getDefaultKey();
+    return locator && locator->getType() == ndn::tlv::Name &&
+           (locator->getName() == key.getName() ||
+            locator->getName() == key.getDefaultCertificate().getName());
+  };
+  BOOST_REQUIRE(namesController(certificate));
   BOOST_REQUIRE(ndn::security::verifySignature(certificate, controller.getDefaultKey()));
   const auto wrong = keys.makeCertificate(subject.getDefaultKey(),
       ndn::security::signingByIdentity(foreign.getName()));
-  BOOST_CHECK(!isCertificateSignedByIdentity(wrong, controller.getName()));
+  BOOST_CHECK(!namesController(wrong));
   BOOST_CHECK(!ndn::security::verifySignature(wrong, controller.getDefaultKey()));
   boost::asio::io_context io;
   ndn::DummyClientFace::Options options; options.enableRegistrationReply = true;

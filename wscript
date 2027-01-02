@@ -360,6 +360,8 @@ def options(opt):
     optgrp.add_option('--disable-shared', action='store_false', default=True,
                       dest='enable_shared', help='Do not build shared library (enabled by default)')
 
+    optgrp.add_option('--with-lp-bootstrap', action='store_true', default=False,
+                      help='Enable legacy token enrollment with installed LP Bootstrap')
     optgrp.add_option('--with-examples', action='store_true', default=False,
                       help='Build examples')
     optgrp.add_option('--components', default='all',
@@ -498,6 +500,15 @@ def configure(conf):
     # load them only after the compiler/binutils closure has been pinned.
     conf.load(['default-compiler-flags', 'boost', 'doxygen'])
 
+    conf.env.WITH_LP_BOOTSTRAP = conf.options.with_lp_bootstrap
+    if conf.env.WITH_LP_BOOTSTRAP:
+        conf.check_cfg(package='lp-bootstrap', args='--cflags --libs', uselib_store='LP_BOOTSTRAP')
+        conf.env.append_unique('DEFINES', ['NDNSF_WITH_LP_BOOTSTRAP'])
+        conf.env.append_unique('INCLUDES', [conf.path.find_dir('compat').abspath()])
+        conf.env.append_unique('INCLUDES', conf.env.INCLUDES_LP_BOOTSTRAP)
+        conf.env.append_unique('LIBPATH', conf.env.LIBPATH_LP_BOOTSTRAP)
+        conf.env.append_unique('LIB', ['lp-bootstrap'])
+        conf.env.append_unique('RPATH', conf.env.LIBPATH_LP_BOOTSTRAP)
     conf.env.WITH_EXAMPLES = conf.options.with_examples
     conf.env.WITH_TESTS = conf.options.with_tests
     conf.env.WITH_REPO_PYTHON = conf.options.with_repo_python
@@ -1241,6 +1252,10 @@ def build(bld):
                 install_path='${BINDIR}')
     bld.recurse('examples')
 
+    if bld.env.WITH_LP_BOOTSTRAP:
+        bld.install_files('${INCLUDEDIR}/ndn-service-framework',
+                          bld.path.ant_glob('compat/ndn-service-framework/*.hpp'))
+
     headers = bld.path.ant_glob('ndn-service-framework/**/*.hpp')
     bld.install_files('${INCLUDEDIR}', headers, relative_trick=True)
 
@@ -1379,6 +1394,7 @@ def build(bld):
     bld(features='subst',
         source='libndn-service-framework.pc.in',
         target='libndn-service-framework.pc',
+        LP_REQUIRES=' lp-bootstrap' if bld.env.WITH_LP_BOOTSTRAP else '',
         install_path='${LIBDIR}/pkgconfig',
         VERSION=VERSION, EXTRA_INCLUDES=package_extra_includes,
             ONNXRUNTIME_LIBS=package_onnxruntime_libs,

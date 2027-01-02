@@ -358,6 +358,27 @@ def test_repo_pkg_config_preserves_compile_and_link_flags(monkeypatch):
     assert all(not ("--cflags" in command and "--libs" in command) for command in calls)
 
 
+def test_default_setup_omits_optional_lp_bootstrap_dependency(monkeypatch):
+    """The default wheel must not make the optional LP module a build dependency."""
+    queries = []
+    query = subprocess.check_output
+
+    def record(command, **kwargs):
+        queries.append([str(part) for part in command])
+        return query(command, **kwargs)
+
+    monkeypatch.setattr(subprocess, "check_output", record)
+    captured = {}
+    monkeypatch.setattr(setuptools, "setup", lambda **kwargs: captured.update(kwargs))
+    runpy.run_path(str(ROOT / "pythonWrapper/setup.py"))
+    extension, = captured["ext_modules"]
+    configured = [command for command in queries if command[0] == "pkg-config"]
+    assert configured
+    assert not any("lp-bootstrap" in part for command in configured for part in command)
+    assert not any("lp-bootstrap" in name for name in extension.libraries)
+    assert not any("lp-bootstrap" in str(argument) for argument in extension.extra_link_args)
+
+
 @pytest.mark.parametrize("candidate", [os.pathsep, os.pathsep * 2])
 def test_explicit_ndnsf_library_dir_rejects_empty_candidate_list(
         monkeypatch, setup_path, candidate):

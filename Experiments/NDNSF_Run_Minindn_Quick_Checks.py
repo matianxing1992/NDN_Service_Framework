@@ -66,6 +66,10 @@ def fidelity_declaration(check: QuickCheck) -> dict[str, object]:
         tier = "HOST_PROCESS"
         real = ["installed native Requester and Provider", "MiniNDN/NFD", "persistent Repo storage"]
         simulated = ["toy GGUF materials and HTTP model backend"]
+    elif check.name == "ndnsf-lp-hello":
+        tier = "HOST_PROCESS"
+        real = ["installed C++ HELLO", "standalone LP", "MiniNDN/NFD"]
+        simulated = ["wired network topology"]
     elif check.name in {
         "ndnsf-python-hello",
         "di-minindn-native",
@@ -112,6 +116,9 @@ def checks() -> dict[str, QuickCheck]:
                 "tests/minindn/run-spec236-native-workload.py "
                 "Experiments/NDNSF_Python_Hello_Minindn.py "
                 "Experiments/NDNSF_Python_Minindn_Perf.py "
+                "Experiments/NDNSF_TokenBootstrap_Minindn.py "
+                "Experiments/lp_bootstrap.py "
+                "Experiments/NDNSF_NetworkProbeCalibration_Minindn.py "
                 "Experiments/NDNSF_TextToImage_Status_Minindn.py "
                 "Experiments/NDNSF_UAV_GUI_Minindn.py "
                 "Experiments/NDNSF_Run_Minindn_Quick_Checks.py && "
@@ -149,6 +156,17 @@ def checks() -> dict[str, QuickCheck]:
             marker="PYTHON_HELLO_MININDN_OK",
             timeout_s=180,
             description="NDNSF Python HELLO MiniNDN smoke on AI_Lab.conf",
+            use_sudo=True,
+        ),
+        "ndnsf-lp-hello": QuickCheck(
+            name="ndnsf-lp-hello",
+            command=(
+                "python3", "Experiments/NDNSF_TokenBootstrap_Minindn.py",
+                "--bootstrap", "lp",
+            ),
+            marker="LP_BOOTSTRAP_MININDN_OK",
+            timeout_s=180,
+            description="Installed C++ HELLO with standalone LP bootstrap in real MiniNDN",
             use_sudo=True,
         ),
         "di-local": QuickCheck(
@@ -254,7 +272,7 @@ def checks() -> dict[str, QuickCheck]:
 def command_with_environment(check: QuickCheck) -> list[str]:
     env_prefix = ["env", f"PYTHONPATH={python_path()}"]
     command = [*env_prefix, *check.command]
-    if check.use_sudo:
+    if check.use_sudo and os.geteuid() != 0:
         command = ["sudo", "-E", *command]
     return command
 

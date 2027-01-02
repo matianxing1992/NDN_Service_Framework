@@ -39,14 +39,15 @@ def build(bld):
                 use='ndn-service-framework NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD DL',
                 linkflags=nativeActorLinkflags,
                 install_path='${BINDIR}')
-    bld.program(name='ndnsf-pair',
-                target='ndnsf-pair',
-                source=['ndnsf-pair.cpp'],
-                rpath=[runtime_libdir],
-                includes=['..'],
-                use='ndn-service-framework NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD DL',
-                linkflags=nativeActorLinkflags,
-                install_path='${BINDIR}')
+    if bld.env.WITH_LP_BOOTSTRAP:
+        bld.program(name='ndnsf-pair',
+                    target='ndnsf-pair',
+                    source=['ndnsf-pair.cpp'],
+                    rpath=[runtime_libdir],
+                    includes=['..'],
+                    use='ndn-service-framework NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD DL',
+                    linkflags=nativeActorLinkflags,
+                    install_path='${BINDIR}')
 
     if 'repo' in bld.env.NDNSF_COMPONENTS:
         historical_use = ('ndn-service-framework ndnsf-distributed-repo '
@@ -74,7 +75,7 @@ def build(bld):
                     includes=['..'],
                     use='ndn-service-framework NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD DL',
                     linkflags=['-Wl,-rpath,$ORIGIN/..'],
-                    install_path=None)
+                    install_path='${BINDIR}' if bld.env.INSTALL_EXPERIMENT_FIXTURES else None)
 
         bld.program(name='App_User',
                     target='App_User',
@@ -82,7 +83,7 @@ def build(bld):
                     includes=['..'],
                     use='ndn-service-framework NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD DL',
                     linkflags=['-Wl,-rpath,$ORIGIN/..'],
-                    install_path=None)
+                    install_path='${BINDIR}' if bld.env.INSTALL_EXPERIMENT_FIXTURES else None)
 
         bld.program(name='LiveStreamProvider',
                     target='LiveStreamProvider',
@@ -116,13 +117,14 @@ def build(bld):
                     linkflags=['-Wl,-rpath,$ORIGIN/..'],
                     install_path=None)
 
-        bld.program(name='App_CertificateBootstrapTamper',
-                    target='App_CertificateBootstrapTamper',
-                    source=['App_CertificateBootstrapTamper.cpp'],
-                    includes=['..'],
-                    use='ndn-service-framework NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD DL',
-                    linkflags=['-Wl,-rpath,$ORIGIN/..'],
-                    install_path=None)
+        if bld.env.WITH_LP_BOOTSTRAP:
+            bld.program(name='App_CertificateBootstrapTamper',
+                        target='App_CertificateBootstrapTamper',
+                        source=['App_CertificateBootstrapTamper.cpp'],
+                        includes=['..'],
+                        use='ndn-service-framework NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD DL',
+                        linkflags=['-Wl,-rpath,$ORIGIN/..'],
+                        install_path='${BINDIR}' if bld.env.INSTALL_EXPERIMENT_FIXTURES else None)
 
         bld.program(name='App_TextToImageProvider',
                     target='App_TextToImageProvider',
@@ -712,6 +714,7 @@ def build(bld):
                             'ndn-service-framework/GenericSelectionTxnStore.cpp',
                             'ndn-service-framework/ServiceProvider.cpp',
                             'ndn-service-framework/ServiceUser.cpp',
+                            'ndn-service-framework/controller-signer.cpp',
                             'ndn-service-framework/RuntimeStatusStore.cpp',
                             'ndn-service-framework/Stream.cpp',
                             'ndn-service-framework/StreamFacade.cpp',
@@ -742,6 +745,7 @@ def build(bld):
                             'ndn-service-framework/GenericSelectionTxnStore.cpp',
                             'ndn-service-framework/ServiceProvider.cpp',
                             'ndn-service-framework/ServiceUser.cpp',
+                            'ndn-service-framework/controller-signer.cpp',
                             'ndn-service-framework/RuntimeStatusStore.cpp',
                             'ndn-service-framework/Stream.cpp',
                             'ndn-service-framework/StreamFacade.cpp',
@@ -776,8 +780,8 @@ def build(bld):
                             'ndn-service-framework/GenericSelectionTxnStore.cpp',
                             'ndn-service-framework/ServiceProvider.cpp',
                             'ndn-service-framework/ServiceUser.cpp',
+                            'ndn-service-framework/controller-signer.cpp',
                             'ndn-service-framework/RuntimeStatusStore.cpp',
-                            'ndn-service-framework/CertificateBootstrap.cpp',
                             'ndn-service-framework/HybridMessageCrypto.cpp',
                             'ndn-service-framework/ExecutionLease.cpp',
                             'ndn-service-framework/NetworkTelemetry.cpp',

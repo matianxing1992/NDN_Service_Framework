@@ -938,10 +938,9 @@ non-parent suffix such as `/root`.
 Each node first creates its own identity key, then obtains an NDN certificate
 for that key signed by the application root. The node keeps the private key for
 its own identity, installs the root certificate as the local trust anchor, and
-serves its root-signed certificate by name. The MiniNDN HELLO harness follows
-this model by creating `/example/hello` and using it to sign
-`/example/hello/controller`, `/example/hello/user`, and provider certificates
-before distributing the node keychains.
+serves its root-signed certificate by name. The historical MiniNDN performance
+fixture distributes example keychains. The [LP experiment mode](#standalone-lp-in-minindn)
+uses a separate key store per actor and pins the Controller as issuer.
 
 The framework provides `ndn_service_framework::CertificatePublisher` for this:
 
@@ -998,12 +997,82 @@ Do not export/import a safebag in this flow; the node private key never leaves
 the node. Use safebags only when a deployment intentionally generates keys on
 one machine and transfers private keys to another machine.
 
-### First contact with a device secret
+### Provisioning an NDN identity
+
+The default SDK uses the identities, public certificates and trust schema
+you supply. It does not install or start an issuer. You can use an existing
+provisioning system or LP Bootstrap. MiniMUAS Live handles provisioning
+during deployment. A certificate establishes an identity. Service access
+still requires a Controller policy grant.
+
+For independent LP provisioning, install LP Bootstrap on the authority and
+device, set their private KeyChain locations, and follow the LP Bootstrap
+README for the `serve` and `join` commands. Keep the authority certificate
+as the trust anchor. Supply verified public recipient certificates to the
+Controller before starting the application. Do not copy any private key.
+
+### Standalone LP in MiniNDN
+
+Use a dedicated MiniNDN host. Install LP Bootstrap 1.x separately and use an
+installed NDNSF build configured with `--with-tests --with-examples
+--install-experiment-fixtures`. The normal SDK needs no LP build option.
+Run from the NDNSF root. The examples assume `/usr/local`. For other prefixes
+pass `NDNSF_PREFIX` and the absolute `LP_BOOTSTRAP` executable through
+`sudo env` and make both installations' libraries available to the loader.
+
+```bash
+sudo python3 Experiments/NDNSF_Run_Minindn_Quick_Checks.py --case ndnsf-lp-hello
+```
+
+After NFD routes are ready, the runner starts a temporary LP authority on the
+Controller node. Each actor generates its own key in its own PIB/TPM, even
+when roles share a host. The runner passes each setup secret through standard
+input. LP exchanges packets over NDN, verifies the issued certificates and
+installs public recipients before the application starts. The authority exits
+before the NDNSF Controller grants permissions. MiniNDN shares the host
+filesystem, so this tests routing and enrollment, not hardware isolation.
+
+The quick check expects two HELLO replies across a User restart and prints
+`LP_BOOTSTRAP_MININDN_OK`. For a full network restart, run the next command
+twice. Use a new private directory outside the checkout and result tree.
+
+```bash
+sudo python3 Experiments/NDNSF_TokenBootstrap_Minindn.py --lp-state /var/lib/ndnsf-hello-lp
+```
+
+Expect `enrolled=2 reused=0`, then `enrolled=0 reused=2`. Each run writes a
+fresh result directory with `lp-bootstrap.json`. Without `--lp-state`, private
+state is temporary. Keep one directory per role and node mapping. A missing
+receipt or changed identity must be investigated before reuse. Never upload
+the private directory with experiment logs.
+
+```bash
+sudo python3 Experiments/NDNSF_NetworkProbeCalibration_Minindn.py \
+  --smoke --no-capture --output-dir "results/probe-$(date +%s)"
+sudo python3 Experiments/NDNSF_NewAPI_Minindn_Perf.py \
+  --bootstrap lp --providers 2 --warmup 0 --duration 3 --interval-ms 500
+```
+
+The four-node probe needs the installed `DI_NetworkProbeCalibration`.
+`--no-capture` is restricted to functional smoke runs. HELLO and the probe
+default to LP. Use `--bootstrap token` only with the compatibility build below.
+The performance runner keeps its split ECDSA fixture by default. Its LP mode
+uses one RSA certificate per actor and completes enrollment before requests.
+Compare only runs with the same signing profile.
+
+### Compatibility with staged enrollment
+
+The following staged examples and the HELLO token regression require a
+separate installation configured with `./waf configure --with-lp-bootstrap`.
+Add this flag to your normal configuration with the installed
+`lp-bootstrap` pkg-config module available. Rebuild consumers in this
+profile. The default build rejects explicit enrollment options.
+
 
 This standalone Linux example is for SDK users. MiniMUAS Live handles these
 steps during deployment. Run Controller and device commands on their own hosts.
 
-The Core SDK installs `ndn-service-framework/device-pairing.hpp` and
+The compatibility SDK installs `ndn-service-framework/device-pairing.hpp` and
 `ndnsf-pair`. Use them before ordinary certificate enrollment when a new
 device knows the Controller name but has no authenticated Controller
 certificate. Existing pinned deployments can keep their current workflow.
@@ -1071,9 +1140,9 @@ directly. Both block on a dedicated Face. Persist the returned anchor only
 after checking local pin policy, then use `ensureControllerSignedCertificate`.
 The PAIR exchange does not replace service authorization.
 
-### Automatic ServiceController certificate bootstrap
+### Legacy ServiceController certificate bootstrap
 
-For experiments and managed deployments, the `ServiceController` can also act
+In the compatibility build, the `ServiceController` can also act
 as a built-in certificate signer. This keeps the same security intent as the
 manual flow: each user or provider generates its own private key locally, and
 only a certificate request is sent to the controller. The controller never sees

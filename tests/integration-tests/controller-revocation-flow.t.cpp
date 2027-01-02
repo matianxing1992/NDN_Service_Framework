@@ -21,7 +21,10 @@
 #include "ndn-service-framework/HistoricalReadClient.hpp"
 #include "ndn-service-framework/detail/historical-policy-status.hpp"
 #include "ndn-service-framework/historical-object-publisher.hpp"
+#include "ndn-service-framework/controller-signer.hpp"
+#ifdef NDNSF_WITH_LP_BOOTSTRAP
 #include "ndn-service-framework/CertificateBootstrap.hpp"
+#endif
 
 #include <ndn-cxx/security/certificate-fetcher-offline.hpp>
 #include <ndn-cxx/security/validation-policy.hpp>
@@ -281,6 +284,7 @@ struct ServiceControllerTestAccess
     controller.onArchivedPublicParametersInterest(index, interest);
   }
 
+#ifdef NDNSF_WITH_LP_BOOTSTRAP
   static void
   certificateBootstrapInterest(ServiceController& controller, const ndn::Interest& interest)
   {
@@ -292,6 +296,7 @@ struct ServiceControllerTestAccess
     BOOST_REQUIRE(controller.admitControlQuery(interest, "CERTBOOTSTRAP"));
     controller.onCertificateBootstrapInterest(ndn::InterestFilter("/"), interest);
   }
+#endif
 
   static void
   userPermissionsInterest(ServiceController& controller,
@@ -2602,6 +2607,7 @@ BOOST_AUTO_TEST_CASE(PolicyStatusRetryChangesNetworkNonceAndPreservesOriginalRep
   }
 }
 
+#ifdef NDNSF_WITH_LP_BOOTSTRAP
 BOOST_AUTO_TEST_CASE(ActualBootstrapRequesterPinsControllerAndOriginalSubjectKey)
 {
   struct Files {
@@ -2647,6 +2653,8 @@ BOOST_AUTO_TEST_CASE(ActualBootstrapRequesterPinsControllerAndOriginalSubjectKey
   size_t queries = 0, replies = 0;
   ndn::Block acceptedWire;
   auto interests = requesterFace.onSendInterest.connect([&](const ndn::Interest& interest) {
+    BOOST_REQUIRE(interest.isSigned());
+    BOOST_REQUIRE(interest.getName()[-1].isParametersSha256Digest());
     BOOST_REQUIRE(parseControlRpcName(interest, issuer.getName(), "CERTBOOTSTRAP"));
     BOOST_REQUIRE(interest.isParametersDigestValid());
     ++queries;
@@ -2706,6 +2714,7 @@ BOOST_AUTO_TEST_CASE(ActualBootstrapRequesterPinsControllerAndOriginalSubjectKey
   BOOST_CHECK(reused.wireEncode() == acceptedWire);
   BOOST_CHECK_EQUAL(queries, 6);
 }
+#endif
 
 BOOST_AUTO_TEST_CASE(RevokedUserAndProviderHavePairedUnaffectedControls)
 {

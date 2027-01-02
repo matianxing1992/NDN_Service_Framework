@@ -1,4 +1,4 @@
-#include "ndn-service-framework/CertificateBootstrap.hpp"
+#include "ndn-service-framework/detail/enrollment.hpp"
 #include "ndn-service-framework/CertificatePublisher.hpp"
 #include "ndn-service-framework/NegativeAckReason.hpp"
 #include "ndn-service-framework/ServiceProvider.hpp"
@@ -286,10 +286,11 @@ main(int argc, char** argv)
     const ndn::Name bootstrapName(
       getOption(argc, argv, "--bootstrap-name", providerIdentity.toUri()));
 
+    ndn_service_framework::detail::checkEnrollmentOption(bootstrapToken);
     auto providerCert = getOrCreateIdentity(keyChain, providerIdentity);
     auto controllerCert = getOrCreateIdentity(keyChain, controllerPrefix);
     if (!bootstrapToken.empty()) {
-      providerCert = ndn_service_framework::ensureControllerSignedCertificate(
+      providerCert = ndn_service_framework::detail::enroll(
         face, keyChain, controllerPrefix, providerIdentity, bootstrapName, bootstrapToken);
     }
     keyChain.setDefaultIdentity(keyChain.getPib().getIdentity(providerIdentity));

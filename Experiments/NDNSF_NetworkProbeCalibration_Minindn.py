@@ -2,6 +2,7 @@
 """Run the native probe service on an isolated wired calibration topology."""
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import math
@@ -13,6 +14,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 from minindn.minindn import Minindn
@@ -22,6 +24,7 @@ from minindn.helpers.ndn_routing_helper import NdnRoutingHelper
 from minindn.helpers.nfdc import Nfdc
 from minindn.util import getPopen
 
+import lp_bootstrap
 from NDNSF_NewAPI_Minindn_Perf import node_cmd, wait_for_nfd_sockets
 
 
@@ -161,17 +164,38 @@ def verify_probe_fib(fib, prefix, face):
 
 
 def run(parser, args):
+    # MiniNDN creates an NFD private key under every node home.
+    with tempfile.TemporaryDirectory(prefix="probe-net-") as directory:
+        run_network(parser, args, Path(directory))
+
+
+def run_network(parser, args, network):
+    if args.no_capture and not args.smoke:
+        raise ValueError("--no-capture is only available for --smoke")
+    os.umask(0o077)
+    legacy = args.bootstrap == "token"
+    if legacy and args.lp_state:
+        raise ValueError("--lp-state requires --bootstrap lp")
     matrix = measurement_cells(args.smoke, args.control, args.authorization_case)
     if os.geteuid() != 0:
         raise RuntimeError("MiniNDN calibration requires root")
     output = Path(args.output_dir).resolve()
     output.mkdir(parents=True, exist_ok=False)
     tools = {}
-    required = ("DI_NetworkProbeCalibration", "App_ServiceController", "ndnsec", "tcpdump", "tc")
+    required = ("DI_NetworkProbeCalibration", "App_ServiceController", "tc")
+    if not args.no_capture:
+        required += ("tcpdump",)
+    if legacy:
+        required += ("ndnsec",)
+    else:
+        tools["lp-bootstrap"] = lp_bootstrap.lp_binary()
     if uses_sustained_reference(args.control, args.authorization_case):
         required += ("iperf",)
     for name in required:
-        tools[name] = shutil.which(name)
+        if name in ("DI_NetworkProbeCalibration", "App_ServiceController") and "NDNSF_PREFIX" in os.environ:
+            tools[name] = shutil.which(str(lp_bootstrap.installed_prefix() / "bin" / name))
+        else:
+            tools[name] = shutil.which(name)
         if tools[name] is None:
             raise RuntimeError("missing installed executable: " + name)
     identities = {name: {"path": path, "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest()}
@@ -185,17 +209,29 @@ def run(parser, args):
     topology.write_text("[nodes]\npc: _\nps: _\npo: _\npu: _\n[links]\n"
                         "pc:ps delay=1ms bw=100\npc:po delay=1ms bw=100\n"
                         "pc:pu delay=1ms bw=100\nps:po delay=10ms bw=4\n")
-    ndn = Minindn(parser=parser, topoFile=str(topology), workDir=str(output / "net"))
+    ndn = Minindn(parser=parser, topoFile=str(topology), workDir=str(network))
     owned = []
     logs = []
     cleanup = {"processes": [], "network_stopped": False}
 
+    resources = ExitStack()
+    actors = {}
+
+    def role_config(path, node, config):
+        write_json(path, config)
+        if legacy:
+            path = network / (node + ".json")
+            write_json(path, dict(config, bootstrap_token=tokens[node]))
+        return str(path)
+
     def start(node, label, command):
         handle = (output / (label + ".log")).open("wb")
         logs.append(handle)
+        actor_env = actors.get(node.name, {}) if command[0] in (
+            tools["App_ServiceController"], tools["DI_NetworkProbeCalibration"]) else {}
         process = getPopen(node, command, envDict={
                            "NDNSF_CONTROLLER_CERT_FILE": str(output / "controller.cert"),
-                           "NDNSF_CONTROLLER_GENERATION_STATE": str(output / "controller-generation.state"),
+                           **actor_env,
                            "NDN_LOG": os.environ.get("NDNSF_PROBE_APP_NDN_LOG",
                                os.environ.get("NDN_LOG", "ndn_service_framework.*=DEBUG:ndnsvs.*=INFO"))},
                            shell=False, stdout=handle,
@@ -274,7 +310,14 @@ def run(parser, args):
             Nfdc.setStrategy(node, ROOT + "/group", "multicast")
 
         certificate = output / "controller.cert"
-        certificate.write_text(command(ndn.net["pc"], [tools["ndnsec"], "key-gen", "-t", "r", IDENTITIES["pc"]]))
+        if legacy:
+            actors["pc"] = {"NDNSF_CONTROLLER_GENERATION_STATE": str(output / "controller-generation.state"),
+                            "NDNSF_FILE_KEYRING": str(network / "controller.keyring")}
+            (network / "controller.keyring").write_text("controller-abe " + os.urandom(32).hex() + "\n")
+            certificate.write_text(command(ndn.net["pc"], [tools["ndnsec"], "key-gen", "-t", "r", IDENTITIES["pc"]]))
+        else:
+            actors = resources.enter_context(lp_bootstrap.provision(
+                ndn.net, IDENTITIES, "pc", output, args.lp_state))
         schema = output / "trust.conf"
         schema.write_text(trust_schema(certificate))
         policy = output / "policy.info"
@@ -285,16 +328,18 @@ def run(parser, args):
                        (role, IDENTITIES[node], services) for node in nodes]
             grants.append(role + "-policies {\n" + "\n".join(entries) + "\n}")
         policy.write_text("name " + IDENTITIES["pc"] + "/NDNSF/ControllerPolicy/v1\n" + "\n".join(grants))
-        tokens = {node: os.urandom(24).hex() for node in ("ps", "po", "pu")}
-        token_file = output / "bootstrap-tokens.txt"
-        token_file.write_text("".join("%s %s %s\n" %
-                              (IDENTITIES[node], token, "user" if node == "pu" else "provider")
-                              for node, token in tokens.items()))
-        token_file.chmod(0o600)
         controller_args = [tools["App_ServiceController"],
                            "--controller-prefix", IDENTITIES["pc"], "--policy-file", str(policy),
-                           "--trust-schema", str(schema), "--bootstrap-token-file", str(token_file),
+                           "--trust-schema", str(schema),
                            "--run-for-ms", "900000"]
+        if legacy:
+            tokens = {node: os.urandom(24).hex() for node in ("ps", "po", "pu")}
+            token_file = network / "bootstrap-tokens.txt"
+            token_file.write_text("".join("%s %s %s\n" %
+                                  (IDENTITIES[node], token, "user" if node == "pu" else "provider")
+                                  for node, token in tokens.items()))
+            token_file.chmod(0o600)
+            controller_args += ["--bootstrap-token-file", str(token_file)]
         trigger = output / "revoke.trigger"
         if args.authorization_case == "revoke":
             controller_args += ["--revoke-trigger-file", str(trigger), "--revoke-kind", "service",
@@ -312,11 +357,10 @@ def run(parser, args):
         providers = []
         for node in ("ps", "po"):
             config = dict(common, role="provider", identity=IDENTITIES[node],
-                          bootstrap_token=tokens[node], duration_ms=600000)
-            config_path = output / (node + ".json")
-            write_json(config_path, config)
-            config_path.chmod(0o600)
-            providers.append(start(ndn.net[node], node, [tools["DI_NetworkProbeCalibration"], "--config", str(config_path)]))
+                          duration_ms=600000)
+            config_path = role_config(output / (node + ".json"), node, config)
+            providers.append(start(ndn.net[node], node,
+                                   [tools["DI_NetworkProbeCalibration"], "--config", config_path]))
         deadline = time.monotonic() + 25
         for node, process in zip(("ps", "po"), providers):
             while "NDNSF_PROBE_CALIBRATION_PROVIDER_READY" not in (output / (node + ".log")).read_text(errors="replace"):
@@ -347,21 +391,22 @@ def run(parser, args):
                          "link": json.loads(command(node, ["ip", "-j", "-d", "link", "show", "dev", intf.name])),
                          "offload": node_cmd(node, "ethtool -k " + shlex.quote(intf.name) + " 2>&1")}
                 write_json(cell / (node.name + "-link.json"), state)
-            capture = start(ndn.net["ps"], cell.name + "-capture", [tools["tcpdump"], "--immediate-mode", "-U", "-n", "-i",
-                            source_intf.name, "-s", "256", "-w", str(cell / "probe.pcap"), "ip", "proto", "17"])
-            observer_capture = start(ndn.net["po"], cell.name + "-observer-capture",
-                                     [tools["tcpdump"], "--immediate-mode", "-U", "-n", "-i", observer_intf.name,
-                                      "-s", "256", "-w", str(cell / "observer-probe.pcap"),
-                                      "ip", "proto", "17"])
-            for label, process in ((cell.name + "-capture", capture),
-                                   (cell.name + "-observer-capture", observer_capture)):
-                capture_deadline = time.monotonic() + 5
-                while "listening on" not in (output / (label + ".log")).read_text(errors="replace"):
-                    if process.poll() is not None or time.monotonic() >= capture_deadline:
-                        raise RuntimeError("probe capture failed to become ready: " + label)
-                    time.sleep(0.05)
+            if not args.no_capture:
+                capture = start(ndn.net["ps"], cell.name + "-capture", [tools["tcpdump"], "--immediate-mode", "-U", "-n", "-i",
+                                source_intf.name, "-s", "256", "-w", str(cell / "probe.pcap"), "ip", "proto", "17"])
+                observer_capture = start(ndn.net["po"], cell.name + "-observer-capture",
+                                         [tools["tcpdump"], "--immediate-mode", "-U", "-n", "-i", observer_intf.name,
+                                          "-s", "256", "-w", str(cell / "observer-probe.pcap"),
+                                          "ip", "proto", "17"])
+                for label, process in ((cell.name + "-capture", capture),
+                                       (cell.name + "-observer-capture", observer_capture)):
+                    capture_deadline = time.monotonic() + 5
+                    while "listening on" not in (output / (label + ".log")).read_text(errors="replace"):
+                        if process.poll() is not None or time.monotonic() >= capture_deadline:
+                            raise RuntimeError("probe capture failed to become ready: " + label)
+                        time.sleep(0.05)
             result_path = cell / "native-result.json"
-            config = dict(common, role="user", identity=IDENTITIES["pu"], bootstrap_token=tokens["pu"],
+            config = dict(common, role="user", identity=IDENTITIES["pu"],
                           source=IDENTITIES["ps"], observer=IDENTITIES["po"], output=str(result_path),
                           repeats=1 if args.smoke or args.authorization_case else 5,
                           warmup=0 if args.smoke or args.authorization_case else 1,
@@ -369,10 +414,9 @@ def run(parser, args):
                           authorization_case=args.authorization_case or "measure",
                           revoke_trigger_file=str(trigger),
                           expected_bandwidth_mbps=bandwidth, require_accuracy=False)
-            config_path = cell / "user.json"
-            write_json(config_path, config)
-            config_path.chmod(0o600)
-            user = start(ndn.net["pu"], cell.name + "-user", [tools["DI_NetworkProbeCalibration"], "--config", str(config_path)])
+            config_path = role_config(cell / "user.json", "pu", config)
+            user = start(ndn.net["pu"], cell.name + "-user",
+                         [tools["DI_NetworkProbeCalibration"], "--config", config_path])
             started = time.monotonic()
             remaining = min(110, campaign_deadline - started)
             if remaining <= 0:
@@ -380,8 +424,9 @@ def run(parser, args):
             try:
                 user.wait(timeout=remaining)
             finally:
-                stop_process(capture)
-                stop_process(observer_capture)
+                if not args.no_capture:
+                    stop_process(capture)
+                    stop_process(observer_capture)
             if user.returncode != 0:
                 raise RuntimeError("native calibration failed: " + cell.name)
             result = json.loads(result_path.read_text())
@@ -412,17 +457,18 @@ def run(parser, args):
                         break
                     time.sleep(0.05)
                 reference_captures = []
-                for node, intf in ((ndn.net["ps"], source_intf), (ndn.net["po"], observer_intf)):
-                    label = cell.name + "-reference-" + node.name + "-capture"
-                    proc = start(node, label, [tools["tcpdump"], "--immediate-mode", "-U", "-n", "-i",
-                                 intf.name, "-s", "256", "-w", str(cell / (node.name + "-reference.pcap")),
-                                 "ip", "proto", "17"])
-                    reference_captures.append(proc)
-                    ready_deadline = time.monotonic() + remaining_campaign_timeout(campaign_deadline, 5)
-                    while "listening on" not in (output / (label + ".log")).read_text(errors="replace"):
-                        if proc.poll() is not None or time.monotonic() >= ready_deadline:
-                            raise RuntimeError("reference capture did not become ready")
-                        time.sleep(0.05)
+                if not args.no_capture:
+                    for node, intf in ((ndn.net["ps"], source_intf), (ndn.net["po"], observer_intf)):
+                        label = cell.name + "-reference-" + node.name + "-capture"
+                        proc = start(node, label, [tools["tcpdump"], "--immediate-mode", "-U", "-n", "-i",
+                                     intf.name, "-s", "256", "-w", str(cell / (node.name + "-reference.pcap")),
+                                     "ip", "proto", "17"])
+                        reference_captures.append(proc)
+                        ready_deadline = time.monotonic() + remaining_campaign_timeout(campaign_deadline, 5)
+                        while "listening on" not in (output / (label + ".log")).read_text(errors="replace"):
+                            if proc.poll() is not None or time.monotonic() >= ready_deadline:
+                                raise RuntimeError("reference capture did not become ready")
+                            time.sleep(0.05)
                 write_json(cell / "reference-config.json", {"schema": "ndnsf-probe-udp-reference-v1",
                            "reference": "UDP_PAYLOAD; separate from NDN_DATA_ONLY",
                            "source_interface": source_intf.name, "observer_interface": observer_intf.name,
@@ -496,10 +542,23 @@ def run(parser, args):
             cleanup["processes"].append({"label": label, "pid": process.pid,
                                           "returncode": process.poll()})
         try:
+            resources.close()
+        except Exception as error:
+            errors.append("LP cleanup: " + str(error))
+        try:
             ndn.stop()
             cleanup["network_stopped"] = True
         except Exception as error:
             errors.append("MiniNDN stop: " + str(error))
+        try:
+            for name in IDENTITIES:
+                source = network / name / "log" / "nfd.log"
+                if source.is_file():
+                    dest = output / "net" / name / "log"
+                    dest.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(source, dest / "nfd.log")
+        except OSError as error:
+            errors.append("NFD log collection: " + str(error))
         for handle in logs:
             try:
                 handle.close()
@@ -517,8 +576,10 @@ def run(parser, args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    lp_bootstrap.add_options(parser)
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--smoke", action="store_true", help="One functional round; no accuracy qualification")
+    parser.add_argument("--no-capture", action="store_true", help="Skip tcpdump in functional smoke only")
     parser.add_argument("--control", choices=("high-bandwidth", "default-burst", "aligned-face-mtu", "sustained-reference", "sustained-reference-burst"),
                         help="Separate repeated control campaign; cannot combine with --smoke")
     parser.add_argument("--authorization-case", choices=("deny", "revoke"),

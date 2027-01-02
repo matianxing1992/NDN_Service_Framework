@@ -1,4 +1,4 @@
-#include "ndn-service-framework/CertificateBootstrap.hpp"
+#include "ndn-service-framework/detail/enrollment.hpp"
 #include "ndn-service-framework/CertificatePublisher.hpp"
 #include "ndn-service-framework/ServiceUser.hpp"
 #include "ndn-service-framework/service-event-loop.hpp"
@@ -789,10 +789,11 @@ main(int argc, char** argv)
     const auto knownProviders =
       parseKnownProviderIds(getOption(argc, argv, "--known-provider-ids", ""), providerRoot);
 
+    ndn_service_framework::detail::checkEnrollmentOption(bootstrapToken);
     auto userCert = getOrCreateIdentity(keyChain, userIdentity);
     auto controllerCert = getOrCreateIdentity(keyChain, controllerPrefix);
     if (!bootstrapToken.empty()) {
-      userCert = ndn_service_framework::ensureControllerSignedCertificate(
+      userCert = ndn_service_framework::detail::enroll(
         face, keyChain, controllerPrefix, userIdentity, bootstrapName, bootstrapToken);
     }
     keyChain.setDefaultIdentity(keyChain.getPib().getIdentity(userIdentity));
