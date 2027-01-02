@@ -577,27 +577,6 @@ pumpUntilPreparedRunReady(
     throw std::runtime_error("Di prepared run pump deadline expired");
 }
 
-void
-pumpUntilConversationResultsReady(
-  ndn_service_framework::test::NdnsfIntegrationEnvironment& environment,
-  const std::shared_ptr<ConversationResultObservation>& first,
-  const std::shared_ptr<ConversationResultObservation>& second,
-  std::chrono::seconds budget)
-{
-  const auto deadline = std::chrono::steady_clock::now() + budget;
-  while ((!first->state->ready.load(std::memory_order_acquire) ||
-          !second->state->ready.load(std::memory_order_acquire)) &&
-         std::chrono::steady_clock::now() < deadline) {
-    // Keep the predicate-free bounded pump used by the conversation helper;
-    // readiness is observed through explicit C++ state owned outside the
-    // worker thread.
-    environment.pumpUntil([] { return false; });
-  }
-  if (!first->state->ready.load(std::memory_order_acquire) ||
-      !second->state->ready.load(std::memory_order_acquire))
-    throw std::runtime_error("Di conversation result pair pump deadline expired");
-}
-
 // Keep the synchronous busy-turn exception boundary out of the large
 // integration test frame.  The production Conversation guard remains the
 // subject under test; this helper only keeps the expected exception object
@@ -2273,6 +2252,7 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughCoreCollaborationFixture)
   auto environment = std::make_shared<
     ndn_service_framework::test::NdnsfIntegrationEnvironment>(profile);
   environment->bootstrap();
+  installSignedFixtureStatus(*environment);
 
   const auto serviceName = environment->profile().serviceName.toUri();
   const auto requesterName = environment->user().getName().toUri();
@@ -2393,47 +2373,40 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughCoreCollaborationFixture)
 
   auto ackCount = std::make_shared<std::atomic<unsigned>>(0);
   auto responseCount = std::make_shared<std::atomic<unsigned>>(0);
-  auto wrongDigestRejected = std::make_shared<std::atomic<bool>>(false);
   auto protectedInputFetched = std::make_shared<std::atomic<bool>>(false);
   const std::string protectedInput = "request-level-protected-input";
-  const auto protectedInputDigest = nativePlanningDigest(protectedInput);
   auto observationMutex = std::make_shared<std::mutex>();
   auto ackRequestIds = std::make_shared<std::set<std::string>>();
   auto selectionByRequest = std::make_shared<std::map<std::string, std::string>>();
   auto grantRequestIds = std::make_shared<std::map<std::string, std::set<std::string>>>();
-  const auto acceptedRepositoryDigest = nativePlanningDigest("di-t005-repository-ciphertext");
+  const auto certificate = environment->keyChain().getPib().getIdentity(profile.providerIdentity)
+    .getDefaultKey().getDefaultCertificate();
+  const auto recipient = ndn_service_framework::getRsaEncryptionCertificateOrThrow(
+    environment->keyChain(), certificate);
+  const auto& certWire = recipient.wireEncode();
+  const auto recipientWire = ndn_service_framework::selectionGatedHex(
+    ndn::span<const uint8_t>(certWire.data(), certWire.size()));
   environment->provider().addCollaborationHandler(
     ndn::Name(serviceName),
-    [offerConfig, acceptedRepositoryDigest, wrongDigestRejected, protectedInputDigest, ackCount,
+    [offerConfig, recipientWire, ackCount,
      observationMutex, ackRequestIds] (
       const ndn_service_framework::RequestMessage& request) {
       ackCount->fetch_add(1, std::memory_order_relaxed);
       const auto payload = request.getPayload();
-      try {
-        const auto root = nativeParseJson(std::string(payload.begin(), payload.end()));
-        const auto requestId = root.value("request_id", std::string{});
-        if (root.value("input_transport", std::string{}) == "REPO_REF") {
-          const auto reference = root.value("input_reference", NativeJson::object());
-          if (reference.value("plaintextDigest", std::string{}) != protectedInputDigest &&
-              reference.value("ciphertextDigest", std::string{}) != acceptedRepositoryDigest) {
-            wrongDigestRejected->store(true, std::memory_order_release);
-            ndn_service_framework::ServiceProvider::AckDecision decision;
-            decision.message = "DI_INPUT_DIGEST_REJECTED";
-            return decision;
-          }
-        }
-        if (!requestId.empty()) {
-          std::lock_guard<std::mutex> lock(*observationMutex);
-          ackRequestIds->insert(requestId);
-        }
-      }
-      catch (...) {
-        // The production offer parser below remains authoritative.
+      const auto summary = parseNativeRequestOffer(std::string(payload.begin(), payload.end()));
+      if (!summary || summary->contains("input_payload_b64") || summary->contains("input_reference"))
+        throw std::runtime_error("invalid V3 participation descriptor");
+      {
+        std::lock_guard<std::mutex> lock(*observationMutex);
+        ackRequestIds->insert(summary->at("request_id").get<std::string>());
       }
       const auto issued = issueNativeProviderOfferV3(
         std::vector<std::uint8_t>(payload.begin(), payload.end()), offerConfig,
         static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-          std::chrono::system_clock::now().time_since_epoch()).count()));
+          std::chrono::system_clock::now().time_since_epoch()).count()),
+        request.hasRequestCapabilities() &&
+          request.getRequestCapabilities().hasField(NATIVE_TENSOR_RECIPIENT_V1)
+          ? recipientWire : std::string{});
       ndn_service_framework::ServiceProvider::AckDecision decision;
       if (!issued || !issued->status) {
         decision.message = issued ? issued->message : "DI_NATIVE_REQUEST_NOT_V3";
@@ -2446,25 +2419,14 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughCoreCollaborationFixture)
       return decision;
     },
     [responseCount, observationMutex, selectionByRequest, grantRequestIds,
-     protectedInputFetched, protectedInput]
+     protectedInputFetched]
       (ndn_service_framework::ServiceProvider::CollaborationContext& context,
        const ndn_service_framework::RequestMessage& request) {
       const auto wire = request.getPayload();
       const auto requestJson = nativeParseJson(std::string(wire.begin(), wire.end()));
-      if (requestJson.value("input_transport", "") == "REPO_REF") {
-        // The fixture co-hosts the component roles. Only its ingress owns
-        // the initial input, and must complete the probe before it responds.
-        if (context.assignment().role != "Front") return;
-        const auto& reference = requestJson.at("input_reference");
-        const ndn::Name name(reference.at("dataName").get<std::string>());
-        const auto deadline = context.assignment().workDeadline;
-        if (context.fetchEncryptedLargeDataCurrent(name, ndn::Name("/wrong-owner"), deadline))
-          throw std::runtime_error("protected input admitted a different Producer");
-        const auto plaintext = context.fetchEncryptedLargeDataCurrent(
-          name, context.requesterName(), deadline);
-        if (!plaintext || std::string(plaintext->begin(), plaintext->end()) != protectedInput ||
-            reference.at("plaintextSize") != plaintext->size())
-          throw std::runtime_error("protected request input bytes differ from the original");
+      // V3 Core resolves the Selection's external input before dispatching the DI envelope.
+      if (requestJson.value("input_transport", "") == "INLINE" &&
+          requestJson.value("input_payload_b64", "") == "cmVxdWVzdC1sZXZlbC1wcm90ZWN0ZWQtaW5wdXQ=") {
         protectedInputFetched->store(true, std::memory_order_release);
       }
       const auto assignment = context.assignment().assignmentPayload;
@@ -2505,14 +2467,9 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughCoreCollaborationFixture)
   auto providerPrepared = prepared;
 
   RequestOptions options;
-  // Concurrent selections externalize multiple assignment payloads;
-  // keep the fixture's ACK budget above that observed transport work while
-  // retaining a bounded request deadline for the negative paths below.
   options.timeout = std::chrono::seconds(10);
   options.ackTimeout = std::chrono::seconds(5);
   auto first = runtime->user().request(providerPrepared, Input::inlineBytes({0x01, 0x02, 0x03}), options);
-  auto second = runtime->user().request(providerPrepared, Input::inlineBytes({0x04, 0x05, 0x06}), options);
-  BOOST_REQUIRE_NE(first.id(), second.id());
   const auto firstId = first.id();
   BOOST_REQUIRE(first.status() == RequestStatus::Pending);
   BOOST_CHECK_EXCEPTION(first.events(), DiError,
@@ -2555,6 +2512,29 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughCoreCollaborationFixture)
       if (!resultAsyncSet->exchange(true, std::memory_order_acq_rel))
         resultAsyncPromise->set_value(!error && result && result->requestId == firstId);
     });
+  // Completion and timed-result waiters share one bounded native slot pool.
+  // Release one slot and prove that a new subscription can reuse it.
+  std::vector<Subscription> extraSubscriptions;
+  extraSubscriptions.reserve(61);
+  for (unsigned index = 0; index < 61; ++index) {
+    extraSubscriptions.push_back(first.onCompletion(
+      [] (std::exception_ptr, std::optional<Result>) {}));
+  }
+  BOOST_CHECK_EXCEPTION(
+    first.onCompletion([] (std::exception_ptr, std::optional<Result>) {}), DiError,
+    [] (const DiError& error) {
+      return error.code() == "SUBSCRIPTION_LIMIT" && error.boundary() == "completion";
+    });
+  extraSubscriptions.back().unsubscribe();
+  auto recycledSubscription = first.onCompletion(
+    [] (std::exception_ptr, std::optional<Result>) {});
+
+  auto firstObservation = startConversationResultObservation(first, std::chrono::seconds(10));
+  pumpUntilConversationResultReady(*environment, firstObservation, std::chrono::seconds(10));
+  const auto firstResult = firstObservation->get();
+  // A single Provider offers one exclusive ACK. Reuse it after the first response.
+  auto second = runtime->user().request(providerPrepared, Input::inlineBytes({0x04, 0x05, 0x06}), options);
+  BOOST_REQUIRE_NE(first.id(), second.id());
   auto timedWaitPromise = std::make_shared<std::promise<bool>>();
   auto timedWaitSet = std::make_shared<std::atomic<bool>>(false);
   auto timedWaitSubscription = second.resultAsync(
@@ -2576,33 +2556,8 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughCoreCollaborationFixture)
       }
       timedWaitPromise->set_value(timedOut);
     });
-  // Completion and timed-result waiters share one bounded native slot pool.
-  // Release one slot and prove that a new subscription can reuse it.
-  std::vector<Subscription> extraSubscriptions;
-  extraSubscriptions.reserve(61);
-  for (unsigned index = 0; index < 61; ++index) {
-    extraSubscriptions.push_back(first.onCompletion(
-      [] (std::exception_ptr, std::optional<Result>) {}));
-  }
-  BOOST_CHECK_EXCEPTION(
-    first.onCompletion([] (std::exception_ptr, std::optional<Result>) {}), DiError,
-    [] (const DiError& error) {
-      return error.code() == "SUBSCRIPTION_LIMIT" && error.boundary() == "completion";
-    });
-  extraSubscriptions.back().unsubscribe();
-  auto recycledSubscription = first.onCompletion(
-    [] (std::exception_ptr, std::optional<Result>) {});
-
-  auto firstObservation = startConversationResultObservation(first, std::chrono::seconds(10));
   auto secondObservation = startConversationResultObservation(second, std::chrono::seconds(10));
-  // pumpUntil is intentionally bounded so setup-only callers cannot spin
-  // forever.  A deferred collaboration's ACK window may expire at the end of
-  // one bounded pump, so continue with another bounded pump before joining
-  // the workers.  This keeps the test driver alive through the real Face
-  // scheduler boundary without relying on std::future's shared state.
-  pumpUntilConversationResultsReady(*environment, firstObservation, secondObservation,
-                                    std::chrono::seconds(10));
-  const auto firstResult = firstObservation->get();
+  pumpUntilConversationResultReady(*environment, secondObservation, std::chrono::seconds(10));
   const auto secondResult = secondObservation->get();
   auto completionReady = completionPromise->get_future();
   auto resultAsyncReady = resultAsyncPromise->get_future();
@@ -2674,31 +2629,20 @@ BOOST_AUTO_TEST_CASE(PreparedRequestCompletesThroughCoreCollaborationFixture)
   BOOST_CHECK_EQUAL(protectedResult.modelDigest, providerPrepared.modelIntentDigest());
   BOOST_CHECK(protectedInputFetched->load(std::memory_order_acquire));
 
-  // A repository reference keeps its complete canonical metadata on the
-  // request wire.  The Provider fixture applies the same authenticated
-  // content-digest gate used by its data owner and must reject a hot request
-  // whose ciphertext digest does not match the object bound to this service.
+  // V3 rejects caller-supplied external input before the Provider sees a request.
   const NativeJson wrongReference = {
     {"authorizationScope", "/group/di"},
     {"ciphertextDigest", "sha256:" + std::string(64, 'b')},
     {"dataName", "/group/data/di-t005"}, {"encrypted", true},
     {"manifestDigest", "sha256:" + std::string(64, 'c')},
     {"plaintextSize", 3}, {"protectionEpoch", "fixture-epoch"} };
-  auto wrongDigestRequest = runtime->user().request(providerPrepared,
-    Input::repository(DataRef::fromPublishedMetadata(nativeCanonicalJson(wrongReference))), options);
-  auto wrongDigestObservation = startConversationResultObservation(
-    wrongDigestRequest, std::chrono::seconds(5));
-  pumpUntilConversationResultReady(*environment, wrongDigestObservation,
-                                   std::chrono::seconds(5));
-  bool wrongDigestFailed = false;
-  try {
-    (void)wrongDigestObservation->get();
-  }
-  catch (const std::exception&) {
-    wrongDigestFailed = true;
-  }
-  BOOST_CHECK(wrongDigestFailed);
-  BOOST_CHECK(wrongDigestRejected->load(std::memory_order_acquire));
+  const auto beforeExternal = ackCount->load();
+  BOOST_CHECK_EXCEPTION(runtime->user().request(providerPrepared,
+    Input::repository(DataRef::fromPublishedMetadata(nativeCanonicalJson(wrongReference))), options),
+    DiError, [] (const DiError& error) {
+      return error.code() == "UNSUPPORTED_FEATURE" && error.boundary() == "request";
+    });
+  BOOST_CHECK_EQUAL(ackCount->load(), beforeExternal);
 
   // Advance the installed Controller status after the grant/response keys
   // are already hot.  A subsequent request must fail closed instead of
@@ -4591,6 +4535,19 @@ BOOST_AUTO_TEST_CASE(PreparedRequestValidatesProtectedReferenceMetadata)
   foreignRuntime->close();
   BOOST_CHECK(foreignRuntime->drain(std::chrono::seconds(2)));
 
+  // Invocation V3 distributes input only after Selection.
+  BOOST_CHECK_EXCEPTION(runtime->user().publishInput(prepared, {1}), DiError,
+                        [] (const DiError& error) {
+                          return error.code() == "UNSUPPORTED_FEATURE" &&
+                                 error.boundary() == "input-publication";
+                        });
+  runtime->close();
+  BOOST_CHECK(drainWithInProcessPump(binding, runtime, std::chrono::seconds(2)));
+
+  // Exercise the local publication API separately from the V3 admission check.
+  runtime = Runtime::open(runtimeConfig(fixture));
+  binding = bindInProcessRuntime(fixture, runtime, makeInProcessRuntimeEnvironment(false));
+  prepared = prepareWithInProcessPump(runtime, *binding.environment);
   // Exercise the real Core worker while this fixture pumps its borrowed Face.
   // Only the request owns the temporary input after submission; the native
   // process oracle separately verifies actual Provider fetch and execution.

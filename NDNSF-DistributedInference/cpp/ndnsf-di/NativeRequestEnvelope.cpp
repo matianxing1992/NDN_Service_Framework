@@ -6,6 +6,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/training-program-material.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/request-work-statistics.hpp"
+#include "model-object-keys.hpp"
 #include "ndn-service-framework/NDNSFMessages.hpp"
 #include <openssl/evp.h>
 #include <ndn-cxx/name.hpp>
@@ -660,7 +661,7 @@ NativeGenerationExecutionContractV1 nativeGenerationFromOptions(
 std::optional<NativeCandidateArtifactInventoryV4>
 buildNativeCandidateArtifactInventoryV4(
   const NativePreparedPlanningCache& planningCache, std::size_t maxCandidates,
-  const std::string& residencyManifestDigest)
+  const std::string& residencyManifestDigest, const NativeStoredModelAcquisition* acquisition)
 {
   if (maxCandidates == 0 || planningCache.candidates.empty() ||
       (!residencyManifestDigest.empty() && !digest(residencyManifestDigest)))
@@ -679,8 +680,11 @@ buildNativeCandidateArtifactInventoryV4(
         {"graph_digest", role.graphDigest}, {"role", role.role},
         {"rank", role.rank}, {"backend", role.backend},
         {"protection_epoch", role.protectionEpoch}};
-      if (role.maxAssembledBytes > 0)
-        identity["verified_bytes"] = role.maxAssembledBytes;
+      if (acquisition) {
+        const auto size = acquisition->bytesByNodes.find(role.nodeIndices);
+        if (size != acquisition->bytesByNodes.end())
+          identity["verified_bytes"] = size->second;
+      }
       identities.push_back(std::move(identity));
     }
   }
@@ -704,9 +708,10 @@ std::optional<NativePlacementProbeAllowlistV4>
 buildNativePlacementProbeAllowlistV4(
   const NativePreparedPlanningCache& planningCache,
   std::size_t maxCandidates,
-  const std::vector<std::string>& candidateProviders)
+  const std::vector<std::string>& candidateProviders,
+  bool adaptive,
+  const std::vector<NativePlacementProbeEdgeV1>& preferred)
 {
-  constexpr std::size_t MAX_PROBE_PAIRS = 16;
   if (maxCandidates == 0 || planningCache.candidates.empty() ||
       candidateProviders.empty() || candidateProviders.size() > 16)
     return std::nullopt;
@@ -722,7 +727,9 @@ buildNativePlacementProbeAllowlistV4(
     return std::nullopt;
 
   const auto count = std::min(planningCache.candidates.size(), maxCandidates);
-  bool hasInterRoleDependency = false;
+  // An adaptive catalog prepares only the whole model before ACK. Its
+  // eventual cross-provider edges still need a request-bound allowlist.
+  bool hasInterRoleDependency = adaptive;
   for (std::size_t i = 0; i < count; ++i) {
     const auto& candidate = planningCache.candidates[i].candidate;
     const std::set<std::string> roles(candidate.executionPlan.roles.begin(),
@@ -745,10 +752,38 @@ buildNativePlacementProbeAllowlistV4(
   NativePlacementProbeAllowlistV4 result;
   if (!hasInterRoleDependency || roster.size() < 2)
     return result;
+  if (adaptive && roster.size() * (roster.size() - 1) > MAX_DISCOVERY_PAIRS) {
+    // The joint probe needs both directions. A lexicographic prefix can
+    // exclude every pair involving a late Provider before any ACK arrives.
+    // Cover adjacent disjoint pairs first, then close the ring and add chords.
+    std::set<NativePlacementProbePairV4> scope;
+    const auto add = [&](std::size_t i, std::size_t j) {
+      if (scope.size() + 2 <= MAX_DISCOVERY_PAIRS) {
+        scope.insert({roster[i], roster[j]});
+        scope.insert({roster[j], roster[i]});
+      }
+    };
+    for (const auto& pair : preferred) {
+      const auto a = std::find(roster.begin(), roster.end(), pair.sourceProvider);
+      const auto b = std::find(roster.begin(), roster.end(), pair.destinationProvider);
+      if (a != roster.end() && b != roster.end() && a != b)
+        add(a - roster.begin(), b - roster.begin());
+    }
+    const auto n = roster.size();
+    for (std::size_t i = 0; i < n; i += 2)
+      add(i, (i + 1) % n);
+    for (std::size_t gap = 1; gap <= n / 2 && scope.size() < MAX_DISCOVERY_PAIRS; ++gap) {
+      for (std::size_t i = 0; i < n && scope.size() < MAX_DISCOVERY_PAIRS; ++i)
+        add(i, (i + gap) % n);
+    }
+    result.rttPairs.assign(scope.begin(), scope.end());
+    result.goodputEdges = result.rttPairs;
+    return result;
+  }
   for (const auto& source : roster) {
     for (const auto& destination : roster) {
       if (source == destination) continue;
-      if (result.rttPairs.size() == MAX_PROBE_PAIRS)
+      if (result.rttPairs.size() == MAX_DISCOVERY_PAIRS)
         return result;
       NativePlacementProbePairV4 pair{source, destination};
       result.rttPairs.push_back(pair);

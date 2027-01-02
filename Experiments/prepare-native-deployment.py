@@ -204,7 +204,7 @@ def slurm_image_command(placement, home, argv, read_only=(), *, env):
     return [*command, platform["sif"], *argv]
 
 
-def check_slurm_image_inputs(placement, resources, env, *, seconds=60):
+def check_slurm_image_inputs(placement, resources, env, *, seconds=None):
     """Authenticate the image and its preparation resources before creating keys."""
     platform, release = placement["platform"], placement["release"]
     prefix = Path(release["prefix"])
@@ -212,12 +212,14 @@ def check_slurm_image_inputs(placement, resources, env, *, seconds=60):
     validator = resources / "TigerCluster/adapters/slurm-apptainer/scripts/validate-local-sif-build-record.py"
     with tempfile.TemporaryDirectory(prefix="ndnsf-preparation-image-", dir=env["TMPDIR"]) as temporary:
         home = Path(temporary)
+        # The validator streams the entire multi-GiB SIF from shared storage.
+        # Keep the smaller manifest read and explicit caller deadlines unchanged.
         run([sys.executable, validator, "--record", platform["build_record"], "--sif",
              platform["sif"], "--expected-sha256", platform["sif_sha256"],
-             "--purpose", "deployment"], env, home, seconds=seconds)
+             "--purpose", "deployment"], env, home, seconds=600 if seconds is None else seconds)
         expected = run(slurm_image_command(placement, home, [
             "/bin/cat", prefix / "share/ndnsf/stack-install-manifest.json"
-        ], env=env), env, home, binary=True, seconds=seconds)
+        ], env=env), env, home, binary=True, seconds=60 if seconds is None else seconds)
     if receipt.stat().st_size != len(expected) or receipt.read_bytes() != expected:
         raise ValueError("DEPLOYMENT_IMAGE_INSTALL_RECEIPT_MISMATCH")
     ledger = json.loads(expected)
@@ -263,17 +265,23 @@ def policy_text(identities, network, provider_roles, *, selection_providers=()):
                      if "repo" in identities else [])
     def rule(kind, identity, services):
         return "{}-policy {{ for {} allow {{ {} }} }}".format(kind, identity, "\n".join(services))
-    providers = [rule("provider", identities["repo"], repo_services)] if repo_services else []
+    probe = ["/NDNSF/Network/Probe/v1"]
+    # Every deployment identity may measure its own path to the Repo. Keep this
+    # grant separate from storage operations and delegated peer measurements.
+    repo_probe = [network["repo_service"] + "/PROBE"] if repo_services else []
+    providers = ([rule("provider", identities["repo"], repo_services + probe + repo_probe)]
+                 if repo_services else [])
     providers.append(rule("provider", identities["authority"], [network["artifact_service"]]))
     lease_services = ["/Inference/Control/Lease"]
     for actor in provider_roles:
         providers.append(rule("provider", identities[actor], [network["service"]] +
-            ["/NDNSF/Network/Probe/v1"] + (lease_services if actor in selection_providers else [])))
-    users = [rule("user", identities["requester"], repo_services + [
-        network["service"], network["artifact_service"], "/NDNSF/Network/Probe/v1"] +
+            probe + (lease_services if actor in selection_providers else [])))
+    users = [rule("user", identities["requester"], repo_services + repo_probe + [
+        network["service"], network["artifact_service"]] + probe +
         (lease_services if selection_providers else []))]
     if repo_services:
-        users += [rule("user", identities[actor], repo_services) for actor in provider_roles]
+        users += [rule("user", identity, (repo_services if actor in provider_roles else []) +
+                       repo_probe) for actor, identity in identities.items() if actor != "requester"]
     return ("name " + identities["controller"] + "/NDNSF/ControllerPolicy/v1\n" +
             "provider-policies {\n" + "\n".join(providers) + "\n}\n" +
             "user-policies {\n" + "\n".join(users) + "\n}\n")
@@ -502,6 +510,60 @@ def expanded_layout_roles(roles, degrees, message):
     return list(roles)
 
 
+ADAPTIVE_LAYER_RESOURCE_KEYS = frozenset({
+    "layers", "hidden", "vocab", "weight_bytes", "embedding_bytes",
+    "kv_bytes_per_token", "kv_bytes_at_ref_context", "ref_context_tokens",
+    "activation_bytes", "workspace_bytes", "transient_bytes"})
+ADAPTIVE_LAYER_RESOURCE_REQUIRED = (
+    "layers", "hidden", "vocab", "weight_bytes", "embedding_bytes",
+    "activation_bytes", "workspace_bytes", "transient_bytes")
+
+
+def adaptive_splitter_requested(split):
+    """Validate and return whether a catalog requests the Spec 295 adaptive splitter."""
+    if not isinstance(split, dict):
+        return False
+    if "adaptive" in split and type(split["adaptive"]) is not bool:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: adaptive")
+    if split.get("adaptive") is not True:
+        return False
+    # The native adaptive splitter derives candidate layouts from a whole-model
+    # Qwen source catalog; it does not consume pre-enumerated splitter layouts.
+    ranges = split.get("layer_ranges")
+    if ("layouts" in split or split.get("kind") != "QWEN" or
+            not isinstance(split.get("roles"), list) or len(split["roles"]) != 1 or
+            not isinstance(split["roles"][0], str) or not split["roles"][0] or
+            split.get("tensor_degrees") != [1] or
+            not isinstance(ranges, list) or len(ranges) != 1 or
+            not isinstance(ranges[0], list) or len(ranges[0]) != 2 or
+            type(ranges[0][0]) is not int or type(ranges[0][1]) is not int or
+            ranges[0][0] != 0 or ranges[0][1] <= 0):
+        raise ValueError(
+            "DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: adaptive requires a whole-model Qwen catalog")
+    profile = split.get("layer_resource_profile")
+    if profile is None:
+        raise ValueError(
+            "DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: adaptive requires layer_resource_profile")
+    if (not isinstance(profile, dict) or
+            profile.keys() - ADAPTIVE_LAYER_RESOURCE_KEYS or
+            any(field not in profile for field in ADAPTIVE_LAYER_RESOURCE_REQUIRED)):
+        raise ValueError(
+            "DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layer_resource_profile")
+    for field, value in profile.items():
+        if type(value) is not int or value < 0:
+            raise ValueError(
+                "DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layer_resource_profile")
+    if profile["layers"] <= 0 or (
+            "ref_context_tokens" in profile and profile["ref_context_tokens"] <= 0):
+        raise ValueError(
+            "DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layer_resource_profile")
+    if "kv_bytes_per_token" not in profile and not (
+            "kv_bytes_at_ref_context" in profile and "ref_context_tokens" in profile):
+        raise ValueError(
+            "DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID: layer_resource_profile KV")
+    return True
+
+
 def load_local_profile(path):
     """Load explicit model inputs, independently of the allocation.
 
@@ -514,6 +576,10 @@ def load_local_profile(path):
     for field in LOCAL_BUDGET_FIELDS:
         if type(budgets.get(field)) is not int or budgets[field] <= 0:
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_BUDGET_INVALID: " + field)
+    if "queueWaitBoundMsPerItem" in budgets and (
+            type(budgets["queueWaitBoundMsPerItem"]) is not int or
+            budgets["queueWaitBoundMsPerItem"] < 0):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_BUDGET_INVALID: queueWaitBoundMsPerItem")
     split = catalog.get("splitter")
     if not isinstance(split, dict):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SPLITTER_INVALID")
@@ -560,12 +626,18 @@ def load_local_profile(path):
     if isinstance(platform, str):
         platform = {"kind": platform}
     platform = _local_object(platform, "platform", ("kind",),
-                             ("topology", "default_node", "actor_nodes", "egress"))
+                             ("topology", "default_node", "actor_nodes", "egress",
+                              "forwarder", "mtu"))
     kind = platform["kind"]
     if kind not in LOCAL_PLATFORMS:
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID")
     if "egress" in platform and kind != "minindn":
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID: egress requires minindn")
+    if "forwarder" in platform and (kind != "minindn" or platform["forwarder"] != "fast"):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID: forwarder must be 'fast' on minindn")
+    if "mtu" in platform and (kind != "minindn" or type(platform["mtu"]) is not int or
+                              not 68 <= platform["mtu"] <= 65535):
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLATFORM_INVALID: mtu must be 68..65535 on minindn")
     topology_source = None
     topology_hosts = None
     if kind == "minindn":
@@ -591,25 +663,65 @@ def load_local_profile(path):
         raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLACEMENT_MODE_INVALID")
     dynamic = placement_mode == "dynamic"
     placement_options = {}
+    adaptive_catalog = adaptive_splitter_requested(split)
+    if "adaptive" in profile:
+        if type(profile["adaptive"]) is not bool:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_ADAPTIVE_INVALID")
+        if profile["adaptive"] and not adaptive_catalog:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_ADAPTIVE_INVALID: catalog is not adaptive")
+    adaptive = (adaptive_catalog or profile.get("adaptive") is True or
+                profile.get("placementScoreMode") == "request-cost-v2")
+    if adaptive and not dynamic:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_ADAPTIVE_INVALID: requires dynamic placement")
+    if "expectedTurns" in profile:
+        turns_hint = profile["expectedTurns"]
+        if type(turns_hint) is not int or turns_hint <= 0:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_EXPECTED_TURNS_INVALID")
+        placement_options["expected_turns"] = turns_hint
+    if "maxPolicyMs" in profile:
+        policy_ms = profile["maxPolicyMs"]
+        if type(policy_ms) is not int or policy_ms <= 0:
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_MAX_POLICY_INVALID")
+        if policy_ms > (2000 if adaptive else 60000):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_MAX_POLICY_INVALID")
+        placement_options["max_policy_ms"] = policy_ms
+    elif adaptive:
+        # Adaptive joint search must stay bounded; a legacy 60s default would
+        # defeat the contract's max_policy_ms <= 2000 bound.
+        placement_options["max_policy_ms"] = 2000
     if dynamic:
+        max_candidates = profile.get("maxCandidates")
+        if max_candidates is not None:
+            if type(max_candidates) is not int or not 2 <= max_candidates <= 16:
+                raise ValueError("DEPLOYMENT_LOCAL_PROFILE_MAX_CANDIDATES_INVALID")
+        elif adaptive_catalog:
+            max_candidates = 8
+        elif grouped_layouts:
+            max_candidates = len(split["layouts"])
+        else:
+            max_candidates = 2
         placement_options.update(placement_strategy="native-observation-aware-v4",
-                                 max_candidates=len(split["layouts"]) if grouped_layouts else 2)
+                                 max_candidates=max_candidates)
+    elif "maxCandidates" in profile:
+        raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLACEMENT_MODE_INVALID: maxCandidates")
     if "requireResourceEvidence" in profile:
         if type(profile["requireResourceEvidence"]) is not bool:
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_RESOURCE_EVIDENCE_INVALID")
         placement_options["require_resource_evidence"] = profile["requireResourceEvidence"]
     if "probeRefresh" in profile:
         refresh = profile["probeRefresh"]
-        if kind != "minindn" or refresh not in ("off", "periodic", "short-period"):
+        if kind != "minindn" or refresh not in ("off", "periodic", "short-period", "paired-short"):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PROBE_REFRESH_INVALID")
         placement_options["probe_refresh"] = refresh
     if "placementScoreMode" in profile:
         score_mode = profile["placementScoreMode"]
         if not dynamic or score_mode not in ("preparation-and-network", "network-only",
-                                              "request-cost", "learned-cost", "linear-rank"):
+                                              "request-cost", "request-cost-v2",
+                                              "learned-cost", "linear-rank"):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_PLACEMENT_SCORE_MODE_INVALID")
         placement_options["placement_score_mode"] = score_mode
-        if score_mode in ("request-cost", "learned-cost", "linear-rank") or (
+        if score_mode in ("request-cost", "request-cost-v2", "learned-cost",
+                          "linear-rank") or (
                 score_mode == "preparation-and-network" and
                 profile.get("placementAdvisor", "off") != "off"):
             row = profile.get("placementCalibration")
@@ -621,11 +733,21 @@ def load_local_profile(path):
                 raise ValueError("DEPLOYMENT_LOCAL_PROFILE_CALIBRATION_SIZE")
             placement_options["placement_calibration"] = {
                 "path": str(source), "sha256": "sha256:" + row["sha256"]}
+    if "sampling" in profile:
+        sampling = profile["sampling"]
+        if (not adaptive_catalog or not isinstance(sampling, dict) or
+                sampling.get("mode") not in ("RANDOM_FEASIBLE", "FIXED_CONTROL") or
+                profile.get("placementAdvisor", "off") != "off" or
+                not placement_options.get("require_resource_evidence") or
+                any(key in profile for key in ("automatic", "candidates"))):
+            raise ValueError("DEPLOYMENT_LOCAL_PROFILE_SAMPLING_INVALID")
+        placement_options["sampling"] = sampling
     advisor = profile.get("placementAdvisor", "off")
     if advisor != "off":
         if (advisor not in ("shadow", "online") or not dynamic or kind != "minindn" or
-                profile.get("placementScoreMode") not in ("request-cost", "preparation-and-network") or
-                not grouped_layouts or len(split["layouts"]) < 2 or
+                profile.get("placementScoreMode") not in (
+                    "request-cost", "request-cost-v2", "preparation-and-network") or
+                (not adaptive and (not grouped_layouts or len(split["layouts"]) < 2)) or
                 any(p.get("gpu_devices") for p in profile["providers"])):
             raise ValueError("DEPLOYMENT_LOCAL_PROFILE_ADVISOR_INVALID")
         placement_options["placement_advisor"] = advisor
@@ -656,7 +778,7 @@ def load_local_profile(path):
                 row["resources"], "providers.resources",
                 ("cpus", "limit-memory-mib", "limit-disk-mib", "limit-nic-mbps", "disk-media"),
                 ("limit-cpu-millicores", "nic-interface", "admission-lease-ttl-ms",
-                 "onnx-cpu-threads", "exact-packet-disk-mib"))
+                 "onnx-cpu-threads", "exact-packet-disk-mib", "workers"))
             # The native Provider clamps execution leases to at least one second.
             # A requester timeout must never silently extend Provider authority.
             if "admission-lease-ttl-ms" in resource_limits:
@@ -887,6 +1009,8 @@ def load_local_profile(path):
     projection = dict(
         platform=kind, topology_source=topology_source, placement_mode=placement_mode,
         egress=platform.get("egress"),
+        forwarder=platform.get("forwarder"),
+        mtu=platform.get("mtu"),
         placement_options=placement_options,
         providerCapture=provider_capture,
         node_order=list(node_rows),
@@ -1763,6 +1887,13 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
                  any(d > 1 for d in candidate.get("tensor_degrees", [])))):
             layers = sum(end - begin for begin, end in candidate.get("layer_ranges", []))
             tensor_layers = max(tensor_layers, layers)
+    adaptive_layers = 0
+    if profile.get("adaptive") or splitter.get("adaptive") is True:
+        layer_profile = splitter.get("layer_resource_profile")
+        candidate_layers = layer_profile.get("layers", 0) if isinstance(layer_profile, dict) else 0
+        if type(candidate_layers) is int and candidate_layers > 0:
+            adaptive_layers = candidate_layers
+    session_layers = max(tensor_layers, adaptive_layers)
     if splitter.get("kind") == "DEEPSEEK_V41":
         # The native DeepSeek adapter verifies the ONNX source and derives the
         # layout from that graph and its versioned facts.
@@ -1952,10 +2083,12 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
               profile["budgets"]["queueWaitBoundMsPerItem"]
         if model_cache is not None:
             parameters[actor]["cache-compatibility-source-dir"] = model_cache["source_directory"]
-        if tensor_layers:
-            parameters[actor]["runner-cache-entries"] = 4 * tensor_layers + 2
-            if profile.get("tensorProjection") and provider_cpus == 3:
-                parameters[actor].update({"handler-threads": 1, "ack-threads": 0})
+        if session_layers:
+            # Allow two full 64-layer TP ranks (130 sessions each) to coexist
+            # during a cross-turn rank switch before idle eviction runs.
+            parameters[actor]["runner-cache-entries"] = 4 * session_layers + 8
+        if tensor_layers and profile.get("tensorProjection") and provider_cpus == 3:
+            parameters[actor].update({"handler-threads": 1, "ack-threads": 0})
         if wired:
             parameters[actor]["capture-complete-kv-state"] = False
     declared_cpu_ops = catalog["recipe"].get("declared_cpu_ops")
@@ -1989,6 +2122,10 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
                             topology_sha256="sha256:" + file_digest(topology))
             if local_projection.get("egress") is not None:
                 platform["egress"] = local_projection["egress"]
+            if local_projection.get("forwarder") is not None:
+                platform["forwarder"] = local_projection["forwarder"]
+            if local_projection.get("mtu") is not None:
+                platform["mtu"] = local_projection["mtu"]
         else:
             platform = dict(kind="host")
     else:
@@ -2133,8 +2270,10 @@ def prepare(profile, layout, recipe, assets, asset_manifest, prefix, root, names
         elif not use_conversation:
             request["independent_requests"] = True
         request.update(local_projection["placement_options"])
-        if (request.get("placement_score_mode") in ("request-cost", "learned-cost", "linear-rank") and
-                catalog["splitter"]["kind"] == "QWEN"):
+        if (request.get("placement_score_mode") in ("request-cost", "request-cost-v2",
+                                                    "learned-cost", "linear-rank") and
+                catalog["splitter"]["kind"] == "QWEN" and
+                catalog["splitter"].get("adaptive") is not True):
             catalog["request_transfer_profiles"] = qwen_transfer_profiles(
                 catalog, assets["canonicalGraph"], Path(turns[0]["input_file"]).read_bytes(),
                 len(frozen[0]["token_ids"]))

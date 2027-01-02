@@ -712,16 +712,46 @@ makeWanSplitCandidate(const NativeInspectedModel& model, const NativeOnnxGraphIn
 }
 
 NativeWanSplitStrategy::NativeWanSplitStrategy(NativeSplitCandidate candidate)
-  : m_candidate(std::move(candidate))
 {
-  if (m_candidate.splitter.name != "native-wan-canonical")
+  if (candidate.splitter.name != "native-wan-canonical")
     throw std::invalid_argument("Wan splitter requires an admitted Wan candidate");
+  m_candidates.push_back(std::move(candidate));
+}
+
+NativeWanSplitStrategy::NativeWanSplitStrategy(std::vector<NativeSplitCandidate> candidates)
+  : m_candidates(std::move(candidates))
+{
+  if (m_candidates.empty())
+    throw std::invalid_argument("Wan splitter requires at least one candidate");
+  const auto& first = m_candidates.front();
+  std::set<std::string> unique;
+  std::vector<std::string> ordered;
+  for (const auto& candidate : m_candidates) {
+    if (candidate.splitter.name != "native-wan-canonical" ||
+        candidate.candidateDigest != candidate.computedDigest() ||
+        candidate.splitter.configurationDigest !=
+          nativePlanningDigest(nativeCanonicalJson(NativeJson(candidate.fragmentsByRole))) ||
+        candidate.model.canonicalJson() != first.model.canonicalJson() ||
+        candidate.graphDigest != first.graphDigest ||
+        candidate.executionPlan.serviceName != first.executionPlan.serviceName ||
+        !unique.insert(candidate.splitter.configurationDigest).second)
+      throw std::invalid_argument("Wan layouts must be distinct and share a single source");
+    ordered.push_back(candidate.candidateDigest);
+  }
+  if (m_candidates.size() > 1) {
+    // The planner and the offer inventory both use the same ordered prefix.
+    const auto digest = nativePlanningDigest(nativeCanonicalJson(NativeJson(ordered)));
+    for (auto& candidate : m_candidates) {
+      candidate.splitter.configurationDigest = digest;
+      candidate.candidateDigest = candidate.computedDigest();
+    }
+  }
 }
 
 NativeStrategyIdentity
 NativeWanSplitStrategy::identity() const
 {
-  return m_candidate.splitter;
+  return m_candidates.front().splitter;
 }
 
 std::vector<NativeSplitCandidate>
@@ -738,11 +768,14 @@ NativeWanSplitStrategy::enumerate(const NativeModelDescriptor& model, const Nati
 {
   control.requireActive();
   budget.validate();
-  if (m_candidate.model.canonicalJson() != model.canonicalJson())
+  if (m_candidates.front().model.canonicalJson() != model.canonicalJson())
     throw std::invalid_argument("Wan candidate is bound to a different model");
-  m_candidate.validate(graph);
-  control.requireActive();
-  return {m_candidate};
+  const auto count = std::min(budget.maxCandidates, m_candidates.size());
+  for (std::size_t i = 0; i < count; ++i) {
+    m_candidates[i].validate(graph);
+    control.requireActive();
+  }
+  return {m_candidates.begin(), m_candidates.begin() + count};
 }
 
 } // namespace ndnsf::di::wan

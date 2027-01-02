@@ -80,6 +80,8 @@ private:
   NativeOnnxGraphInspection m_sourceGraph;
   std::shared_ptr<const NativeJson> m_graphMetadata;
   NodeMap m_mapping;
+  struct SourceBoundaryCache;
+  std::shared_ptr<SourceBoundaryCache> m_sourceCache;
 };
 
 } // namespace ndnsf::di

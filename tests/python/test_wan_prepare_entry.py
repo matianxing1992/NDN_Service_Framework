@@ -124,3 +124,23 @@ def test_slurm_wan_preparation_uses_shared_image_launcher(
     with pytest.raises(FixtureCommandReached):
         module.prepare(tmp_path / 'output', None, None, 'single', '/spec271/wan22',
                        4096, 0, False, local_model_cache=True, slurm_placement=placement)
+
+
+@pytest.mark.parametrize("checkpoint,wire,override,expected", [
+    (True, False, None, 3600000),
+    (True, False, 210000, 210000),
+    (False, True, None, 900000),
+    (False, False, None, 180000),
+    (False, False, 45000, 45000),
+])
+def test_wan_child_budget_reaches_each_provider(monkeypatch, checkpoint, wire, override, expected):
+    monkeypatch.delenv('NDNSF_DI_MAX_GRANT_TTL_MS', raising=False)
+    actors = [{'kind': kind, 'parameters': {}} for kind in ('provider', 'requester', 'provider')]
+    request = {}
+    load_module().bind_child_timeout(request, actors, override, checkpoint, wire)
+    assert request['timeout_ms'] == expected
+    for actor in actors:
+        if actor['kind'] == 'provider':
+            assert actor['parameters']['admission-lease-ttl-ms'] == expected
+        else:
+            assert actor['parameters'] == {}

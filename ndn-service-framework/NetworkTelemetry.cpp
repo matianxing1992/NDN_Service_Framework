@@ -5,6 +5,7 @@
 #include <cmath>
 #include <limits>
 #include <set>
+#include <string_view>
 #include <tuple>
 
 namespace ndn_service_framework {
@@ -79,6 +80,9 @@ NetworkTelemetryStore::update(const NetworkTelemetryKey& key,
        sample.dataName.toUri().size() > 512)) {
     return;
   }
+  const auto shape = networkProbeShape(
+    sample.probeProfileDigest == NETWORK_PROBE_SHORT_PROFILE_DIGEST ?
+      NetworkProbeTrain::SHORT : NetworkProbeTrain::WARMED);
   if (sample.kind == NetworkTelemetrySampleKind::ActiveProbeGoodput &&
       sample.probeSourceTimingValidated &&
       std::any_of(sample.probeSourceSendGapsMs.begin(),
@@ -95,19 +99,21 @@ NetworkTelemetryStore::update(const NetworkTelemetryKey& key,
        sample.peerBootEpoch.size() > 128 || sample.payloadBytes == 0 ||
        sample.wireBytes < sample.payloadBytes || sample.elapsedMs <= 0.0 ||
        sample.firstByteMs < 0.0 || sample.firstByteMs > sample.elapsedMs ||
-        sample.receivedSegments != NETWORK_PROBE_WARMED_SEGMENTS ||
+       sample.receivedSegments != shape.segments ||
        sample.probeSegmentsSent != sample.receivedSegments ||
        !sample.probeComplete || sample.probeProfileDigest.size() != 71 ||
        sample.probeProfileDigest.compare(0, 7, "sha256:") != 0 ||
        (sample.probeSignatureValid &&
-        (std::any_of(sample.probeRttMs.begin(), sample.probeRttMs.end(),
+        (std::any_of(sample.probeRttMs.begin(), sample.probeRttMs.begin() + shape.segments,
                    [] (double value) { return !std::isfinite(value) || value <= 0.0; }) ||
-         std::any_of(sample.probeInterestGapsMs.begin(), sample.probeInterestGapsMs.end(),
+         std::any_of(sample.probeInterestGapsMs.begin(),
+                     sample.probeInterestGapsMs.begin() + shape.segments - 1,
                    [] (double value) { return !std::isfinite(value) || value <= 0.0; }) ||
          std::any_of(sample.probeDataArrivalGapsMs.begin(),
-                     sample.probeDataArrivalGapsMs.end(),
+                     sample.probeDataArrivalGapsMs.begin() + shape.segments - 1,
                      [] (double value) { return !std::isfinite(value) || value <= 0.0; }) ||
-         std::any_of(sample.probeDataWireBytes.begin(), sample.probeDataWireBytes.end(),
+         std::any_of(sample.probeDataWireBytes.begin(),
+                     sample.probeDataWireBytes.begin() + shape.segments,
                      [] (size_t value) { return value == 0; }))))) {
     return;
   }
@@ -134,6 +140,24 @@ NetworkTelemetryStore::update(const NetworkTelemetryKey& key,
   }
 
   auto& snapshot = it->second;
+  // An assembly reads many sequential objects. Charge the first segment once,
+  // then sum delivery time including retries, excluding local validation gaps.
+  if (sample.kind == NetworkTelemetrySampleKind::LargeDataFetch &&
+      !sample.fetchRequestId.empty()) {
+    if (snapshot.fetchRequestId != sample.fetchRequestId ||
+        snapshot.peerBootEpoch != sample.peerBootEpoch ||
+        sample.encodedBytes > std::numeric_limits<size_t>::max() - snapshot.encodedBytes) {
+      snapshot = makeSnapshot(typedKey, sample);
+      return;
+    }
+    snapshot.encodedBytes += sample.encodedBytes;
+    snapshot.payloadBytes += sample.encodedBytes;
+    snapshot.elapsedMs += sample.firstByteMs + sample.elapsedMs;
+    snapshot.lastUpdatedMs = nowMs();
+    ++snapshot.sampleCount;
+    refreshDerivedFields(snapshot);
+    return;
+  }
   if ((sample.kind == NetworkTelemetrySampleKind::ActiveProbeRtt ||
        sample.kind == NetworkTelemetrySampleKind::ActiveProbeGoodput) &&
       snapshot.peerBootEpoch != sample.peerBootEpoch) {
@@ -207,6 +231,42 @@ NetworkTelemetryStore::get(const NetworkTelemetryKey& key) const
   }
   auto snapshot = it->second;
   refreshDerivedFields(snapshot);
+  return snapshot;
+}
+
+void
+NetworkTelemetryStore::recordVerifiedFetch(const ndn::Name& receiver,
+                                           const ndn::Name& requester,
+                                           const ndn::Name& source,
+                                           const std::string& sourceBoot,
+                                           const ndn::Name& requestId,
+                                           size_t bytes, size_t firstBytes,
+                                           double firstMs, double totalMs)
+{
+  if (receiver.empty() || requester.empty() || requestId.empty() ||
+      source.empty() || source == receiver ||
+      sourceBoot.empty() || sourceBoot.size() > 128 || firstBytes == 0 || bytes <= firstBytes ||
+      !std::isfinite(firstMs) || !std::isfinite(totalMs) || firstMs <= 0 || totalMs <= firstMs)
+    return;
+  NetworkTelemetrySample sample;
+  sample.kind = NetworkTelemetrySampleKind::LargeDataFetch;
+  sample.firstByteMs = firstMs;
+  sample.elapsedMs = totalMs - firstMs;
+  sample.encodedBytes = bytes;
+  sample.payloadBytes = bytes - firstBytes;
+  sample.peerBootEpoch = sourceBoot;
+  sample.fetchRequestId = requestId;
+  update({receiver, requester, source, "verified-digest-v1"}, sample);
+}
+
+std::optional<NetworkTelemetrySnapshot>
+NetworkTelemetryStore::getVerifiedFetch(const ndn::Name& receiver, const ndn::Name& requester,
+                                        const ndn::Name& source) const
+{
+  auto snapshot = get({receiver, requester, source, "verified-digest-v1",
+                       NetworkTelemetrySampleKind::LargeDataFetch});
+  if (!snapshot || snapshot->stale || snapshot->peerBootEpoch.empty())
+    return std::nullopt;
   return snapshot;
 }
 
@@ -381,7 +441,8 @@ NetworkTelemetryStore::getReusableActiveProbe(
 
 bool
 NetworkTelemetryStore::isReusableActiveProbeSample(
-  const NetworkTelemetrySnapshot& sample, uint64_t now) const
+  const NetworkTelemetrySnapshot& sample, uint64_t now,
+  NetworkProbeTrain train) const
 {
   // Share the requester reuse policy without changing the original TTL.
   if (sample.lastUpdatedMs == 0 || sample.lastUpdatedMs > now ||
@@ -397,6 +458,14 @@ NetworkTelemetryStore::isReusableActiveProbeSample(
   }
   else {
     if (sample.kind != NetworkTelemetrySampleKind::ActiveProbeGoodput) return false;
+    // The four-packet Repo history retains unstable trains as evidence. Only
+    // the warmed, measured profile can satisfy an active peer probe from cache.
+    if (train == NetworkProbeTrain::SHORT) {
+      const auto shape = networkProbeShape(train);
+      return sample.probeComplete && sample.probeSignatureValid &&
+             sample.probeSourceTimingValidated && sample.probeProfileDigest == shape.digest &&
+             sample.receivedSegments == shape.segments && sample.probeSegmentsSent == shape.segments;
+    }
     const auto positive = [](double value) {
       return std::isfinite(value) && value > 0;
     };
@@ -423,7 +492,8 @@ NetworkTelemetryStore::isReusableActiveProbeSample(
 
 std::vector<std::pair<NetworkTelemetrySnapshot, uint64_t>>
 NetworkTelemetryStore::getCachedActiveProbeSamples(
-  const ndn::Name& observerProvider, const std::vector<ndn::Name>& allowedPeers) const
+  const ndn::Name& observerProvider, const std::vector<ndn::Name>& allowedPeers,
+  NetworkProbeTrain train) const
 {
   if (observerProvider.empty() || allowedPeers.empty() || allowedPeers.size() > 17) return {};
   const std::set<ndn::Name> peers(allowedPeers.begin(), allowedPeers.end());
@@ -431,6 +501,7 @@ NetworkTelemetryStore::getCachedActiveProbeSamples(
   const auto now = nowMs();
   struct Selection {
     const NetworkTelemetrySnapshot* sample = nullptr;
+    std::string_view scope;
     bool ambiguous = false;
   };
   std::map<std::pair<ndn::Name, NetworkTelemetrySampleKind>, Selection> newest;
@@ -446,11 +517,13 @@ NetworkTelemetryStore::getCachedActiveProbeSamples(
     // latest train is invalid or the tied samples describe different boots.
     if (!selected.sample || sample.lastUpdatedMs > selected.sample->lastUpdatedMs) {
       selected.sample = &sample;
-      selected.ambiguous = !isReusableActiveProbeSample(sample, now);
+      selected.scope = key.edgeName;
+      selected.ambiguous = !isReusableActiveProbeSample(sample, now, train);
     }
     else if (sample.lastUpdatedMs == selected.sample->lastUpdatedMs &&
-             (sample.peerBootEpoch != selected.sample->peerBootEpoch ||
-              !isReusableActiveProbeSample(sample, now))) {
+             ((train == NetworkProbeTrain::SHORT && selected.scope != key.edgeName) ||
+              sample.peerBootEpoch != selected.sample->peerBootEpoch ||
+              !isReusableActiveProbeSample(sample, now, train))) {
       selected.ambiguous = true;
     }
   }
@@ -460,7 +533,18 @@ NetworkTelemetryStore::getCachedActiveProbeSamples(
   result.reserve(newest.size());
   for (const auto& entry : newest) {
     const auto& sample = *entry.second.sample;
-    if (entry.second.ambiguous || !isReusableActiveProbeSample(sample, now)) continue;
+    if (entry.second.ambiguous || !isReusableActiveProbeSample(sample, now, train)) continue;
+    if (train == NetworkProbeTrain::SHORT) {
+      // Do not combine an in-flight refresh RTT with an earlier train.
+      using Kind = NetworkTelemetrySampleKind;
+      const auto other = sample.kind == Kind::ActiveProbeRtt ? Kind::ActiveProbeGoodput
+                                                             : Kind::ActiveProbeRtt;
+      const auto match = newest.find({sample.peerName, other});
+      if (match == newest.end() || match->second.ambiguous ||
+          match->second.scope != entry.second.scope ||
+          match->second.sample->peerBootEpoch != sample.peerBootEpoch)
+        continue;
+    }
     const auto expiry = sample.lastUpdatedMs > std::numeric_limits<uint64_t>::max() - lifetimeMs
       ? std::numeric_limits<uint64_t>::max() : sample.lastUpdatedMs + lifetimeMs;
     if (expiry <= now) continue;
@@ -478,7 +562,7 @@ NetworkTelemetryStore::authorizeActiveProbeRequest(
   const std::vector<NetworkTelemetryDataEdge>& allowedRttPairs,
   const std::vector<NetworkTelemetryDataEdge>& allowedGoodputEdges,
   std::chrono::steady_clock::time_point expiresAt,
-  std::shared_ptr<std::atomic<bool>> registrationCancelled)
+  std::shared_ptr<std::atomic<bool>> registrationCancelled, NetworkProbeTrain train)
 {
   constexpr size_t MAX_AUTHORIZED_CANDIDATES = 17;
   constexpr size_t MAX_AUTHORIZED_RTT_PAIRS = 16;
@@ -563,7 +647,7 @@ NetworkTelemetryStore::authorizeActiveProbeRequest(
   if (existing != m_activeProbeAuthorizations.end()) {
     // A replay can reuse the original authorization, but cannot broaden its
     // roster, renew its lifetime, or reopen a completed/cancelled collection.
-    return !existing->second.collectionClosed &&
+    return existing->second.train == train && !existing->second.collectionClosed &&
            !authorizationCancelled(existing->second) &&
            existing->second.candidateProviders == canonicalCandidates &&
            existing->second.allowedRttPairs.size() == canonicalRttPairs.size() &&
@@ -592,6 +676,7 @@ NetworkTelemetryStore::authorizeActiveProbeRequest(
   ActiveProbeAuthorization authorization;
   authorization.candidateProviders = std::move(canonicalCandidates);
   authorization.allowedRttPairs = std::move(canonicalRttPairs);
+  authorization.train = train;
   authorization.allowedGoodputEdges = std::move(canonicalEdges);
   authorization.expiresAt = expiresAt;
   authorization.registrationCancelled = std::move(registrationCancelled);
@@ -613,6 +698,18 @@ NetworkTelemetryStore::activeProbeScopeDeadline(
       authorizationCancelled(it->second))
     return std::nullopt;
   return it->second.expiresAt;
+}
+
+std::optional<NetworkProbeShape>
+NetworkTelemetryStore::activeProbeShape(const std::string& requestScopeDigest) const
+{
+  std::lock_guard<std::mutex> lock(m_activeProbeAuthorizationMutex);
+  const auto it = m_activeProbeAuthorizations.find(requestScopeDigest);
+  if (it == m_activeProbeAuthorizations.end() ||
+      it->second.expiresAt <= std::chrono::steady_clock::now() ||
+      authorizationCancelled(it->second))
+    return std::nullopt;
+  return networkProbeShape(it->second.train);
 }
 
 bool
@@ -723,7 +820,7 @@ NetworkTelemetryStore::acceptActiveProbeGoodputSegment(
   if (requestScopeDigest.empty() || requestScopeDigest.size() > 128 ||
       sourceProvider.empty() || destinationProvider.empty() ||
       sourceProvider == destinationProvider || runNonce.empty() ||
-      runNonce.size() > 20 || segmentCount != MAX_ACTIVE_GOODPUT_SEGMENTS ||
+      runNonce.size() > 20 || segmentCount > MAX_ACTIVE_GOODPUT_SEGMENTS ||
       segment >= segmentCount) {
     return false;
   }
@@ -742,6 +839,8 @@ NetworkTelemetryStore::acceptActiveProbeGoodputSegment(
     return false;
   }
 
+  if (segmentCount != networkProbeShape(authorization->second.train).segments)
+    return false;
   auto train = authorization->second.receivedGoodputTrains.find(edge);
   if (train == authorization->second.receivedGoodputTrains.end()) {
     train = authorization->second.receivedGoodputTrains.emplace(
@@ -884,6 +983,7 @@ NetworkTelemetryStore::makeSnapshot(const NetworkTelemetryKey& key,
   snapshot.probeSignatureValid = sample.probeSignatureValid;
   snapshot.timeoutCount = sample.timeoutCount;
   snapshot.nackCount = sample.nackCount;
+  snapshot.fetchRequestId = sample.fetchRequestId;
   snapshot.sampleCount = 1;
   snapshot.lastUpdatedMs = nowMs();
   snapshot.peerBootEpoch = sample.peerBootEpoch;

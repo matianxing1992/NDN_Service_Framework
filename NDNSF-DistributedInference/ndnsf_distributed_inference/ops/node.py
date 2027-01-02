@@ -19,7 +19,7 @@ import time
 
 from . import cluster
 from .allocation_topology import deployment_management_commands
-from .container import (job_tmp, gguf_staging_inputs, gpu_slots, load_frozen,
+from .container import (check_nfd_listeners, job_tmp, gguf_staging_inputs, gpu_slots, load_frozen,
                         load_gpu_allocation, management_role_id, read_gpu_probe,
                         stage_gguf_material, step_visibility)
 from .deployment_config import (REPO_MANIFEST_BENCHMARK_OPTIONS, _check_installed_files,
@@ -467,10 +467,10 @@ def _bind_requester_edge(config, node, run, guard):
 
     requester = next(actor['identity'] for actor in config['actors']
                      if actor['kind'] == 'requester')
-    providers = [actor['identity'] for actor in config['actors']
-                 if actor['kind'] == 'provider' and actor.get('external')]
+    origins = [actor['identity'] for actor in config['actors']
+               if actor['kind'] in ('provider', 'repo') and actor.get('external')]
     prefixes = {_name(prefix, 'requester_edge.prefix'): prefix
-                for prefix in (requester, config['network']['group'], *providers)}
+                for prefix in (requester, config['network']['group'], *origins)}
     for expected, prefix in prefixes.items():
         run(['route', 'add', 'prefix', prefix, 'nexthop', face['faceid']])
         for attempt in range(_ROUTE_READBACK_ATTEMPTS):
@@ -779,6 +779,7 @@ def run_role(args):
                 endpoint = Path(node['nfd']['socket'])
                 if node['nfd']['mode'] != 'managed' or endpoint.exists() or endpoint.is_symlink():
                     raise cluster.ClusterError('NATIVE_NFD_SOCKET_NOT_OWNED')
+                check_nfd_listeners(node['nfd'])
                 executable = (str(Path(config['release']['prefix']) / 'bin/nfd') if host_container
                               else shutil.which('nfd'))
                 if not executable:

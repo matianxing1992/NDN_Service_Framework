@@ -7,6 +7,7 @@
 namespace ndnsf::di {
 
 struct NativePreparedPlanningCache;
+struct NativeStoredModelAcquisition;
 
 struct NativeCandidateArtifactInventoryV4
 {
@@ -21,7 +22,8 @@ struct NativeCandidateArtifactInventoryV4
 std::optional<NativeCandidateArtifactInventoryV4>
 buildNativeCandidateArtifactInventoryV4(
   const NativePreparedPlanningCache& planningCache, std::size_t maxCandidates,
-  const std::string& residencyManifestDigest = {});
+  const std::string& residencyManifestDigest = {},
+  const NativeStoredModelAcquisition* acquisition = nullptr);
 
 struct NativePlacementProbePairV4
 {
@@ -45,13 +47,15 @@ struct NativePlacementProbeAllowlistV4
 };
 
 /** Derive the deterministic bounded Provider pair scope from the prepared
- * prefix. If the graph needs more than the one-shot cap, the canonical roster
- * order selects the first pairs and every omitted pair remains unknown. */
+ * prefix. Prioritize known dependencies within the roster, then fill the
+ * remaining budget in canonical order. Omitted pairs remain unknown. */
 std::optional<NativePlacementProbeAllowlistV4>
 buildNativePlacementProbeAllowlistV4(
   const NativePreparedPlanningCache& planningCache,
   std::size_t maxCandidates,
-  const std::vector<std::string>& candidateProviders);
+  const std::vector<std::string>& candidateProviders,
+  bool adaptive = false,
+  const std::vector<NativePlacementProbeEdgeV1>& preferred = {});
 
 struct NativeGenerationRecovery
 {
@@ -85,6 +89,8 @@ struct NativeEncodedRequest
   std::optional<std::vector<std::uint8_t>> discoveryPayload;
   std::optional<NativeTrainingRequestBinding> training;
   std::optional<NativeTrainingDiscoveryV1> trainingDiscovery;
+  /** Local record of the capability actually sent with this attempt. */
+  bool computeBenchmarkRequested = false;
   /** Encoded training program material of a training request. It is protected
    *  request input: it is never projected into a discovery summary or an ACK. */
   std::optional<std::string> trainingProgramMaterial;

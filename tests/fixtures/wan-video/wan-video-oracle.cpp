@@ -218,7 +218,7 @@ verifyCudaRequest(const NativeJson& row, const NativeJson& process,
   const auto artifact = evidence.artifactDigests.find(role);
   require(evidence.runnerKind == RunnerKind::OnnxRuntimeCuda && evidence.deviceKind == "cuda" &&
           evidence.deviceId == "0" && evidence.realCompute && !evidence.cpuFallbackUsed &&
-          evidence.loadCompleted && evidence.warmupCompleted && evidence.executionCompleted &&
+          evidence.loadCompleted && evidence.warmupReady() && evidence.executionCompleted &&
           !evidence.exactForwardCacheHit && evidence.gpuUuid == uuid &&
           evidence.gpuIdentitySource == "cuda-runtime-pci+driver-uuid" &&
           evidence.gpuUuids == std::vector<std::string>{uuid} &&
@@ -521,7 +521,8 @@ readDeployment(const NativeJson& state, const NativeJson& configuration, const f
 
 void
 verifyRoles(const std::string& phase, const NativeJson& receipt, const NativeJson& mode,
-            const NativeJson& placement, DeploymentEvidence& observed, bool checkPipeline = false)
+            const NativeJson& placement, DeploymentEvidence& observed, bool checkPipeline = false,
+            bool requireCrossHost = true)
 {
   const auto id = receipt.at("request_id").get<std::string>();
   const auto component = phase.compare(0, 5, "text/") == 0 ? "umt5" :
@@ -596,7 +597,8 @@ verifyRoles(const std::string& phase, const NativeJson& receipt, const NativeJso
     }
     require(handoff, "missing paired pipeline dependency: " + phase);
   }
-  if (checkPipeline && component == std::string_view("dit") && !observed.cudaHosts.empty()) {
+  if (checkPipeline && requireCrossHost && component == std::string_view("dit") &&
+      !observed.cudaHosts.empty()) {
     require(crossHost, "missing cross-physical CUDA dependency: " + phase);
   }
   require(wanted.size() == actual.size(), "unexpected Provider completion: " + phase);
@@ -857,6 +859,30 @@ readExternalCpuProvider(DeploymentEvidence& observed, const fs::path& root,
     ndn::Name(provider), logByteLimit, false));
 }
 
+/** Match the Requester draw to a separately recorded binding and actual ORT calls. */
+struct SampledVideo
+{
+  std::map<std::string, NativeJson> draws;
+  std::map<std::string, NativeJson> bindings;
+  std::map<std::string, NativeJson> first;
+
+  void
+  read(const fs::path& path, std::size_t expected);
+
+  void
+  verify(const std::string& phase, const NativeJson& receipt, const NativeJson& fixtureInput,
+         DeploymentEvidence& observed, bool requireCrossHost = false);
+
+  void
+  finish() const
+  {
+    require(first.size() == 3 &&
+            std::count_if(first.begin(), first.end(), [](const auto& entry) {
+              return entry.second.at("purpose") == "control";
+            }) == 2, "expected one sampled component and two controls");
+  }
+};
+
 void
 validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
                    const fs::path& workloadFile, const fs::path& initialFile, bool conditioned,
@@ -959,7 +985,11 @@ validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
     require(actual == value, "checkpoint generation option: " + key);
   }
   const auto deployment = state.at("deployment_id").get<std::string>();
-  require(external ? options.at("generation_id") == "wan-video-" + layout :
+  const bool sampled = slurm && !external && requester.contains("request") &&
+                       requester.at("request").contains("sampling");
+  const bool sameNode = sampled && workload.value("topology", "") == "TIGER_SINGLE_HOST";
+  require(!sameNode || config.at("nodes").size() == 1, "expected one Slurm node");
+  require((external || sampled) ? options.at("generation_id") == "wan-video-" + layout :
           deployment == "wan-video-" + layout, "checkpoint layout binding");
   const auto storageLimit = config.at("storage").at("max_bytes").get<std::size_t>();
   require(storageLimit > 0 &&
@@ -972,9 +1002,22 @@ validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
   auto observed = external ?
     readExternalCudaDeployment(root, state, config, storageLimit, statisticsLimit,
                                layout != "single", gpuProviders) :
-    readDeployment(state, config, root, storageLimit, statisticsLimit);
+    readDeployment(state, config, root, storageLimit, statisticsLimit, !sameNode);
   const auto& mode = workload.at("modes").at(layout);
-  const auto& placement = requester.at("fixed_placement").at("role_providers");
+  SampledVideo collection;
+  if (sampled) {
+    require(!requester.contains("fixed_placement"), "ambiguous checkpoint placement");
+    const auto actor = std::find_if(actors.begin(), actors.end(), [](const auto& row) {
+      return row.at("kind") == "requester";
+    });
+    require(actor != actors.end(), "missing sampled Requester");
+    const auto runtime = root / "actors" / actor->at("id").get<std::string>() / "runtime" / deployment;
+    const auto log = providerLogPath(state, config, *actor, runtime, root);
+    require(fs::file_size(log) <= storageLimit, "Requester log exceeds evidence budget");
+    collection.read(log, 3 + 2 * steps);
+  }
+  const auto& placement = sampled ? NativeJson::object() :
+                                    requester.at("fixed_placement").at("role_providers");
   if (mixedExternal) {
     require(reference.at("provenance").at("umt5_device") == "cpu" &&
             reference.at("provenance").contains("cuda_adaptation"),
@@ -1018,7 +1061,10 @@ validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
         require(row.at("modelDigest") == model, "external model binding: " + phase + "/" + provider);
       }
     }
-    verifyRoles(phase, receipt, mode, placement, observed, external);
+    if (sampled)
+      collection.verify(phase, receipt, workload, observed, !sameNode);
+    else
+      verifyRoles(phase, receipt, mode, placement, observed, external);
     return NativeJson{{"request_id", receipt.at("request_id")},
                       {"plan_digest", receipt.at("plan_digest")}};
   };
@@ -1079,6 +1125,7 @@ validateCheckpoint(const fs::path& operation, const fs::path& referenceFile,
   verifier.frames(std::vector<double>(rgb.begin(), rgb.end()), geometry, 24, true);
   require(point == reference.at("tensors").size() && child == receipts.size() &&
           observed.requests.empty(), "unmatched checkpoint trajectory records");
+  if (sampled) collection.finish();
   verifier.requireNumericalMatch();
   std::cout << deployment << " checkpoint " << (conditioned ? "same-input " : "")
             << "trajectory verified, boot=" << state.at("boot_id") << '\n';
@@ -1273,6 +1320,89 @@ validateExternalFixture(const fs::path& allocation, const fs::path& fixtureFile,
 }
 
 void
+SampledVideo::read(const fs::path& path, std::size_t expected)
+{
+  std::ifstream log(path);
+  require(log.is_open(), "missing Wan sampling log");
+  std::string line;
+  while (std::getline(log, line)) {
+    constexpr std::string_view DRAW = "NDNSF_DI_SAMPLING_DRAW requestId=";
+    constexpr std::string_view BOUND = "NDNSF_DI_SAMPLING_BOUND requestId=";
+    const auto pos = line.find(DRAW);
+    const bool draw = pos != std::string::npos;
+    const auto marker = draw ? pos : line.find(BOUND);
+    if (marker == std::string::npos) continue;
+    const auto begin = marker + (draw ? DRAW : BOUND).size();
+    const auto end = line.find(' ', begin);
+    require(end != std::string::npos && end > begin, "missing sampling request ID");
+    const auto id = line.substr(begin, end - begin);
+    if (draw) {
+      const auto json = line.find(" receiptJson=", end);
+      require(json != std::string::npos &&
+              draws.emplace(id, nativeParseJson(line.substr(json + 13))).second,
+              "missing or duplicate sampling receipt");
+    }
+    else {
+      const auto candidate = line.find(" candidate=", end);
+      const auto order = line.find(" order=", end);
+      const auto roles = line.find(" roles=", end);
+      require(candidate != std::string::npos && candidate + 11 < order &&
+              order < roles && roles != std::string::npos, "malformed sampling binding");
+      NativeJson binding = {{"digest", line.substr(candidate + 11, order - candidate - 11)},
+                            {"order", nativeParseJson(line.substr(order + 7, roles - order - 7))},
+                            {"roles", nativeParseJson(line.substr(roles + 7))}};
+      require(bindings.emplace(id, std::move(binding)).second, "duplicate sampling binding");
+    }
+  }
+  require(log.eof() && !log.bad() && draws.size() == expected && bindings.size() == expected,
+          "incomplete Wan sampling log");
+}
+
+void
+SampledVideo::verify(const std::string& phase, const NativeJson& receipt,
+                     const NativeJson& fixtureInput, DeploymentEvidence& observed,
+                     bool requireCrossHost)
+{
+  const auto id = receipt.at("request_id").get<std::string>();
+  const std::string component = phase.compare(0, 5, "text/") == 0 ? "umt5" :
+                                phase == "decode" ? "vae" : "dit";
+  const auto& draw = draws.at(id);
+  const auto& binding = bindings.at(id);
+  const auto& action = draw.at("action");
+  const auto [previous, fresh] = first.emplace(component, draw);
+  require(draw.at("replay") == !fresh && previous->second.at("action") == action &&
+          previous->second.at("pool_digest") == draw.at("pool_digest") &&
+          draw.at("prepared_candidate") == binding.at("digest") &&
+          action.at(2) == binding.at("digest"), "changed Wan action or component");
+  require(draw.contains("probability") == (fresh && draw.at("purpose") != "control"),
+          "Wan replay or fixed control has a draw probability");
+  // The source fixture fixes role IDs and order for each supported shape.
+  const auto& shape = action.at(0);
+  require(shape == "Single" || shape == "PP" || shape == "TP", "unsupported video shape");
+  const auto& mode = fixtureInput.at("modes").at(
+    shape == "Single" ? "single" : shape == "PP" ? "pp" : "tp");
+  if (shape == "Single")
+    require(action.at(1) == NativeJson::array({1}), "invalid single-Provider degree");
+  auto order = NativeJson::array();
+  auto degrees = NativeJson::array();
+  auto placement = NativeJson::object();
+  const auto& layout = mode.at(component);
+  if (layout.contains("candidate_digest"))
+    require(layout.at("candidate_digest") == action.at(2), "unexpected Wan partition");
+  for (const auto& stage : layout.at("stages")) {
+    degrees.push_back(stage.size());
+    for (const auto& role : stage) {
+      placement[role.get<std::string>()] = action.at(3).at(order.size()).at(0);
+      order.push_back(role);
+    }
+  }
+  require(order == binding.at("order") && action.at(1) == degrees &&
+          action.at(3).size() == order.size() && placement == binding.at("roles"),
+          "Wan sampled assignment differs from the fixture");
+  verifyRoles(phase, receipt, mode, placement, observed, true, requireCrossHost);
+}
+
+void
 validate(const fs::path& operation, const fs::path& fixtureFile)
 {
   const auto state = readJson(operation);
@@ -1283,7 +1413,7 @@ validate(const fs::path& operation, const fs::path& fixtureFile)
           fs::equivalent(root, state.at("evidence_root").get<std::string>()),
           "unexpected operation evidence root");
   // A tiny diagnostic can use different devices in the same allocation node.
-  // The checkpoint entry point above keeps the distinct-node requirement.
+  // A checkpoint requires distinct nodes unless explicitly sampled on one host.
   auto observed = readDeployment(state, config, root, 64 * MIB, 8 * MIB, false);
   const auto& requester = config.at("requester");
   const auto& options = requester.at("wan_generation");
@@ -1295,15 +1425,21 @@ validate(const fs::path& operation, const fs::path& fixtureFile)
   for (const auto* key : {"latent_shape", "seed", "shift", "guidance", "text_width",
                           "padded_video_tokens", "steps", "positive_tokens", "negative_tokens"})
     require(options.at(key) == fixtureInput.at(key), std::string("fixture input: ") + key);
-  const auto& mode = fixtureInput.at("modes").at(deployment.substr(10));
-  const auto& placement = requester.at("fixed_placement").at("role_providers");
+  const bool sampled = requester.at("request").contains("sampling");
+  SampledVideo collection;
+  if (sampled) collection.read(root / "requester.log", 9);
   const fs::path clip = options.at("output_directory").get<std::string>();
   const bool providerLoop = options.value("single_request", false);
   require(observed.requests.size() == (providerLoop ? 4 : 9),
           "missing or surplus Provider requests");
   validateFixtureClip(clip, fixtureInput, [&](const auto& phase, const auto& receipt) {
-    verifyRoles(phase, receipt, mode, placement, observed);
+    if (sampled)
+      collection.verify(phase, receipt, fixtureInput, observed);
+    else
+      verifyRoles(phase, receipt, fixtureInput.at("modes").at(deployment.substr(10)),
+                  requester.at("fixed_placement").at("role_providers"), observed);
   }, providerLoop);
+  if (sampled) collection.finish();
   if (providerLoop) {
     const auto manifest = readJson(clip / "manifest.json");
     const auto appId = options.at("generation_id");

@@ -83,7 +83,7 @@ private:
   friend struct NativeRequestCatalog;
   NativeCanonicalPreparationCatalog(NativeInspectedModel model,
     std::string candidateDigest, std::vector<NativeSelectionRoleV3> roles,
-    std::string recipeDigest, std::size_t maxPayloadBytes);
+    std::string recipeDigest, std::size_t maxPayloadBytes, DynamicLayoutMaterializer materialize);
   friend class ModelPreparationCache;
   friend class NativeCanonicalCatalogTestAccess;
   friend struct DiPreparedModelTestAccess;

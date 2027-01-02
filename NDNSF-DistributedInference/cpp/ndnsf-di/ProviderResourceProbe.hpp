@@ -124,6 +124,8 @@ struct ProviderResourceSnapshot
   std::optional<std::uint64_t> cgroupMemoryLimitBytes;
   /** Bytes available to this process on the configured artifact cache filesystem. */
   std::optional<std::uint64_t> stagingAvailableBytes;
+  /** Optional cgroup v2 CPU throttling ratio in [0,1]; absent when unavailable. */
+  std::optional<double> cpuThrottledRatio;
   /** Configured caps; CPU also intersects observed affinity and quota. */
   ProviderResourceLimits limits;
   struct NetworkInterface

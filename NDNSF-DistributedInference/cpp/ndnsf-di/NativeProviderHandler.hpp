@@ -28,6 +28,7 @@
 namespace ndnsf::di {
 
 class NativeProtectedKvPublicationV1;
+class NativeSharedModelSource;
 struct NativeDurableStorageOwner;
 struct NativeProtectedKvCheckpointReferenceV1;
 struct NativeProtectedKvCheckpointLimitsV1;
@@ -182,6 +183,7 @@ struct NativeProviderHandlerConfig
   // Normal V3 path: invoked on a bounded Provider worker after Selection to
   // fetch/assemble/validate one exact role, then return its local ORT spec.
   RunnerPreparationFactory runnerPreparationFactory;
+  std::shared_ptr<NativeSharedModelSource> sharedModelSource;
   // Optional Provider-process live-runner reuse.  The lookup is performed
   // only after the current Selection/protected guard is admitted; publication
   // happens after a successful inference, so a failed request cannot publish
@@ -362,6 +364,10 @@ validateNativeProviderExecutionBinding(
   const std::string& expectedProviderBootId,
   const std::string& expectedPlanDigest,
   ExecutionAttemptAuthority& authority);
+
+/** Compare inline TOKEN_FINAL options with the authenticated role projection. */
+bool
+matchesFinalGeneration(const std::string& wire, const NativeSelectionProjectionV3& projection);
 
 std::optional<std::string>
 validateNativeProviderRuntimeReadiness(

@@ -316,6 +316,11 @@ ServiceSelectionMessage::wireEncodeV3() const
   ndn::Block block(tlv::ServiceSelectionMessageType);
   block.push_back(ndn::makeStringBlock(tlv::RequestIDType, requestIDs_.front()));
   appendToken(block, tlv::ProviderTokenType, providerToken_);
+  if (m_notSelected) {
+    requireField(!m_input && !m_external && assignmentPayload_.empty() &&
+                 !collaborationDataflowMetadata_ && attempt_ == 1);
+    block.push_back(ndn::makeNonNegativeIntegerBlock(tlv::StatusType, 0));
+  }
   if (m_input) {
     block.push_back(ndn::makeBinaryBlock(tlv::InputDataType, *m_input));
   }
@@ -341,6 +346,10 @@ ServiceSelectionMessage::wireDecodeV3(const ndn::Block& block)
                 [] (ServiceSelectionMessage& m, Fields& f) {
     m.setRequestIDs({ndn::readString(f.take(tlv::RequestIDType))});
     m.setProviderToken(f.token(tlv::ProviderTokenType));
+    if (f.has(tlv::StatusType)) {
+      requireField(f.number(tlv::StatusType) == 0);
+      m.setNotSelected();
+    }
     if (f.has(tlv::InputDataType)) {
       m.setInput(f.bytes(tlv::InputDataType));
     }

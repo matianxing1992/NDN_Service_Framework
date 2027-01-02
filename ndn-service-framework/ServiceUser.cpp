@@ -2,6 +2,7 @@
 #include "controller-signer.hpp"
 #include "detail/controller-lease-budget.hpp"
 #include "detail/controller-version-floor.hpp"
+#include "detail/exclusive-ack.hpp"
 #include "detail/TargetedRequestRouting.hpp"
 #include "detail/invocation-decode.hpp"
 #include "detail/ProtectedTargetedRequest.hpp"
@@ -4493,6 +4494,7 @@ namespace ndn_service_framework
         if (pendingCall == m_pendingCalls.end()) {
             return;
         }
+        releaseUnselected(pendingCall->second);
         if (!pendingCall->second.hasResponse && pendingCall->second.targetedMode)
             finishTargetedCall(pendingCall->second, nullptr);
         for (const auto& staged : pendingCall->second.stagedAssignments)
@@ -7427,7 +7429,14 @@ namespace ndn_service_framework
           if (pending->second.scheduleAckTimeoutAfterPublish &&
               !pending->second.ackTimeoutScheduled) {
             pending->second.ackTimeoutScheduled = true;
-            const auto ackTimeoutMs = pending->second.ackTimeoutMs;
+            auto ackTimeoutMs = pending->second.ackTimeoutMs;
+            if (pending->second.requestMessage.usesExclusiveAck()) {
+              // An unavailable peer stays silent. Leave half the offer lifetime
+              // for planning and delivery of Selection even with partial coverage.
+              constexpr auto window = std::chrono::duration_cast<std::chrono::milliseconds>(
+                detail::ExclusiveAck::MAX_WAIT) / 2;
+              ackTimeoutMs = std::min(ackTimeoutMs, static_cast<int>(window.count()));
+            }
             const auto isCurrent = watchInvocation(m_pendingCalls, requestId);
             const auto expire = [this, requestId, isCurrent] {
               if (isCurrent()) {
@@ -11863,6 +11872,43 @@ namespace ndn_service_framework
             std::move(onStreamComplete), std::move(onStreamError), {});
     }
 
+    bool
+    ServiceUser::cancelAndDrainOffers(const RequestId& requestId, std::function<void()> settled)
+    {
+      const auto pending = m_pendingCalls.find(requestId);
+      if (pending == m_pendingCalls.end() || !pending->second.isCollaboration) {
+        return false;
+      }
+      auto& call = pending->second;
+      if (!call.requestMessage.usesExclusiveAck() || call.collaborationPlanCommitted ||
+          call.requestAcks.empty()) {
+        CancelCollaboration(requestId);
+        return false;
+      }
+
+      // A short-lived requester can exit between SVS announcement and peer fetch.
+      // Keep the Face serving the original decisions during cancellation only.
+      auto finish = std::make_shared<std::function<void()>>(std::move(settled));
+      auto remaining = std::make_shared<size_t>(call.requestAcks.size());
+      auto confirm = [finish, remaining] {
+        if (*finish && --*remaining == 0) {
+          std::exchange(*finish, {})();
+        }
+      };
+      for (const auto& ack : call.requestAcks) {
+        releaseOffer(call, requestId, ack.providerName, ack.message.getProviderToken(), confirm);
+      }
+      CancelCollaboration(requestId);
+      m_scheduler.schedule(ndn::time::milliseconds(1500), [finish, remaining, requestId] {
+        if (*finish) {
+          NDN_LOG_WARN("Unconfirmed offer releases requestId=" << requestId
+                       << " count=" << *remaining);
+          std::exchange(*finish, {})();
+        }
+      });
+      return true;
+    }
+
     bool ServiceUser::CancelCollaboration(const RequestId& requestId)
     {
         return CancelCollaboration(requestId, {});
@@ -12010,6 +12056,7 @@ namespace ndn_service_framework
         call.collaborationCommittedParticipants = selected;
         call.collaborationCommittedPlanDigest = commitDigest;
         call.collaborationPlanCommitted = true;
+        releaseUnselected(call);
         NDN_LOG_TRACE("[NDNSF_TRACE] role=user event=COLLAB_PLAN_COMMITTED"
                   << " timestamp_us=" << nowMicroseconds()
                   << " requestId=" << requestId.toUri()
@@ -12322,18 +12369,49 @@ namespace ndn_service_framework
             removeName(call.largeResponseReferenceProvidersInFlight, provider);
             handleDecryptedResponse(id, provider, resolved, true);
         };
-        const auto fail = [finish](const auto&...) { finish(nullptr, "result unavailable"); };
         const auto lifetime = ndn::time::milliseconds(std::min<uint64_t>(4000, remaining));
-        ndn::Interest interest(binding.inputDataName);
-        interest.setCanBePrefix(false).setMustBeFresh(true).setInterestLifetime(lifetime);
-        owner->deadline = m_scheduler.schedule(lifetime, [fail] { fail(); });
-        owner->exact = m_face.expressInterest(interest,
-            [weak, verifier = validator, finish, fail](const ndn::Interest&, const ndn::Data& packet) {
-                if (weak.expired())
-                    return;
-                verifier->validate(packet,
-                    [finish, verifier](const ndn::Data& data) { finish(&data, {}); }, fail);
-            }, fail, fail);
+        owner->fetchDeadline = std::chrono::steady_clock::now() +
+                               std::chrono::milliseconds(lifetime.count());
+        const auto fail = [finish, id](const char* reason) {
+            NDN_LOG_WARN("NDNSF_RESULT_FETCH_FAILED requestId=" << id << " reason=" << reason);
+            finish(nullptr, "result unavailable");
+        };
+        owner->deadline = m_scheduler.schedule(lifetime, [fail] { fail("deadline"); });
+        // Retry only a missing immutable result or index. Keep a single pending
+        // Interest and the original deadline, including time spent in validation.
+        const auto send = [this, weak, verifier = validator, finish, fail, name = binding.inputDataName]
+            (const auto& again, unsigned attempt) -> void {
+            const auto active = weak.lock();
+            if (!active || active->terminal)
+                return;
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(
+                active->fetchDeadline - std::chrono::steady_clock::now());
+            if (left.count() <= 0)
+                return fail("deadline");
+            const bool last = attempt == 2;
+            const auto wait = last ? left : std::min(left, std::chrono::milliseconds(500 << attempt));
+            ndn::Interest interest(name);
+            interest.setCanBePrefix(false).setMustBeFresh(true)
+                    .setInterestLifetime(ndn::time::milliseconds(wait.count()));
+            active->exact = m_face.expressInterest(interest,
+                [weak, verifier, finish, fail](const ndn::Interest&, const ndn::Data& packet) {
+                    const auto current = weak.lock();
+                    if (!current || current->terminal)
+                        return;
+                    verifier->validate(packet,
+                        [finish, verifier](const ndn::Data& data) { finish(&data, {}); },
+                        [fail](const auto&, const auto&) { fail("validation"); });
+                },
+                [fail](const auto&, const auto&) { fail("nack"); },
+                [again, attempt, last, fail](const ndn::Interest& expired) {
+                    if (last)
+                        return fail("timeout");
+                    NDN_LOG_DEBUG("NDNSF_RESULT_RETRY name=" << expired.getName()
+                                  << " attempt=" << attempt + 2);
+                    again(again, attempt + 1);
+                });
+        };
+        send(send, 0);
         return true;
     }
 
@@ -13466,8 +13544,9 @@ namespace ndn_service_framework
 
             // Controller permission allows use of a provider, but does not
             // override the caller's explicit candidate set for this request.
-            if (!pendingCall->second.providers.empty() &&
-                !containsName(pendingCall->second.providers, parsedV2->providerName)) {
+            const bool outsideSet = !call.providers.empty() &&
+                !containsName(call.providers, parsedV2->providerName);
+            if (outsideSet && !call.requestMessage.usesExclusiveAck()) {
                 // An authorized but unselected reader still receives this
                 // solicitation. Learn only authenticated, current, request-bound
                 // capabilities; it remains excluded from selection below.
@@ -13604,6 +13683,17 @@ namespace ndn_service_framework
                 return false;
             }
 
+            if (call.requestMessage.usesExclusiveAck() &&
+                (outsideSet || !inWindow || call.collaborationAcksClosed)) {
+              if (!call.providerTokens.count(parsedV2->providerName.toUri())) {
+                releaseOffer(call, parsedV2->requestId, parsedV2->providerName,
+                             ackMessage.getProviderToken());
+              }
+              if (completeAckDecrypt()) {
+                handleAckCollectionTimeout(parsedV2->requestId, false);
+              }
+              return true;
+            }
             rememberBasicProfileReader(parsedV2->providerName, parsedV2->serviceName,
                                        ackMessage, authenticationEvidence);
             const bool collectResponseRetryCandidate =
@@ -14221,6 +14311,83 @@ namespace ndn_service_framework
                   << " reason="
                   << (validationError.empty() ? "-" : validationError));
         return valid;
+    }
+
+    void
+    ServiceUser::releaseUnselected(PendingCall& call)
+    {
+      if (!call.requestMessage.usesExclusiveAck()) {
+        return;
+      }
+      for (const auto& ack : call.requestAcks) {
+        const auto& selected = call.collaborationCommittedParticipants;
+        if (std::none_of(selected.begin(), selected.end(), [&] (const auto& participant) {
+              return participant.provider == ack.providerName;
+            })) {
+          releaseOffer(call, ack.requestId, ack.providerName, ack.message.getProviderToken());
+        }
+      }
+    }
+
+    void
+    ServiceUser::releaseOffer(PendingCall& call, const ndn::Name& requestId,
+                              const ndn::Name& provider, const std::string& token,
+                              std::function<void()> confirmed)
+    {
+      if (token.empty() || !call.releasedOffers.insert(provider).second) {
+        return;
+      }
+      // A release carries only the authenticated offer challenge. Do not enroll this
+      // Provider in assignment, stream, response or publication completion tracking.
+      try {
+        const auto& request = call.requestMessage;
+        const auto name = makeServiceSelectionNameV2(identity, provider, call.serviceName, requestId);
+        ServiceSelectionMessage release;
+        release.setRequestIDs({requestId.toUri(ndn::name::UriFormat::CANONICAL)});
+        release.setProviderToken(token);
+        release.setPolicyEpoch(request.getPolicyEpoch());
+        release.setControllerVersion(request.getControllerVersion());
+        release.setNotSelected();
+        const auto wire = release.wireEncodeV3();
+        if (call.controlStatistics) {
+          call.controlStatistics->record(ControlByteKind::SELECTION_PREPARED, wire.size());
+        }
+        // Start before cancellation can erase the call. Only this immutable, non-executable
+        // decision may finish afterwards, under a bounded deadline and the same authority.
+        const auto digest = confirmed ? computeSelectionDigest(release, true) : std::string{};
+        const auto wait = std::chrono::duration_cast<std::chrono::microseconds>(
+          detail::ExclusiveAck::MAX_WAIT);
+        publishHybridEncodedMessage(name, ndn::Buffer(wire.begin(), wire.end()),
+          [this, name, requestId, provider, service = call.serviceName, digest, confirmed]
+          (bool ok, const std::string& error) {
+            if (!ok) {
+              NDN_LOG_WARN("NOT_SELECTED publication failed " << name << ": " << error);
+              return;
+            }
+            if (!confirmed) return;
+            // Allow the SVS fetch to reach the Provider before querying its signed
+            // status. Missing or mismatched replies do not count as confirmation.
+            m_scheduler.schedule(ndn::time::milliseconds(100),
+              [this, requestId, provider, service, digest, confirmed] {
+                try {
+                  QuerySelectionStatus(provider, service, digest,
+                    [requestId, confirmed] (const SelectionExecutionStatus& status) {
+                      if (status.requestId == requestId &&
+                          status.state == SelectionExecutionState::Cancelled &&
+                          status.message == "NOT_SELECTED") {
+                        confirmed();
+                      }
+                    }, {}, 500);
+                }
+                catch (const std::exception& error) {
+                  NDN_LOG_WARN("Offer status query failed: " << error.what());
+                }
+              });
+          }, {}, request.getControllerVersion(), nowMicroseconds() + wait.count());
+      }
+      catch (const std::exception& e) {
+        NDN_LOG_WARN("NOT_SELECTED preparation failed " << provider << ": " << e.what());
+      }
     }
 
     bool ServiceUser::usesR1ReservationSelection(const PendingCall& pendingCall) const
@@ -15242,6 +15409,7 @@ namespace ndn_service_framework
                     encodeOpaqueAssignmentSet(assignments);
             }
             pendingCall.collaborationCommittedParticipants = std::move(selectedParticipants);
+            releaseUnselected(pendingCall);
         }
         else if (pendingCall.ackCandidatesHandler) {
 
@@ -16219,15 +16387,19 @@ namespace ndn_service_framework
                   !containsName(pendingCall->second.providers, ackV2->providerName)) ||
                  (!mayCollectResponseRetryCandidate &&
                   (pendingCall->second.providerSelected || !pendingCall->second.selectedProvider.empty())));
-            const auto readerObservation = readerOnly && !subscription.data.empty() ?
+            // Verify late and out-of-set offers for release only. They cannot extend
+            // the decision window or participate in the assignment.
+            const bool exclusive = pendingCall != m_pendingCalls.end() &&
+                pendingCall->second.requestMessage.usesExclusiveAck();
+            const auto readerObservation = readerOnly && !exclusive && !subscription.data.empty() ?
                 beginBasicReaderObservation(ackV2->requestId, ackV2->providerName) : 0;
-            if (readerOnly && readerObservation == 0) return;
+            if (readerOnly && !exclusive && readerObservation == 0) return;
             if (readerObservation == 0 && (pendingCall == m_pendingCalls.end() ||
                 pendingCall->second.hasResponse ||
                 pendingCall->second.timedOut ||
                 ((pendingCall->second.providerSelected ||
                   !pendingCall->second.selectedProvider.empty()) &&
-                 !mayCollectResponseRetryCandidate))) {
+                 !exclusive && !mayCollectResponseRetryCandidate))) {
                 traceSpec192StatusAck(ackV2->serviceName,
                                      "ack-rejected-before-decryption");
                 if (pendingCall == m_pendingCalls.end()) {
@@ -16262,7 +16434,7 @@ namespace ndn_service_framework
 
             // An explicit candidate set cannot admit this named Provider.
             // Retain the authenticated post-decode check for requested names.
-            if (readerObservation == 0 && !pendingCall->second.providers.empty() &&
+            if (!exclusive && readerObservation == 0 && !pendingCall->second.providers.empty() &&
                 !containsName(pendingCall->second.providers, ackV2->providerName)) {
                 traceSpec192StatusAck(ackV2->serviceName,
                                      "ack-unrequested-provider-skipped-pre-decrypt");
@@ -16272,11 +16444,14 @@ namespace ndn_service_framework
             if (!readerObservation) {
                 auto& call = pendingCall->second;
                 const bool collect = shouldTrackAckDecrypt(call);
-                const bool late = collect && (call.ackWindowExpired ||
-                    (call.ackWindowDeadlineUs && ackReceiveUs >= call.ackWindowDeadlineUs));
+                const bool late = (exclusive && (readerOnly || call.collaborationAcksClosed)) ||
+                    (collect && (call.ackWindowExpired ||
+                     (call.ackWindowDeadlineUs && ackReceiveUs >= call.ackWindowDeadlineUs)));
                 if (call.targetedMode || (call.requestDeadlineUs && ackReceiveUs >= call.requestDeadlineUs) ||
-                    (late && (!call.builtInRandom || call.lateRandomAck || !call.requestAcks.empty())) ||
-                    call.ackArrivals.size() + call.requestAcks.size() >= 4096 ||
+                    (late && !exclusive &&
+                     (!call.builtInRandom || call.lateRandomAck || !call.requestAcks.empty())) ||
+                    call.releasedOffers.count(*actor) ||
+                    call.ackArrivals.size() + call.requestAcks.size() + call.releasedOffers.size() >= 4096 ||
                     std::any_of(call.requestAcks.begin(), call.requestAcks.end(),
                         [&](const auto& ack) { return ack.providerName == *actor; }) ||
                     !call.ackArrivals.emplace(*actor, PendingCall::AckArrival{
@@ -18360,7 +18535,8 @@ void ServiceUser::finishRequestAckOnEventLoop(
                                                   ndn::Buffer plaintext,
                                                   std::function<void(bool, const std::string&)> onPublished,
                                                   std::string expectedSelectionContext,
-                                                  std::optional<ControllerVersion> expectedControllerVersion)
+                                                  std::optional<ControllerVersion> expectedControllerVersion,
+                                                  uint64_t releaseUntilUs)
     {
         ndn::Name senderPrefix = identity;
         const auto context = resolvePendingPublicationContext(messageName);
@@ -18500,7 +18676,7 @@ void ServiceUser::finishRequestAckOnEventLoop(
         const bool inlineCrypto = plaintext.size() <= HybridMessageCrypto::INLINE_CRYPTO_MAX_BYTES;
         auto encryptAndPost = [this, messageName, requestId, serviceName, messageType,
                                pin = m_hybridMessageCrypto.pinPublication(key.keyId), onPublished,
-                               selectionProvider, expectedSelectionContext, expectedControllerVersion,
+                               selectionProvider, expectedSelectionContext, expectedControllerVersion, releaseUntilUs,
                                wrappingVersion,
                                keyId = key.keyId, epochId = key.epochId,
                                keyBytes = key.key, ad = std::move(ad),
@@ -18531,14 +18707,20 @@ void ServiceUser::finishRequestAckOnEventLoop(
             std::weak_ptr<std::function<void()>> weakPublish = publish;
             *publish =
                 [this, messageName, requestId, serviceName, messageType, onPublished,
-                 selectionProvider, expectedSelectionContext, expectedControllerVersion,
+                 selectionProvider, expectedSelectionContext, expectedControllerVersion, releaseUntilUs,
                  wrappingVersion,
                  pin, keyId, epochId, aesStartUs, aesEndUs, wrappedKeyAttached,
                  queuedAtUs = timelineSteadyMicroseconds(),
                  ciphertextBytes, error = std::move(error),
                  buffer = std::move(buffer), weakPublish, cryptoReported = false]() mutable {
                 const auto eventLoopLagUs = timelineSteadyMicroseconds() - queuedAtUs;
-                if (messageType == "REQUEST" || messageType == "SELECTION") {
+                if (releaseUntilUs != 0) {
+                    if (nowMicroseconds() >= releaseUntilUs) {
+                        if (onPublished) onPublished(false, "release expired");
+                        return;
+                    }
+                }
+                else if (messageType == "REQUEST" || messageType == "SELECTION") {
                     const auto owner = m_pendingCalls.find(requestId);
                     if (owner == m_pendingCalls.end() || owner->second.timedOut ||
                         owner->second.serviceName != serviceName ||
@@ -18597,7 +18779,8 @@ void ServiceUser::finishRequestAckOnEventLoop(
                         if (!hasUserPermissionForProvider(selectionProvider, serviceName) ||
                             !authorizeControllerTransition(serviceName, ProtectedTransition::SELECTION) ||
                             getControllerVersion(serviceName) != expectedControllerVersion ||
-                            selectionRetryContext(requestId, selectionProvider) != expectedSelectionContext) {
+                            (!releaseUntilUs &&
+                             selectionRetryContext(requestId, selectionProvider) != expectedSelectionContext)) {
                             rejection = "Selection authorization or preparation context changed";
                         }
                     }
@@ -18673,7 +18856,7 @@ void ServiceUser::finishRequestAckOnEventLoop(
                     return;
                 }
                 std::vector<ndn::Data> originals;
-                if (messageType == "SELECTION") {
+                if (messageType == "SELECTION" && !releaseUntilUs) {
                     const auto pending = m_pendingCalls.find(requestId);
                     const auto selected = parseServiceSelectionNameV2(messageName, identity, serviceName);
                     if (pending != m_pendingCalls.end() && selected) {

@@ -1159,6 +1159,9 @@ def build(bld):
                 'ndnsf-di-adapter-' + adapter + '-objects',
                 bld.path.ant_glob('NDNSF-DistributedInference/cpp/adapters/' + adapter + '/*.cpp',
                                   excl=['**/gguf-cpu-*.cpp'])))
+        # Folder runners launch external engines. Only in-process expert stages need GGML.
+        di_source_groups.append(('ndnsf-di-gguf-stage-runner-objects', [
+            'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage-runner.cpp']))
         # Instrumenting DI has to include its objects, not only the executable that links them:
         # a test binary built with -fsanitize adds no checks to code already compiled into a
         # shared library, so a defect inside the worker or the codec would stay invisible.
@@ -1171,7 +1174,7 @@ def build(bld):
             includes=['.', 'ndn-service-framework',
                       'NDNSF-DistributedInference/cpp/adapters/onnx'],
             defines=['NDNSF_DI_HAVE_GGUF_CPU_STAGE']
-            if name == 'ndnsf-di-core-objects' and bld.env.HAVE_GGML_CPU_EXPERT else [],
+            if name == 'ndnsf-di-gguf-stage-runner-objects' and bld.env.HAVE_GGML_CPU_EXPERT else [],
             cxxflags=['-fPIC'] + di_sanitize_cxxflags) for name, sources in di_source_groups]
         di_object_use = ' '.join(name for name, _ in di_source_groups)
         if bld.env.HAVE_GGML_CPU_EXPERT:
@@ -1183,7 +1186,6 @@ def build(bld):
                         'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-indexer.cpp',
                         'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-kv-compressor.cpp',
                         'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage.cpp',
-                        'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage-runner.cpp',
                         'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-swa.cpp'],
                 includes=['.', 'ndn-service-framework'],
                 use=di_compile_use + ' GGML_CPU_EXPERT',
@@ -1317,6 +1319,7 @@ def build(bld):
                     'NDNSF-DistributedInference/cpp/ndnsf-di/NativeInferenceClient.hpp',
                     'NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp',
                     'NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp',
+                    'NDNSF-DistributedInference/cpp/ndnsf-di/NativeJointSplitPlacementCoordinator.hpp',
                     'NDNSF-DistributedInference/cpp/ndnsf-di/ModelPreparationCache.hpp',
                     'NDNSF-DistributedInference/cpp/ndnsf-di/ProviderArtifactCache.hpp',
                     'NDNSF-DistributedInference/cpp/ndnsf-di/PreparedModelPackage.hpp',

@@ -20,6 +20,31 @@ SPEC.loader.exec_module(prepare)
 
 
 class NativePreparationBoundaryTest(unittest.TestCase):
+    def test_slurm_image_scan_has_a_separate_bounded_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ledger = root / "ledger.json"
+            ledger.write_bytes(b'{"schema":1,"files":{}}')
+            placement = {"platform": {"sif": "/project/model.sif", "build_record": "record",
+                                      "sif_sha256": "sha256:" + "a" * 64},
+                         "release": {"prefix": "/opt/native", "manifest": str(ledger)}}
+            with patch.object(prepare, "PREPARATION_RESOURCES", ()), \
+                    patch.object(prepare, "slurm_image_command", return_value=["read-ledger"]), \
+                    patch.object(prepare, "run") as run:
+                for options, bounds in [({}, [600, 60]), ({"seconds": 17}, [17, 17])]:
+                    run.reset_mock()
+                    run.side_effect = ["", ledger.read_bytes()]
+                    result = prepare.check_slurm_image_inputs(
+                        placement, root, {"TMPDIR": tmp}, **options)
+                    self.assertEqual(result, ledger)
+                    self.assertEqual([c.kwargs["seconds"] for c in run.call_args_list], bounds)
+                    self.assertIn(placement["platform"]["sif_sha256"], run.call_args_list[0].args[0])
+                run.reset_mock()
+                run.side_effect = ValueError("SIF mismatch")
+                with self.assertRaisesRegex(ValueError, "SIF mismatch"):
+                    prepare.check_slurm_image_inputs(placement, root, {"TMPDIR": tmp})
+                self.assertEqual(run.call_count, 1)
+
     def test_builtin_layouts_resolve_recipe_from_the_loaded_profile(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -93,6 +118,30 @@ class NativePreparationBoundaryTest(unittest.TestCase):
             dict(service='/infer', artifact_service='/grant'),
             {'provider': ['umt5-single']})
         self.assertEqual(policy, other)
+
+    def test_repo_probe_is_available_to_all_without_granting_other_services(self):
+        identities = dict(controller='/controller', authority='/authority', requester='/user',
+                          repo='/repository', provider='/worker')
+        network = dict(service='/infer', artifact_service='/grant', repo_service='/store')
+        policy = prepare.policy_text(identities, network, {'provider': ['one']})
+        repo = policy.split('provider-policy { for /repository allow { ', 1)[1].split(' } }', 1)[0]
+        self.assertIn('/NDNSF/Network/Probe/v1', repo.splitlines())
+        self.assertNotIn('/infer', repo)
+        self.assertIn('/store/PROBE', repo.splitlines())
+        for identity in identities.values():
+            marker = 'user-policy { for ' + identity + ' allow { '
+            self.assertEqual(policy.count(marker), 1)
+            grants = policy.split(marker, 1)[1].split(' } }', 1)[0].splitlines()
+            self.assertEqual(grants.count('/store/PROBE'), 1)
+            if identity not in ('/user', '/worker'):
+                self.assertEqual(grants, ['/store/PROBE'])
+            if identity != '/user':
+                self.assertNotIn('/NDNSF/Network/Probe/v1', grants)
+                self.assertNotIn('/infer', grants)
+        del identities['repo']
+        local = prepare.policy_text(identities, network, {'provider': ['one']})
+        self.assertNotIn('/repository', local)
+        self.assertNotIn('/store/PROBE', local)
 
     def test_explicit_profile_binds_portable_inputs_and_native_roles(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1253,9 +1302,10 @@ class SourceCacheRepoOmissionTest(unittest.TestCase):
             splitter = config["requester"]["catalog"]["splitter"]
             self.assertEqual(splitter["tensor_rank_weights_by_role"],
                              {base: [3, 3, 2]})
+            # Two-layer fixture, including overlap during a TP rank switch.
             self.assertEqual([actor["parameters"]["runner-cache-entries"]
                               for actor in config["actors"] if actor["kind"] == "provider"],
-                             [10, 10, 10])
+                             [16, 16, 16])
             provider_roles = sorted(
                 role for actor in config["actors"] if actor["kind"] == "provider"
                 for role in actor["parameters"]["roles"].split(","))

@@ -317,7 +317,8 @@ def freeze_profiles(args):
     import shutil
     import subprocess
     from model_assets import read_json, sealed_manifest, verify_file
-    from qwen_catalog_layout import declared_qwen_layout_roles, planning_graph_digest
+    from qwen_catalog_layout import (declared_qwen_layout_roles, hybrid_state_bytes_by_layer,
+                                     planning_graph_digest)
 
     def write(path, obj):
         with path.open("x") as f:
@@ -402,14 +403,7 @@ def freeze_profiles(args):
     catalog["recipe"].update(max_assembled_bytes=assembled, max_source_bytes=budget,
                              artifact_profile_digest=digest([receipt["exporter"], model["content_digest"]]))
     split = catalog["splitter"]
-    # FP32 state for one sequence, including fixed recurrent and convolution state.
-    linear = config["layer_types"].count("linear_attention")
-    keys = config["linear_num_key_heads"] * config["linear_key_head_dim"]
-    values = config["linear_num_value_heads"] * config["linear_value_head_dim"]
-    history = (2 * keys + values) * (config["linear_conv_kernel_dim"] - 1)
-    recurrent = values * config["linear_key_head_dim"]
-    kv = 2 * config["num_key_value_heads"] * config["head_dim"] * (len(prompt) + args.new_tokens)
-    state_bytes = 4 * (linear * (history + recurrent) + (layers - linear) * kv)
+    state_bytes = sum(hybrid_state_bytes_by_layer(config, len(prompt) + args.new_tokens))
     split["resources_by_role"][role].update(weight_bytes=budget, kv_bytes=state_bytes)
     split.update(layer_ranges=[[0, layers]], weight_bytes_by_role={role: budget},
                  artifact_digests_by_role={role: digest([model["content_digest"], layers])})

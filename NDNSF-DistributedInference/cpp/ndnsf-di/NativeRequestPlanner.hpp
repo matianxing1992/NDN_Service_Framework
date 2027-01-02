@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeAuthenticatedGrantClient.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeJointSplitPlacementCoordinator.hpp"
 #include "ndn-service-framework/ServiceUser.hpp"
 #include <cstdint>
 #include <map>
@@ -17,6 +18,8 @@ class KeyChain;
 
 namespace ndnsf::di {
 
+class NativeFeasibleSampler;
+
 struct NativeConversationTurn;
 struct NativeKvOwnerKeyOperations;
 class NativeConversationCoordinator;
@@ -26,6 +29,11 @@ struct NativeTrainingRequestBinding;
 
 namespace detail {
 struct ConflictAdmissionConfig;
+
+/** Bind the advertised CUDA backend and a single matching memory observation. */
+bool
+bindJointCudaDevice(NativeJointProviderProfile& profile, const NativeObservedProviderOfferV3& offer,
+                    const std::string& backend);
 
 /** Merge compatible partial edges after the Planner has admitted all participating offers. */
 void
@@ -52,7 +60,8 @@ struct NativeRequestRuntime
   std::shared_ptr<const NativePlacementCalibration> placementCalibration;
   NativePlacementAdvisorMode advisor = NativePlacementAdvisorMode::Off;
   std::shared_ptr<NativePlacementAdviceState> advice;
-  enum class ProbeRefresh { Off, Periodic, ShortPeriod };
+  std::shared_ptr<NativeFeasibleSampler> sampling;
+  enum class ProbeRefresh { Off, Periodic, ShortPeriod, PairedShort };
   ProbeRefresh probeRefresh = ProbeRefresh::Off;
   std::shared_ptr<const NativeAuthenticatedGrantClient> grants;
   std::shared_ptr<const detail::ConflictAdmissionConfig> conflictAdmission;
@@ -62,6 +71,16 @@ struct NativeRequestRuntime
     const NativeRequestControl&)> queryChatCacheHint;
   std::shared_ptr<const NativeCanonicalPreparationCatalog> catalog;
   std::shared_ptr<const NativePreparedPlanningCache> planningCache;
+  /** Multi-turn workload hint; amortizes preparation cost only, never queue wait. */
+  std::uint64_t expectedTurns = 1;
+  /** True when the catalog opted into adaptive split/placement. Legacy paths
+   * leave this false and never invoke the dynamic materializer. */
+  bool adaptiveSplitter = false;
+  /** Catalog-injected model-agnostic materializer for coordinator layouts. */
+  DynamicLayoutMaterializer dynamicLayoutMaterializer;
+  /** Catalog-owned whole-model layer resource profile used by the joint
+   * coordinator. totalLayers == 0 means no adaptive profile was declared. */
+  NativeJointLayerResourceProfile jointLayerProfile;
   std::shared_ptr<const NativeKvOwnerKeyOperations> kvOwnerKeys;
   std::weak_ptr<NativeConversationCoordinator> conversationOwner;
   NativeStateTensorMapping stateMapping;
@@ -89,6 +108,7 @@ struct NativeRequestRuntime
     const NativeRequestControl&)> automaticShapeSeedFactory;
   /** Trusted publication receipt for residency only. Prepared roles retain package identity. */
   std::string residencyManifestDigest;
+  std::shared_ptr<const NativeStoredModelAcquisition> storedAcquisition;
   /** Operator-owned training request binding. When set, the bound request must
    * carry exactly this binding and be planned by the training replica strategy. */
   std::shared_ptr<const NativeTrainingRequestBinding> training;
@@ -96,6 +116,16 @@ struct NativeRequestRuntime
    * Required by a training request; ordinary inference ignores both fields. */
   std::string trainingSealerCertificateName;
   ndn::security::KeyChain* trainingSealerKeyChain = nullptr;
+
+  /** Ask for residency of the last successful cut without changing the sealed catalog. */
+  void includePreviousLayout(const NativePreparedPlanningCandidate& previous);
+
+  const NativePreparedPlanningCache& residencyCandidates() const
+  {
+    return previousLayoutInventory ? *previousLayoutInventory : *planningCache;
+  }
+
+  std::shared_ptr<const NativePreparedPlanningCache> previousLayoutInventory;
 };
 
 std::shared_ptr<const ndn_service_framework::ParticipantSelectionPolicy>
@@ -119,15 +149,32 @@ struct NativeConversationRecoveryExpectationV1
 struct NativePlannedRequest
 {
   NativeSealedPlan sealed;
+  /** Layout identity for a subsequent residency query, never an assignment. */
+  std::shared_ptr<const NativePreparedPlanningCandidate> adaptiveLayout;
   ndn_service_framework::CollaborationPlan corePlan;
   std::string terminalProvider;
   std::map<std::string, std::string> executionLeaseBootByProvider;
+  // Only verified acquisition paths for selected cold roles. Never a lease participant.
+  struct RepoRefresh
+  {
+    std::string observer;
+    std::string source;
+    std::string sourceBoot;
+  };
+  std::vector<RepoRefresh> repoRefresh;
   std::map<std::string, std::uint32_t> onnxCpuThreadsByProvider;
   std::optional<NativeGrantLease> grantLease;
   /** Set on the first pass to suspend planning before artifact publication. */
   std::optional<NativePlacementProbeIntentV1> placementProbeIntent;
   /** Owned admission result for a cache read; never supplied by the strategy. */
   std::shared_ptr<const NativeOfferBindingContext> placementProbeCacheContext;
+  // Sampling only. A follow-up can measure the chosen dependencies, never replan.
+  struct FollowUp
+  {
+    NativePlacementProbeIntentV1 intent;
+    NativeJson evidence;
+  };
+  std::optional<FollowUp> followUp;
   std::chrono::steady_clock::time_point placementDeadline{};
   // Keep source serving pins alive through this operation and replacements.
   std::vector<std::shared_ptr<const NativeFixedRoleSourceV1>> fixedRoleSources;
@@ -147,7 +194,16 @@ struct NativePlacementProbeRoundV1
   std::map<std::string, std::string> intentNonceByObserver;
   std::map<std::string, NativeJson> responseByObserver;
   std::chrono::steady_clock::time_point placementDeadline{};
+  std::shared_ptr<const NativePlacementProbeRoundV1> previousRound;
+  /** Counts tensor rounds only. A preceding acquisition sample has index zero. */
+  std::uint32_t roundCount = 1;
+  /** Source epochs from independent authenticated grants, never observer assertions. */
+  std::map<std::string, std::string> repoBootByObserver;
 };
+
+/** Request bounded path samples only for admitted, acquirable cache misses. */
+NativePlacementProbeIntentV1
+nativeRepoProbeIntentV1(const NativeOfferBindingContext& context);
 
 /** Select only fully admitted observers with estimator-confirmed unstable trains.
  * A caller may remeasure each selected observer once using a fresh scope;
@@ -164,6 +220,23 @@ struct NativePlacementObservationSnapshotV4
   std::uint64_t capturedAtMs = 0;
   std::uint64_t expiresAtMs = 0;
 };
+
+/** C4: append one dynamically materialized candidate to the frozen V4
+ * snapshot's `prepared_role_graph` without touching `candidate_artifacts`,
+ * `candidate_artifact_set_digest`, `provider_offers` or
+ * `eligible_link_observations`. The caller's `context.preparedPlanningTemplate`
+ * is cleared so the snapshot digest is recomputed from the extended graph, and
+ * `snapshot.digest` is refreshed. The caller updates
+ * `context.placementObservationSnapshotDigest` from the returned digest. */
+void extendObservationSnapshotPreparedRoleGraph(
+  NativePlacementObservationSnapshotV4& snapshot,
+  NativeOfferBindingContext& context,
+  const NativeSplitCandidate& candidate,
+  const std::vector<NativeSelectionRoleV3>& roles,
+  const NativeGraphSnapshot* modelGraph = nullptr,
+  const NativeJson* requestTransferProfile = nullptr,
+  const NativeEncodedRequest* initialRequest = nullptr,
+  const std::string& tokenInputName = {});
 
 /** Complete source-bound bundle payload estimate for one exact initial input.
  * Missing/foreign members, static dimension conflicts and overflow stay unknown.
@@ -249,7 +322,8 @@ NativePlacementObservationSnapshotV4 buildNativePlacementObservationSnapshotV4(
   std::uint64_t nowMs,
   const NativeGraphSnapshot* modelGraph = nullptr,
   const NativeJson* requestTransferProfile = nullptr,
-  const NativeEncodedRequest* initialRequest = nullptr);
+  const NativeEncodedRequest* initialRequest = nullptr,
+  const std::string& tokenInputName = {});
 
 /** Select the optional V4 observation profile atomically from one complete
  * authenticated ACK roster. Any missing, duplicate, stale, or invalid offer
@@ -290,7 +364,8 @@ trySelectNativePlacementObservationSnapshotV4(
   std::size_t maxCandidates, std::uint64_t nowMs,
   const NativeGraphSnapshot* modelGraph, std::string* unavailableReason,
   const NativeJson* requestTransferProfile, NativeOfferDecodeCache* decodeCache,
-  const NativeEncodedRequest* initialRequest = nullptr);
+  const NativeEncodedRequest* initialRequest = nullptr,
+  const std::string& tokenInputName = {});
 
 NativePlannedRequest planNativeRequestCooperative(
   const NativeRequestRuntime& runtime, const NativeRequestOptions& options,

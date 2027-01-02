@@ -6028,6 +6028,70 @@ BOOST_AUTO_TEST_CASE(QwenStatefulEntryKeepsItsCertifiedCausalInputPair)
   BOOST_CHECK_THROW(factory.create(parent), std::invalid_argument);
 }
 
+BOOST_AUTO_TEST_CASE(QwenTpChildSpecPropagatesParentResidencyIdentity)
+{
+  NativeProviderResidencyIdentityV4 identity{
+    nativePlanningDigest("tp-artifact"),
+    nativePlanningDigest("tp-manifest"),
+    nativePlanningDigest("tp-graph"),
+    "/LLM/Pipeline/Stage/0/Tensor/Rank/0",
+    0U,
+    "onnxruntime-cpu",
+    "plaintext-v1",
+    {}};
+  BOOST_REQUIRE(identity.isValid());
+
+  NativeModelRunnerSpec parent;
+  parent.role = identity.role;
+  parent.kind = "onnx";
+  parent.backend = qwen::QWEN_TENSOR_RUNNER_BACKEND;
+  parent.residencyIdentity = identity;
+  parent.metadata = {{"tensorParallelEntryRoot", "/entries"}};
+
+  qwen::QwenTpEntryContract entry;
+  entry.entryId = "S0R0/INIT/0";
+  entry.unitId = parent.role;
+  entry.kind = "INIT";
+  entry.relativeGraphPath = "init.onnx";
+  entry.graphDigest = nativePlanningDigest("tp-init-fixture");
+  entry.inputNames = {"input_ids"};
+  entry.inputSlotByGraphName = {{"input_ids", "input_ids"}};
+  entry.outputNames = {"hidden"};
+  entry.outputSlotByGraphName = {{"hidden", "hidden"}};
+  parent.metadata["tensorParallelEntries"] = qwen::qwenTpEntryTableJson({entry});
+
+  NativeModelRunnerSpec observed;
+  RegistryNativeModelRunnerFactory factory;
+  factory.registerBackend("onnxruntime", [&] (const NativeModelRunnerSpec& child) {
+    observed = child;
+    return makeNativeModelRunner([] (const RoleExecutionContext&) {
+      return std::map<std::string, TensorBundle>{};
+    });
+  });
+  qwen::registerQwenTensorBackend(factory);
+  BOOST_REQUIRE(factory.create(parent));
+  BOOST_REQUIRE(observed.residencyIdentity.has_value());
+  BOOST_CHECK_EQUAL(observed.residencyIdentity->artifactDigest, identity.artifactDigest);
+  BOOST_CHECK_EQUAL(observed.residencyIdentity->modelManifestDigest, identity.modelManifestDigest);
+  BOOST_CHECK_EQUAL(observed.residencyIdentity->graphDigest, identity.graphDigest);
+  BOOST_CHECK_EQUAL(observed.residencyIdentity->role, identity.role);
+  BOOST_CHECK_EQUAL(observed.residencyIdentity->rank, identity.rank);
+  BOOST_CHECK_EQUAL(observed.residencyIdentity->backend, identity.backend);
+  BOOST_CHECK_EQUAL(observed.residencyIdentity->protectionEpoch, identity.protectionEpoch);
+  BOOST_CHECK(observed.residencyIdentity->deviceSet.empty());
+
+  OnnxRuntimeSessionCache cache(OnnxRuntimeSessionCache::Config{std::chrono::seconds(60), 4});
+  auto lease = cache.acquire("tp-entry-session", [] {
+    return std::static_pointer_cast<void>(std::make_shared<int>(42));
+  }, std::chrono::steady_clock::time_point::max(), {}, {*observed.residencyIdentity});
+  BOOST_REQUIRE(lease);
+  const auto queried = cache.queryPlacementResidencyV4(
+    {identity.candidateArtifact()}, "boot-a", 1000, 5000);
+  BOOST_CHECK(queried.complete);
+  BOOST_REQUIRE_EQUAL(queried.rows.size(), 1U);
+  BOOST_CHECK_EQUAL(queried.rows.front().at("state").get<std::string>(), "EXACT_LOADED");
+}
+
 BOOST_AUTO_TEST_CASE(QwenEntryBindsCausalInputsFromAdmittedLineage)
 {
   qwen::QwenTpEntryContract entry;
@@ -11770,13 +11834,7 @@ BOOST_AUTO_TEST_CASE(AConversationRestoreFeedsTheSuccessorToTheNextEpoch)
 
 BOOST_AUTO_TEST_CASE(ASecondEpochOfOneUnitReusesTheKvTheFirstEpochProduced)
 {
-  // The one state claim nothing has tested: that the KV a run produces is what the next run
-  // consumes. A unit that recomputed from scratch would pass every token comparison, and one
-  // that dropped a successor would show it only here.
-  //
-  // Two epochs of the same assembled unit, the second given no past tensors at all: if the
-  // worker still produced successors, it must have taken them from the first epoch rather than
-  // requiring them as inputs.
+  // Feed the first attention step's explicit KV outputs into a one-token continuation.
   const std::string modelDir = frozenModelDirectory();
   const std::string source = modelDir + "/canonical-source.onnx";
   const std::string sidecar = modelDir + "/model.onnx_data";
@@ -11844,12 +11902,6 @@ BOOST_AUTO_TEST_CASE(ASecondEpochOfOneUnitReusesTheKvTheFirstEpochProduced)
   // peer produces; keeping them would fail the run on a dependency rather than on state.
   role.inputs.clear();
   role.outputs.clear();
-  for (auto it = role.steps->begin(); it != role.steps->end(); ++it) {
-    if (it->operation != "SUM") continue;
-    // A SUM with no peer contribution reduces a single local value; that is what a degree-one
-    // epoch of this fixture is, and it keeps the run about state rather than about transport.
-    role.steps = std::make_shared<const std::vector<NativeExecutionStepSpec>>(steps);
-  }
 
   const auto makeToken = [] (const std::string& name, std::int64_t value) {
     NamedTensor tensor;
@@ -11903,9 +11955,21 @@ BOOST_AUTO_TEST_CASE(ASecondEpochOfOneUnitReusesTheKvTheFirstEpochProduced)
   // names the runner reads as past state. This is the state handoff: without it the second
   // epoch would either fail on a missing input or compute from an empty history.
   auto secondEpoch = firstEpoch;
+  role.inferenceEpoch = 1;
+  secondEpoch["prompt_positions"] = makeToken("prompt_positions", 1);
+  auto mask = decodeTensorBundle(firstEpoch.at("attention_mask").payload);
+  mask.front().shape = {1, 2};
+  const std::int64_t visible[] = {1, 1};
+  mask.front().payload.resize(sizeof(visible));
+  std::memcpy(mask.front().payload.data(), visible, sizeof(visible));
+  secondEpoch["attention_mask"] = makeEncodedTensorBundle("attention_mask", mask);
   for (auto& item : successors) {
     const auto suffix = item.first.substr(std::strlen("present."));
-    secondEpoch.emplace("past_key_values." + suffix, std::move(item.second));
+    const auto inputName = "past_key_values." + suffix;
+    auto tensors = decodeTensorBundle(item.second.payload);
+    BOOST_REQUIRE_EQUAL(tensors.size(), 1U);
+    tensors.front().name = inputName;
+    secondEpoch.emplace(inputName, makeEncodedTensorBundle(inputName, std::move(tensors)));
   }
   ProviderRoleResult second;
   try {
@@ -11922,18 +11986,6 @@ BOOST_AUTO_TEST_CASE(ASecondEpochOfOneUnitReusesTheKvTheFirstEpochProduced)
   std::size_t secondSuccessors = 0;
   std::int64_t firstSequence = 0;
   std::int64_t secondSequence = 0;
-  const auto sequenceAxis = [] (const TensorBundle& bundle, const std::string& want,
-                                std::int64_t& out) {
-    if (!isEncodedTensorBundle(bundle.payload)) return false;
-    for (const auto& tensor : decodeTensorBundle(bundle.payload)) {
-      if (tensor.name != want) continue;
-      // The export's successor layout is [batch, heads, sequence, dim].
-      if (tensor.shape.size() != 4) return false;
-      out = tensor.shape[2];
-      return true;
-    }
-    return false;
-  };
   // Read the length from the first epoch's own output bundle, not from the re-packed copy: the
   // copy is built for the input side and its shape is not what this assertion is about.
   for (const auto& item : first.outputsByScope) {
@@ -11961,12 +12013,7 @@ BOOST_AUTO_TEST_CASE(ASecondEpochOfOneUnitReusesTheKvTheFirstEpochProduced)
                      << " second successors=" << secondSuccessors
                      << " seq=" << secondSequence);
   BOOST_CHECK_GT(secondSuccessors, 0U);
-  // Reported, not asserted. Making the runner consume a past prefix needs the role to be
-  // declared stateful and the successor renamed to the input side, which is a different
-  // mechanism from the one this fixture exercises -- the worker handing state back. Asserting
-  // the concatenation here would assert that mechanism, not this one.
-  BOOST_TEST_MESSAGE("second epoch read the past: "
-                     << (secondSequence > firstSequence ? "yes" : "no"));
+  BOOST_CHECK_EQUAL(secondSequence, firstSequence + 1);
 
   std::filesystem::remove_all(root, cleanupError);
 }
@@ -12477,18 +12524,12 @@ BOOST_AUTO_TEST_CASE(MetadataDerivationAgreesWithTheGraphDerivation)
   NativeAssemblyControl control{std::chrono::steady_clock::now() +
                                   std::chrono::seconds(600),
                                 [] {}, 985894912ULL, 3392676128ULL};
-  std::string metadata;
-  try {
-    const auto inspection = inspectNativeOnnxSourceGraph(canonical, descriptor, control);
-    BOOST_CHECK(qwen::supportsQwenSharedInitEmbedding(inspection, 28));
-    metadata = inspection.graphMetadataJson;
-  }
-  catch (const std::exception& error) {
-    BOOST_FAIL(std::string("source inspection: ") + error.what());
-  }
+  const auto inspection = inspectNativeOnnxSourceGraph(canonical, descriptor, control);
+  BOOST_CHECK(qwen::supportsQwenSharedInitEmbedding(inspection, 28));
+  const auto& metadata = inspection.graphMetadataJson;
   BOOST_REQUIRE(!metadata.empty());
-
-  const auto fromMetadata = qwen::deriveQwenTpShapeFromGraphMetadata(metadata, 28);
+  const auto fromMetadata = qwen::deriveQwenTpShapeFromGraphMetadata(
+    metadata, 28, inspection.initializerConsumers);
   // Every field the slicing depends on, compared rather than just the totals.
   BOOST_CHECK_EQUAL(fromMetadata.hidden, fromBytes.hidden);
   BOOST_CHECK_EQUAL(fromMetadata.layers, fromBytes.layers);

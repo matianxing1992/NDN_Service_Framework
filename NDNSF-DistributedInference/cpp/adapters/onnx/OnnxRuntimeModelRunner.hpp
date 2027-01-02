@@ -1,6 +1,7 @@
 #ifndef NDNSF_DISTRIBUTED_INFERENCE_ONNX_RUNTIME_MODEL_RUNNER_HPP
 #define NDNSF_DISTRIBUTED_INFERENCE_ONNX_RUNTIME_MODEL_RUNNER_HPP
 
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeModelRunner.hpp"
 
 #include <vector>
@@ -221,6 +222,10 @@ resolveOnnxRuntimeProviderSelection(const NativeModelRunnerSpec& spec,
 class OnnxRuntimeModelRunner final : public NativeModelRunner
 {
 public:
+  /** Execute a local immutable FP32 suite in an isolated, deadline-bound process. */
+  static NativeJson benchmark(const NativeModelRunnerSpec& config,
+                              const std::string& suiteDigest);
+
   explicit OnnxRuntimeModelRunner(NativeModelRunnerSpec spec);
   explicit OnnxRuntimeModelRunner(
     NativeModelRunnerSpec spec,

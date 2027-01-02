@@ -114,6 +114,22 @@ parseFiniteDouble(std::string_view text, double& value)
 
 } // namespace
 
+std::vector<std::string>
+strataChildEnvironment()
+{
+  std::vector<std::string> environment{"STRATA_NO_ARENA_THP=1", "STRATA_PREFILL_CPU_SHARE=0"};
+  // Apptainer --nv supplies the host driver through the process library path.
+  // Keep an explicitly empty device mask empty, and omit unrelated Provider settings.
+  for (const auto* key : {"LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
+                          "CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE",
+                          "CUDA_MPS_PINNED_DEVICE_MEM_LIMIT", "NDNSF_DEPLOYMENT_ACTOR_ID",
+                          "NDNSF_DEPLOYMENT_BOOT_ID", "NDNSF_DEPLOYMENT_CONFIG_SHA256"}) {
+    if (const auto* value = std::getenv(key))
+      environment.emplace_back(std::string(key) + "=" + value);
+  }
+  return environment;
+}
+
 const std::string&
 requireStrataOption(const std::vector<std::string>& args, std::string_view name)
 {

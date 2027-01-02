@@ -114,6 +114,7 @@ makeAdviceTable(const std::vector<const NativeRolePlacementProposalV3*>& choices
     const auto adviceScoreMode = decision.at("score_mode").get<std::string>();
     require(decision.at("status") == "SCORED" &&
             (adviceScoreMode == "request-cost" ||
+             adviceScoreMode == "request-cost-v2" ||
              adviceScoreMode == "preparation-and-network"));
     const auto& assignments = decision.at("selected_assignments");
     require(assignments.size() == proposal.roles.size());

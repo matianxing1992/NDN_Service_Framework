@@ -65,6 +65,7 @@ struct NetworkTelemetrySample
   size_t nackCount = 0;
   std::string peerBootEpoch;
   ndn::Name dataName;
+  ndn::Name fetchRequestId;
 };
 
 struct NetworkTelemetrySnapshot
@@ -101,6 +102,7 @@ struct NetworkTelemetrySnapshot
   bool stale = false;
   std::string peerBootEpoch;
   ndn::Name dataName;
+  ndn::Name fetchRequestId;
 };
 
 struct NetworkTelemetryKey
@@ -132,6 +134,17 @@ public:
 
   std::optional<NetworkTelemetrySnapshot>
   get(const NetworkTelemetryKey& key) const;
+
+  /** Accumulate verified reads in one request, isolated from raw transport.
+   *  payloadBytes and elapsedMs exclude the first segment of the first read. */
+  void recordVerifiedFetch(const ndn::Name& receiver, const ndn::Name& requester,
+                           const ndn::Name& source, const std::string& sourceBoot,
+                           const ndn::Name& requestId, size_t bytes, size_t firstBytes,
+                           double firstMs, double totalMs);
+
+  std::optional<NetworkTelemetrySnapshot>
+  getVerifiedFetch(const ndn::Name& receiver, const ndn::Name& requester,
+                   const ndn::Name& source) const;
 
   void updateAckRtt(const ndn::Name& providerName,
                     const ndn::Name& serviceName,
@@ -208,7 +221,12 @@ public:
     const std::vector<NetworkTelemetryDataEdge>& allowedRttPairs,
     const std::vector<NetworkTelemetryDataEdge>& allowedGoodputEdges,
     std::chrono::steady_clock::time_point expiresAt,
-    std::shared_ptr<std::atomic<bool>> registrationCancelled = {});
+    std::shared_ptr<std::atomic<bool>> registrationCancelled = {},
+    NetworkProbeTrain train = NetworkProbeTrain::WARMED);
+
+  /** Return the original authorized shape for a live scope. */
+  std::optional<NetworkProbeShape>
+  activeProbeShape(const std::string& requestScopeDigest) const;
 
   /** Original authorization expiry, absent when expired or registration closed. */
   std::optional<std::chrono::steady_clock::time_point>
@@ -270,11 +288,13 @@ public:
    * The second value is the original validity bound, never a refreshed TTL.
    */
   std::vector<std::pair<NetworkTelemetrySnapshot, uint64_t>> getCachedActiveProbeSamples(
-    const ndn::Name& observerProvider, const std::vector<ndn::Name>& allowedPeers) const;
+    const ndn::Name& observerProvider, const std::vector<ndn::Name>& allowedPeers,
+    NetworkProbeTrain train = NetworkProbeTrain::WARMED) const;
 
 private:
   friend struct NetworkTelemetryStoreTestAccess;
-  bool isReusableActiveProbeSample(const NetworkTelemetrySnapshot& sample, uint64_t now) const;
+  bool isReusableActiveProbeSample(const NetworkTelemetrySnapshot& sample, uint64_t now,
+                                   NetworkProbeTrain train = NetworkProbeTrain::WARMED) const;
   NetworkTelemetrySnapshot makeSnapshot(const NetworkTelemetryKey& key,
                                         const NetworkTelemetrySample& sample) const;
   void refreshDerivedFields(NetworkTelemetrySnapshot& snapshot) const;
@@ -302,6 +322,7 @@ private:
     std::map<NetworkTelemetryDataEdge, GoodputTrain> receivedGoodputTrains;
     std::chrono::steady_clock::time_point expiresAt;
     std::shared_ptr<std::atomic<bool>> registrationCancelled;
+    NetworkProbeTrain train = NetworkProbeTrain::WARMED;
     bool collectionClosed = false;
   };
 

@@ -9,6 +9,7 @@
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/automatic-onnx-split.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/onnx/native-onnx-source-transform.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/RuntimeTiming.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-catalog.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-catalog.hpp"
@@ -22,6 +23,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-state-role-mapping.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-step-template-json.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-manifest.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/native-source-transform.hpp"
 
 #include <onnx/onnx_pb.h>
 
@@ -30,6 +32,7 @@
 #include <cstring>
 #include <limits>
 #include <locale>
+#include <mutex>
 #include <set>
 #include <string_view>
 
@@ -150,6 +153,206 @@ private:
   NativeSplitCandidate m_candidate;
 };
 
+std::map<std::string, NativeRoleResourceRequirement>
+resourceProfilesFromCatalog(const NativeJson& split, const std::vector<std::string>& roles,
+                            const std::vector<std::string>& allowedBackends);
+
+std::uint64_t
+scaleUp(std::uint64_t value, std::uint64_t num, std::uint64_t den);
+
+NativeRoleResourceRequirement
+ggufStageResources(NativeRoleResourceRequirement resources, std::uint64_t span,
+                   std::uint64_t layers)
+{
+  if (resources.weightBytes)
+    resources.weightBytes = scaleUp(*resources.weightBytes, span, layers);
+  return resources;
+}
+
+/** Adaptive whole-model GGUF folder splitter supporting SINGLE and dynamic PP-2. */
+class AdaptiveGgufFolderSplitStrategy final : public CooperativeModelSplitStrategy
+{
+public:
+  AdaptiveGgufFolderSplitStrategy(NativeJson rootConfig,
+                                  NativeModelDescriptor descriptor,
+                                  NativeSplitCandidate wholeCandidate,
+                                  std::vector<NativeSelectionRoleV3> wholeRoles,
+                                  qwen::QwenLayerResourceProfile profile,
+                                  std::string recipeDigest,
+                                  std::uint64_t totalLayers,
+                                  std::uint64_t maxSourceBytes)
+    : m_rootConfig(std::move(rootConfig))
+    , m_descriptor(std::move(descriptor))
+    , m_wholeCandidate(std::move(wholeCandidate))
+    , m_wholeRoles(std::move(wholeRoles))
+    , m_profile(std::move(profile))
+    , m_recipeDigest(std::move(recipeDigest))
+    , m_totalLayers(totalLayers)
+    , m_maxSourceBytes(maxSourceBytes)
+  {
+    const NativeJson configJson{
+      {"graph_digest", m_wholeCandidate.graphDigest},
+      {"source_digest", m_descriptor.contentDigest},
+      {"recipe_digest", m_recipeDigest},
+      {"profile", m_profile.canonicalJson()}};
+    m_identity = {"native-gguf-folder-adaptive-split", "1",
+                  nativePlanningDigest(nativeCanonicalJson(configJson))};
+    m_wholeCandidate.splitter = m_identity;
+    m_wholeCandidate.candidateDigest = m_wholeCandidate.computedDigest();
+  }
+
+  NativeStrategyIdentity
+  identity() const override
+  {
+    return m_identity;
+  }
+
+  std::vector<NativeSplitCandidate>
+  enumerate(const NativeModelDescriptor& model, const NativeGraphSnapshot& graph,
+            const NativeCandidateBudget& budget, const ExtensionControl& control) const override
+  {
+    control.requireActive();
+    budget.validate();
+    if (model.canonicalJson() != m_wholeCandidate.model.canonicalJson() ||
+        graph.graphDigest != m_wholeCandidate.graphDigest)
+      throw std::invalid_argument("DI_GGUF_PIPELINE_CATALOG_CANDIDATE_MISMATCH");
+    m_wholeCandidate.validate(graph);
+    control.requireActive();
+    return {m_wholeCandidate};
+  }
+
+  std::optional<NativeDynamicLayoutResult>
+  materializeLayout(const NativeJson& layout, const NativeRequestControl& control) const
+  {
+    control.requireActive();
+    if (!layout.is_object() ||
+        layout.value("schema", std::string{}) != "ndnsf-di-joint-layout-v1") {
+      return std::nullopt;
+    }
+    const auto stageLayers = layout.find("stage_layers");
+    const auto degrees = layout.find("tensor_degrees");
+    if (stageLayers == layout.end() || !stageLayers->is_array() ||
+        stageLayers->empty() || stageLayers->size() > 2 ||
+        degrees == layout.end() || !degrees->is_array() ||
+        degrees->size() != stageLayers->size()) {
+      return std::nullopt;
+    }
+    const auto unsignedValue = [] (const NativeJson& value) -> std::optional<std::uint64_t> {
+      if (value.is_number_unsigned()) return value.get<std::uint64_t>();
+      if (value.is_number_integer() && value.get<std::int64_t>() >= 0)
+        return static_cast<std::uint64_t>(value.get<std::int64_t>());
+      return std::nullopt;
+    };
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    std::uint64_t expectedBegin = 0;
+    for (std::size_t i = 0; i < stageLayers->size(); ++i) {
+      const auto& range = stageLayers->at(i);
+      const auto degree = unsignedValue(degrees->at(i));
+      if (!range.is_array() || range.size() != 2 || !degree || *degree != 1)
+        return std::nullopt;
+      const auto begin = unsignedValue(range.at(0));
+      const auto finish = unsignedValue(range.at(1));
+      if (!begin || !finish || *begin != expectedBegin || *finish <= *begin ||
+          *finish > m_totalLayers)
+        return std::nullopt;
+      ranges.emplace_back(*begin, *finish);
+      expectedBegin = *finish;
+    }
+    if (expectedBegin != m_totalLayers)
+      return std::nullopt;
+
+    const auto cacheKey = nativeCanonicalJson(NativeJson{
+      {"stage_layers", *stageLayers}, {"tensor_degrees", *degrees}});
+    {
+      std::lock_guard<std::mutex> lock(m_cacheMutex);
+      const auto found = m_cache.find(cacheKey);
+      if (found != m_cache.end())
+        return found->second;
+    }
+
+    std::optional<NativeDynamicLayoutResult> result;
+    if (ranges.size() == 1) {
+      result = NativeDynamicLayoutResult{m_wholeCandidate, m_wholeRoles};
+    }
+    else {
+      const auto& split = m_rootConfig.at("splitter");
+      const auto baseRole = split.at("roles").at(0).get<std::string>();
+      const auto slash = baseRole.rfind('/');
+      const std::string stage0 = slash == std::string::npos
+        ? baseRole + "/0"
+        : baseRole.substr(0, slash + 1) + "0";
+      const std::string stage1 = slash == std::string::npos
+        ? baseRole + "/1"
+        : baseRole.substr(0, slash + 1) + "1";
+      const std::vector<std::string> stageRoles{stage0, stage1};
+      const auto baseResourceJson = split.at("resources_by_role").at(baseRole);
+      const auto baseResources = resourceProfilesFromCatalog(
+        split, {baseRole}, m_descriptor.adapter.backends).at(baseRole);
+      const std::uint64_t cut = ranges[0].second;
+      NativeJson stageRoot = m_rootConfig;
+      auto& stageSplit = stageRoot.at("splitter");
+      stageSplit.erase("adaptive");
+      stageSplit.erase("layer_resource_profile");
+      stageSplit["roles"] = stageRoles;
+      stageSplit["cuts"] = NativeJson::array({cut});
+      NativeJson resourcesJson = NativeJson::object();
+      std::map<std::string, NativeRoleResourceRequirement> stageResourceMap;
+      for (std::size_t i = 0; i < 2; ++i) {
+        const std::uint64_t span = ranges[i].second - ranges[i].first;
+        auto req = ggufStageResources(baseResources, span, m_totalLayers);
+        auto reqJson = baseResourceJson;
+        if (reqJson.is_object() && reqJson.contains("weight_bytes") &&
+            req.weightBytes && *req.weightBytes > 0)
+          reqJson["weight_bytes"] = *req.weightBytes;
+        resourcesJson[stageRoles[i]] = std::move(reqJson);
+        stageResourceMap.emplace(stageRoles[i], std::move(req));
+      }
+      stageSplit["resources_by_role"] = std::move(resourcesJson);
+      auto& stageRecipe = stageRoot.at("recipe");
+      const auto wholeAbi = stageRecipe.at("backend_abi").get<std::string>();
+      if (wholeAbi == GGUF_FOLDER_WHOLE_ABI)
+        stageRecipe["backend_abi"] = GGUF_FOLDER_RANGE_ABI;
+      else if (wholeAbi == GGUF_STRATA_WHOLE_ABI)
+        stageRecipe["backend_abi"] = GGUF_STRATA_RANGE_ABI;
+      else
+        return std::nullopt;
+      try {
+        const NativeAssemblyControl stageControl{
+          control.deadline, control.cancelled, m_maxSourceBytes, m_maxSourceBytes};
+        auto built = buildNativeGgufFolderCatalog(
+          stageRoot, m_descriptor, std::move(stageResourceMap), stageControl, nullptr);
+        built.candidate.splitter = m_identity;
+        built.candidate.candidateDigest = built.candidate.computedDigest();
+        result = NativeDynamicLayoutResult{std::move(built.candidate), std::move(built.roles)};
+      }
+      catch (const std::exception&) {
+        return std::nullopt;
+      }
+    }
+
+    if (result) {
+      std::lock_guard<std::mutex> lock(m_cacheMutex);
+      if (m_cache.size() >= 32)
+        m_cache.clear();
+      m_cache.emplace(cacheKey, *result);
+    }
+    return result;
+  }
+
+private:
+  NativeJson m_rootConfig;
+  NativeModelDescriptor m_descriptor;
+  NativeSplitCandidate m_wholeCandidate;
+  std::vector<NativeSelectionRoleV3> m_wholeRoles;
+  qwen::QwenLayerResourceProfile m_profile;
+  std::string m_recipeDigest;
+  std::uint64_t m_totalLayers = 0;
+  std::uint64_t m_maxSourceBytes = 0;
+  NativeStrategyIdentity m_identity;
+  mutable std::mutex m_cacheMutex;
+  mutable std::map<std::string, NativeDynamicLayoutResult> m_cache;
+};
+
 CatalogRoute
 parseCatalogRoute(std::string_view kind)
 {
@@ -193,6 +396,203 @@ resourceProfilesFromCatalog(const NativeJson& split, const std::vector<std::stri
   return result;
 }
 
+
+std::uint64_t
+scaleUp(std::uint64_t value, std::uint64_t num, std::uint64_t den)
+{
+  if (value == 0 || num >= den)
+    return value;
+  if (num && value % den > (UINT64_MAX - (den - 1)) / num)
+    throw std::overflow_error("role resource scaling exceeds uint64");
+  return (value / den) * num + ((value % den) * num + (den - 1)) / den;
+}
+
+/** Price contiguous stages without reparsing graph metadata for every cut.
+ * Charge a shared initializer once per stage containing at least one user. */
+class PipelineWeights
+{
+public:
+  PipelineWeights(std::uint64_t layers, const NativeCanonicalRolePreparer::NodeMap& groups,
+                  const NativeOnnxGraphInspection& inspection, const NativeAssemblyControl& control,
+                  const qwen::QwenTpShape* shape)
+  {
+    if (!layers || layers > 4096)
+      throw std::invalid_argument("invalid pipeline layer count");
+    m_prefix.resize(layers + 1);
+    std::map<std::uint64_t, std::uint64_t> owner;
+    const auto add = [&] (const std::string& group, std::uint64_t layer) {
+      for (const auto node : groups.at(group))
+        if (!owner.emplace(node, layer).second)
+          throw std::invalid_argument("overlapping pipeline node groups");
+    };
+    add("embedding", 0);
+    add("final-norm-head", layers - 1);
+    for (std::uint64_t i = 0; i < layers; ++i)
+      add(std::string(i < 10 ? "layer-0" : "layer-") + std::to_string(i), i);
+    const auto metadata = nativeParseJson(inspection.graphMetadataJson);
+    const auto& tensors = metadata.at("tensors");
+    // The logical hidden edge may carry multiple residual activations.
+    // Count sequence tensors crossing each decoder cut before ranking it.
+    m_boundary.resize(layers);
+    for (const auto& row : metadata.at("tensorProducers").items()) {
+      control.requireActive();
+      const auto& consumers = metadata.at("tensorConsumers");
+      const auto found = consumers.find(row.key());
+      if (found == consumers.end() || !tensors.contains(row.key()))
+        continue;
+      const auto first = owner.at(row.value().get<std::uint64_t>());
+      auto last = first;
+      for (const auto& node : *found)
+        last = std::max(last, owner.at(node.get<std::uint64_t>()));
+      if (first >= last) continue;
+      const auto& tensor = tensors.at(row.key());
+      const auto& shape = tensor.at("shape");
+      if (shape.size() != 3 ||
+          (shape[0] != "batch" && shape[0] != "batch_size" && shape[0] != 1) ||
+          (shape[1] != "sequence" && shape[1] != "sequence_length") ||
+          !shape[2].is_number_integer() || shape[2].get<std::int64_t>() <= 0)
+        continue;
+      const auto type = tensorElementTypeFromName(tensor.at("dtype").get<std::string>());
+      const auto bytes = tensorStorageByteSize(type, {shape[2].get<std::int64_t>()});
+      for (auto cut = first + 1; cut <= last; ++cut) {
+        if (bytes > UINT64_MAX - m_boundary[cut])
+          throw std::overflow_error("pipeline cut bytes exceed uint64");
+        m_boundary[cut] += bytes;
+      }
+    }
+    std::uint64_t total = 0;
+    for (const auto& [name, users] : inspection.initializerConsumers) {
+      control.requireActive();
+      if (users.empty()) continue;
+      const auto& size = tensors.at(name).at("sizeBytes");
+      if (!size.is_number_unsigned() || size.get<std::uint64_t>() > UINT64_MAX - total)
+        throw std::invalid_argument("invalid pipeline initializer size");
+      const auto bytes = size.get<std::uint64_t>();
+      total += bytes;
+      std::set<std::uint64_t> used;
+      for (auto node : users)
+        used.insert(owner.at(node));
+      if (used.size() == 1)
+        m_prefix[*used.begin() + 1] += bytes;
+      else
+        m_shared[std::move(used)] += bytes;
+    }
+    for (std::size_t i = 1; i < m_prefix.size(); ++i)
+      m_prefix[i] += m_prefix[i - 1];
+    if (shape) {
+      // Only the packed projections and their scales shrink. Shared tables,
+      // norms and other initializers remain in the stage total on every rank.
+      const qwen::QwenTpRankRange whole{0, shape->kvHeads, 0, shape->ffn,
+                                        0, shape->linear.keyHeads};
+      m_sliced.resize(layers + 1);
+      for (const auto& layer : qwen::planQwenTensorSlices(*shape, whole, 0, layers)) {
+        control.requireActive();
+        auto& sums = m_sliced[layer.layer + 1];
+        sums = m_sliced[layer.layer];
+        for (const auto& slice : layer.initializers) {
+          auto& group = slice.name.find(".attn.") == std::string::npos ? sums.ffn :
+                        layer.linear ? sums.linear : sums.kv;
+          for (const auto* suffix : {"_Q4", "_scales"}) {
+            const auto name = slice.name + suffix;
+            const auto& users = inspection.initializerConsumers.at(name);
+            if (!users.empty() && std::all_of(users.begin(), users.end(),
+                [&](auto node) { return owner.at(node) == layer.layer; }))
+              group += tensors.at(name).at("sizeBytes").get<std::uint64_t>();
+          }
+        }
+      }
+    }
+  }
+
+  const std::vector<std::uint64_t>&
+  boundaryBytes() const
+  {
+    return m_boundary;
+  }
+
+  std::uint64_t
+  bytes(std::uint64_t begin, std::uint64_t end) const
+  {
+    if (begin >= end || end >= m_prefix.size())
+      throw std::invalid_argument("invalid pipeline stage interval");
+    auto result = m_prefix[end] - m_prefix[begin];
+    for (const auto& [users, size] : m_shared) {
+      const auto first = users.lower_bound(begin);
+      if (first != users.end() && *first < end)
+        result += size;
+    }
+    return result;
+  }
+
+  /** All units of the stage advertise the largest resolved rank requirement. */
+  std::uint64_t
+  rankBytes(const qwen::QwenTpShape& shape, std::uint64_t begin, std::uint64_t end,
+            const std::vector<qwen::QwenTpRankRange>& ranges) const
+  {
+    const auto stage = bytes(begin, end);
+    if (m_sliced.empty()) return stage;
+    const auto kv = m_sliced[end].kv - m_sliced[begin].kv;
+    const auto linear = m_sliced[end].linear - m_sliced[begin].linear;
+    const auto ffn = m_sliced[end].ffn - m_sliced[begin].ffn;
+    const auto fixed = stage - kv - linear - ffn;
+    std::uint64_t largest = 0;
+    for (const auto& r : ranges) {
+      auto rank = fixed + nativeFfnSliceBytes(ffn, shape.ffn, r.ffnEnd - r.ffnBegin);
+      if (kv)
+        rank += nativeFfnSliceBytes(kv, shape.kvHeads, r.kvEnd - r.kvBegin);
+      if (linear)
+        rank += nativeFfnSliceBytes(linear, shape.linear.keyHeads, r.linearEnd - r.linearBegin);
+      largest = std::max(largest, rank);
+    }
+    return largest;
+  }
+
+  std::pair<NativeRoleResourceRequirement, std::uint64_t>
+  requirement(NativeRoleResourceRequirement base, std::uint64_t begin, std::uint64_t end) const
+  {
+    const auto consumed = bytes(begin, end);
+    if (!base.weightBytes || consumed > *base.weightBytes)
+      throw std::invalid_argument("pipeline stage exceeds source weight budget");
+    const auto layers = m_prefix.size() - 1;
+    if (end - begin < layers) {
+      base.weightBytes = std::max<std::uint64_t>(1, consumed);
+      if (base.kvBytes)
+        base.kvBytes = scaleUp(*base.kvBytes, end - begin, layers);
+    }
+    return {std::move(base), consumed};
+  }
+
+  void
+  apply(const NativeJson& layout,
+        std::map<std::string, NativeRoleResourceRequirement>& resources) const
+  {
+    const auto& roles = layout.at("roles");
+    const auto& ranges = layout.at("layer_ranges");
+    if (roles.size() < 2 || hasTensorRanks(layout) || roles.size() != ranges.size() ||
+        ranges.back().at(1) != m_prefix.size() - 1)
+      throw std::invalid_argument("whole-model resources require a pipeline layout");
+    const auto base = resources.at(roles.front().get<std::string>());
+    for (std::size_t i = 0; i < roles.size(); ++i) {
+      auto& stage = resources.at(roles.at(i).get<std::string>());
+      if (stage.canonicalJson() != base.canonicalJson())
+        throw std::invalid_argument("whole-model pipeline budgets disagree");
+      stage = requirement(base, ranges.at(i).at(0), ranges.at(i).at(1)).first;
+    }
+  }
+
+private:
+  struct ProjectionBytes
+  {
+    std::uint64_t kv = 0;
+    std::uint64_t linear = 0;
+    std::uint64_t ffn = 0;
+  };
+
+  std::vector<ProjectionBytes> m_sliced;
+  std::vector<std::uint64_t> m_boundary;
+  std::vector<std::uint64_t> m_prefix;
+  std::map<std::set<std::uint64_t>, std::uint64_t> m_shared;
+};
 
 void
 buildNativeSourceBlockEntries(NativeSourcePartitionProfile& profile,
@@ -727,6 +1127,31 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       throw std::invalid_argument("DI_GGUF_PIPELINE_CATALOG_CONFIGURATION");
     auto resources = resourceProfilesFromCatalog(split,
       split.at("roles").get<std::vector<std::string>>(), model.descriptor.adapter.backends);
+    const bool adaptiveGguf = [&] {
+      const auto found = split.find("adaptive");
+      if (found == split.end()) return false;
+      if (!found->is_boolean())
+        throw std::invalid_argument("splitter.adaptive must be a boolean");
+      return found->get<bool>();
+    }();
+    if (!adaptiveGguf && split.contains("layer_resource_profile"))
+      throw std::invalid_argument("layer_resource_profile requires splitter.adaptive=true");
+    std::optional<qwen::QwenLayerResourceProfile> ggufProfile;
+    if (adaptiveGguf) {
+      const auto backendAbi = root.at("recipe").at("backend_abi").get<std::string>();
+      if (split.at("kind") != GGUF_FOLDER_SPLITTER || storedGguf ||
+          model.descriptor.adapterId != GGUF_FOLDER_ADAPTER ||
+          !split.at("roles").is_array() || split.at("roles").size() != 1 ||
+          split.contains("cuts") ||
+          (backendAbi != GGUF_FOLDER_WHOLE_ABI && backendAbi != GGUF_STRATA_WHOLE_ABI) ||
+          !split.contains("layer_resource_profile"))
+        throw std::invalid_argument(
+          "adaptive GGUF_FOLDER splitter requires a single whole-model folder catalog");
+      ggufProfile = qwen::QwenLayerResourceProfile::parse(split.at("layer_resource_profile"));
+    }
+    const auto descriptorCopy = model.descriptor;
+    const auto baseRole = split.at("roles").at(0).get<std::string>();
+    const auto baseResources = resources.at(baseRole);
     auto layout = split.at("kind") == GGUF_FOLDER_SPLITTER
       ? buildNativeGgufFolderCatalog(root, std::move(model.descriptor), std::move(resources),
                                     control, storedGguf)
@@ -734,11 +1159,73 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
           root, std::move(model.descriptor), std::move(resources), control);
     NativeRequestCatalog result;
     result.model = std::move(layout.model);
+    std::shared_ptr<const CooperativeModelSplitStrategy> splitter;
+    if (adaptiveGguf) {
+      const auto totalLayers = static_cast<std::uint64_t>(result.model.graph.nodes.size());
+      if (ggufProfile->layers != totalLayers)
+        throw std::invalid_argument(
+          "adaptive GGUF_FOLDER layer_resource_profile layers disagree with the model");
+      // Populate legal cut edges for all interior layer boundaries so every
+      // dynamically materialized PP-2 candidate validates against loaded.model.graph.
+      const auto wholeAbi = root.at("recipe").at("backend_abi").get<std::string>();
+      const bool strataRange = wholeAbi == GGUF_STRATA_WHOLE_ABI;
+      const auto folder = openNativeGgufFolder(
+        localSource.at("gguf_folder").get<std::string>(),
+        result.model.canonicalSourceDigest, control.maxSourceBytes, false,
+        [&] { control.requireActive(); });
+      if (totalLayers > 1 && folder.architecture == "qwen4exp" &&
+          folder.residualStreams == GGUF_STRATA_QWEN4_STREAMS) {
+        const std::string tokens = "tokens";
+        const auto hWidth = strataRange
+          ? static_cast<std::int64_t>(nativeGgufStrataGeometry(folder).verifyWidth)
+          : static_cast<std::int64_t>(folder.embeddingWidth);
+        const std::int64_t hStreams = strataRange ? 1 : 4;
+        auto& graph = result.model.graph;
+        for (std::uint64_t cut = 1; cut < totalLayers; ++cut) {
+          const auto suffix = "." + std::to_string(cut);
+          const std::vector<NativeTensorContract> boundary{
+            {"h" + suffix, "float32", {tokens, hStreams, hWidth}, {}},
+            {"position_ids" + suffix, "int64", {tokens}, {}},
+            {"input_ids" + suffix, "int64", {std::int64_t{1}, tokens}, {}}};
+          for (const auto& port : boundary) {
+            graph.edges.push_back({port.name, graph.topologicalOrder[cut - 1],
+                                   {graph.topologicalOrder[cut]}, port});
+            graph.legalCutEdges.push_back(port.name);
+          }
+        }
+      }
+      auto adaptiveStrategy = std::make_shared<AdaptiveGgufFolderSplitStrategy>(
+        root, descriptorCopy, layout.candidate, layout.roles, *ggufProfile,
+        layout.recipeDigest, totalLayers, control.maxSourceBytes);
+      layout.candidate.splitter = adaptiveStrategy->identity();
+      layout.candidate.candidateDigest = layout.candidate.computedDigest();
+      splitter = adaptiveStrategy;
+      result.adaptiveSplitter = true;
+      result.jointLayerProfile = ggufProfile->toJointProfile();
+      result.jointLayerProfile.sourceLimitBytes = result.model.canonicalSourceBytes;
+      result.jointLayerProfile.assemblyLimitBytes = 0;
+      result.jointLayerProfile.pipelineMemory =
+        [baseResources, totalLayers](std::uint64_t begin, std::uint64_t end) {
+          // The runner reads the original folder. There is no assembled graph.
+          const auto stage = ggufStageResources(baseResources, end - begin, totalLayers);
+          return NativeJointLayerResourceProfile::PipelineMemory{
+            0, stage.estimatedPeakGpuMemoryBytes().value()};
+        };
+      result.jointLayerProfile.runtimePeakBytes =
+        baseResources.estimatedPeakGpuMemoryBytes().value();
+      result.dynamicLayoutMaterializer =
+        [adaptiveStrategy] (const NativeDynamicLayoutRequest& request,
+                            const NativeRequestControl& requestControl)
+        -> std::optional<NativeDynamicLayoutResult> {
+          return adaptiveStrategy->materializeLayout(request.layout, requestControl);
+        };
+    }
     result.preparation = std::shared_ptr<const NativeCanonicalPreparationCatalog>(
       new const NativeCanonicalPreparationCatalog(result.model, layout.candidate.candidateDigest,
         layout.roles, std::move(layout.recipeDigest),
-        root.at("max_payload_bytes").get<std::size_t>()));
-    const auto splitter = std::make_shared<PreparedGgufPipelineSplit>(layout.candidate);
+        root.at("max_payload_bytes").get<std::size_t>(), result.dynamicLayoutMaterializer));
+    if (!splitter)
+      splitter = std::make_shared<PreparedGgufPipelineSplit>(layout.candidate);
     result.cooperativeSplitter = splitter;
     std::vector<NativePreparedPlanningCandidate> candidates;
     candidates.push_back({std::move(layout.candidate), std::move(layout.roles)});
@@ -782,8 +1269,10 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   }
   if (layouts != nullptr && route != CatalogRoute::ONNX_SOURCE)
     throw std::invalid_argument("tensor layout preflight requires ONNX_SOURCE");
+  NativeCandidateBudget preparationBudget{1024, 60'000, 16};
+  const bool groupedWan = route == CatalogRoute::ONNX_SOURCE && split.contains("layouts");
   const bool canonicalSteps = route == CatalogRoute::ONNX_SOURCE &&
-    split.contains("step_template_v2");
+    (split.contains("step_template_v2") || groupedWan);
   const bool sourceTensor = route == CatalogRoute::ONNX_SOURCE && !canonicalSteps &&
     split.contains("selection_mode") && split.at("selection_mode") == "tensor_parallel";
   std::vector<NativeOnnxNodeLayout> sourceTensorLayouts;
@@ -793,15 +1282,67 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     throw std::invalid_argument("rank_source requires a DeepSeek FP32 catalog");
   const bool sourceDefined = route == CatalogRoute::QWEN || route == CatalogRoute::LLAMA;
   const auto alternativeLayouts = split.find("layouts");
-  const bool groupedTransformer = alternativeLayouts != split.end();
+  if (groupedWan &&
+      (split.size() != 3 || !split.contains("service_name") || !alternativeLayouts->is_array() ||
+       alternativeLayouts->size() < 2 || alternativeLayouts->size() > preparationBudget.maxCandidates))
+    throw std::invalid_argument("Wan layout set requires one service and bounded alternatives");
+  const bool groupedTransformer = !groupedWan && alternativeLayouts != split.end();
   if (groupedTransformer &&
       (route != CatalogRoute::QWEN || !alternativeLayouts->is_array() ||
        split.size() != 2 || root.contains("state_inputs") || root.contains("state_outputs")))
     throw std::invalid_argument("native Qwen layout set requires per-layout contracts");
+  // Spec 295 adaptive whole-model splitter: one whole-model Qwen stage plus
+  // the layer resource profile the joint coordinator prices stages against.
+  // Every other route keeps the historical path byte-for-byte.
+  const bool adaptiveRequested = [&] {
+    const auto found = split.find("adaptive");
+    if (found == split.end()) return false;
+    if (!found->is_boolean())
+      throw std::invalid_argument("splitter.adaptive must be a boolean");
+    return found->get<bool>();
+  }();
+  if (!adaptiveRequested && split.contains("layer_resource_profile"))
+    throw std::invalid_argument("layer_resource_profile requires splitter.adaptive=true");
+  std::optional<qwen::QwenLayerResourceProfile> adaptiveProfile;
+  if (adaptiveRequested) {
+    const auto& degrees = split.at("tensor_degrees");
+    const auto& ranges = split.at("layer_ranges");
+    const auto unsignedAt = [](const NativeJson& value) {
+      return value.is_number_unsigned() ? std::optional<std::uint64_t>(value.get<std::uint64_t>()) :
+             value.is_number_integer() && value.get<std::int64_t>() >= 0
+               ? std::optional<std::uint64_t>(static_cast<std::uint64_t>(value.get<std::int64_t>()))
+               : std::nullopt;
+    };
+    const bool wholeRange = ranges.is_array() && ranges.size() == 1 &&
+      ranges.at(0).is_array() && ranges.at(0).size() == 2;
+    const auto wholeBegin = wholeRange ? unsignedAt(ranges.at(0).at(0)) : std::nullopt;
+    const auto wholeEnd = wholeRange ? unsignedAt(ranges.at(0).at(1)) : std::nullopt;
+    if ((route != CatalogRoute::QWEN && route != CatalogRoute::LLAMA) || groupedTransformer ||
+        !split.at("roles").is_array() || split.at("roles").size() != 1 ||
+        !split.at("roles").at(0).is_string() || split.at("roles").at(0).get<std::string>().empty() ||
+        !degrees.is_array() || degrees.size() != 1 ||
+        unsignedAt(degrees.at(0)) != std::optional<std::uint64_t>(1) ||
+        !wholeBegin || *wholeBegin != 0 || !wholeEnd || *wholeEnd == 0)
+      throw std::invalid_argument(
+        "adaptive transformer splitter requires a single whole-model Qwen or Llama catalog");
+    if (!split.contains("layer_resource_profile"))
+      throw std::invalid_argument("adaptive Qwen splitter requires layer_resource_profile");
+    try {
+      adaptiveProfile = qwen::QwenLayerResourceProfile::parse(split.at("layer_resource_profile"));
+    }
+    catch (const std::exception& error) {
+      throw std::invalid_argument(std::string("adaptive layer_resource_profile is invalid: ") +
+                                  error.what());
+    }
+    if (adaptiveProfile->layers == 0 || adaptiveProfile->layers > 4096 ||
+        adaptiveProfile->layers != *wholeEnd)
+      throw std::invalid_argument(
+        "adaptive layer_resource_profile layers disagree with the whole-model range");
+  }
   using RankArtifacts = std::map<std::string, std::vector<std::string>>;
   const auto rankArtifacts = sourceDefined && !groupedTransformer
     ? split.value("rank_artifact_digests_by_role", RankArtifacts{}) : RankArtifacts{};
-  const auto resourceProfiles = sourceDefined && !groupedTransformer
+  auto resourceProfiles = sourceDefined && !groupedTransformer
     ? resourceProfilesFromCatalog(split, split.at("roles").get<std::vector<std::string>>(),
                                   model.descriptor.adapter.backends)
     : std::map<std::string, NativeRoleResourceRequirement>{};
@@ -1056,31 +1597,47 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     detail::logNativeWorkPhase(preparationId, "catalog-graph-inspection", graphWork);
     const auto candidateWork = detail::nativePhaseStarted();
     model.graph = inspection.graph;
-    wan::OnnxParallelPlan layout;
-    layout.plan = nativeCanonicalOnnxStepPlanFromJson(split.at("step_template_v2"),
-                                                       split.at("dependencies"));
-    const auto ports = [] (const auto& slots) {
-      std::vector<NativeAssemblyTensorContractV3> result;
-      for (const auto& slot : slots)
-        result.push_back({slot.slotId, slot.dtype, slot.shape});
-      return result;
-    };
-    for (const auto& step : layout.plan.steps) {
-      if (step.operation != "CALL_SUBGRAPH") continue;
-      if (!layout.entries.emplace(step.artifactEntry, wan::OnnxEntryCut{
-            step.onnxNodeIndices, ports(step.inputSlots), ports(step.outputSlots)}).second)
-        throw std::invalid_argument("canonical ONNX step graph repeats a CALL entry id");
-    }
     const NativeRequestControl planningControl{
       preparationId, 1, control.deadline,
       [&control] { control.requireActive(); return false; }};
-    auto resources = resourceProfilesFromCatalog(split, layout.plan.roles,
-                                                  model.descriptor.adapter.backends);
-    auto candidate = wan::makeWanSplitCandidate(model, inspection, layout,
-      split.at("service_name").get<std::string>(), std::move(resources), planningControl);
+    const auto service = split.at("service_name").get<std::string>();
+    std::vector<NativeSplitCandidate> candidates;
+    const auto prepare = [&](const NativeJson& record) {
+      control.requireActive();
+      if (groupedWan && (!record.is_object() || record.size() != 3 ||
+          !record.contains("step_template_v2") || !record.contains("dependencies") ||
+          !record.contains("resources_by_role")))
+        throw std::invalid_argument("Wan layout requires steps, dependencies and role resources");
+      wan::OnnxParallelPlan layout;
+      layout.plan = nativeCanonicalOnnxStepPlanFromJson(record.at("step_template_v2"),
+                                                       record.at("dependencies"));
+      const auto ports = [] (const auto& slots) {
+        std::vector<NativeAssemblyTensorContractV3> result;
+        for (const auto& slot : slots)
+          result.push_back({slot.slotId, slot.dtype, slot.shape});
+        return result;
+      };
+      for (const auto& step : layout.plan.steps) {
+        if (step.operation != "CALL_SUBGRAPH") continue;
+        if (!layout.entries.emplace(step.artifactEntry, wan::OnnxEntryCut{
+              step.onnxNodeIndices, ports(step.inputSlots), ports(step.outputSlots)}).second)
+          throw std::invalid_argument("canonical ONNX step graph repeats a CALL entry id");
+      }
+      auto resources = resourceProfilesFromCatalog(record, layout.plan.roles,
+                                                   model.descriptor.adapter.backends);
+      candidates.push_back(wan::makeWanSplitCandidate(model, inspection, layout, service,
+                                                      std::move(resources), planningControl));
+    };
+    if (groupedWan) {
+      for (const auto& record : *alternativeLayouts)
+        prepare(record);
+    }
+    else {
+      prepare(split);
+    }
+    result.cooperativeSplitter =
+      std::make_shared<wan::NativeWanSplitStrategy>(std::move(candidates));
     detail::logNativeWorkPhase(preparationId, "catalog-split-candidate", candidateWork);
-    auto strategy = std::make_shared<wan::NativeWanSplitStrategy>(std::move(candidate));
-    result.cooperativeSplitter = std::move(strategy);
   }
   else if (route == CatalogRoute::ONNX_SOURCE) {
     if (split.contains("mode"))
@@ -1609,7 +2166,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   std::optional<qwen::QwenTpShape> tensorShape;
   const bool groupedTensorPlan = groupedTransformer &&
     std::any_of(alternativeLayouts->begin(), alternativeLayouts->end(), hasTensorRanks);
-  if ((legacyQwen && hasTensorRanks(split)) || groupedTensorPlan) {
+  if ((legacyQwen && hasTensorRanks(split)) || groupedTensorPlan || adaptiveRequested) {
     const auto& ranges = groupedTensorPlan ? alternativeLayouts->front().at("layer_ranges")
                                           : split.at("layer_ranges");
     const auto& last = ranges.back();
@@ -1627,18 +2184,80 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   }
   // Mixed attention needs both state families and explicit head ranges, including
   // a single equal-weight tensor stage. The V1 projection carries neither.
-  const bool sourceBoundTensorPlan = legacyQwen && tensorShape &&
+  // The adaptive splitter keeps the whole-model plan unsharded; its tensor shape
+  // and inspected graph facts exist only for lowering dynamic joint layouts.
+  const bool sourceBoundTensorPlan = legacyQwen && !adaptiveRequested && tensorShape &&
     (split.at("roles").size() > 1 || split.contains("tensor_rank_weights_by_role") || fullK ||
      !tensorShape->linear.layers.empty());
   if (fullK && !sourceBoundTensorPlan)
     throw std::invalid_argument("full-K projection requires a source-bound tensor plan");
   const auto rankWeights = tensorRankWeights(split, sourceBoundTensorPlan);
-  const auto planningGraphInspection = sourceBoundTensorPlan || groupedTensorPlan
-    ? entry.sourceGraphInspection : std::optional<NativeOnnxGraphInspection>{};
+  const auto planningGraphInspection = tensorShape ? entry.sourceGraphInspection
+                                                   : std::optional<NativeOnnxGraphInspection>{};
   const bool shareLegacyQwenEmbedding = legacyQwen && !sourceBoundTensorPlan &&
     split.at("tensor_degrees").at(0).get<std::uint64_t>() > 1 &&
     entry.sourceGraphInspection && qwen::supportsQwenSharedInitEmbedding(
       *entry.sourceGraphInspection, split.at("layer_ranges").at(0).at(1).get<std::uint64_t>());
+  // The catalog groups non-layer weights in embedding_bytes. Move only
+  // initializers used exclusively by the final stage out of the ingress
+  // estimate. Tied weights stay in the shared budget. Exact admission still
+  // uses each materialized role's consumed initializer set.
+  std::uint64_t headBytes = 0;
+  std::uint64_t tiedHeadBytes = 0;
+  if (adaptiveRequested && adaptiveProfile && adaptiveProfile->embeddingBytes > 0 &&
+      planningGraphInspection && entry.nodes.count("final-norm-head")) {
+    const auto& indices = entry.nodes.at("final-norm-head");
+    const std::set<std::uint64_t> head(indices.begin(), indices.end());
+    const auto metadata = nativeParseJson(planningGraphInspection->graphMetadataJson);
+    bool headOverflow = false;
+    for (const auto& [name, users] : planningGraphInspection->initializerConsumers) {
+      if (users.empty() || !std::any_of(users.begin(), users.end(),
+            [&] (auto node) { return head.count(node) > 0; }))
+        continue;
+      const auto& size = metadata.at("tensors").at(name).at("sizeBytes");
+      if (!size.is_number_unsigned())
+        continue;
+      const auto bytes = size.get<std::uint64_t>();
+      const bool exclusive = std::all_of(users.begin(), users.end(),
+        [&] (auto node) { return head.count(node) > 0; });
+      if (exclusive) {
+        if (!headOverflow) {
+          if (bytes > adaptiveProfile->embeddingBytes - headBytes) {
+            // A legacy profile may cover the embedding alone.
+            headBytes = 0;
+            headOverflow = true;
+          }
+          else {
+            headBytes += bytes;
+          }
+        }
+      }
+      else if (bytes <= std::numeric_limits<std::uint64_t>::max() - tiedHeadBytes) {
+        // Tied embedding/lm_head weight shared between head and non-head nodes.
+        tiedHeadBytes += bytes;
+      }
+    }
+  }
+  // Derived layouts carry a copy of the whole-model budget. Hand-authored
+  // layouts retain their explicit per-stage requirements.
+  const auto derivedPipeline = [] (const NativeJson& layout) {
+    return layout.value("resources_from_whole_model", false);
+  };
+  std::shared_ptr<const PipelineWeights> pipeline;
+  const bool derived = groupedTransformer
+    ? std::any_of(alternativeLayouts->begin(), alternativeLayouts->end(), derivedPipeline)
+    : derivedPipeline(split);
+  if (adaptiveRequested || derived) {
+    if (!sourceDefined || !entry.sourceGraphInspection || (derived && adaptiveRequested))
+      throw std::invalid_argument("pipeline accounting requires a transformer source");
+    const auto& layout = groupedTransformer ? alternativeLayouts->front() : split;
+    const auto layers = layout.at("layer_ranges").back().at(1).get<std::uint64_t>();
+    pipeline = std::make_shared<const PipelineWeights>(
+      layers, entry.nodes, *entry.sourceGraphInspection, control,
+      adaptiveRequested && model.descriptor.adapterId == "qwen" ? &tensorShape.value() : nullptr);
+    if (derived && !groupedTransformer)
+      pipeline->apply(split, resourceProfiles);
+  }
   entry.source = std::move(source);
   const auto assemblyByteLimit = entry.recipe.maxAssembledBytes;
   std::vector<NativeCanonicalCatalogEntry> entries;
@@ -1686,21 +2305,317 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     control.deadline, [&control] { control.requireActive(); return false; }};
   detail::logNativeWorkPhase(planningControl.requestId, "catalog-material-preparation", materialWork);
   const auto rolesWork = detail::nativePhaseStarted();
-  NativeCandidateBudget preparationBudget{1024, 60'000, 16};
   ExtensionControl extensionControl{
     control.deadline, [&control] { control.requireActive(); return false; }};
+  // C12: the adaptive splitter keeps the whole-model fallback for requests that
+  // never reach the joint coordinator (recovery, trained, pinned conversation),
+  // and exposes one catalog-owned materializer that lowers a dynamic joint
+  // layout with the exclusive source facts captured here. The materializer
+  // copies these immutable owners instead of borrowing catalog stack state.
+  if (adaptiveRequested) {
+    if (!adaptiveProfile || !tensorShape || !planningGraphInspection ||
+        resourceProfiles.size() != 1)
+      throw std::invalid_argument(
+        "adaptive Qwen splitter requires inspected source shape, graph facts and one stage profile");
+    const auto& baseRole = split.at("roles").at(0).get<std::string>();
+    const auto prefix = baseRole.substr(0, baseRole.rfind('/') + 1);
+    if (prefix.empty() || baseRole.rfind('/') == std::string::npos)
+      throw std::invalid_argument("adaptive Qwen base role has no stage prefix");
+    const auto baseArtifact =
+      split.at("artifact_digests_by_role").at(baseRole).get<std::string>();
+    const auto baseWeightBytes =
+      split.at("weight_bytes_by_role").at(baseRole).get<std::uint64_t>();
+    const auto artifactProfileDigest =
+      root.at("recipe").at("artifact_profile_digest").get<std::string>();
+    const auto contentDigest = result.model.descriptor.contentDigest;
+    const auto profile = *adaptiveProfile;
+    const auto totalLayers = profile.layers;
+    const auto shape = *tensorShape;
+    const auto inspection = *planningGraphInspection;
+    const auto baseMapping = result.stateMapping;
+    const auto baseResources = resourceProfiles.at(baseRole);
+    auto roleIdentity = std::make_shared<NativeStrategyIdentity>();
+    const auto adaptiveFamily = std::string(route == CatalogRoute::LLAMA ? "llama" : "qwen");
+    const auto tensorRequirement =
+      [baseResources, totalLayers, pipeline, shape]
+      (std::uint64_t begin, std::uint64_t finish, const std::vector<std::uint64_t>& weights)
+      -> std::optional<NativeRoleResourceRequirement> {
+        auto stageReq = baseResources;
+        const std::uint64_t span = finish - begin;
+        const auto ranges = qwen::resolveQwenTpRankRanges(
+          shape, weights, !shape.linear.layers.empty());
+        if (stageReq.kvBytes) {
+          // Attention and recurrent state follow the resolved head groups. Either axis
+          // can own the largest share after rounding to whole groups.
+          const auto bytes = scaleUp(*stageReq.kvBytes, span, totalLayers);
+          std::uint64_t largest = 0;
+          for (const auto& r : ranges) {
+            largest = std::max(largest, scaleUp(bytes, r.kvEnd - r.kvBegin, shape.kvHeads));
+            if (r.linearEnd > r.linearBegin)
+              largest = std::max(largest, scaleUp(bytes, r.linearEnd - r.linearBegin,
+                                                   shape.linear.keyHeads));
+          }
+          stageReq.kvBytes = largest;
+        }
+        if (stageReq.weightBytes && *stageReq.weightBytes > 0) {
+          const auto rank = pipeline->rankBytes(shape, begin, finish, ranges);
+          if (rank > *stageReq.weightBytes) return std::nullopt;
+          stageReq.weightBytes = std::max<std::uint64_t>(1, rank);
+        }
+        return stageReq;
+      };
+    auto materializer =
+      [preparation = result.preparation,
+       ownedModel = result.preparation->modelRefFor(result.model.descriptor),
+       shape, inspection, contentDigest, artifactProfileDigest, baseRole, prefix, baseArtifact,
+       baseWeightBytes, baseResources, baseMapping, totalLayers, roleIdentity, adaptiveFamily,
+       tensorRequirement, pipeline]
+      (const NativeJson& layout, const NativeRequestControl& requestControl)
+      -> std::optional<NativeDynamicLayoutResult> {
+        requestControl.requireActive();
+        if (!layout.is_object() ||
+            layout.value("schema", std::string{}) != "ndnsf-di-joint-layout-v1") {
+          return std::nullopt;
+        }
+        const auto stageLayers = layout.find("stage_layers");
+        const auto degrees = layout.find("tensor_degrees");
+        const auto weightRows = layout.find("rank_weights");
+        if (stageLayers == layout.end() || !stageLayers->is_array() || stageLayers->empty() ||
+            stageLayers->size() > 4 ||
+            degrees == layout.end() || !degrees->is_array() ||
+            degrees->size() != stageLayers->size() ||
+            weightRows == layout.end() || !weightRows->is_array() ||
+            weightRows->size() != stageLayers->size()) {
+          return std::nullopt;
+        }
+        const auto rolePrefix = prefix;
+        const auto base = baseRole;
+        const auto unsignedValue = [](const NativeJson& value) -> std::optional<std::uint64_t> {
+          if (value.is_number_unsigned()) return value.get<std::uint64_t>();
+          if (value.is_number_integer() && value.get<std::int64_t>() >= 0)
+            return static_cast<std::uint64_t>(value.get<std::int64_t>());
+          return std::nullopt;
+        };
+        std::vector<qwen::NativeQwenLayerSplit::LayerRange> ranges;
+        std::vector<std::string> stageRoles;
+        std::vector<std::uint64_t> stageDegrees;
+        std::map<std::string, std::string> artifacts;
+        std::map<std::string, std::vector<std::string>> rankArtifacts;
+        std::map<std::string, std::uint64_t> weightBytes;
+        std::map<std::string, NativeRoleResourceRequirement> stageResources;
+        std::map<std::string, std::vector<std::uint64_t>> rankWeights;
+        NativeStateTensorMapping stageMapping;
+        std::uint64_t expectedBegin = 0;
+        for (std::size_t index = 0; index < stageLayers->size(); ++index) {
+          const auto& range = stageLayers->at(index);
+          const auto& degreeValue = degrees->at(index);
+          const auto& weightRow = weightRows->at(index);
+          if (!range.is_array() || range.size() != 2 || !weightRow.is_array()) {
+            return std::nullopt;
+          }
+          const auto begin = unsignedValue(range.at(0));
+          const auto finish = unsignedValue(range.at(1));
+          const auto degree = unsignedValue(degreeValue);
+          if (!begin || !finish || !degree || *begin != expectedBegin || *finish <= *begin ||
+              *finish > totalLayers || *degree == 0 || *degree > 4) {
+            return std::nullopt;
+          }
+          const std::uint64_t d = *degree;
+          const auto role = rolePrefix + std::to_string(index);
+          stageRoles.push_back(role);
+          ranges.emplace_back(*begin, *finish);
+          stageDegrees.push_back(d);
+          if (d == 1) {
+            if (!weightRow.empty()) return std::nullopt;
+          }
+          else {
+            if (weightRow.size() != d) return std::nullopt;
+            std::vector<std::uint64_t> weights;
+            for (const auto& weight : weightRow) {
+              const auto value = unsignedValue(weight);
+              if (!value || *value == 0) return std::nullopt;
+              weights.push_back(*value);
+            }
+            rankWeights.emplace(role, std::move(weights));
+          }
+          const auto binding = nativeCanonicalJson(NativeJson::array(
+            {contentDigest, baseArtifact, artifactProfileDigest, *begin, *finish, d, weightRow}));
+          const bool whole = d == 1 && *begin == 0 && *finish == totalLayers;
+          artifacts.emplace(role, whole ? baseArtifact : nativePlanningDigest(binding));
+          if (d > 1) {
+            std::vector<std::string> digests;
+            for (std::uint64_t rank = 0; rank < d; ++rank)
+              digests.push_back(nativePlanningDigest(binding + "#" + std::to_string(rank)));
+            rankArtifacts.emplace(role, std::move(digests));
+          }
+          weightBytes.emplace(role, baseWeightBytes);
+          auto stageReq = baseResources;
+          if (d == 1) {
+            stageReq = pipeline->requirement(baseResources, *begin, *finish).first;
+          }
+          else {
+            auto requirement = tensorRequirement(*begin, *finish, rankWeights.at(role));
+            if (!requirement) return std::nullopt;
+            stageReq = std::move(*requirement);
+          }
+          stageResources.emplace(role, std::move(stageReq));
+          const auto baseInputs = baseMapping.inputs.find(base);
+          const auto baseOutputs = baseMapping.outputs.find(base);
+          if (baseInputs == baseMapping.inputs.end() ||
+              baseOutputs == baseMapping.outputs.end()) {
+            return std::nullopt;
+          }
+          auto& mappedInputs = stageMapping.inputs[role];
+          auto& mappedOutputs = stageMapping.outputs[role];
+          for (auto layer = *begin; layer < *finish; ++layer) {
+            for (const auto* kind : {"key", "value"}) {
+              const auto suffix = std::string(kind) + "." + std::to_string(layer);
+              const auto input = baseInputs->second.find("past_" + suffix);
+              const auto output = baseOutputs->second.find("present_" + suffix);
+              if (input == baseInputs->second.end() || input->second.empty() ||
+                  output == baseOutputs->second.end() || output->second.empty()) {
+                return std::nullopt;
+              }
+              mappedInputs.emplace("past_" + suffix, input->second);
+              mappedOutputs.emplace("present_" + suffix, output->second);
+            }
+          }
+          expectedBegin = *finish;
+        }
+        if (expectedBegin != totalLayers) return std::nullopt;
+        const bool sharded = std::any_of(stageDegrees.begin(), stageDegrees.end(),
+          [](std::uint64_t degree) { return degree > 1; });
+        const ExtensionControl extension{requestControl.deadline, requestControl.cancelled};
+        if (stageRoles.empty()) return std::nullopt;
+        qwen::NativeQwenLayerSplit splitter(ranges, artifacts, weightBytes, stageRoles,
+          stageDegrees, stageRoles.front(), stageRoles.back(), adaptiveFamily, rankArtifacts);
+        NativeSplitCandidate candidate;
+        NativeStateTensorMapping mapping;
+        if (sharded) {
+          const qwen::QwenTpSourceRegionPort region = [&](const auto& nodes, const auto& outputs) {
+            return preparation->sourceRegion(*ownedModel, nodes, outputs, requestControl);
+          };
+          try {
+            auto [lowered, unitStages] = splitter.lowerSourceHybrid(
+              ownedModel->descriptor, ownedModel->graph, shape, stageResources, inspection,
+              region, stageMapping, extension, rankWeights, qwen::QwenTpProjection::PARTIAL_SUM);
+            candidate = std::move(lowered);
+            mapping = detail::remapNativeStateRoles(stageMapping, unitStages);
+          }
+          catch (const std::exception& exc) {
+            logRuntimeEvidence("NDNSF_DI_ADAPTIVE_MATERIALIZE_SKIPPED stage=lower-hybrid error=" +
+              std::string(exc.what()));
+            return std::nullopt;
+          }
+        }
+        else {
+          try {
+            auto candidates = splitter.enumerate(ownedModel->descriptor, ownedModel->graph,
+              NativeCandidateBudget{1}, extension);
+            if (candidates.size() != 1) return std::nullopt;
+            candidate = std::move(candidates.front());
+          }
+          catch (const std::exception& exc) {
+            logRuntimeEvidence("NDNSF_DI_ADAPTIVE_MATERIALIZE_SKIPPED stage=enumerate error=" +
+              std::string(exc.what()));
+            return std::nullopt;
+          }
+          candidate.requirementsByRole = stageResources;
+          mapping = std::move(stageMapping);
+        }
+        try {
+          candidate.splitter = *roleIdentity;
+          candidate.candidateDigest = candidate.computedDigest();
+          auto bound = preparation->bindCatalogStateContracts(
+            *ownedModel, candidate, mapping, requestControl);
+          auto roles = preparation->prepareRoles(*ownedModel, bound, requestControl);
+          if (roles.empty()) return std::nullopt;
+          NativeDynamicLayoutResult result;
+          result.candidate = std::move(bound);
+          result.roles = std::move(roles);
+          return result;
+        }
+        catch (const std::exception& exc) {
+          logRuntimeEvidence("NDNSF_DI_ADAPTIVE_MATERIALIZE_SKIPPED stage=bind-prepare error=" +
+            std::string(exc.what()));
+          return std::nullopt;
+        }
+      };
+    auto adaptiveStrategy = std::make_shared<qwen::NativeAdaptiveQwenSplitStrategy>(
+      profile, contentDigest, transformerStrategy, materializer, adaptiveFamily);
+    *roleIdentity = adaptiveStrategy->identity();
+    result.cooperativeSplitter = adaptiveStrategy;
+    result.adaptiveSplitter = true;
+    result.jointLayerProfile = profile.toJointProfile();
+    result.jointLayerProfile.tensorUnits = shape.kvHeads;
+    result.jointLayerProfile.tensorSlices = [shape](const auto& weights) {
+      std::vector<std::uint64_t> cuts;
+      for (const auto& range : qwen::resolveQwenTpRankRanges(
+             shape, weights, !shape.linear.layers.empty())) {
+        cuts.insert(cuts.end(), {range.kvEnd, range.ffnEnd, range.linearEnd});
+      }
+      return cuts;
+    };
+    result.jointLayerProfile.tensorMemory =
+      [pipeline, tensorRequirement, linear = shape.linear.layers](
+        auto begin, auto end, const auto& weights) {
+        if (!linear.empty()) {
+          const auto count = std::distance(linear.lower_bound(begin), linear.lower_bound(end));
+          if (!count || static_cast<std::uint64_t>(count) == end - begin)
+            throw std::invalid_argument("mixed attention stage needs both axes");
+        }
+        const auto stage = tensorRequirement(begin, end, weights);
+        if (!stage) throw std::invalid_argument("invalid rank weights");
+        return NativeJointLayerResourceProfile::PipelineMemory{
+          pipeline->bytes(begin, end), stage->estimatedPeakGpuMemoryBytes().value()};
+      };
+    result.jointLayerProfile.pipelineBytesPerToken = pipeline->boundaryBytes();
+    result.jointLayerProfile.pipelineMemory =
+      [pipeline, baseResources] (std::uint64_t begin, std::uint64_t end) {
+        const auto [stage, consumed] = pipeline->requirement(baseResources, begin, end);
+        return NativeJointLayerResourceProfile::PipelineMemory{
+          consumed, stage.estimatedPeakGpuMemoryBytes().value()};
+      };
+    result.jointLayerProfile.embeddingBytes -= headBytes;
+    result.jointLayerProfile.headBytes = headBytes;
+    result.jointLayerProfile.tiedHeadBytes = tiedHeadBytes;
+    result.jointLayerProfile.sourceLimitBytes = recipe.at("max_source_bytes");
+    result.jointLayerProfile.assemblyLimitBytes = recipe.at("max_assembled_bytes");
+    result.jointLayerProfile.runtimePeakBytes =
+      baseResources.estimatedPeakGpuMemoryBytes().value();
+    {
+      const auto addOpt = [](std::uint64_t& dst, const std::optional<std::uint64_t>& src) {
+        if (src && *src <= std::numeric_limits<std::uint64_t>::max() - dst)
+          dst += *src;
+      };
+      std::uint64_t fixedDev = 0;
+      addOpt(fixedDev, baseResources.activationBytes);
+      addOpt(fixedDev, baseResources.workspaceBytes);
+      addOpt(fixedDev, baseResources.transientBytes);
+      result.jointLayerProfile.runtimeFixedDeviceBytes = fixedDev;
+      if (std::isfinite(baseResources.safetyMargin) && baseResources.safetyMargin >= 1.0)
+        result.jointLayerProfile.deviceHeadroomFactor = baseResources.safetyMargin;
+    }
+    result.dynamicLayoutMaterializer =
+      [adaptiveStrategy](const NativeDynamicLayoutRequest& request,
+                         const NativeRequestControl& requestControl)
+      -> std::optional<NativeDynamicLayoutResult> {
+        return adaptiveStrategy->materializeLayout(request.layout, requestControl);
+      };
+    extensionControl.allowPlacementBudgetFallback = false;
+  }
   std::vector<NativePreparedPlanningCandidate> preparedCandidates;
   // A sharded Qwen catalog produces a projected plan rather than a pipeline candidate.
   // The stage list still describes the topology, but each stage's ranks are separate
   // units with their own plan, so the candidate is built from the projection instead of
   // from the splitter's per-stage enumeration.
-  if (tensorShape && !groupedTransformer) {
+  if (tensorShape && !groupedTransformer && !adaptiveRequested) {
     // Keep V1 for ordinary single-stage catalogs without explicit shard axes.
     const auto& degrees = split.at("tensor_degrees");
     const auto& stageRoles = split.at("roles");
+    if (!planningGraphInspection)
+      throw std::invalid_argument("Qwen tensor catalog requires inspected source port facts");
     if (sourceBoundTensorPlan) {
-      if (!planningGraphInspection)
-        throw std::invalid_argument("hybrid Qwen catalog requires inspected source port facts");
       const qwen::QwenTpSourceRegionPort region = [&] (const auto& nodes, const auto& outputs) {
         return result.preparation->sourceRegion(result.model, nodes, outputs, planningControl);
       };
@@ -1781,6 +2696,21 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     projectedCandidate = qwen::buildQwenTpCandidate(
       result.model.graph, shape, units, "entry", egressUnit, result.model.descriptor,
       artifactByUnit, requirementByUnit, shareLegacyQwenEmbedding);
+    // V1 uses logical step slots. The ONNX runner preserves the original
+    // graph name inside each bundle, including its length on the wire.
+    const auto entriesByRank = qwen::describeQwenTpEntryContracts(
+      *planningGraphInspection, shape.layers, units, 0, shape.layers, egressUnit);
+    std::map<std::string, std::string> partialByEntry;
+    for (const auto& contract : entriesByRank) {
+      for (const auto& [name, slot] : contract.outputSlotByGraphName) {
+        if (slot == "partial" && !partialByEntry.emplace(contract.entryId, name).second)
+          throw std::invalid_argument("ambiguous Qwen tensor contribution");
+      }
+    }
+    for (auto& edge : projectedCandidate->executionPlan.dependencies) {
+      if (edge.operationKind == "TENSOR_PARTIAL")
+        edge.tensors = {partialByEntry.at(edge.producerStepId)};
+    }
     // The candidate belongs to the strategy that built it, and the planner compares that
     // identity against the registered strategy before it places anything. A projected
     // candidate carries its own builder name, which is not the registered strategy, so the
@@ -1803,6 +2733,8 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       NativeStateTensorMapping mapping{
         layout.at("state_inputs").get<NativeStateTensorMapping::Roles>(),
         layout.at("state_outputs").get<NativeStateTensorMapping::Roles>()};
+      if (derivedPipeline(layout))
+        pipeline->apply(layout, resources);
       const auto mode = tensorProjection(layout);
       const bool sharded = hasTensorRanks(layout);
       const auto weights = tensorRankWeights(layout, sharded);
@@ -1959,7 +2891,7 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
       for (auto& row : rows) {
         if (!row.contains("layout_index")) continue;
         const auto& index = row.at("layout_index");
-        if ((!groupedTransformer && preparedCandidates.size() != 1) ||
+        if ((!groupedTransformer && !groupedWan && preparedCandidates.size() != 1) ||
             !index.is_number_unsigned() || index.get<std::uint64_t>() >= preparedCandidates.size() ||
             row.contains("candidate_digest"))
           throw std::invalid_argument("invalid transfer profile layout index");

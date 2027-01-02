@@ -34,6 +34,15 @@ def max_grant_ttl_ms():
     return min(max(value, 1), 86400000)
 
 
+def bind_child_timeout(request, actors, override, checkpoint, wire_320p):
+    # The Provider also uses this lease to bound assembly after Selection.
+    budget = override or (max_grant_ttl_ms() if checkpoint else 900000 if wire_320p else 180000)
+    request['timeout_ms'] = budget
+    for actor in actors:
+        if actor['kind'] == 'provider':
+            actor['parameters']['admission-lease-ttl-ms'] = budget
+
+
 def requester_task(catalog):
     tasks = catalog['model']['adapter']['tasks']
     if (not isinstance(tasks, list) or len(tasks) != 1 or
@@ -144,6 +153,20 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
         workload.mkdir(mode=0o700)
         write_json(workload / 'fixture.json', fixture)
     layout = fixture['modes'][mode]
+    catalogs, publication_sources = {}, {}
+    for component in COMPONENTS:
+        path = workload / layout[component]['catalog']
+        catalog = json.loads(path.read_bytes())
+        catalogs[component] = (catalog, path.parent)
+        model, source = catalog['model'], catalog['source']
+        publication_sources[source['model_manifest_digest']] = dict(
+            model_name=model['model_name'], model_content_digest=model['content_digest'],
+            canonical_source_digest=source['digest'],
+            initializer_object_digest=source.get('initializer_digest', ''),
+            artifact_profile_digest=catalog['recipe']['artifact_profile_digest'])
+
+    # Fixed roles use the service family. A provisioned role checks the signed component name.
+    accepted_models = [model_family] + sorted({c['model']['model_name'] for c, _ in catalogs.values()})
     roles_by_component = [sum(layout[component]['stages'], []) for component in COMPONENTS]
     roles = [role for group in roles_by_component for role in group]
     if len(set(roles)) != len(roles):
@@ -281,7 +304,7 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
         write_json(public_dir / 'trust-root-registry-v1.json', {
             'schemaVersion': 1, 'status': 'CONFIGURED',
             'artifactPolicyAuthority': dict(
-                acceptedModelFamilies=[model_family], authorityId=authority, keyId=content_key_id,
+                acceptedModelFamilies=accepted_models, authorityId=authority, keyId=content_key_id,
                 protectionEpochs=[epoch], publicKeyAlgorithm='ed25519',
                 publicKeyPath='public/authority-public.pem', publicKeySha256=digest(hint.read_bytes()),
                 signatureAlgorithm='ed25519', grantSchema='ndnsf-di-key-grant-v1'),
@@ -328,18 +351,6 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
     tokenizer = root / 'tokenizer.json'
     write_json(tokenizer, {'version': '1.0', 'model': {'type': 'WordLevel',
         'vocab': {'<pad>': 0, '</s>': 1, 'clip': 2}, 'unk_token': '<pad>'}})
-
-    catalogs, publication_sources = {}, {}
-    for component in COMPONENTS:
-        path = workload / layout[component]['catalog']
-        catalog = json.loads(path.read_bytes())
-        catalogs[component] = (catalog, path.parent)
-        model, source = catalog['model'], catalog['source']
-        publication_sources[source['model_manifest_digest']] = dict(
-            model_name=model['model_name'], model_content_digest=model['content_digest'],
-            canonical_source_digest=source['digest'],
-            initializer_object_digest=source.get('initializer_digest', ''),
-            artifact_profile_digest=catalog['recipe']['artifact_profile_digest'])
 
     local_input = None
     if local_model_cache:
@@ -405,9 +416,9 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
                    provider_names=[identities[role] for role in providers],
                    adapter_composition_digest=identity, task_descriptor_digest=identity,
                    input_layout_digest=identity, security_policy_digest=digest(policy.read_bytes()),
-                   timeout_ms=child_timeout_ms or (900000 if wire_320p else 180000),
                    ack_timeout_ms=2000,
                    max_candidates=1, max_policy_ms=5000)
+    bind_child_timeout(request, actors, child_timeout_ms, checkpoint_workload, wire_320p)
 
     def requester_config(component):
         catalog, base = catalogs[component]
@@ -464,11 +475,9 @@ def prepare(root, prefix, builder, mode, namespace, inline_limit, exact_packet_d
             roles = str(actor['parameters'].get('roles', '')).split(',')
             if any(role.startswith('/dit/') for role in roles):
                 actor['parameters']['wan-denoise-loop'] = json.dumps(loop, sort_keys=True)
-    if checkpoint_workload:
-        request['timeout_ms'] = child_timeout_ms or max_grant_ttl_ms()
-        if mode != 'single':
-            # A real VAE edge can exceed the default 4096 segments.
-            request['max_segments'] = 16384
+    if checkpoint_workload and mode != 'single':
+        # A real VAE edge can exceed the default 4096 segments.
+        request['max_segments'] = 16384
     for component, config_name in (('dit', 'denoiser_config_file'), ('vae', 'decoder_config_file')):
         base = workload / component if checkpoint_workload else catalogs[component][1]
         base.mkdir(mode=0o700, exist_ok=True)

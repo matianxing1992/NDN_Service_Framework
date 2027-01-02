@@ -27,6 +27,15 @@ struct NativeModelObjectPartBinding
   ndn::Name partRootName;
 };
 
+struct NativePreparedPlanningCache;
+
+/** Requester-local cold acquisition facts. No object keys or storage handles cross discovery. */
+struct NativeStoredModelAcquisition
+{
+  std::string repoProvider;
+  std::map<std::vector<std::uint64_t>, std::uint64_t> bytesByNodes;
+};
+
 struct NativeModelObjectKeyIndexV1
 {
   std::optional<NativeStoredModelReference> storedPublication;
@@ -48,7 +57,8 @@ class NativeStoredModelObjectKeyLease
 {
 public:
   NativeStoredModelObjectKeyLease(NativeStoredModelReference publication,
-                                  ndn::Name forwardingHint);
+                                  ndn::Name forwardingHint,
+                                  std::string observedSourceBoot = {});
   ~NativeStoredModelObjectKeyLease() noexcept;
   NativeStoredModelObjectKeyLease(const NativeStoredModelObjectKeyLease&) = delete;
   NativeStoredModelObjectKeyLease& operator=(const NativeStoredModelObjectKeyLease&) = delete;
@@ -64,6 +74,10 @@ public:
   void finalize();
   const NativeStoredModelReference& publication() const noexcept { return m_publication; }
   const ndn::Name& forwardingHint() const noexcept { return m_forwardingHint; }
+  const std::string& observedSourceBoot() const noexcept { return m_observedSourceBoot; }
+  std::set<std::string> objectNames() const;
+  bool hasSharedSource() const noexcept { return !m_sharedSource.empty(); }
+  std::vector<std::uint8_t> readShared(const ndn::Name& name) const;
   const std::string& cacheIdentity() const noexcept { return m_cacheIdentity; }
   bool contains(const ndn::Name& name) const;
   const NativeStoredModelObject& object(const ndn::Name& name) const;
@@ -72,6 +86,9 @@ public:
                                  const std::vector<std::uint8_t>& ciphertext) const;
 
 private:
+  friend class NativeSharedModelSource;
+  void bindSharedSource(const std::string& directory);
+
   struct Entry
   {
     Entry(NativeStoredModelObject object, std::uint32_t segmentBytes,
@@ -91,10 +108,12 @@ private:
   const Entry& find(const ndn::Name& name) const;
   NativeStoredModelReference m_publication;
   ndn::Name m_forwardingHint;
+  std::string m_observedSourceBoot;
   std::map<std::string, Entry> m_entries;
   std::map<std::string, NativeModelObjectPartBinding> m_parts;
   std::set<ndn::Name> m_partRoots;
   std::string m_cacheIdentity;
+  std::string m_sharedSource;
   bool m_finalized = false;
   /** Objects admitted by the bound assignment; empty means unbound. */
   std::set<std::string> m_assignedObjects;
@@ -184,6 +203,13 @@ std::set<std::string>
 nativeSelectModelObjectKeyDataNames(const NativeModelObjectKeyIndexV1& index,
                                     const std::vector<std::uint64_t>& nodeIndices);
 
+/** Account for complete encrypted objects selected by each prepared role. */
+std::shared_ptr<const NativeStoredModelAcquisition>
+nativeStoredModelAcquisition(const NativeModelObjectKeyIndexV1& index,
+                             const NativeStoredModelBundleReceipts& receipts,
+                             const ndn::Name& repoProvider,
+                             const NativePreparedPlanningCache& cache, std::size_t limit);
+
 std::shared_ptr<const NativeModelObjectKeyIndexV1>
 nativeBuildStoredModelObjectKeyIndex(const NativeStoredModelReference& publication,
   const NativeStoredModelCatalog& objects,
@@ -224,17 +250,24 @@ nativePublishStoredModelObjectKeys(const std::shared_ptr<ndn_service_framework::
   const std::string& providerBootId, std::uint64_t expiresAtMs,
   const NativeRequestControl& control, const NativeStoredModelPartAccess* parts = nullptr);
 
-std::shared_ptr<const NativeStoredModelObjectKeyLease>
+std::shared_ptr<NativeStoredModelObjectKeyLease>
 nativeInstallModelObjectKeys(ndn_service_framework::ServiceProvider::CollaborationContext& context,
   const NativeSelectionProjectionV3& projection, const std::string& providerBootId,
   std::chrono::steady_clock::time_point deadline,
   const std::shared_ptr<NativeWorkStatistics>& workStatistics = {});
 
+class NativeSharedModelSource;
+
+std::uint64_t
+nativeAcquireSharedModelSource(ndn_service_framework::ServiceProvider::CollaborationContext& context,
+  NativeStoredModelObjectKeyLease& lease, const NativeSelectionProjectionV3& projection,
+  NativeSharedModelSource& source);
+
 std::optional<ndn::Buffer>
 nativeFetchAndOpenStoredModelObjectCurrent(
   ndn_service_framework::ServiceProvider::CollaborationContext& context,
   const NativeStoredModelObjectKeyLease& lease, const ndn::Name& name,
-  std::chrono::steady_clock::time_point deadline);
+  std::chrono::steady_clock::time_point deadline, bool assemblyRead = false);
 
 } // namespace ndnsf::di
 

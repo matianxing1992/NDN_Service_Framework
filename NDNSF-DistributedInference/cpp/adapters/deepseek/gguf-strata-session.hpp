@@ -14,6 +14,10 @@
 
 namespace ndnsf::di::deepseek {
 
+/** Preserve the CUDA allocation and deployment identity used to audit the process group. */
+std::vector<std::string>
+strataChildEnvironment();
+
 /** Read a required single-valued option from the bound backend arguments. */
 const std::string&
 requireStrataOption(const std::vector<std::string>& args, std::string_view name);

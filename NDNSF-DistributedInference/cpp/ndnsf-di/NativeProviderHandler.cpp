@@ -19,6 +19,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/native-kv-restore-provider.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/native-cancellation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/shared-model-source.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/FixedAssignmentWork.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeRequestOptionsTransport.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
@@ -508,25 +509,6 @@ decodeInlineBytes(const std::string& encoded)
   if (size < padding) throw std::invalid_argument("invalid DI inline base64");
   decoded.resize(size - padding);
   return decoded;
-}
-
-bool
-matchesFinalGeneration(const std::string& wire, const NativeSelectionProjectionV3& projection)
-{
-  const auto root = parseNativeRequestEnvelope(wire);
-  if (!root || root->at("task").value("generation_mode", "") != "TOKEN_FINAL" ||
-      root->value("options_transport", "INLINE") != "INLINE" ||
-      projection.conversationTurnBinding || projection.attempt != 1)
-    return false;
-  const auto& generation = projection.generationContract;
-  const auto bytes = decodeInlineBytes(root->at("options_payload_b64").get<std::string>());
-  const auto options = nativeParseJson(std::string(bytes.begin(), bytes.end()));
-  if (options.value("generationId", "") != generation.generationId)
-    return false;
-  auto expected = nativeGenerationFromOptions(
-    {bytes.begin(), bytes.end()}, generation.generationId);
-  expected.streamingOperationStride = generation.streamingOperationStride;
-  return nativeGenerationJson(expected) == nativeGenerationJson(generation);
 }
 
 bool
@@ -1974,6 +1956,37 @@ executeLocalPlanAndFinalPayload(NativeProviderHandlerState& state,
 
 } // namespace
 
+bool
+matchesFinalGeneration(const std::string& wire, const NativeSelectionProjectionV3& projection)
+{
+  const auto root = parseNativeRequestEnvelope(wire);
+  if (!root || root->at("task").value("generation_mode", "") != "TOKEN_FINAL" ||
+      root->value("options_transport", "INLINE") != "INLINE" ||
+      projection.conversationTurnBinding || projection.attempt != 1)
+    return false;
+  const auto& generation = projection.generationContract;
+  const auto bytes = decodeInlineBytes(root->at("options_payload_b64").get<std::string>());
+  const auto options = nativeParseJson(std::string(bytes.begin(), bytes.end()));
+  if (options.value("generationId", "") != generation.generationId)
+    return false;
+  const bool gguf = !projection.assemblyContract().ggufMaterialIndexDigest.empty();
+  auto expected = nativeGenerationFromOptions(
+    {bytes.begin(), bytes.end()}, generation.generationId, gguf);
+  if (gguf) {
+    // The prepared catalog owns one state pair per stage. Check this role's
+    // ports against the cut before comparing the caller-owned options.
+    if (generation.stateInputNames.size() != projection.plan.roles.size() ||
+        generation.stateOutputNames.size() != projection.plan.roles.size())
+      return false;
+    localGenerationStateNames(projection);
+    expected.stateInputNames = generation.stateInputNames;
+    expected.stateOutputNames = generation.stateOutputNames;
+    expected.stateSuccessorMap = generation.stateSuccessorMap;
+  }
+  expected.streamingOperationStride = generation.streamingOperationStride;
+  return nativeGenerationJson(expected) == nativeGenerationJson(generation);
+}
+
 NativeProviderTimeoutBudget
 nativeProviderTimeoutBudget(const NativeProviderHandlerConfig& config)
 {
@@ -3345,6 +3358,8 @@ struct NativeProviderInvocation : std::enable_shared_from_this<NativeProviderInv
                                  stageAttemptEpoch);
         }
       }
+      if (!sharedSourceNames.empty())
+        config->sharedModelSource->complete(sharedSourceNames);
       if (requestStatistics) requestStatistics->completionAdmitted = true;
       localDispatchSucceeded = true;
     }
@@ -3402,6 +3417,9 @@ struct NativeProviderInvocation : std::enable_shared_from_this<NativeProviderInv
         }
         ctx.completeRole();
         if (kvRestore) kvRestore->retain = true;
+        // Non-final ranks also complete successfully on terminal token feedback.
+        if (!sharedSourceNames.empty())
+          config->sharedModelSource->complete(sharedSourceNames);
         if (requestStatistics) requestStatistics->completionAdmitted = true;
         localDispatchSucceeded = true;
       }
@@ -3802,6 +3820,7 @@ struct NativeProviderInvocation : std::enable_shared_from_this<NativeProviderInv
   std::uint64_t activatedLeaseDeadline = 0;
   bool completedLocalPlan = false;
   bool executionStopped = false;
+  std::set<std::string> sharedSourceNames;
   bool selectionObserved = false;
   std::string stageRequestId;
   std::string stagePlanDigest;
@@ -4814,6 +4833,8 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
           failInvocation(*ownershipError);
           return;
         }
+        if (config.sharedModelSource && !selectionProjection->modelObjectKeys)
+          throw std::runtime_error("DI_SHARED_MODEL_STORED_LEASE_REQUIRED");
         // Material reads follow current authorization and lease activation.
         if (selectionProjection->modelObjectKeys) {
           if (!protectedRuntime || protectedRuntime->state() != ProtectedRuntimeState::GrantVerified)
@@ -4827,6 +4848,19 @@ NativeProviderInvocation::execute(const ndn_service_framework::RequestMessage& r
             "schema", std::string{}) == "ndnsf-di-stored-model-object-keys-reference-v1";
           if (storedReference != static_cast<bool>(objectKeyLease))
             throw std::runtime_error("DI_STORED_MODEL_OBJECT_KEY_LEASE_MISMATCH");
+          if (config.sharedModelSource) {
+            if (!objectKeyLease)
+              throw std::runtime_error("DI_SHARED_MODEL_STORED_LEASE_REQUIRED");
+            const auto start = std::chrono::steady_clock::now();
+            const auto bytes = nativeAcquireSharedModelSource(
+              ctx, *objectKeyLease, *selectionProjection, *config.sharedModelSource);
+            sharedSourceNames = objectKeyLease->objectNames();
+            const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+              std::chrono::steady_clock::now() - start).count();
+            logRuntimeEvidence("NDNSF_DI_SHARED_MODEL_READY requestId=" + stageRequestId +
+              " role=" + role + " verifiedBytes=" + std::to_string(bytes) +
+              " acquisitionUs=" + std::to_string(us));
+          }
           selectionProjection->storedModelObjectKeyLease = std::move(objectKeyLease);
           if (selectionProjection->storedModelObjectKeyLease) {
             selectionProjection->storedModelCacheIdentity =

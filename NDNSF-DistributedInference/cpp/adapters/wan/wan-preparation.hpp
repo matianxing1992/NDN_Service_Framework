@@ -60,6 +60,7 @@ class NativeWanSplitStrategy final : public CooperativeModelSplitStrategy
 {
 public:
   explicit NativeWanSplitStrategy(NativeSplitCandidate candidate);
+  explicit NativeWanSplitStrategy(std::vector<NativeSplitCandidate> candidates);
 
   NativeStrategyIdentity identity() const override;
   std::vector<NativeSplitCandidate>
@@ -70,7 +71,7 @@ public:
             const NativeCandidateBudget& budget, const ExtensionControl& control) const override;
 
 private:
-  NativeSplitCandidate m_candidate;
+  std::vector<NativeSplitCandidate> m_candidates;
 };
 
 } // namespace ndnsf::di::wan

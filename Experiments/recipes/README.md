@@ -131,18 +131,27 @@ relative `path`, `bytes` and SHA-256 `digest`. Store the files beside the
 profile and use `{root}` in their argument paths. Set the argument after
 `--ple-gguf` to `{ple}` so the Provider resolves the already verified PLE
 shard from the original model directory. The launcher binds the profile
-digest to the selected whole-model role. Prepare an independent token
+digest to each selected role. Prepare an independent token
 reference with the same Strata artifacts and arguments, and include the
 installed tokenizer's input bundle for that prompt.
 
-Strata OneProvider uses the released engine's local serve protocol. The
-qualified PP-2 path uses the llama.cpp stage runtime. The isolated Strata PP-2
-experiment adds `--cut 20` to the same launcher command and supplies a profile
-for the stage-capable prototype built from Strata v0.2.29
-(`3f72fa282604d2405e00a73c928c5076bc0c0df0`). The two Provider processes load
-their assigned contiguous layers. NDNSF exchanges prefill activations, decode
-boundaries and selected-token feedback. Build the independent Strata reference
-with `--short-read 0` to match the prototype's batched prefill for short prompts.
+To build the pinned Strata engine on another host, use the same source and
+build scripts as expert parallelism. This example targets an H100 with CUDA
+12.8, GCC 12, CMake 3.24 or newer and Ninja. Set `--arch` for the target GPU.
+
+```sh
+bash Experiments/qwen4-ep/prepare-strata-source.sh --destination /path/to/Strata
+bash Experiments/qwen4-ep/build-strata-ep.sh --source /path/to/Strata \
+  --build /path/to/strata-build --cuda /usr/local/cuda-12.8 --arch 90-real
+```
+
+OneProvider uses ordinary `--serve`. For Strata PP-2, add `--cut 20` to
+`tests/minindn/run-spec282-gguf-folder.py` for a 20/20 split. The Provider
+supplies the layer range for each process. Include `--serve --spec 2
+--prefill 512` in the profile and leave the range flags out. Both
+hosts need the complete files. Each executes its assigned layers, and NDNSF
+exchanges prefill activations, decode boundaries and selected tokens. Use
+`--short-read 0` in the reference to match batched prefill on short prompts.
 
 For a PP-2 MiniNDN transport comparison, use `--nfd-face-protocol tcp` and
 `--nfd-face-protocol udp` with the same model, layer split, stage runtime, and

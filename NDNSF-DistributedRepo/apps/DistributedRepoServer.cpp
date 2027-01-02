@@ -5,6 +5,10 @@
 #include "ndnsf-distributed-repo/RepoTypes.hpp"
 #include "../src/face-data-reference-fetcher.hpp"
 
+#ifdef NDNSF_REPO_WITH_DI_PROBES
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeInferenceProvider.hpp"
+#endif
+
 #include "ndn-service-framework/CertificatePublisher.hpp"
 #include "ndn-service-framework/ServiceProvider.hpp"
 #include "ndn-service-framework/ServiceUser.hpp"
@@ -340,6 +344,16 @@ main(int argc, char* argv[])
       provider.reserveUnaryHandler(
         ndnsf_distributed_repo::makeRepoServiceName(config.servicePrefix, "MANIFEST"));
     }
+#ifdef NDNSF_REPO_WITH_DI_PROBES
+    // Separate Controller grant. This registration drains before provider destruction.
+    auto probeRegistration = provider.addScopedTargetedService(
+      ndn::Name(ndn_service_framework::NETWORK_PROBE_SERVICE),
+      ndnsf::di::makeNativePlacementMeasurementSourceHandler(provider));
+    const auto directProbe = ndnsf_distributed_repo::makeRepoServiceName(config.servicePrefix,
+                                                                         "PROBE");
+    auto directRegistration = provider.addScopedTargetedService(
+      directProbe, ndnsf::di::makeNativePlacementMeasurementSourceHandler(provider, directProbe));
+#endif
     repo->registerOriginalDataServing(face, config.groupPrefix);
     provider.init();
     provider.fetchPermissionsFromController(config.authorityIdentity);

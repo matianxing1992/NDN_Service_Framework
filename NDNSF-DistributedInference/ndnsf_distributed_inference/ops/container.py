@@ -128,6 +128,15 @@ def gguf_staging_inputs(config, actor):
     return owner, source, indexes, metadata, roles
 
 
+def check_nfd_listeners(nfd):
+    """Check the actual step namespace. NFD must still bind both ports itself."""
+    if len(os.fsencode(nfd.get('socket', ''))) >= 108:
+        raise cluster.ClusterError('NATIVE_NFD_SOCKET_PATH_TOO_LONG')
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        with socket.socket(socket.AF_INET, kind) as listener:
+            listener.bind(('', nfd['port']))
+
+
 def job_tmp():
     """Record the allocation's separate physical /tmp mount before large writes."""
     try:
@@ -759,6 +768,8 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
                 add(path)
         if uses_local_gguf(requester):
             _mount_gguf_provider_material(config, actor, add)
+        if 'gguf-strata-cache-root' in params:
+            add(params['gguf-strata-cache-root'], directory=True)
         if 'gguf-chat-runtime-config' in params:
             runtime = _canonical(params['gguf-chat-runtime-config'])
             if runtime.stat().st_size > 4096:
@@ -788,6 +799,11 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
             writable=True, directory=True)
         if 'cache-compatibility-source-dir' in params:
             add(params['cache-compatibility-source-dir'], directory=True)
+        if 'compute-benchmark' in params:
+            # Key the local measurement to the compute host, not the SIF builder.
+            add('/etc/machine-id')
+            add(params['compute-benchmark'], directory=True)
+            add(params['compute-benchmark-store'], writable=True, directory=True)
         if 'statistics-file' in params:
             output(params['statistics-file'])
         if 'selection-offer-key-file' in params:
@@ -838,6 +854,9 @@ def role_mounts(config, source, actor=None, *, node=None, management=None,
         elif model_input.get('mode') in ('source', 'publish-stored'):
             for key in ('preparation_state_file', 'private_handle_file'):
                 output(model_input[key])
+        if (model_input.get('mode') in ('source', 'publish-stored', 'source-cache') and
+                'tokenizer_digest' in requester.get('catalog', {}).get('publication', {})):
+            add(requester['request']['tokenizer_file'])
         if 'options_file' in requester.get('request', {}):
             add(requester['request']['options_file'])
         if config.get('operation') == 'repo-benchmark':

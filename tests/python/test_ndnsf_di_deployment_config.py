@@ -312,6 +312,38 @@ def test_minindn_warns_on_unreserved_space_and_enforces_actual_usage(ops, monkey
         cluster._check_budget(config)
 
 
+def test_budget_scan_during_assembly_cleanup(ops, tmp_path, monkeypatch):
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    staging = tmp_path / '.staging' / 'assembly-1'
+    staging.mkdir(parents=True)
+    (tmp_path / 'resident').write_bytes(b'x' * 101)
+    config = {'storage': {'cache_root': str(tmp_path), 'max_bytes': 100}}
+    scan = os.scandir
+
+    def racing_scan(path):
+        if Path(path) == staging:
+            staging.rmdir()
+        return scan(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cluster.os, 'scandir', racing_scan)
+        with pytest.raises(cluster.ClusterError, match='STORAGE_BUDGET_EXCEEDED:101'):
+            cluster._check_budget(config)
+    assert not staging.exists()
+    config['storage']['max_bytes'] = 101
+    assert cluster._check_budget(config) == 101
+
+    def denied_scan(path):
+        if Path(path) == staging.parent:
+            raise PermissionError(str(path))
+        return scan(path)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cluster.os, 'scandir', denied_scan)
+        with pytest.raises(PermissionError):
+            cluster._check_budget(config)
+
+
 @pytest.mark.parametrize('cleanup', [[], [dict(status='ZERO', forced=True)],
     [dict(status='UNKNOWN', forced=False)], [dict(status='ZERO')]])
 def test_repo_file_benchmark_rejects_unqualified_cleanup(ops, monkeypatch, cleanup):
@@ -2638,6 +2670,40 @@ def minindn_deployment(deployment):
     return base, config
 
 
+def test_minindn_shared_model_keeps_writable_provider_caches_private(ops, minindn_deployment):
+    module = importlib.import_module('_spec217_ops.deployment_config')
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    root, config = minindn_deployment
+    source = root / 'shared'
+    source.mkdir()
+    (source / 'source.json').write_text('{}')
+    providers = [a for a in config['actors'] if a['kind'] == 'provider']
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({a['identity']: 'key.pem' for a in providers}))
+    for actor, visible in zip(providers, [[], 'all']):
+        view = root / (actor['id'] + '.json')
+        view.write_text(json.dumps(dict(mode='shared_verified', root=str(source), visible=visible)))
+        actor['parameters'] = {'experiment-shared-model': str(view), 'selection-provisioned': True,
+                               'selection-offer-key-file': 'key.pem',
+                               'grant-authority-public-key': 'key.pem',
+                               'recipient-key-map': 'recipients.json'}
+    frozen = module.load_deployment(write_config(root, config))
+    caches = []
+    for actor in [a for a in frozen['actors'] if a['kind'] == 'provider']:
+        argv, _ = cluster._native_launch(frozen, actor, root,
+                                         dict(boot_id='a' * 32, configuration_sha256='b' * 64))
+        assert argv[argv.index('--experiment-shared-model') + 1] == str(root / (actor['id'] + '.json'))
+        caches.append(argv[argv.index('--artifact-cache-dir') + 1])
+    assert len(set(caches)) == 2
+    providers[0]['parameters']['cache-compatibility-source-dir'] = str(source)
+    with pytest.raises(ValueError, match='experiment-shared-model'):
+        module.load_deployment(write_config(root, config))
+    del providers[0]['parameters']['cache-compatibility-source-dir']
+    (source / 'source.json').unlink()
+    with pytest.raises(ValueError, match='experiment-shared-model'):
+        module.load_deployment(write_config(root, config))
+
+
 @pytest.mark.parametrize('option', [{}, {'enable-segment-manifest': True},
                                     {'enable-segment-manifest': False},
                                     {'enable-segment-manifest': 'true'}])
@@ -4332,7 +4398,9 @@ def test_native_launch_rejects_public_requester_output_directory(ops, deployment
     requester = next(actor for actor in frozen['actors'] if actor['kind'] == 'requester')
     output = base / 'work' / 'outputs' / 'turn-0.json'
     frozen['requester']['turns'][0]['output_file'] = str(output)
-    output.parent.mkdir(parents=True)
+    # Isolate the output mode check even when the shell uses a group-writable umask.
+    output.parent.parent.mkdir(mode=0o700)
+    output.parent.mkdir()
     output.parent.chmod(0o755)
     directory = base / 'rendered'
     directory.mkdir()
@@ -4387,6 +4455,7 @@ def test_controller_readiness_precedes_dependent_launches(
     spawned = []
     released = False
     controller_polls = 0
+    repo_polls = 0
     group_verified = False
 
     class Child:
@@ -4397,15 +4466,19 @@ def test_controller_readiness_precedes_dependent_launches(
         guard()
         assert group_verified, 'role spawned before group forwarding validation'
         assert kind == 'controller' or released, 'dependent spawned before Controller readiness'
+        assert kind != 'provider' or repo_polls == 2, 'Provider started before Repo readiness'
         spawned.append(kind)
         row = {'id': actor_id, 'kind': kind, 'proof': {'pid': 0}}
         state['launches'].append(row)
         return Child(), row
 
     def ready(row, actor, state):
-        nonlocal released, controller_polls
+        nonlocal released, controller_polls, repo_polls
         if actor['kind'] != 'controller':
             assert released
+            if actor['kind'] == 'repo':
+                repo_polls += 1
+                return repo_polls == 2
             return True
         assert spawned == ['controller']
         controller_polls += 1
@@ -4751,6 +4824,41 @@ def test_cluster_ready_record_is_bound_to_the_real_child_boot_and_name(ops, depl
             assert not cluster._ready(row, actor, state)
 
 
+@pytest.mark.parametrize('backend,gpu', [
+    ('gguf-strata-folder-cuda', True), ('gguf-llama-folder-cuda', True),
+    ('gguf-llama-folder-cpu', False),
+])
+def test_gguf_compute_benchmark_preserves_provider_backend(ops, deployment, backend, gpu):
+    parser, _ = ops
+    root, config = deployment
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({'/test/p1': 'key.pem'}))
+    (root / 'suite').mkdir()
+    (root / 'suite/suite.json').write_bytes(b'{}')
+    (root / 'measurements').mkdir(mode=0o700)
+    provider = config['actors'][-1]
+    node = next(n for n in config['nodes'] if n['id'] == provider['node'])
+    provider['parameters'] = {
+        'selection-provisioned': True, 'selection-offer-key-file': 'key.pem',
+        'grant-authority-public-key': 'key.pem', 'recipient-key-map': 'recipients.json',
+        'offer-backend': backend, 'compute-benchmark': 'suite',
+        'compute-benchmark-store': 'measurements',
+        'compute-benchmark-digest': 'sha256:' + hashlib.sha256(b'{}').hexdigest()}
+    if backend == 'gguf-strata-folder-cuda':
+        (root / 'strata-cache').mkdir()
+        provider['parameters']['gguf-strata-cache-root'] = 'strata-cache'
+    node['gpu_devices'] = provider['resources']['gpu_devices'] = ['0'] if gpu else []
+    native = parser.load_deployment(write_config(root, config))
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    state = {'boot_id': uuid.uuid4().hex, 'configuration_sha256': 'a' * 64}
+    argv, _ = cluster._native_launch(native, native['actors'][-1], root, state)
+    assert argv[argv.index('--offer-backend') + 1] == backend
+    assert argv[argv.index('--compute-benchmark') + 1] == str(root / 'suite')
+    node['gpu_devices'] = provider['resources']['gpu_devices'] = [] if gpu else ['0']
+    with pytest.raises(parser.DeploymentConfigError, match='compute-benchmark'):
+        parser.load_deployment(write_config(root, config))
+
+
 @pytest.mark.parametrize('debug', (False, True))
 @pytest.mark.parametrize('timing', (False, True))
 def test_diagnostic_log_filter_requires_explicit_diagnostic_mode(
@@ -4847,6 +4955,23 @@ def test_provider_native_launch_passes_cache_and_exact_transport_parameters(
         {'selection-provisioned': False, 'require-execution-lease': True})
     with pytest.raises(parser.DeploymentConfigError, match='selection-provisioned execution'):
         parser.load_deployment(write_config(base, static))
+    (base / 'suite').mkdir()
+    (base / 'suite' / 'suite.json').write_bytes(b'{}')
+    (base / 'measurements').mkdir(mode=0o700)
+    params = provider['parameters']
+    params['compute-benchmark'] = 'suite'
+    with pytest.raises(parser.DeploymentConfigError, match='requires a suite'):
+        parser.load_deployment(write_config(base, config))
+    params['compute-benchmark-store'] = 'measurements'
+    params['compute-benchmark-digest'] = 'sha256:' + '0' * 64
+    with pytest.raises(parser.DeploymentConfigError, match='suite digest mismatch'):
+        parser.load_deployment(write_config(base, config))
+    params['compute-benchmark-digest'] = 'sha256:' + hashlib.sha256(b'{}').hexdigest()
+    (base / 'suite' / 'store').mkdir(mode=0o700)
+    params['compute-benchmark-store'] = 'suite/store'
+    with pytest.raises(parser.DeploymentConfigError, match='separate from the suite'):
+        parser.load_deployment(write_config(base, config))
+    params['compute-benchmark-store'] = 'measurements'
     native = parser.load_deployment(write_config(base, config))
     cluster = importlib.import_module('_spec217_ops.cluster')
     directory = base / 'native-inputs'
@@ -4854,6 +4979,9 @@ def test_provider_native_launch_passes_cache_and_exact_transport_parameters(
     state = {'boot_id': uuid.uuid4().hex, 'configuration_sha256': 'a' * 64}
     argv, _ = cluster._native_launch(native, native['actors'][-1], directory, state)
     assert argv[argv.index('--ack-threads') + 1] == '0'
+    assert argv[argv.index('--compute-benchmark') + 1] == str(base / 'suite')
+    assert argv[argv.index('--compute-benchmark-store') + 1] == str(base / 'measurements')
+    assert argv[argv.index('--compute-benchmark-digest') + 1] == params['compute-benchmark-digest']
     assert argv[argv.index('--artifact-cache-entries') + 1] == '2'
     assert '--tensor-on-demand' in argv
     assert argv[argv.index('--tensor-auth') + 1] == 'ecdsa-manifest'
@@ -4966,6 +5094,7 @@ def test_gguf_chat_uses_role_free_native_launch_and_local_source(ops, deployment
     ('placement_calibration', {}),
     ('require_resource_evidence', 'false'),
     ('probe_refresh', 'always'),
+    ('probe_refresh', 'paired-short'),
     ('probe_refresh', 'short-period'),  # The default fixture is a host deployment.
 ])
 def test_reject_invalid_resource_or_refresh_policy(ops, deployment, field, value):
@@ -4974,6 +5103,13 @@ def test_reject_invalid_resource_or_refresh_policy(ops, deployment, field, value
     config['requester'].setdefault('request', {})[field] = value
     with pytest.raises(parser.DeploymentConfigError, match=field):
         parser.load_deployment(write_config(root, config))
+
+
+def test_paired_refresh_on_minindn(ops, minindn_deployment):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config['requester'].setdefault('request', {})['probe_refresh'] = 'paired-short'
+    parser.load_deployment(write_config(root, config))
 
 
 @pytest.mark.parametrize('constraint', [None, 'fixed_placement', 'roles'])
@@ -5127,6 +5263,42 @@ def test_cluster_native_launch_uses_isolated_env_and_only_this_providers_key(
         other_argv, other_env = cluster._native_launch(native, actor, directory, state)
         assert 'NDNSF_REQUEST_LARGE_FETCH_TIMEOUT_MS' not in other_env
         assert '--core-work-timeout-ms' not in other_argv
+
+
+@pytest.mark.parametrize('limit', [None, 1, 141893, 1000000])
+def test_requester_large_data_ims_limit_is_scoped(ops, deployment, monkeypatch, limit):
+    parser, _ = ops
+    root, config = deployment
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({'/test/p0': 'key.pem', '/test/p1': 'key.pem'}))
+    for actor in config['actors']:
+        if actor['kind'] == 'provider':
+            actor['parameters'] = {
+                'grant-authority-public-key': 'key.pem', 'recipient-key-map': 'recipients.json'}
+    if limit is not None:
+        config['requester'].setdefault('limits', {})['large_data_ims_limit'] = limit
+    native = parser.load_deployment(write_config(root, config))
+    directory = root / 'native-inputs'
+    directory.mkdir()
+    state = {'boot_id': uuid.uuid4().hex, 'configuration_sha256': 'a' * 64}
+    key = 'NDNSF_REQUEST_LARGE_IMS_LIMIT'
+    monkeypatch.setenv(key, '123')
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    for actor in native['actors']:
+        _, env = cluster._native_launch(native, actor, directory, state)
+        if actor['kind'] == 'requester' and limit is not None:
+            assert env[key] == str(limit)
+        else:
+            assert key not in env
+
+
+@pytest.mark.parametrize('limit', [0, -1, True, 1.0, '141893', None, 1000001])
+def test_requester_large_data_ims_limit_rejects_invalid_values(ops, deployment, limit):
+    parser, _ = ops
+    root, config = deployment
+    config['requester'].setdefault('limits', {})['large_data_ims_limit'] = limit
+    with pytest.raises(parser.DeploymentConfigError, match=r'requester\.limits\.large_data_ims_limit'):
+        parser.load_deployment(write_config(root, config))
 
 
 @pytest.mark.parametrize('budget', [100, 30000, 600000])
@@ -6374,6 +6546,33 @@ def test_provider_cache_launch_and_mount_agree_after_actor_rename(node_container
         assert expected == actor['parameters']['artifact-cache-dir']
 
 
+def test_slurm_benchmark_mounts_follow_provider_launch(node_container):
+    config, container, frozen, _, _ = node_container
+    actor = next(a for a in config['actors'] if a['kind'] == 'provider')
+    requester = next(a for a in config['actors'] if a['kind'] == 'requester')
+    suite = frozen.parent.parent / 'compute-suite'
+    store = frozen.parent.parent / 'compute-store'
+    suite.mkdir()
+    store.mkdir(mode=0o700)
+    (suite / 'suite.json').write_bytes(b'{}')
+    actor['parameters'].update({
+        'selection-provisioned': True,
+        'compute-benchmark': str(suite),
+        'compute-benchmark-store': str(store),
+        'compute-benchmark-digest': 'sha256:' + hashlib.sha256(b'{}').hexdigest()})
+    container.cluster.write_json(frozen, config)
+    mounts = container.role_mounts(config, frozen, actor)[3]
+    assert mounts[suite] == 'ro'
+    assert mounts[store] == 'rw'
+    assert mounts[Path('/etc/machine-id')] == 'ro'
+    others = container.role_mounts(config, frozen, requester)[3]
+    assert {suite, store, Path('/etc/machine-id')}.isdisjoint(others)
+    (suite / 'suite.json').unlink()
+    suite.rmdir()
+    with pytest.raises(container.cluster.ClusterError, match='INPUT_DIRECTORY_MISSING'):
+        container.role_mounts(config, frozen, actor)
+
+
 @pytest.mark.parametrize('selection_provisioned', [False, True])
 def test_slurm_provider_mounts_model_files_only_for_fixed_startup(node_container,
                                                                 selection_provisioned):
@@ -6387,6 +6586,45 @@ def test_slurm_provider_mounts_model_files_only_for_fixed_startup(node_container
     assert mounts[Path(actor['parameters']['grant-authority-public-key'])] == 'ro'
     assert mounts[Path(container.cluster.provider_cache_path(
         config['storage']['cache_root'], actor['identity']))] == 'rw'
+
+
+def test_slurm_strata_mounts_provider_cache_read_only(node_container):
+    config, container, frozen, _, _ = node_container
+    actor = next(a for a in config['actors'] if a['kind'] == 'provider')
+    cache = frozen.parent / 'strata-material'
+    cache.mkdir()
+    actor['parameters'].update({
+        'selection-provisioned': True, 'gguf-strata-cache-root': str(cache),
+        'offer-backend': 'gguf-strata-folder-cuda',
+    })
+    container.cluster.write_json(frozen, config)
+    assert container.role_mounts(config, frozen, actor)[3][cache] == 'ro'
+
+
+def test_strata_role_free_cache_binding(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({'/test/p1': 'key.pem'}))
+    (root / 'material').mkdir()
+    provider = config['actors'][-1]
+    node = next(n for n in config['nodes'] if n['id'] == provider['node'])
+    params = provider['parameters'] = {
+        'selection-provisioned': True, 'selection-offer-key-file': 'key.pem',
+        'grant-authority-public-key': 'key.pem', 'recipient-key-map': 'recipients.json',
+        'offer-backend': 'gguf-strata-folder-cuda'}
+    node['gpu_devices'] = provider['resources']['gpu_devices'] = ['0']
+    with pytest.raises(parser.DeploymentConfigError, match='gguf-strata-cache-root'):
+        parser.load_deployment(write_config(root, config))
+    params['gguf-strata-cache-root'] = 'material'
+    native = parser.load_deployment(write_config(root, config))
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    state = {'boot_id': uuid.uuid4().hex, 'configuration_sha256': 'a' * 64}
+    argv, _ = cluster._native_launch(native, native['actors'][-1], root, state)
+    assert argv[argv.index('--gguf-strata-cache-root') + 1] == str(root / 'material')
+    params['offer-backend'] = 'onnxruntime-cuda'
+    with pytest.raises(parser.DeploymentConfigError, match='gguf-strata-cache-root'):
+        parser.load_deployment(write_config(root, config))
 
 
 def test_slurm_gguf_chat_mounts_only_provider_runtime_and_cache(node_container):
@@ -8004,7 +8242,14 @@ if payload['facility']=='audit':
   proof=dict(receipt['launches'][0]['proof'],nspid=[receipt['launches'][0]['proof']['pid']],
              pid_namespace=receipt['pid_namespace'],cgroup='0::/slurm/job_12345/step_3')
   value.update(role_id=role,native_process=proof)
- write(root/'nodes'/node/('host-audit-'+suffix+'.json'),value)
+ if payload.get('phase') in ('forwarding-before','forwarding-after'):
+  suffix=payload['phase']
+  if mode!='missing-forwarding':
+   value['forwarding']=dict(report='<nfdStatus/>',observed_ns=time.monotonic_ns(),
+                            socket=payload['socket'],interface={'scope':'host'})
+  write(root/'nodes'/node/(suffix+'.json'),value)
+ else:
+  write(root/'nodes'/node/('host-audit-'+suffix+'.json'),value)
  event(['audit',suffix]); time.sleep(0.03); sys.exit(0 if value['status']!='UNKNOWN' else 1)
 if payload['facility']=='routes':
  value=dict(base,schema='ndnsf-di-host-operation-v1',status='STOPPED',execution='COMPLETE',
@@ -8082,6 +8327,9 @@ while True:
             if payload['role']:
                 native = next(role for role in module._roles(config) if role['id'] == payload['role'])
                 payload['native_receipt'] = str(module._receipt_path(args, native))
+                if '--phase-id' in command:
+                    payload.update(phase=command[command.index('--phase-id') + 1],
+                                   socket=config['nodes'][0]['nfd']['socket'])
         elif '--management' in command and command[command.index('--management') + 1] == 'gpu-probe':
             payload.update(facility='gpu', node=command[command.index('--node') + 1], probe_role=tag)
         else:
@@ -9119,7 +9367,8 @@ def test_requester_edge_binds_only_unique_inbound_face(ops, monkeypatch, case):
                   actors=[dict(kind='requester', identity='/test/user')])
     if case == 'workstation-provider':
         config['actors'].extend([dict(kind='provider', identity='/test/text', external=True),
-                                 dict(kind='provider', identity='/test/denoiser', external=False)])
+                                 dict(kind='provider', identity='/test/denoiser', external=False),
+                                 dict(kind='repo', identity='/test/repo', external=True)])
     node = dict(id='edge', nfd=dict(address='192.0.2.5', port=6363))
     calls = []
 
@@ -9139,7 +9388,7 @@ def test_requester_edge_binds_only_unique_inbound_face(ops, monkeypatch, case):
     if case in ('verified', 'workstation-provider'):
         prefixes = ['/test/user', '/test/group']
         if case == 'workstation-provider':
-            prefixes.append('/test/text')
+            prefixes.extend(['/test/text', '/test/repo'])
         observed = node_module._bind_requester_edge(config, node, run, lambda: None)
         assert observed == dict(node='edge', face_id=258, remote='tcp4://192.0.2.9:33223',
                                 local='tcp4://192.0.2.5:6363', prefixes=prefixes)
@@ -10311,3 +10560,813 @@ def test_shared_gpu_device_requires_explicit_sharing(ops, deployment):
     frozen = parser.load_deployment(write_config(root, config))
     assert [actor['resources']['gpu_devices'] for actor in frozen['actors']
             if actor['kind'] == 'provider'] == [['0'], ['0']]
+
+
+def _spec295_calibration(root, schema=None, raw=None):
+    path = root / "spec295-calibration.json"
+    payload = raw if raw is not None else json.dumps(
+        {"schema": schema or "ndnsf-di-cpu-calibration-v2"}).encode()
+    path.write_bytes(payload)
+    return dict(path=path.name, sha256="sha256:" + hashlib.sha256(payload).hexdigest())
+
+
+def _spec295_adaptive_deployment(root, config, *, score="request-cost-v2",
+                                 profile=True, adaptive=True):
+    """A MiniNDN deployment whose catalog requests the Spec 295 adaptive splitter."""
+    _independent_deployment(root, config)
+    request = config["requester"]["request"]
+    request.update(
+        placement_strategy="native-observation-aware-v4", max_candidates=8,
+        max_policy_ms=2000, independent_requests=True,
+        placement_score_mode=score, require_resource_evidence=True,
+        placement_calibration=_spec295_calibration(root))
+    for row in config["actors"]:
+        if row["kind"] == "provider":
+            row["resources"]["gpu_devices"] = []
+    catalog = config["requester"]["catalog"]
+    catalog["splitter"] = {
+        "kind": "QWEN", "roles": ["/LLM/Pipeline/Stage/0"],
+        "layer_ranges": [[0, 28]], "tensor_degrees": [1]}
+    if adaptive:
+        catalog["splitter"]["adaptive"] = True
+    if profile:
+        catalog["splitter"]["layer_resource_profile"] = {
+            "layers": 28, "hidden": 1024, "vocab": 151936,
+            "weight_bytes": 985894912, "embedding_bytes": 200000000,
+            "kv_bytes_per_token": 131072, "activation_bytes": 536870912,
+            "workspace_bytes": 536870912, "transient_bytes": 536870912}
+    return config
+
+
+def test_spec295_request_cost_v2_accepts_v2_calibration_and_turns(ops, minindn_deployment):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config, adaptive=False)
+    request = config["requester"]["request"]
+    request["expected_turns"] = 5
+    loaded = parser.load_deployment(write_config(root, config))
+    assert loaded["requester"]["request"]["placement_score_mode"] == "request-cost-v2"
+    assert loaded["requester"]["request"]["expected_turns"] == 5
+    assert loaded["requester"]["request"]["max_policy_ms"] == 2000
+    # Native parsing owns row validation for both CPU and heterogeneous tables.
+    for schema, raw in (("ndnsf-di-hetero-calibration-v1", None),
+                        ("ndnsf-di-cpu-calibration-v1", None), (None, b"{}")):
+        request["placement_calibration"] = _spec295_calibration(root, schema, raw)
+        assert parser.load_deployment(write_config(root, config))[
+            "requester"]["request"]["placement_calibration"]["sha256"].startswith("sha256:")
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"expected_turns": 0}, "expected_turns"),
+    ({"expected_turns": True}, "expected_turns"),
+    ({"expected_turns": "5"}, "expected_turns"),
+    ({"queue_wait_bound_ms_per_item": 0}, "queue_wait_bound_ms_per_item"),
+    ({"queue_wait_bound_ms_per_item": -1}, "queue_wait_bound_ms_per_item"),
+    ({"queue_wait_bound_ms_per_item": True}, "queue_wait_bound_ms_per_item"),
+    ({"max_policy_ms": 2001}, "max_policy_ms"),
+    ({"max_policy_ms": 0}, "max_policy_ms"),
+])
+def test_spec295_request_cost_v2_rejects_out_of_range_fields(
+        ops, minindn_deployment, change, message):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config, adaptive=False)
+    config["requester"]["request"].update(change)
+    with pytest.raises(parser.DeploymentConfigError, match=message):
+        parser.load_deployment(write_config(root, config))
+
+
+def test_spec295_request_cost_v2_requires_calibration(ops, minindn_deployment):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config, adaptive=False)
+    config["requester"]["request"].pop("placement_calibration")
+    with pytest.raises(parser.DeploymentConfigError, match="placement_calibration"):
+        parser.load_deployment(write_config(root, config))
+
+
+@pytest.mark.parametrize("raw, message", [
+    (b"not json", "placement_calibration"),
+    (b"[]", "placement_calibration"),
+    (b'{"schema":"ndnsf-di-cpu-calibration-v9"}', "placement_calibration"),
+])
+def test_spec295_rejects_malformed_or_unknown_calibration(ops, minindn_deployment, raw, message):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config, adaptive=False)
+    config["requester"]["request"]["placement_calibration"] = _spec295_calibration(
+        root, raw=raw)
+    with pytest.raises(parser.DeploymentConfigError, match=message):
+        parser.load_deployment(write_config(root, config))
+
+
+def test_spec295_adaptive_catalog_accepts_request_cost_v2(ops, minindn_deployment):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config)
+    loaded = parser.load_deployment(write_config(root, config))
+    request = loaded["requester"]["request"]
+    assert request["placement_score_mode"] == "request-cost-v2"
+    assert request["max_candidates"] == 8
+    assert request["max_policy_ms"] == 2000
+    assert loaded["requester"]["catalog"]["splitter"]["adaptive"] is True
+    assert loaded["requester"]["catalog"]["splitter"]["layer_resource_profile"]["layers"] == 28
+    # A request-level queue-wait hint is accepted as a positive number.
+    config["requester"]["request"]["queue_wait_bound_ms_per_item"] = 12.5
+    assert parser.load_deployment(write_config(root, config))[
+        "requester"]["request"]["queue_wait_bound_ms_per_item"] == 12.5
+
+
+def _spec295_sampling():
+    return dict(mode="RANDOM_FEASIBLE", version=1, phase="AFTER_ACK",
+                levels=["mode", "stage_degrees", "partition", "ordered_placement"],
+                split="train", environment="toy", group="test-group", initial_digest="init",
+                purpose="primary", primary_cap=1, history=[], draw=0, check_budget=512,
+                seed_hex="1212121212121212", order_seed_hex="3434343434343434",
+                without_replacement=True, use_policy_scores=False, frozen_only=False)
+
+
+def test_spec295_wan_sampling_preserves_v4_and_full_child_requests(ops, deployment):
+    parser, _ = ops
+    root, config = deployment
+    _tiger_config(root, config)
+    requester = _slurm_wan_requester(root, config)
+    requester["catalog"]["splitter"] = {"kind": "ONNX_SOURCE"}
+    requester.pop("fixed_placement", None)
+    request = requester.setdefault("request", {})
+    request.update(sampling=_spec295_sampling(), placement_strategy="native-observation-aware-v4",
+                   require_resource_evidence=True)
+    loaded = parser.load_deployment(write_config(root, config))
+    assert loaded["requester"]["request"]["sampling"] == request["sampling"]
+    for target, field, invalid in [
+            (request, "require_resource_evidence", False),
+            (requester["wan_generation"], "single_request", True),
+            (requester["catalog"]["splitter"], "kind", "OTHER")]:
+        previous = target.get(field, False)
+        target[field] = invalid
+        with pytest.raises(parser.DeploymentConfigError, match="sampling"):
+            parser.load_deployment(write_config(root, config))
+        target[field] = previous
+
+
+def test_spec295_sampling_uses_bounded_v4_collection(ops, minindn_deployment):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config)
+    sampling = _spec295_sampling()
+    request = config["requester"]["request"]
+    request["sampling"] = sampling
+    loaded = parser.load_deployment(write_config(root, config))
+    assert loaded["requester"]["request"]["sampling"] == sampling
+    control = dict(sampling, mode="FIXED_CONTROL", split="control", purpose="control",
+                   control_action=["Single", [1], [[28], [[]]], [["/p", "onnxruntime-cpu", "cpu"]]])
+    request["sampling"] = control
+    assert parser.load_deployment(write_config(root, config))["requester"]["request"]["sampling"] == control
+    for change in (dict(mode="RANDOM_FEASIBLE"), dict(split="train"), dict(purpose="primary"),
+                   dict(prior_attempts=1), dict(control_action=[])):
+        request["sampling"] = dict(control, **change)
+        with pytest.raises(parser.DeploymentConfigError, match="sampling"):
+            parser.load_deployment(write_config(root, config))
+    for change in (dict(check_budget=4097), dict(seed_hex=42), dict(candidates=[]),
+                   dict(split="test"), dict(draw=1), dict(use_policy_scores=True)):
+        request["sampling"] = dict(sampling, **change)
+        with pytest.raises(parser.DeploymentConfigError, match="sampling"):
+            parser.load_deployment(write_config(root, config))
+
+
+def test_spec295_adaptive_catalog_with_legacy_score_mode_is_bounded(ops, minindn_deployment):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(
+        root, config, score="preparation-and-network")
+    request = config["requester"]["request"]
+    request.pop("placement_calibration")
+    request["max_policy_ms"] = 1000
+    assert parser.load_deployment(write_config(root, config))[
+        "requester"]["request"]["max_policy_ms"] == 1000
+    request["max_policy_ms"] = 2001
+    with pytest.raises(parser.DeploymentConfigError, match="max_policy_ms"):
+        parser.load_deployment(write_config(root, config))
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"max_policy_ms": 2001}, "max_policy_ms"),
+    ({"max_policy_ms": 60000}, "max_policy_ms"),
+    ({"max_candidates": 1}, "max_candidates"),
+    ({"max_candidates": 17}, "max_candidates"),
+    ({"max_candidates": None}, "max_candidates"),
+    ({"max_policy_ms": None}, "max_policy_ms"),
+])
+def test_spec295_adaptive_catalog_rejects_unbounded_search(
+        ops, minindn_deployment, change, message):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config)
+    request = config["requester"]["request"]
+    for key, value in change.items():
+        if value is None:
+            request.pop(key)
+        else:
+            request[key] = value
+    with pytest.raises(parser.DeploymentConfigError, match=message):
+        parser.load_deployment(write_config(root, config))
+
+
+def test_spec295_adaptive_catalog_requires_layer_resource_profile(ops, minindn_deployment):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config, profile=False)
+    with pytest.raises(parser.DeploymentConfigError, match="layer_resource_profile"):
+        parser.load_deployment(write_config(root, config))
+    profile = config["requester"]["catalog"]["splitter"].setdefault(
+        "layer_resource_profile", {})
+    profile.update(layers=28, hidden=1024, vocab=151936, weight_bytes=985894912,
+                   embedding_bytes=200000000, kv_bytes_per_token=131072,
+                   activation_bytes=536870912, workspace_bytes=536870912,
+                   transient_bytes=536870912)
+    assert parser.load_deployment(write_config(root, config))["requester"][
+        "catalog"]["splitter"]["layer_resource_profile"]["layers"] == 28
+
+
+@pytest.mark.parametrize("change, message", [
+    ({"layers": 0}, "layer_resource_profile"),
+    ({"layers": True}, "layer_resource_profile"),
+    ({"hidden": -1}, "layer_resource_profile"),
+    ({"kv_bytes_per_token": -1}, "layer_resource_profile"),
+    ({"weight_bytes": 1.5}, "layer_resource_profile"),
+    ({"unknown": 1}, "layer_resource_profile"),
+    ({"ref_context_tokens": 0}, "layer_resource_profile"),
+])
+def test_spec295_rejects_invalid_layer_resource_profile(
+        ops, minindn_deployment, change, message):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config)
+    profile = config["requester"]["catalog"]["splitter"]["layer_resource_profile"]
+    if "ref_context_tokens" in change:
+        profile.pop("kv_bytes_per_token", None)
+        profile["kv_bytes_at_ref_context"] = 16 * 1024 * 1024
+    profile.update(change)
+    with pytest.raises(parser.DeploymentConfigError, match=message):
+        parser.load_deployment(write_config(root, config))
+
+
+def test_spec295_layer_resource_profile_accepts_ref_context_alternative(
+        ops, minindn_deployment):
+    parser, _ = ops
+    root, config = minindn_deployment
+    config = _spec295_adaptive_deployment(root, config)
+    profile = config["requester"]["catalog"]["splitter"]["layer_resource_profile"]
+    profile.pop("kv_bytes_per_token")
+    profile.update(ref_context_tokens=128, kv_bytes_at_ref_context=16 * 1024 * 1024)
+    assert parser.load_deployment(write_config(root, config))["requester"]["catalog"][
+        "splitter"]["layer_resource_profile"]["ref_context_tokens"] == 128
+
+
+@pytest.mark.parametrize("link, accepted", [
+    ({"jitter_us": 0}, True), ({"jitter_us": 1000}, True), ({"jitter_us": 100000}, True),
+    ({"loss_percent": 0}, True), ({"loss_percent": 1}, True),
+    ({"loss_percent": 2.5}, True), ({"loss_percent": 100}, True),
+    ({"jitter_us": 1000, "loss_percent": 1.5}, True),
+    ({"jitter_us": -1}, False), ({"jitter_us": 100001}, False),
+    ({"jitter_us": True}, False), ({"jitter_us": "5"}, False), ({"jitter_us": 1.5}, False),
+    ({"loss_percent": -0.1}, False), ({"loss_percent": 100.1}, False),
+    ({"loss_percent": True}, False), ({"loss_percent": "1"}, False),
+])
+def test_minindn_egress_optional_jitter_and_loss(ops, minindn_deployment, link, accepted):
+    parser, _ = ops
+    base, config = minindn_deployment
+    row = {"from": "a", "to": "b", "mbps": 20, "delay_us": 500,
+           "queue_packets": 100, **link}
+    config["platform"]["egress"] = [row]
+    if accepted:
+        loaded = parser.load_deployment(write_config(base, config))
+        assert loaded["platform"]["egress"] == [row]
+    else:
+        with pytest.raises(parser.DeploymentConfigError, match="platform.egress"):
+            parser.load_deployment(write_config(base, config))
+
+
+def test_spec295_minindn_netem_arguments_keep_defaults_and_add_optional_fields(
+        ops, minindn_deployment):
+    parser, _ = ops
+    module = importlib.import_module("_spec217_ops.minindn")
+    base = {"queue_packets": 100, "delay_us": 500, "mbps": 20}
+    assert module.egress_netem_arguments(base, 20, "a-eth0") == [
+        "tc", "qdisc", "replace", "dev", "a-eth0", "root", "handle", "7:",
+        "netem", "limit", "100", "delay", "500us", "rate", "20mbit"]
+    assert module.egress_netem_arguments(
+        dict(base, jitter_us=1000), 20, "a-eth0") == [
+        "tc", "qdisc", "replace", "dev", "a-eth0", "root", "handle", "7:",
+        "netem", "limit", "100", "delay", "500us", "1000us", "rate", "20mbit"]
+    assert module.egress_netem_arguments(
+        dict(base, loss_percent=2.5), 20, "a-eth0") == [
+        "tc", "qdisc", "replace", "dev", "a-eth0", "root", "handle", "7:",
+        "netem", "limit", "100", "delay", "500us", "rate", "20mbit", "loss", "2.5%"]
+    assert module.egress_netem_arguments(
+        dict(base, jitter_us=0, loss_percent=0), 20, "a-eth0") == [
+        "tc", "qdisc", "replace", "dev", "a-eth0", "root", "handle", "7:",
+        "netem", "limit", "100", "delay", "500us", "0us", "rate", "20mbit",
+        "loss", "0%"]
+    assert module.egress_netem_arguments(
+        dict(base, jitter_us=100, loss_percent=1), 50, "a-eth0") == [
+        "tc", "qdisc", "replace", "dev", "a-eth0", "root", "handle", "7:",
+        "netem", "limit", "100", "delay", "500us", "100us", "rate", "50mbit",
+        "loss", "1%"]
+
+
+def test_spec295_minindn_shape_applies_optional_jitter_and_loss(
+        ops, minindn_deployment, monkeypatch, tmp_path):
+    parser, _ = ops
+    module = importlib.import_module("_spec217_ops.minindn")
+    base, config = minindn_deployment
+    row = {"from": "a", "to": "b", "mbps": 20, "delay_us": 500,
+           "queue_packets": 100, "jitter_us": 1000, "loss_percent": 1.5}
+    config["platform"]["egress"] = [row]
+    loaded = parser.load_deployment(write_config(base, config))
+    state = dict(boot_id="a" * 32, configuration_sha256="b" * 64)
+    directory = tmp_path / "shape"
+    module.cluster._private_directory(directory)
+    facility = module.MiniNdnFacility(loaded, directory, state, time.monotonic() + 10)
+    facility.egress = [("a", "a-eth0", "10.0.0.2", loaded["platform"]["egress"][0])]
+    calls = []
+
+    class Child:
+        returncode = 0
+        def __init__(self, argv):
+            self.argv = argv
+        def communicate(self, **kwargs):
+            if self.argv[1:4] == ["-j", "route", "get"]:
+                return b'[{"dev":"a-eth0"}]', b""
+            if self.argv[1:3] == ["-j", "-s"]:
+                return b'[{"kind":"netem","handle":"7:","root":true}]', b""
+            return b"", b""
+        def poll(self):
+            return 0
+        def wait(self):
+            return 0
+
+    def launch(source):
+        def run(argv, **kwargs):
+            calls.append((source, list(argv)))
+            return Child(list(argv))
+        return run
+
+    monkeypatch.setattr(facility, "launcher", launch)
+    facility.shape(directory, lambda: None, "initial")
+    netem = [argv for source, argv in calls if "netem" in argv]
+    assert netem == [["tc", "qdisc", "replace", "dev", "a-eth0", "root",
+                      "handle", "7:", "netem", "limit", "100", "delay",
+                      "500us", "1000us", "rate", "20mbit", "loss", "1.5%"]]
+    evidence = json.loads((directory / "egress-initial.json").read_text())
+    assert evidence["interfaces"][0]["target"] == loaded["platform"]["egress"][0]
+
+
+def test_spec295_provider_queue_wait_bound_parameter(ops, minindn_deployment):
+    parser, _ = ops
+    root, config = minindn_deployment
+    provider = next(actor for actor in config["actors"] if actor["kind"] == "provider")
+    provider.setdefault("parameters", {})["queue-wait-bound-ms-per-item"] = 0
+    assert parser.load_deployment(write_config(root, config))["actors"][-2][
+        "parameters"]["queue-wait-bound-ms-per-item"] == 0
+    provider["parameters"]["queue-wait-bound-ms-per-item"] = 25
+    assert parser.load_deployment(write_config(root, config))["actors"][-2][
+        "parameters"]["queue-wait-bound-ms-per-item"] == 25
+    provider["parameters"]["queue-wait-bound-ms-per-item"] = -1
+    with pytest.raises(parser.DeploymentConfigError, match="queue-wait-bound-ms-per-item"):
+        parser.load_deployment(write_config(root, config))
+
+
+def test_slurm_managed_nfd_checks_both_listeners_and_socket_bytes(ops):
+    import socket
+    container = importlib.import_module('_spec217_ops.container')
+    check = container.check_nfd_listeners
+    with pytest.raises(container.cluster.ClusterError, match='SOCKET_PATH_TOO_LONG'):
+        check(dict(socket='é' * 54, port=0))
+    for kind in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        with socket.socket(socket.AF_INET, kind) as occupied:
+            occupied.bind(('', 0))
+            with pytest.raises(OSError):
+                check(dict(socket='/tmp/n.sock', port=occupied.getsockname()[1]))
+    check(dict(socket='/tmp/n.sock', port=0))
+
+
+@pytest.mark.parametrize('fault', ['old-boot', 'wrong-config', 'wrong-prefix', 'route', 'valid',
+                                   'peer', 'peer-wrong-site', 'peer-job', 'peer-wrong-address'])
+def test_minindn_uplink_binds_remote_window_and_routes(ops, tmp_path, monkeypatch, fault):
+    module = importlib.import_module('_spec217_ops.minindn')
+    binding = dict(configuration_sha256='a' * 64, release_sha256='b' * 64)
+    address = '192.0.2.3'
+    identity = dict(binding, boot_id='b1')
+    if fault.startswith('peer'):
+        address = '127.0.0.1'
+        binding['deployment_id'] = 'site1'
+        identity['deployment_id'] = 'site2' if fault == 'peer-wrong-site' else 'site1'
+    if 'deployment_id' not in binding or fault == 'peer-job':
+        identity['job_id'] = '123'
+    (tmp_path / 'requester-edge.json').write_text(json.dumps(dict(identity, address=address, port=6363)))
+    remote = '192.0.2.4' if fault == 'peer-wrong-address' else address
+    window = dict(identity, ready_at=time.time(), seconds=120,
+                  requester_edge=dict(local=f'tcp4://{address}:6363', remote=f'tcp4://{remote}:4263',
+                                      prefixes=['/local', '/group']))
+    if fault == 'old-boot':
+        window['boot_id'] = 'b0'
+    elif fault == 'wrong-config':
+        window['configuration_sha256'] = 'c' * 64
+    elif fault == 'wrong-prefix':
+        window['requester_edge']['prefixes'] = ['/other', '/group']
+    (tmp_path / 'service-window.json').write_text(json.dumps(window))
+    with socket.socket() as tcp, socket.socket(socket.AF_UNIX) as stream:
+        stream.bind(str(tmp_path / 'forward.sock'))
+        tcp.bind(('127.0.0.1', 0))
+        tcp.listen()
+        port = tcp.getsockname()[1]
+        config = dict(platform=dict(uplink=dict(binding, directory=str(tmp_path), node='gw', port=port)),
+                      network=dict(group='/group'), actors=[dict(identity='/remote', external=True),
+                                                          dict(identity='/local', external=False)],
+                      nodes=[dict(id='gw', host='gw', nfd=dict(socket='/tmp/test.sock'))])
+        facility = module.MiniNdnFacility(config, tmp_path,
+                                          dict(boot_id='x', configuration_sha256='y'), time.monotonic()+5)
+        monkeypatch.setattr(module.shutil, 'which', lambda name: '/usr/bin/socat')
+        monkeypatch.setattr(module.time, 'sleep', lambda delay: None)
+
+        def manage(gateway, argv):
+            assert gateway == 'gw'
+            output = ''
+            if argv[1:3] == ['face', 'list']:
+                output = 'faceid=299 remote=tcp4://127.0.0.1:%d' % port
+            if argv[1:3] == ['route', 'list']:
+                output = 'prefix=/group nexthop=299\nprefix=/remote nexthop=' + (
+                    '298' if fault == 'route' else '299')
+            return SimpleNamespace(returncode=0), output
+
+        def guard():
+            assert time.monotonic() < facility.deadline
+
+        def spawn(*args):
+            return SimpleNamespace(pid=os.getpid(), poll=lambda: None), {}
+
+        facility.management = manage
+        if fault in ('valid', 'peer'):
+            facility.connect_uplink(tmp_path, guard, spawn, [])
+            assert json.loads((tmp_path / 'uplink.json').read_text())['face'] == '299'
+        else:
+            with pytest.raises(module.cluster.ClusterError, match='MININDN_UPLINK_'):
+                facility.connect_uplink(tmp_path, guard, spawn, [])
+            assert not (tmp_path / 'uplink.json').exists()
+
+
+def test_minindn_source_cache_external_provider_needs_dedicated_gateway(ops, minindn_deployment):
+    parser, _ = ops
+    base, config = minindn_deployment
+    config['actors'] = [actor for actor in config['actors'] if actor['kind'] != 'repo']
+    for actor in config['actors']:
+        if actor['id'] in ('controller', 'authority', 'p1'):
+            for key in ('resources', 'parameters', 'credential_home', 'node'):
+                actor.pop(key, None)
+            actor['external'] = True
+    config['artifact_authority'] = {}
+    config['security'].pop('controller_policy')
+    cache = base / 'source'
+    cache.mkdir(mode=0o700)
+    (cache / 'cache-identity.json').write_text('{}')
+    config['requester']['model_input'] = dict(mode='source-cache', source_directory=str(cache),
+                                             source_namespace='sha256:' + 'c' * 64)
+    with pytest.raises(parser.DeploymentConfigError, match='requires managed Providers'):
+        parser.load_deployment(write_config(base, config))
+    edge = base / 'e'
+    edge.mkdir(mode=0o700)
+    config['platform']['uplink'] = dict(node='a', directory=str(edge), port=16362,
+                                        configuration_sha256='a' * 64, release_sha256='b' * 64)
+    with pytest.raises(parser.DeploymentConfigError, match='dedicated NFD gateway'):
+        parser.load_deployment(write_config(base, config))
+    config['platform']['uplink']['node'] = 'b'
+    loaded = parser.load_deployment(write_config(base, config))
+    assert loaded['platform']['uplink']['node'] == 'b'
+
+
+@pytest.mark.parametrize('site', ['workstation', 'allocation'])
+@pytest.mark.parametrize('valid', [True, False])
+def test_slurm_workstation_repo_requires_selection(ops, minindn_deployment, site, valid):
+    parser, _ = ops
+    root, config = minindn_deployment
+    if site == 'allocation':
+        config['nodes'] = config['nodes'][:1]
+        _tiger_config(root, config)
+        config['requester'] = {}
+        config['service_window_seconds'] = 60
+        config['requester_edge'] = dict(node='a', peer_ipv4='192.0.2.2')
+        external = {'requester', 'repo', 'p0'}
+    else:
+        edge = root / 'edge'
+        edge.mkdir(mode=0o700)
+        config['platform']['uplink'] = dict(node='b', directory=str(edge), port=16362,
+                                            configuration_sha256='a' * 64, release_sha256='b' * 64)
+        config['artifact_authority'] = {}
+        del config['security']['controller_policy']
+        external = {'controller', 'authority', 'p1'}
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({'/test/p0': 'key.pem', '/test/p1': 'key.pem'}))
+    keys = Path('/remote/inputs') if site == 'allocation' else root
+    for actor in config['actors']:
+        if actor['id'] in external:
+            for key in ('node', 'credential_home', 'resources', 'parameters'):
+                actor.pop(key, None)
+            actor['external'] = True
+        elif actor['kind'] == 'provider':
+            actor['node'] = 'a'
+            if valid:
+                actor['parameters'] = {'selection-provisioned': True,
+                                       'selection-offer-key-file': str(keys / 'key.pem'),
+                                       'grant-authority-public-key': str(keys / 'key.pem'),
+                                       'recipient-key-map': str(keys / 'recipients.json')}
+    path = write_config(root, config)
+    if not valid:
+        with pytest.raises(parser.DeploymentConfigError, match='platform.uplink|requester_edge'):
+            parser.load_deployment(path)
+        return
+    frozen = parser.load_deployment(path)
+    assert {a['id'] for a in frozen['actors'] if a['external']} == external
+
+
+def test_container_mounts_source_cache_tokenizer_read_only(node_container):
+    config, container, frozen, _, _ = node_container
+    cache = frozen.parent.parent / 'test-cache'
+    container.cluster._private_directory(cache / 'objects')
+    tokenizer = frozen.parent.parent / 'fixture-tokenizer.json'
+    tokenizer.write_text('{}')
+    digest = 'sha256:' + hashlib.sha256(tokenizer.read_bytes()).hexdigest()
+    request = config['requester']
+    request['model_input'] = dict(mode='source-cache', source_directory=str(cache),
+                                  source_namespace='sha256:' + 'c' * 64)
+    request['catalog']['publication'] = dict(tokenizer_digest=digest)
+    request['request'].update(tokenizer_digest=digest, tokenizer_file=str(tokenizer))
+    requester = next(a for a in config['actors'] if a['kind'] == 'requester')
+    container.cluster.write_json(frozen, config)
+    mounts = container.role_mounts(config, frozen, requester)[3]
+    assert mounts[tokenizer] == 'ro'
+    assert mounts[cache / 'objects'] == 'rw'
+    tokenizer.unlink()
+    with pytest.raises(container.cluster.ClusterError, match='INPUT_FILE_MISSING'):
+        container.role_mounts(config, frozen, requester)
+
+
+@pytest.mark.parametrize('case', ['valid', 'no-external-provider', 'no-edge', 'no-cache',
+                                  'own-requester', 'busy-gateway', 'nonlocal', 'duplicate-repo',
+                                  'remote-repo', 'local-repo', 'unprovisioned-repo'])
+def test_minindn_peer_window_requires_owned_services(ops, minindn_deployment, case):
+    parser, _ = ops
+    root, config = minindn_deployment
+    edge = root / 'edge'
+    edge.mkdir(mode=0o700)
+    config['nodes'][1]['nfd']['address'] = '127.0.0.1'
+    config['service_window_seconds'] = 60
+    if case != 'no-edge':
+        config['requester_edge'] = dict(node='b', peer_ipv4='127.0.0.1', directory=str(edge))
+    if case == 'nonlocal':
+        config['requester_edge']['peer_ipv4'] = '192.0.2.9'
+    if not case.endswith('-repo'):
+        config['actors'] = [a for a in config['actors'] if a['kind'] != 'repo']
+    if case != 'own-requester':
+        config['requester'] = {}
+    for actor in config['actors']:
+        external = ((actor['kind'] == 'repo' and case == 'remote-repo') or
+                    (actor['kind'] == 'requester' and case != 'own-requester') or
+                    (actor['id'] == 'p1' and case != 'no-external-provider'))
+        if external:
+            for key in ('resources', 'parameters', 'credential_home', 'node'):
+                actor.pop(key, None)
+            actor['external'] = True
+        else:
+            actor['node'] = 'b' if actor['id'] == 'p0' and case == 'busy-gateway' else 'a'
+    if case in ('remote-repo', 'local-repo'):
+        provider = next(a for a in config['actors'] if a['id'] == 'p0')
+        source = root / 'shared'
+        source.mkdir()
+        (source / 'source.json').write_text('{}')
+        (root / 'view.json').write_text(json.dumps(
+            dict(mode='shared_verified', root=str(source), visible='all')))
+        (root / 'trust-root-registry-v1.json').write_text('{}')
+        (root / 'recipients.json').write_text(json.dumps({a['identity']: 'key.pem'
+                                                          for a in config['actors']
+                                                          if a['kind'] == 'provider'}))
+        provider['parameters'] = {'selection-provisioned': True,
+                                  'experiment-shared-model': 'view.json',
+                                  'selection-offer-key-file': 'key.pem',
+                                  'grant-authority-public-key': 'key.pem',
+                                  'recipient-key-map': 'recipients.json'}
+    elif case not in ('no-cache', 'unprovisioned-repo'):
+        for actor in config['actors']:
+            if actor['kind'] == 'provider' and not actor.get('external'):
+                actor.setdefault('parameters', {})['cache-compatibility-source-dir'] = 'source'
+    if case not in ('valid', 'no-external-provider', 'local-repo', 'remote-repo'):
+        with pytest.raises(parser.DeploymentConfigError, match='service_window_seconds|requester_edge'):
+            parser.load_deployment(write_config(root, config))
+        return
+    loaded = parser.load_deployment(write_config(root, config))
+    assert loaded['network']['routes'] == []
+    assert loaded['requester_edge']['node'] == 'b' and loaded['requester'] == {}
+
+
+@pytest.mark.parametrize('fault', ['normal', 'exit-error', 'deadline', 'expired'])
+def test_minindn_peer_service_window_has_finite_lifetime(ops, tmp_path, monkeypatch, fault):
+    module = importlib.import_module('_spec217_ops.minindn')
+    seconds = 120 if fault == 'deadline' else 10
+    facility = module.MiniNdnFacility(dict(service_window_seconds=seconds, nodes=[]), tmp_path, {},
+                                      time.monotonic() + 60)
+    code = int(fault == 'exit-error')
+    child = SimpleNamespace(returncode=code, poll=lambda: code)
+    if fault == 'expired':
+        times = iter([10, 21])
+        monkeypatch.setattr(module.time, 'monotonic', lambda: next(times))
+        child.poll = lambda: None
+    edge = (child, dict(boot_id='boot1', requester_edge=dict(face_id=500)))
+    window = tmp_path / 'service-window.json'
+    if fault == 'normal':
+        facility.serve_requester(tmp_path, lambda: None, edge)
+        assert json.loads(window.read_text())['requester_edge']['face_id'] == 500
+    else:
+        with pytest.raises(module.cluster.ClusterError, match='MININDN_'):
+            facility.serve_requester(tmp_path, lambda: None, edge)
+        assert window.exists() == (fault != 'deadline')
+
+
+def test_minindn_svs_session_store_belongs_to_deployment(ops, minindn_deployment, monkeypatch):
+    parser, _ = ops
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    base, config = minindn_deployment
+    (base / 'trust-root-registry-v1.json').write_text('{}')
+    for provider in config['actors']:
+        if provider['kind'] == 'provider':
+            recipients = provider['id'] + '-recipients.json'
+            (base / recipients).write_text(json.dumps({provider['identity']: 'key.pem'}))
+            provider.setdefault('parameters', {}).update({
+                'grant-authority-public-key': 'key.pem', 'recipient-key-map': recipients})
+    monkeypatch.setenv('NDNSF_CONFIG', '/etc/ndn/ndnsf.conf')
+    frozen = parser.load_deployment(write_config(base, config))
+    store = Path(frozen['storage']['state_root']) / frozen['deployment_id'] / 'ndnsf.conf'
+    for boot in ('a', 'b'):
+        directory = base / boot
+        directory.mkdir()
+        for actor in frozen['actors']:
+            if actor['kind'] in ('provider', 'requester', 'artifact-authority'):
+                _, env = cluster._native_launch(frozen, actor, directory,
+                    dict(boot_id=boot * 32, configuration_sha256='e' * 64))
+                assert Path(env['NDNSF_CONFIG']) == store
+
+
+@pytest.mark.parametrize('mode', ['complete', 'missing-forwarding'])
+def test_timed_allocation_snapshots_do_not_replace_pid_audit(allocation_facility, mode):
+    config, module, args, scenario, events, children = allocation_facility
+    scenario['mode'] = mode
+    args.timing = True
+    args.timeout = 12
+    result = module.run_allocation(args, config)
+    rows = [json.loads(line) for line in events.read_text().splitlines()]
+    assert ['audit', 'forwarding-before'] in rows
+    if mode == 'complete':
+        assert result['execution'] == 'COMPLETE', result['failure']
+        before = rows.index(['audit', 'forwarding-before'])
+        assert before < rows.index(['role', 'requester']) < rows.index(['audit', 'forwarding-after'])
+        node = config['nodes'][0]['id']
+        assert module._private_json(args.deployment.parent / 'nodes' / node /
+                                    ('host-audit-' + module.management_role_id('nfd', node) +
+                                     '.json'))['status'] == 'OBSERVED'
+    else:
+        assert 'ALLOCATION_NETWORK_RECEIPT_MISSING' in result['failure']
+        assert ['role', 'requester'] not in rows
+    assert all(child.poll() is not None for child in children)
+
+
+def test_slurm_nfd_report_uses_current_image_and_node_socket(node_container, monkeypatch):
+    config, _, _, _, _ = node_container
+    module = importlib.import_module('_spec217_ops.allocation')
+    node = config['nodes'][0]
+    node['nfd']['address'] = '127.0.0.1'
+    config['platform'].update(kind='slurm-apptainer', apptainer='/bin/apptainer', sif='/candidate.sif')
+    wire = b'<nfdStatus><faces/><fib/><rib/><cs/><strategyChoices/></nfdStatus>'
+
+    def run(argv, **kwargs):
+        assert argv[-5:] == ['/candidate.sif', '/opt/ndnsf-di/current/bin/nfdc',
+                             'status', 'report', 'xml']
+        assert 'NDN_CLIENT_TRANSPORT=unix://' + str(node['nfd']['socket']) in argv
+        kwargs['stdout'].write(wire)
+
+    monkeypatch.setattr(module, '_interface_report', lambda addr: dict(address=addr))
+    monkeypatch.setattr(module.subprocess, 'run', run)
+    assert module._forwarding_report(config, node, 10)['report'] == wire.decode()
+    wire = b'<nfdStatus><faces/></nfdStatus>'
+    with pytest.raises(module.cluster.ClusterError, match='INCOMPLETE'):
+        module._forwarding_report(config, node, 10)
+
+
+def test_minindn_egress_covers_ten_providers_plus_requester_and_repo(ops, minindn_deployment):
+    parser, _ = ops
+    base, raw = minindn_deployment
+    leaves = ['b', 'repo'] + ['provider' + str(i) for i in range(10)]
+    for host in leaves[1:]:
+        node = copy.deepcopy(raw['nodes'][0])
+        node.update(id=host, host=host)
+        node['nfd']['socket'] = host + '.sock'
+        raw['nodes'].append(node)
+    topology = base / 'topology.conf'
+    topology.write_text('[nodes]\na: _\n' + ''.join(h + ': _\n' for h in leaves) +
+                        '[links]\n' + ''.join(h + ':a delay=0.05ms\n' for h in leaves))
+    rows = [{'from': src, 'to': dst, 'mbps': 1000, 'delay_us': 50, 'queue_packets': 4096}
+            for h in leaves for src, dst in ((h, 'a'), ('a', h))]
+    raw['platform'].update(egress=rows, topology_sha256='sha256:' +
+                           hashlib.sha256(topology.read_bytes()).hexdigest())
+    assert len(parser.load_deployment(write_config(base, raw))['platform']['egress']) == 24
+    rows[-1]['from'] = 'b'
+    with pytest.raises(parser.DeploymentConfigError, match='unique direct link'):
+        parser.load_deployment(write_config(base, raw))
+
+
+@pytest.mark.parametrize('failure', ['early', 'request', 'final', 'read', 'timeout', 'shell'])
+def test_minindn_failure_counters_preserve_original_error_and_completed_reads(
+        ops, tmp_path, monkeypatch, failure):
+    module = importlib.import_module('_spec217_ops.minindn')
+    state = dict(failure='REQUESTER_EXIT:1')
+    deadline = time.monotonic() - 1
+    facility = module.MiniNdnFacility(dict(nodes=[]), tmp_path, state, deadline)
+    facility.record['status'] = 'STARTED'
+    facility.children = [({}, SimpleNamespace(poll=lambda: 1 if failure == 'shell' else None))]
+    if failure != 'early':
+        for file in ('egress-initial.json', 'forwarding-before.json'):
+            (tmp_path / file).write_text('{}')
+    if failure == 'final':
+        (tmp_path / 'egress-final.json').write_text('saved')
+    reads = []
+
+    def read(folder, guard, phase):
+        guard()
+        reads.append(phase)
+        if failure == 'read' and phase == 'final':
+            raise OSError('counter unavailable')
+        if failure == 'timeout':
+            facility.deadline = deadline
+            guard()
+
+    monkeypatch.setattr(facility, 'shape', read)
+    monkeypatch.setattr(facility, 'snapshot', read)
+    facility.capture_failure(tmp_path)
+    assert facility.deadline == deadline and state['failure'] == 'REQUESTER_EXIT:1'
+    if failure in ('early', 'shell'):
+        assert not reads
+    elif failure == 'final':
+        assert reads == ['after'] and (tmp_path / 'egress-final.json').read_text() == 'saved'
+    elif failure == 'timeout':
+        assert reads == ['final']
+    else:
+        assert reads == ['final', 'after']
+    assert bool(facility.record.get('counter_errors')) == (failure in ('read', 'timeout', 'shell'))
+
+
+def test_repo_probe_target_is_bound_to_the_deployed_repo_actor(ops, deployment):
+    module = importlib.import_module('_spec217_ops.deployment_config')
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    root, config = deployment
+    provider = next(a for a in config['actors'] if a['kind'] == 'provider')
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({provider['identity']: 'key.pem'}))
+    provider.setdefault('parameters', {}).update(
+        {'grant-authority-public-key': 'key.pem', 'recipient-key-map': 'recipients.json'})
+    frozen = module.load_deployment(write_config(root, config))
+    provider = next(a for a in frozen['actors'] if a['kind'] == 'provider')
+    repo = next(a for a in frozen['actors'] if a['kind'] == 'repo')
+    state = dict(boot_id='a' * 32, configuration_sha256='b' * 64, runtime_timing=True)
+    argv, _ = cluster._native_launch(frozen, provider, root, state)
+    assert argv[argv.index('--repo-probe-provider') + 1] == repo['identity']
+    assert argv[argv.index('--repo-service') + 1] == frozen['network']['repo_service']
+    assert '--experiment-repo-probe' not in argv
+    frozen['actors'].remove(repo)
+    argv, _ = cluster._native_launch(frozen, provider, root, state)
+    assert '--repo-probe-provider' not in argv
+    host = next(a for a in config['actors'] if a['kind'] == 'provider')
+    host['parameters']['experiment-repo-probe'] = 'startup'
+    with pytest.raises(ValueError, match='experiment-repo-probe'):
+        module.load_deployment(write_config(root, config))
+
+
+@pytest.mark.parametrize('mode', ['request-only', 'startup', 'periodic', 'disabled', False])
+def test_minindn_repo_probe_schedule(ops, minindn_deployment, mode):
+    module = importlib.import_module('_spec217_ops.deployment_config')
+    cluster = importlib.import_module('_spec217_ops.cluster')
+    root, config = minindn_deployment
+    provider = next(a for a in config['actors'] if a['kind'] == 'provider')
+    (root / 'trust-root-registry-v1.json').write_text('{}')
+    (root / 'recipients.json').write_text(json.dumps({provider['identity']: 'key.pem'}))
+    provider.setdefault('parameters', {}).update(
+        {'grant-authority-public-key': 'key.pem', 'recipient-key-map': 'recipients.json',
+         'experiment-repo-probe': mode})
+    if mode in ('disabled', False):
+        with pytest.raises(ValueError, match='experiment-repo-probe'):
+            module.load_deployment(write_config(root, config))
+        return
+    frozen = module.load_deployment(write_config(root, config))
+    provider = next(a for a in frozen['actors'] if a['kind'] == 'provider')
+    repo = next(a for a in frozen['actors'] if a['kind'] == 'repo')
+    state = dict(boot_id='a' * 32, configuration_sha256='b' * 64, runtime_timing=True)
+    argv, _ = cluster._native_launch(frozen, provider, root, state)
+    assert argv[argv.index('--experiment-repo-probe') + 1] == mode
+    assert argv[argv.index('--repo-probe-provider') + 1] == repo['identity']

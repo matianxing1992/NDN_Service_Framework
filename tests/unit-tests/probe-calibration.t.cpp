@@ -105,6 +105,29 @@ NativeJson matrix()
 
 BOOST_AUTO_TEST_SUITE(Spec197ProbeCalibration)
 
+BOOST_AUTO_TEST_CASE(ShortRateIsRecomputedAndCannotBeSubstitutedForWarmed)
+{
+  auto query = request();
+  query["train_profile_digest"] = NETWORK_PROBE_SHORT_PROFILE_DIGEST;
+  auto reply = response();
+  auto& row = reply["observations"][0];
+  row["sent_segments"] = row["received_segments"] = 4;
+  row["profile_digest"] = NETWORK_PROBE_SHORT_PROFILE_DIGEST;
+  row["payload_bytes"] = 9300;
+  row["probe_data_wire_bytes"] = {2500, 2500, 2500, 2700};
+  row["probe_data_arrival_gaps_ms"] = {0.04, 0.04, 3.};
+  row["probe_source_send_gaps_ms"] = {0.001, 0.001};
+  row["probe_train_goodput_mbps"] = 409.6;
+  row["probe_rate_reason"] = "MEASURED_PACKET_TRAIN";
+  const auto record = recordFromResponse(reply, query, 1);
+  BOOST_CHECK_CLOSE(record.at("goodput_mbps").get<double>(), 409.6, 1e-6);
+  BOOST_CHECK_CLOSE(record.at("wire_equivalent_mbps").get<double>(), 500., 1e-6);
+  BOOST_CHECK_THROW(recordFromResponse(reply, request(), 1), std::runtime_error);
+  BOOST_CHECK_THROW(recordFromResponse(response(), query, 1), std::runtime_error);
+  row["probe_train_goodput_mbps"] = 500.;
+  BOOST_CHECK_THROW(recordFromResponse(reply, query, 1), std::runtime_error);
+}
+
 BOOST_AUTO_TEST_CASE(ValidTrainUsesMeasuredWindowWireSizes)
 {
   const auto record = recordFromResponse(response(), request(), 1);

@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# Pin the all-layer expert partition implementation on Strata main.
-# Until the pin is published, use --url /path/to/the/local/Strata/fork.
+# Pin Strata main with expert partitioning and Qwen4-35B pipeline stages.
 set -euo pipefail
 
 url="https://github.com/matianxing1992/Strata.git"
-commit="583688251624d59c46d66d710c4c136334bb36af"
+commit="421ffef933aeab24dc8394c8f1343840d3dacb76"
 destination=""
 
 while [[ $# -gt 0 ]]; do

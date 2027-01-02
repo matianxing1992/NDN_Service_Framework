@@ -21,6 +21,7 @@
 #include "StreamFacade.hpp"
 #include "RevocationState.hpp"
 #include "PolicyRefreshCoordinator.hpp"
+#include "detail/exclusive-ack.hpp"
 #include "detail/policy-status-fetch.hpp"
 #include "RuntimeStatusStore.hpp"
 
@@ -231,6 +232,9 @@ namespace ndn_service_framework{
         std::vector<CollaborationRecoveryMetric> recovery;
         /** Optional request-owned observer supplied before an exact Data fetch. */
         CollaborationLocalWorkObserver localWorkObserver;
+        double firstSegmentMs = 0;
+        double deliveryMs = 0;
+        std::size_t deliveryWindow = 0;
     };
 
     struct LargeDataResponsePublishResult
@@ -829,7 +833,17 @@ namespace ndn_service_framework{
                     std::size_t expectedSegments, std::uint32_t segmentBytes,
                     std::uint64_t expectedBytes,
                     std::chrono::steady_clock::time_point deadline,
-                    const ndn::Name& forwardingHint = {});
+                    const ndn::Name& forwardingHint = {},
+                    CollaborationTransferMetrics* metrics = nullptr);
+
+                /** Capture a recent signed observation when admitting a retrieval lease. */
+                std::string observedPeerBoot(const ndn::Name& peer) const;
+
+                /** Call only after checking the object digest and opening its envelope. */
+                void recordVerifiedFetch(const ndn::Name& source, const std::string& sourceBoot,
+                                         size_t bytes, size_t firstBytes,
+                                         const CollaborationTransferMetrics& metrics);
+
                 /** Publish/reuse a static fact under the actual provider prefix.
                  * Core appends a typed version and retains original protected
                  * packets for the actor lifetime. Same-revision changed bytes
@@ -1706,6 +1720,13 @@ namespace ndn_service_framework{
              *  A shutdown path uses it to keep processing events until queued completions have run:
              *  the destructor waits for this count, and a stopped executor never runs them. */
             bool hasPendingOwnerTokens() const noexcept;
+            /** Defer optional measurements while holding an offer or executing a request. */
+            bool hasPendingOfferOrExecution() const
+            {
+                std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
+                return m_exclusiveAck.occupied() ||
+                       m_selectedOutstandingRequests.load(std::memory_order_relaxed) != 0;
+            }
             /** Refuse new owner-token acquisitions and close existing registrations.
              *  A shutdown path calls this before draining queued completions so new
              *  work cannot keep extending the drain. Idempotent; the destructor
@@ -2339,12 +2360,19 @@ namespace ndn_service_framework{
                 return std::to_string(m_processStartedAtUs);
             }
 
+            std::optional<NetworkTelemetrySnapshot>
+            getVerifiedFetch(const ndn::Name& requester, const ndn::Name& source) const
+            {
+                return m_networkTelemetry.getVerifiedFetch(identity, requester, source);
+            }
+
             /** Read historical dedicated-probe facts without probing peers or
              * changing their timestamps. Consumers check current peer boots. */
             std::vector<std::pair<NetworkTelemetrySnapshot, uint64_t>>
-            getCachedPeerProbeSamples(const std::vector<ndn::Name>& allowedPeers) const
+            getCachedPeerProbeSamples(const std::vector<ndn::Name>& allowedPeers,
+                                      NetworkProbeTrain train = NetworkProbeTrain::WARMED) const
             {
-                return m_networkTelemetry.getCachedActiveProbeSamples(identity, allowedPeers);
+                return m_networkTelemetry.getCachedActiveProbeSamples(identity, allowedPeers, train);
             }
 
             /** Probe only caller-authorized request candidates. Provider names
@@ -2355,7 +2383,8 @@ namespace ndn_service_framework{
                 const std::vector<ndn::Name>& candidateProviders,
                 const std::vector<NetworkTelemetryDataEdge>& authorizedRttPairs,
                 const std::vector<NetworkTelemetryDataEdge>& authorizedGoodputEdges,
-                std::chrono::steady_clock::time_point expiresAt);
+                std::chrono::steady_clock::time_point expiresAt,
+                NetworkProbeTrain train = NetworkProbeTrain::WARMED);
             void collectCandidatePeerObservations(
                 const std::vector<ndn::Name>& authorizedCandidateProviders,
                 const std::vector<NetworkTelemetryDataEdge>& authorizedRttPairs,
@@ -3708,6 +3737,7 @@ namespace ndn_service_framework{
                 m_streamPublishers;
             std::map<ndn::Name, StreamBinding> m_streamBindings;
             std::map<ndn::Name, ReservationLease> pendingReservationLeases;
+            detail::ExclusiveAck m_exclusiveAck;
             std::set<ndn::Name> m_recentProviderRequests;
             std::set<ndn::Name> m_selectedProviderRequests;
             std::set<ndn::Name> m_selectionDecryptsInFlight;

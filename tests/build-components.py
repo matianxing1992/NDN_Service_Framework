@@ -28,7 +28,8 @@ def source_component(path, catalog):
     for root, component in COMPONENT_ROOTS.items():
         if path.startswith(root):
             return component
-    if path.startswith(('examples/DI_', 'examples/spec220-onnx-reference-oracle')):
+    if path.startswith(('examples/DI_', 'examples/provider-compute-benchmark.cpp',
+                        'examples/spec220-onnx-reference-oracle')):
         return 'di'
     return 'core'
 

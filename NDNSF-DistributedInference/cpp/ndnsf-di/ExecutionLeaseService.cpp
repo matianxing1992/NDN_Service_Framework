@@ -132,11 +132,13 @@ nativeLeaseResourceCharge(const NativeSelectionRoleV3& role, std::uint32_t onnxC
     stagingBytes = charge->stagingBytes;
   }
   else {
-    const auto memory = detail::roleHostMemoryBytes(role.maxSourceBytes, role.maxAssembledBytes,
-                                                    role.backend, role.requiredDeviceMemoryMb);
-    if (!memory || *memory == 0)
+    const auto charge = detail::roleHostMemoryCharge(role.maxSourceBytes,
+                                                     role.maxAssembledBytes, role.backend,
+                                                     role.requiredDeviceMemoryMb);
+    if (!charge || charge->hostBytes == 0)
       throw std::invalid_argument("leased role requires a bounded host memory charge");
-    hostBytes = *memory;
+    hostBytes = charge->hostBytes;
+    stagingBytes = charge->stagingBytes;
   }
   NativeLeaseResourceCharge result{hostBytes, stagingBytes, {},
                                    detail::roleCpuMillicores(role.backend, onnxCpuThreads),

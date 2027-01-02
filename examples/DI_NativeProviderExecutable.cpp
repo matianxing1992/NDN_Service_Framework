@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeRequestOptionsTransport.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/tensor-read-transport.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/llama/llama-cache-hint.hpp"
 #include "ndn-service-framework/configured-actor-name.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/deployment-readiness.hpp"
@@ -23,6 +24,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV3.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/shared-model-source.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeStandaloneTokenizer.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeYoloMergeRunner.hpp"
@@ -43,6 +45,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/statistics-file.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/work-statistics-json.hpp"
 #include "onnx-kv-state-probe.hpp"
+#include "provider-compute-benchmark.hpp"
 
 #include "ndn-service-framework/detail/enrollment.hpp"
 #include "ndn-service-framework/CertificatePublisher.hpp"
@@ -54,6 +57,7 @@
 #include "ndn-service-framework/controller-certificate.hpp"
 
 #include <ndn-cxx/face.hpp>
+#include <ndn-cxx/net/face-uri.hpp>
 #include <ndn-cxx/security/certificate.hpp>
 #include <ndn-cxx/security/key-chain.hpp>
 #include <ndn-cxx/security/key-params.hpp>
@@ -243,7 +247,9 @@ struct Options
   /** Conservative wait bound per queued item, in milliseconds. */
   int queueWaitBoundMsPerItem = 0;
   std::string cacheCompatibilitySourceDir;
+  std::string sharedModelConfig;
   std::string ggufChatRuntimeConfig;
+  std::string strataCacheRoot;
   // Sealed WAN denoise loop for the DiT role. It is part of the deployment
   // configuration, so a sampled run is reproducible from its configuration
   // identity rather than an operator environment variable.
@@ -263,6 +269,8 @@ struct Options
   std::string kvHandoffConfigPath;
   bool checkKvHandoffConfig = false;
   std::string repoServiceName = "/NDNSF/DistributedRepo";
+  std::string repoProbeProvider;
+  std::string experimentRepoProbe;
   int repoFetchTimeoutMs = 30000;
   // This is the complete post-Selection material-fetch plus native-worker
   // budget.  Keep it separate from dependency/readiness/control budgets.
@@ -291,6 +299,7 @@ struct Options
   NativeTensorAuthProfile tensorAuth = NATIVE_TENSOR_AUTH_PROFILES[0];
   bool segmentManifestEnabled = true;
   bool tensorOnDemand = false;
+  ProviderBenchmark benchmark;
   std::uint32_t onnxCpuThreads = 1;
   bool requireExecutionLease = false;
   std::string conflictLeasePolicyPath;
@@ -859,7 +868,16 @@ parseArgs(int argc, char** argv)
       return std::string(argv[++i]);
     };
 
-    if (arg == "--plan") {
+    if (arg == "--compute-benchmark") {
+      options.benchmark.suite = readValue();
+    }
+    else if (arg == "--compute-benchmark-digest") {
+      options.benchmark.digest = readValue();
+    }
+    else if (arg == "--compute-benchmark-store") {
+      options.benchmark.store = readValue();
+    }
+    else if (arg == "--plan") {
       options.planPath = readValue();
     }
     else if (arg == "--manifest") {
@@ -924,8 +942,14 @@ parseArgs(int argc, char** argv)
         throw std::invalid_argument(arg + " must be a positive integer in MiB");
       options.artifactCacheMaxMiB = parsePositiveInt(value, arg);
     }
+    else if (arg == "--experiment-shared-model") {
+      options.sharedModelConfig = readValue();
+    }
     else if (arg == "--cache-compatibility-source-dir") {
       options.cacheCompatibilitySourceDir = readValue();
+    }
+    else if (arg == "--gguf-strata-cache-root") {
+      options.strataCacheRoot = readValue();
     }
     else if (arg == "--gguf-chat-runtime-config") {
       options.ggufChatRuntimeConfig = readValue();
@@ -980,6 +1004,15 @@ parseArgs(int argc, char** argv)
     }
     else if (arg == "--repo-service") {
       options.repoServiceName = readValue();
+    }
+    else if (arg == "--repo-probe-provider") {
+      options.repoProbeProvider = readValue();
+    }
+    else if (arg == "--experiment-repo-probe") {
+      options.experimentRepoProbe = readValue();
+      if (options.experimentRepoProbe != "request-only" &&
+          options.experimentRepoProbe != "startup" && options.experimentRepoProbe != "periodic")
+        throw std::invalid_argument("invalid Repo probe schedule");
     }
     else if (arg == "--repo-fetch-timeout-ms") {
       options.repoFetchTimeoutMs = parsePositiveInt(readValue(), "--repo-fetch-timeout-ms");
@@ -1142,6 +1175,18 @@ parseArgs(int argc, char** argv)
     }
   }
 
+  if (!options.experimentRepoProbe.empty() && (!options.serve || options.repoProbeProvider.empty()))
+    throw std::invalid_argument("Repo probe experiment requires a serving Provider and Repo");
+  if (!options.benchmark.suite.empty()) {
+    if (options.checkOnly || options.serve != options.selectionProvisioned ||
+        !options.planPath.empty() || !options.manifestPath.empty() ||
+        options.benchmark.store.empty() || options.benchmark.digest.empty())
+      throw std::invalid_argument("invalid compute benchmark mode or missing store/digest");
+    if (!options.serve) return options;
+  }
+  else if (!options.benchmark.digest.empty() || !options.benchmark.store.empty()) {
+    throw std::invalid_argument("benchmark options require --compute-benchmark");
+  }
   if (options.selectionProvisioned) {
     if (!options.serve || options.checkOnly || options.selectionOfferKeyFile.empty() ||
         !options.planPath.empty() || !options.manifestPath.empty() ||
@@ -1179,6 +1224,12 @@ parseArgs(int argc, char** argv)
   if (options.allowPreassembledDiagnostic && !options.checkOnly) {
     throw std::invalid_argument(
       "--allow-preassembled-diagnostic is restricted to --check-only");
+  }
+  if (!options.sharedModelConfig.empty() &&
+      (!options.serve || !options.selectionProvisioned ||
+       !std::filesystem::path(options.sharedModelConfig).is_absolute() ||
+       !options.cacheCompatibilitySourceDir.empty())) {
+    throw std::invalid_argument("experimental shared model requires Selection and no source override");
   }
   if (!options.cacheCompatibilitySourceDir.empty()) {
     if (!options.serve)
@@ -1706,7 +1757,8 @@ printUsage(const char* program)
     << "[--tensor-segment-bytes <positive-bytes>] "
     << "[--artifact-cache-entries <positive-count>] "
     << "[--runner-cache-entries <count>] "
-    << "[--cache-compatibility-source-dir <verified-cache-dir>] "
+    << "[--experiment-shared-model <config>] [--cache-compatibility-source-dir <verified-cache-dir>] "
+    << "[--gguf-strata-cache-root <provider-local-directory>] "
     << "[--gguf-chat-runtime-config <provider-local-json>] "
     << "[--tokenizer-json <path>] "
     << "[--statistics-file <jsonl-path>] [--sample-kv-state-values | --capture-complete-kv-state] "
@@ -1726,6 +1778,8 @@ printUsage(const char* program)
     << "[--execution-policy DATA_DRIVEN_V2|LEGACY_READY_SET_V1] "
     << "[--admission-lease-ttl-ms <ms>] "
     << "[--selection-offer-key-file <ed25519.pem>] "
+    << "[--compute-benchmark <suite-dir> --compute-benchmark-digest <sha256> "
+    << "--compute-benchmark-store <private-dir>] "
     << "[--offer-backend <name>] [--offer-device <device>] "
     << "[--offer-can-provision] [--offer-has-model]\n"
     << "[--tensor-auth hmac-salt|rsa|ecdsa|rsa-manifest|ecdsa-manifest] "
@@ -1824,6 +1878,28 @@ main(int argc, char** argv)
     if (localConfig && argc != 3)
       throw std::invalid_argument("--config requires one local Provider configuration file");
     auto options = localConfig ? loadLocalProviderConfig(argv[2]) : parseArgs(argc, argv);
+    if (!options.benchmark.suite.empty()) {
+      try {
+        options.benchmark.run(options.offerBackend, options.offerDevices,
+                              options.onnxCpuThreads, options.limitCpuMillicores,
+                              options.limitMemoryMiB, options.limitDeviceMemoryMiB,
+                              !options.serve, g_shutdownRequested);
+      }
+      catch (const std::exception& error) {
+        options.benchmark.resourceLock.reset();
+        if (!options.serve || g_shutdownRequested) throw;
+        options.benchmark.result = {{"status", "UNKNOWN"}, {"error", error.what()}};
+      }
+      std::cout << "NDNSF_DI_COMPUTE_BENCHMARK " << options.benchmark.result.dump() << std::endl;
+      if (!options.serve) return 0;
+    }
+    const bool dynamicStrata = options.selectionProvisioned &&
+                               options.offerBackend == GGUF_STRATA_CUDA_BACKEND;
+    if (dynamicStrata != !options.strataCacheRoot.empty())
+      throw std::invalid_argument("selection-provisioned Strata requires --gguf-strata-cache-root");
+    std::optional<NativeStrataCache> strataCache;
+    if (dynamicStrata)
+      strataCache.emplace(options.strataCacheRoot);
     const auto ggufChat = options.ggufChatRuntimeConfig.empty() ?
       std::optional<NativeGgufChatDeployment>{} :
       std::optional<NativeGgufChatDeployment>{
@@ -1835,6 +1911,20 @@ main(int argc, char** argv)
       ndn_service_framework::validateConfiguredActorName(ndn::Name(options.providerName), "provider");
       ndn_service_framework::validateConfiguredActorName(ndn::Name(options.groupName), "group");
       ndn_service_framework::validateConfiguredActorName(ndn::Name(options.controllerName), "controller");
+    }
+    std::shared_ptr<NativeSharedModelSource> sharedModelSource;
+    if (!options.sharedModelConfig.empty()) {
+      namespace fs = std::filesystem;
+      const auto bytes = fs::file_size(options.sharedModelConfig);
+      if (!bytes || bytes > 512 * 1024)
+        throw std::invalid_argument("invalid experimental model source config size");
+      if (fs::exists(options.artifactCacheDir) && !fs::is_empty(options.artifactCacheDir))
+        throw std::invalid_argument("experimental role cache must start empty");
+      std::ifstream input(options.sharedModelConfig, std::ios::binary);
+      std::string wire(bytes, '\0');
+      if (!input.read(wire.data(), bytes))
+        throw std::invalid_argument("cannot read experimental model source config");
+      sharedModelSource = std::make_shared<NativeSharedModelSource>(nativeParseJson(wire, 4));
     }
     std::optional<NativeJson> kvHandoff;
     if (!options.kvHandoffConfigPath.empty()) {
@@ -2250,27 +2340,27 @@ main(int argc, char** argv)
       logRuntimeEvidence(std::string("NDNSF_DI_TENSOR_AUTH_PROFILE ") + options.tensorAuth.name);
       const auto& recipientBlock = tensorRecipient.wireEncode();
       if (nativeOfferConfig) {
-        if (std::any_of(ggufDeployments.begin(), ggufDeployments.end(), [] (const auto& item) {
-              return item.second.reportResidentDeviceMemory;
-            })) {
-          if (std::any_of(ggufDeployments.begin(), ggufDeployments.end(), [] (const auto& item) {
-                return item.second.reportResidentDeviceMemory &&
-                       item.second.backend == GGUF_FOLDER_CUDA_BACKEND;
-              })) {
+        std::vector<std::shared_ptr<deepseek::GgufResidentSlot>> slots;
+        bool reportFolder = false;
+        bool reportStrata = strataCache.has_value();
+        if (strataCache)
+          slots.push_back(strataCache->residentSlot);
+        for (const auto& [role, deployment] : ggufDeployments) {
+          if (deployment.reportResidentDeviceMemory) {
+            slots.push_back(deployment.residentSlot);
+            reportFolder |= deployment.backend == GGUF_FOLDER_CUDA_BACKEND;
+            reportStrata |= deployment.backend == GGUF_STRATA_CUDA_BACKEND;
+          }
+        }
+        if (!slots.empty()) {
+          if (reportFolder)
             nativeOfferConfig->capabilities.emplace_back(NATIVE_GGUF_RESIDENT_DEVICE_MEMORY_V1);
-          }
-          if (std::any_of(ggufDeployments.begin(), ggufDeployments.end(), [] (const auto& item) {
-                return item.second.reportResidentDeviceMemory &&
-                       item.second.backend == GGUF_STRATA_CUDA_BACKEND;
-              })) {
+          if (reportStrata)
             nativeOfferConfig->capabilities.emplace_back(NATIVE_GGUF_RESIDENT_WARM_DEVICE_MEMORY_V1);
-          }
-          nativeOfferConfig->observeResidentDeviceMemory = [ggufDeployments] {
+          nativeOfferConfig->observeResidentDeviceMemory = [slots = std::move(slots)] {
             std::vector<NativeResidencyObservationV3> observations;
-            for (const auto& [role, deployment] : ggufDeployments) {
-              if (!deployment.reportResidentDeviceMemory)
-                continue;
-              const auto observed = deployment.residentSlot->observeIdleDeviceMemory();
+            for (const auto& slot : slots) {
+              const auto observed = slot->observeIdleDeviceMemory();
               if (!observed)
                 continue;
               const auto& identity = observed->identity;
@@ -2306,11 +2396,20 @@ main(int argc, char** argv)
         std::string("NDNSF_DI_NETWORK_PROBE_REGISTERED service=") +
         ndn_service_framework::NETWORK_PROBE_SERVICE);
       provider->setUseTokens(!options.disableTokens);
-      ndn_service_framework::ServiceProvider::CollaborationReadFaces readFaces;
-      for (auto& reader : readFaces) {
-        reader = std::make_shared<ndn::Face>(nullptr, face.getIoContext(), keyChain);
+      // The deployment owner supplies the local NFD socket. Other transports
+      // use the registered service Face, which stays active between batches.
+      if (const char* uri = std::getenv("NDN_CLIENT_TRANSPORT"); uri && *uri) {
+        const ndn::FaceUri endpoint(uri);
+        if (endpoint.getScheme() == "unix" && !endpoint.getPath().empty()) {
+          ndn_service_framework::ServiceProvider::CollaborationReadFaces readFaces;
+          for (auto& reader : readFaces) {
+            auto socket = std::make_shared<ndnsf::di::detail::TensorReadTransport>(
+              endpoint.getPath());
+            reader = std::make_shared<ndn::Face>(socket, face.getIoContext(), keyChain);
+          }
+          provider->setCollaborationReadFaces(std::move(readFaces));
+        }
       }
-      provider->setCollaborationReadFaces(std::move(readFaces));
       provider->setHandlerThreads(options.handlerThreads);
       provider->setAckThreads(options.ackThreads);
       const bool shareCompletions = options.handlerThreads == 1 && options.ackThreads == 0;
@@ -2458,7 +2557,17 @@ main(int argc, char** argv)
         {}, resourceConfig.limits.cpuMillicores, resourceConfig.limits.nicBytesPerSecond};
       nativeService.executionResourceProbe = resourceProbe;
       nativeService.executionDeviceSampler = std::move(executionDeviceSampler);
-      std::shared_ptr<ndn_service_framework::ServiceUser> handoffWriter;
+      std::shared_ptr<ndn_service_framework::ServiceUser> repoUser;
+      std::optional<ndn::security::Certificate> repoSigningCert;
+      if (kvHandoff || !options.repoProbeProvider.empty()) {
+        const auto signer = provider->getSigningCertificateName();
+        repoSigningCert = keyChain.getPib().getIdentity(providerIdentity)
+          .getKey(ndn::security::extractKeyNameFromCertName(signer)).getCertificate(signer);
+        repoUser = std::make_shared<ndn_service_framework::ServiceUser>(face,
+          ndn::Name(options.groupName),
+          tensorRecipient,
+          *repoSigningCert, controllerCert, options.trustSchema, keyChain);
+      }
       NativeWithdrawalOptionsV1 withdrawalOptions;
       bool withdrawProviderScope = false;
       std::chrono::milliseconds withdrawalSaveTimeout{120000};
@@ -2566,14 +2675,8 @@ main(int argc, char** argv)
             throw std::invalid_argument("KV Owner certificate does not match its unique identity and issuer trust pin");
           ownerIdentities.push_back(certificate->getIdentity());
         }
-        const auto signer = provider->getSigningCertificateName();
-        const auto signingCert = keyChain.getPib().getIdentity(providerIdentity)
-          .getKey(ndn::security::extractKeyNameFromCertName(signer)).getCertificate(signer);
-        handoffWriter = std::make_shared<ndn_service_framework::ServiceUser>(face,
-          ndn::Name(options.groupName),
-          tensorRecipient,
-          signingCert, controllerCert, options.trustSchema, keyChain);
-        contextTemplate.publication.storageWriter = handoffWriter;
+        const auto& signingCert = *repoSigningCert;
+        contextTemplate.publication.storageWriter = repoUser;
         contextTemplate.publication.signingCertificate = signingCert;
         contextTemplate.publication.workspace = policy.scratchRoot;
         contextTemplate.publication.repoNode = target.repoNode;
@@ -2761,6 +2864,45 @@ main(int argc, char** argv)
         v4Config.service = nativeOfferConfig->service;
         v4Config.bootEpoch = nativeOfferConfig->bootEpoch;
         v4Config.segmentManifestEnabled = options.segmentManifestEnabled;
+        if (!options.repoProbeProvider.empty()) {
+          v4Config.repoProbeHistory = [
+            weak = std::weak_ptr<ndn_service_framework::ServiceProvider>(provider),
+            repo = ndn::Name(options.repoProbeProvider), providerBootId](
+              const std::string& target, std::uint64_t now, std::uint64_t expires) {
+            using ndn_service_framework::NetworkProbeTrain;
+            std::vector<NativeJson> rows;
+            const auto owner = weak.lock();
+            if (!owner || repo.toUri() != target) return rows;
+            constexpr auto train = NetworkProbeTrain::SHORT;
+            const auto samples = owner->getCachedPeerProbeSamples({repo}, train);
+            if (samples.size() != 2) return rows;
+            for (const auto& [sample, expiry] : samples) {
+              auto converted = makeNativeProviderLinkObservationsV4(
+                {sample}, owner->getName().toUri(), providerBootId, {}, now,
+                std::min(expires, expiry), train);
+              if (converted.empty()) return std::vector<NativeJson>{};
+              rows.push_back(std::move(converted.front()));
+            }
+            return rows;
+          };
+        }
+        const auto& benchmark = options.benchmark.result;
+        if (benchmark.contains("score_ms")) {
+          const auto& env = benchmark.at("environment");
+          const bool gpu = env.at("backend") == "onnxruntime-cuda";
+          NativeJson row = {{"device", gpu ? "cuda:0" : "cpu"},
+                            {"backend", env.at("backend")}, {"threads", env.at("threads")},
+                            {"cpu_millicores", env.at("cpu_millicores")}};
+          if (gpu)
+            row["device_digest"] = nativePlanningDigest(
+              "cuda:" + benchmark.at("uuid").get<std::string>());
+          for (const auto* field : {"measurement_id", "config_digest", "suite_digest",
+                                    "measured_at_ms", "expires_at_ms", "score_ms"})
+            row[field] = benchmark.at(field);
+          for (const auto& part : benchmark.at("cases"))
+            row["parts_ms"].push_back(part.at("elapsed_ms"));
+          v4Config.computeBenchmarks.push_back(std::move(row));
+        }
         if (options.queueWaitBoundMsPerItem > 0)
           v4Config.queueWaitBoundMsPerItem =
             static_cast<double>(options.queueWaitBoundMsPerItem);
@@ -2793,7 +2935,9 @@ main(int argc, char** argv)
               charge.deductFrom(sample.resources);
             return sample;
           },
-          [weakArtifactCache = std::weak_ptr<ProviderArtifactCache>(artifactCache),
+          [sharedModelSource, offeredBackend = options.offerBackend,
+           offeredDevices = options.offerDevices,
+           weakArtifactCache = std::weak_ptr<ProviderArtifactCache>(artifactCache),
            weakRunnerCache = std::weak_ptr<NativeProviderRunnerReuseCache>(runnerReuseCache),
            weakSessionCache = std::weak_ptr<OnnxRuntimeSessionCache>(sessionCache),
            weakPlaintextCache = std::weak_ptr<NativeProtectedPlaintextCache>(
@@ -2810,10 +2954,13 @@ main(int argc, char** argv)
             const auto sessionCache = weakSessionCache.lock();
             const auto plaintextCache = weakPlaintextCache.lock();
             const auto persistentIndex = weakPersistentRecipeIndex.lock();
-            return queryNativeProviderResidencyOwnersV4(
+            auto snapshot = queryNativeProviderResidencyOwnersV4(
               candidateArtifacts, processEpoch, capturedAtMs, expiresAtMs,
               artifactCache.get(), runnerCache.get(), sessionCache.get(),
-              plaintextCache.get(), persistentIndex.get());
+              plaintextCache.get(), persistentIndex.get(), offeredBackend, offeredDevices);
+            if (sharedModelSource)
+              sharedModelSource->apply(snapshot);
+            return snapshot;
           },
           [weakProvider = std::weak_ptr<ndn_service_framework::ServiceProvider>(provider),
            localProvider = options.providerName, providerBootId](
@@ -3061,6 +3208,7 @@ main(int argc, char** argv)
       };
       auto installTask =
         [options,
+         sharedModelSource,
          shareCompletions,
          withdrawalDrainTimeout,
          statisticsOutput,
@@ -3068,6 +3216,7 @@ main(int argc, char** argv)
          plan,
          specs,
          ggufDeployments,
+         strataCache,
          ggufChat,
          allowedRoles,
          providerBootId,
@@ -3165,6 +3314,7 @@ main(int argc, char** argv)
               factory, artifactCache, sessionCache);
             config.localProviderName = options.providerName;
             config.providerBootId = providerBootId;
+            config.sharedModelSource = sharedModelSource;
             config.protectedResidentAuthority = protectedResidentAuthority;
             if (runnerReuseCache) {
               config.runnerReuseLookup =
@@ -3270,6 +3420,7 @@ main(int argc, char** argv)
                residentSessionByRole,
                executionDelayByRole,
                ggufDeployments,
+               strataCache,
                ggufChat,
                assemblyTimeoutMs = options.assemblyTimeoutMs,
                assemblyWorkerLocation,
@@ -3284,6 +3435,11 @@ main(int argc, char** argv)
                 ndn_service_framework::ServiceProvider::CollaborationContext& ctx,
                 const NativeSelectionProjectionV3& projection,
                 const std::shared_ptr<ProtectedRuntime>& protectedRuntime) {
+                std::map<std::string, NativeGgufPipelineDeployment> selected;
+                if (strataCache) {
+                  const auto& role = projection.assemblyContract();
+                  selected.emplace(role.selectedRole, strataCache->resolve(role));
+                }
                 auto spec = prepareMaintainedNativeRole(projection, [&] {
                   NativeModelRunnerSpec spec;
                   NativeCanonicalOnnxAssemblerOptions assemblyOptions;
@@ -3456,7 +3612,7 @@ main(int argc, char** argv)
                   lifetime->plaintext = std::move(plaintextLease);
                   spec.lifetime = std::move(lifetime);
                   return spec;
-                }, ggufDeployments, [&ctx] {
+                }, strataCache ? selected : ggufDeployments, [&ctx] {
                   if (!ctx.hasCurrentWorkAuthority() ||
                       std::chrono::steady_clock::now() >= ctx.assignment().workDeadline ||
                       (ctx.isStreamed() && ctx.streamCancelled()))
@@ -3802,9 +3958,9 @@ main(int argc, char** argv)
         // unobservable to everything else in the run - including the reads that must still succeed.
       });
       provider->fetchPermissionsFromController(controllerIdentity);
-      if (handoffWriter) {
-        handoffWriter->fetchPermissionsFromController(controllerIdentity);
-        handoffWriter->init();
+      if (repoUser) {
+        repoUser->fetchPermissionsFromController(controllerIdentity);
+        repoUser->init();
       }
       {
         std::ostringstream record;
@@ -3813,6 +3969,13 @@ main(int argc, char** argv)
         logRuntimeEvidence(record.str());
       }
       provider->init();
+      std::shared_ptr<ndnsf::di::NativeRepoPathProbe> repoProbe;
+      if (!options.repoProbeProvider.empty() && options.experimentRepoProbe != "request-only") {
+        const auto service = ndn::Name(options.repoServiceName).append("PROBE");
+        repoProbe = ndnsf::di::startNativeRepoPathProbe(
+          face, provider, repoUser, ndn::Name(options.repoProbeProvider), service,
+          options.experimentRepoProbe != "startup");
+      }
       logRuntimeEvidence("NDNSF_DI_NATIVE_PROVIDER_INIT_DONE");
       provider->setNdnsdMeta({{"runtimeStatus", "installing"}});
       provider->startNdnsdPeriodicPublish(10);
@@ -3841,6 +4004,7 @@ main(int argc, char** argv)
           return true;
         };
         provider->stopNdnsdPeriodicPublish();
+        repoProbe.reset();
         networkProbeRegistration.close();
         while (!provisioningDone->load(std::memory_order_acquire))
           pump(100);

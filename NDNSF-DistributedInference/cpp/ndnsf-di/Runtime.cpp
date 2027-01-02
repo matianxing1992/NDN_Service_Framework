@@ -17,6 +17,8 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
+#include "random-feasible.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/wan/wan-generation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ModelPreparationCache.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/model-repository-publication.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/stored-model-preparation.hpp"
@@ -90,6 +92,7 @@ struct FrozenConfig
   std::shared_ptr<const NativeOfferAdmission> offerAdmission;
   std::shared_ptr<const ConflictAdmissionConfig> conflictAdmission;
   std::shared_ptr<const LlamaChatCacheKey> chatCacheHints;
+  std::shared_ptr<NativeFeasibleSampler> sampling;
 };
 } // namespace detail
 
@@ -786,13 +789,25 @@ FrozenConfig freezeConfig(const std::filesystem::path& path,
     chatCacheHints = std::make_shared<const LlamaChatCacheKey>(
       hints.at("equivalent_prompts").get<std::vector<std::vector<std::string>>>(), keyPath);
   }
+  std::shared_ptr<NativeFeasibleSampler> sampling;
+  if (request.contains("sampling")) {
+    if (publishOnly || request.value("placement_strategy", "") != "native-observation-aware-v4" ||
+        !request.value("require_resource_evidence", false) ||
+        request.value("placement_advisor", "off") != "off" ||
+        request.contains("automatic") || request.contains("candidates") ||
+        root.contains("fixed_placement") || root.contains("conversation") ||
+        (request.contains("workload") && request.at("workload").value("concurrency", 1) != 1))
+      throw DiError("INVALID_RUNTIME_CONFIGURATION", "local", "sampling",
+                    "random collection requires an independent V4 request");
+    sampling = std::make_shared<NativeFeasibleSampler>(request.at("sampling"));
+  }
   return FrozenConfig{canonicalPath, canonicalJson,
                       nativePlanningDigest(canonicalJson), modelInputMode, requesterIdentity,
                       coreAuthorityIdentity, group, trustSchema, authorityIdentity,
                       authorityService, protectionEpoch, std::move(requesterPrivate),
                       std::move(authorityPublic), std::move(trustValidator),
                       std::move(verifiedOfferAdmission), std::move(conflictAdmission),
-                      std::move(chatCacheHints)};
+                      std::move(chatCacheHints), std::move(sampling)};
 }
 
 bool sameTrustDomain(const FrozenConfig& a, const FrozenConfig& b)
@@ -1234,7 +1249,8 @@ NativeJson requestRuntimeConfiguration(const FrozenConfig& frozen,
     {"max_segments", request.value("max_segments", 4096)},
   };
   const auto mode = request.value("placement_score_mode", std::string{});
-  if (mode == "request-cost" || mode == "learned-cost" || mode == "linear-rank" ||
+  if (mode == "request-cost" || mode == "request-cost-v2" || mode == "learned-cost" ||
+      mode == "linear-rank" ||
       (mode == "preparation-and-network" &&
        request.value("placement_advisor", std::string("off")) != "off")) {
     const auto& file = request.at("placement_calibration");
@@ -1254,6 +1270,8 @@ NativeJson requestRuntimeConfiguration(const FrozenConfig& frozen,
     result["options_transport"] = request.at("options_transport");
   if (request.contains("segment_manifest_dependency_id"))
     result["segment_manifest_dependency_id"] = request.at("segment_manifest_dependency_id");
+  if (request.contains("expected_turns"))
+    result["expected_turns"] = request.at("expected_turns");
   return result;
 }
 
@@ -1585,6 +1603,7 @@ std::shared_ptr<NativeInferenceClient> makeRuntimeClient(
     runtime.residencyManifestDigest = package->preparedPublication->manifestDigest;
   runtime.conflictAdmission = registration->second.conflictAdmission;
   runtime.chatCacheHints = registration->second.chatCacheHints;
+  runtime.sampling = registration->second.sampling;
   runtime.conversationOwner = state->conversations;
   // A training request seals its group capability with the requester's own
   // ECDSA certificate. Resolve that signer from the Runtime-owned KeyChain
@@ -1627,6 +1646,12 @@ std::shared_ptr<NativeInferenceClient> makeRuntimeClient(
     modelObjectKeyIndex = gguf ? nativeBuildStoredGgufObjectKeyIndex(storedModel->objects) :
       nativeBuildStoredModelObjectKeyIndex(storedModel->objects.publication(),
         storedModel->objects, *package->preparedPublication, multipart);
+    if (runtime.planningCache) {
+      runtime.storedAcquisition = nativeStoredModelAcquisition(
+        *modelObjectKeyIndex, storedModel->bundleReceipts,
+        ndn::Name(storedModel->repositoryTarget->providerIdentity),
+        *runtime.planningCache, runtime.budget.maxCandidates);
+    }
     runtime.modelObjectKeyPublisher = [user = state->coreUser,
       service = runtime.contract.serviceName, storedModel, multipart,
       owner = std::weak_ptr<detail::CoreRuntimeOwner>(state->coreOwner)](
@@ -1658,7 +1683,9 @@ std::shared_ptr<NativeInferenceClient> makeRuntimeClient(
     state->coreUser, package->catalog.preparation->adapters(), runtime,
     state->conversations,
     std::move(preparation), registration->second.offerAdmission);
-  client->retainOwner(state->coreOwner);
+  client->retainOwner(state->coreOwner, [owner = state->coreOwner] {
+    return detail::makeCoreIoOperationLifetime(owner);
+  });
   std::weak_ptr<detail::RuntimeState> weakState = state;
   const auto notifier = [weakState] {
     if (const auto state = weakState.lock()) {
@@ -2040,6 +2067,9 @@ User::request(wan::VideoRequest video) const
     throw DiError("INVALID_ARGUMENT", "local", "wan-generation", "invalid video request ID");
 
   auto admission = std::make_shared<int>(0);
+  const std::array<const PreparedModel*, 3> models{
+    &video.textEncoder, &video.denoiser, &video.decoder};
+  std::array<std::shared_ptr<NativeFeasibleSampler>, 3> samplers;
   std::shared_ptr<ndn_service_framework::OperationRuntime> runtime;
   {
     std::lock_guard lock(m_state->mutex);
@@ -2049,8 +2079,48 @@ User::request(wan::VideoRequest video) const
     if (!m_state->videoAdmission.expired())
       throw DiError("VIDEO_REQUEST_BUSY", "local", "wan-generation",
                     "Runtime already owns an active video request");
+    for (std::size_t i = 0; i < models.size(); ++i) {
+      const auto& registration = models[i]->m_package->registration;
+      if (registration)
+        samplers[i] = m_state->models.at(registration->key).sampling;
+    }
     m_state->videoAdmission = admission;
     runtime = m_state->coreOwner->operationRuntime;
+  }
+  if (std::any_of(samplers.begin(), samplers.end(), [](const auto& s) { return bool(s); })) {
+    if (video.options.singleRequest)
+      throw std::invalid_argument("Wan sampling requires separate FULL child requests");
+    std::array<wan::ComponentPlacement, 3> controls;
+    std::optional<std::size_t> focus;
+    for (std::size_t i = 0; i < samplers.size(); ++i) {
+      if (!samplers[i])
+        throw std::invalid_argument("Wan sampling requires one policy per component");
+      const auto& cache = models[i]->m_package->catalog.planningCache;
+      if (!cache || cache->splitter.name != "native-wan-canonical")
+        throw std::invalid_argument("Wan sampling requires prepared canonical layouts");
+      if (const auto* action = samplers[i]->controlAction()) {
+        if (std::none_of(cache->candidates.begin(), cache->candidates.end(), [&](const auto& item) {
+              return item.candidate.candidateDigest == action->at(2);
+            }))
+          throw std::invalid_argument("Wan control action is absent from its component catalog");
+        controls[i].degrees = action->at(1).get<std::vector<std::uint64_t>>();
+        for (const auto& role : action->at(3))
+          controls[i].providers.push_back(role.at(0).get<std::string>());
+      }
+      else {
+        if (focus)
+          throw std::invalid_argument("Wan sampling cannot vary multiple components");
+        focus = i;
+      }
+    }
+    if (!focus)
+      throw std::invalid_argument("Wan sampling requires one variable component");
+    samplers[*focus]->bindPreparedFilter(
+      [controls = std::move(controls), index = *focus](const auto& degrees, const auto& owners) {
+        auto placement = controls;
+        placement[index] = {degrees, owners};
+        return wan::compatibleVideoPlacement(placement);
+      });
   }
   auto isOpen = [state = m_state] {
     std::lock_guard lock(state->mutex);
@@ -3696,7 +3766,8 @@ std::shared_ptr<Runtime> Runtime::open(RuntimeConfig config)
   const auto mode = request.value("placement_score_mode", std::string("preparation-and-network"));
   const auto advisor = parsePlacementAdvisor(request.value("placement_advisor", "off"));
   if (advisor != NativePlacementAdvisorMode::Off &&
-      ((mode != "request-cost" && mode != "preparation-and-network") ||
+      ((mode != "request-cost" && mode != "request-cost-v2" &&
+        mode != "preparation-and-network") ||
        request.value("max_candidates", 0) < 2 ||
        !request.value("independent_requests", false) ||
        request.value("placement_strategy", "") != "native-observation-aware-v4"))

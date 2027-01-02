@@ -233,6 +233,7 @@ class SecureStatusSnapshot : public DeploymentControlMessage
 class RequestCapabilities : public DeploymentControlMessage
 {
 public:
+    static constexpr const char* EXCLUSIVE_ACK_FIELD = "ExclusiveAckV1";
     static constexpr const char* PUBLIC_REQUEST_ID_FIELD = "DI_PublicRequestId";
     static constexpr const char* INPUT_MANIFEST_V1_FIELD = "NDNSF_InputManifestV1";
     static constexpr const char* RESPONSE_MANIFEST_V1_FIELD = "NDNSF_ResponseManifestV1";
@@ -397,6 +398,13 @@ public:
     void setExternalPayload(const ExternalPayload& value) { m_external = value; }
     const std::optional<ExternalPayload>& getExternalPayload() const { return m_external; }
     bool isInvocationV3() const { return m_invocationV3; }
+    bool usesExclusiveAck() const
+    {
+      return isInvocationV3() && getRequestMode() == tlv::NormalRequest &&
+             hasRequestCapabilities() &&
+             getRequestCapabilities().hasField(RequestCapabilities::EXCLUSIVE_ACK_FIELD) &&
+             getRequestCapabilities().getField(RequestCapabilities::EXCLUSIVE_ACK_FIELD) == "required";
+    }
     void clearPayload() { payloadBlock_.reset(); payloadSize_ = 0; }
 
 private:
@@ -678,6 +686,9 @@ public:
     void setPolicyEpoch(size_t policyEpoch);
     void setControllerVersion(const ControllerVersion& version);
     void setAttempt(uint64_t attempt);
+    /** V3 release only. No input or execution assignment may accompany it. */
+    void setNotSelected() { m_notSelected = true; }
+    bool isNotSelected() const { return m_notSelected; }
     void addProviderEntry(const SelectionProviderEntry& entry);
     void setDeploymentPlan(const DeploymentPlan& plan);
     void setSelectionDecision(const SelectionDecision& decision);
@@ -740,6 +751,7 @@ private:
     size_t policyEpoch_ = 0;
     std::optional<ControllerVersion> controllerVersion_;
     uint64_t attempt_ = 1;
+    bool m_notSelected = false;
     std::vector<SelectionProviderEntry> providerEntries_;
     std::optional<DeploymentPlan> deploymentPlan_;
     std::optional<SelectionDecision> selectionDecision_;

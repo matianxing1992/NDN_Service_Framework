@@ -2,6 +2,7 @@
 
 #include "tests/fixtures/service-provider-test-access.hpp"
 #include "tests/integration-tests/ndnsf-integration-fixture.hpp"
+#include "tests/integration-tests/fixture-controller-status.hpp"
 #include "tests/boost-test.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeInferenceProvider.hpp"
@@ -64,9 +65,9 @@ makePlacementProbeCall(const ndn::Name& requester,
                         uint64_t scopeBudgetMs = 2000,
                         const std::string& noncePrefix = {})
 {
-  std::sort(roster.begin(), roster.end());
   std::vector<std::string> rosterUris;
   for (const auto& provider : roster) rosterUris.push_back(provider.toUri());
+  std::sort(rosterUris.begin(), rosterUris.end());
   const std::string requestId = "/spec196/placement/request/" + probeSequence;
   const std::string intentNonce = noncePrefix +
     ndnsf::di::nativePlanningDigest(probeSequence).substr(7, 32);
@@ -629,6 +630,45 @@ BOOST_AUTO_TEST_CASE(UnregisteredRequestScopeEmitsNoPeerProbeInterests)
     }));
 }
 
+BOOST_AUTO_TEST_CASE(RepoProbeOnlyCallerCanAuthorizeItsOwnPath)
+{
+  BootstrapProfile profile;
+  profile.serviceName = ndn::Name("/test/repo-service/PROBE");
+  NdnsfIntegrationEnvironment env(profile);
+  env.bootstrap();
+  BOOST_REQUIRE_MESSAGE(env.status() == EnvironmentStatus::Ready, env.failureReason());
+  env.pumpUntilReady();
+  installSignedFixtureStatus(env);
+  env.enableProductionIngressForTest();
+  env.pumpUntilReady();
+
+  const auto caller = env.user().getName();
+  const auto repo = env.provider(0).getName();
+  const auto grants = env.user().getAllowedServices();
+  BOOST_REQUIRE_EQUAL(grants.size(), 1);
+  BOOST_CHECK_EQUAL(ndn::Name(std::get<1>(grants.front())), profile.serviceName);
+  auto registration = env.provider(0).addScopedTargetedService(
+    profile.serviceName, ndnsf::di::makeNativePlacementMeasurementSourceHandler(
+                           env.provider(0), profile.serviceName));
+  const auto proposal = makePlacementProbeCall(caller, caller, repo,
+                                                profile.serviceName, {caller, repo});
+  std::optional<ResponseMessage> response;
+  bool timedOut = false;
+  const auto id = env.user().RequestServiceTargeted(
+    repo, profile.serviceName, makePlacementScopeAuthorizationRequest(proposal, repo), 3000,
+    [&](const ndn::Name&) { timedOut = true; },
+    [&](const ResponseMessage& reply) { response = reply; });
+  BOOST_REQUIRE(!id.empty());
+  env.pumpUntil([&] { return timedOut || response.has_value(); });
+  BOOST_REQUIRE(response);
+  BOOST_REQUIRE_MESSAGE(response->getStatus(), response->getErrorInfo());
+  const auto& wire = response->getPayload();
+  const auto ack = ndnsf::di::nativeParseJson(std::string(wire.begin(), wire.end()));
+  BOOST_CHECK(ack.at("scope_digest") == proposal.scopeDigest);
+  BOOST_CHECK(ack.at("observer_provider") == caller.toUri());
+  BOOST_CHECK(ack.at("boot_epoch") == env.provider(0).getProviderBootEpoch());
+}
+
 BOOST_AUTO_TEST_CASE(TargetedPlacementMeasurementUsesOnlyRequestedProviderEdge)
 {
   BootstrapProfile profile;
@@ -640,6 +680,8 @@ BOOST_AUTO_TEST_CASE(TargetedPlacementMeasurementUsesOnlyRequestedProviderEdge)
   BOOST_REQUIRE_MESSAGE(env.status() == EnvironmentStatus::Ready,
                        env.failureReason());
   env.pumpUntilReady();
+  const auto version = installSignedFixtureStatus(env);
+  installSignedFixtureStatus(env, std::nullopt, ndn::Name(NETWORK_PROBE_SERVICE), version);
   env.enableProductionIngressForTest();
   env.pumpUntilReady();
 
@@ -649,8 +691,6 @@ BOOST_AUTO_TEST_CASE(TargetedPlacementMeasurementUsesOnlyRequestedProviderEdge)
   const auto target = targetProvider.getName();
   const auto requester = env.user().getName();
   const ndn::Name service(env.profile().serviceName);
-  env.user().setUseTokens(false);
-  observerProvider.setUseTokens(false);
   std::vector<ndn::Name> roster{
     observer, target, env.provider(2).getName()};
 
@@ -697,7 +737,44 @@ BOOST_AUTO_TEST_CASE(TargetedPlacementMeasurementUsesOnlyRequestedProviderEdge)
   auto probeRegistration = observerProvider.addScopedTargetedService(
     probeService, std::move(handler));
   auto targetMeasurementHandler =
-    ndnsf::di::makeNativePlacementMeasurementTargetedHandler(targetProvider);
+    ndnsf::di::makeNativePlacementMeasurementSourceHandler(targetProvider);
+  const ndn::Name repoProbe("/test/repo-service/PROBE");
+  auto directHandler =
+    ndnsf::di::makeNativePlacementMeasurementSourceHandler(targetProvider, repoProbe);
+  auto directGrant = [&] (const ndn::Name& caller, const ndn::Name& endpoint,
+                          const ndn::Name& scopeService, const std::vector<ndn::Name>& peers) {
+    const auto proposal = makePlacementProbeCall(caller, observer, target, scopeService, peers);
+    auto request = makePlacementScopeAuthorizationRequest(proposal, target);
+    std::optional<ResponseMessage> reply;
+    directHandler(caller, target, endpoint, ndn::Name("/probe/direct"), request,
+                  [&](ResponseMessage value) { reply = std::move(value); });
+    BOOST_REQUIRE(reply);
+    return reply->getStatus();
+  };
+  const std::vector<ndn::Name> pair{observer, target};
+  BOOST_CHECK(!directGrant(requester, repoProbe, repoProbe, pair));
+  BOOST_CHECK(!directGrant(observer, probeService, repoProbe, pair));
+  BOOST_CHECK(!directGrant(observer, repoProbe, service, pair));
+  BOOST_CHECK(!directGrant(observer, repoProbe, repoProbe, roster));
+  BOOST_CHECK(directGrant(observer, repoProbe, repoProbe, pair));
+  // The source may authorize the observer below but cannot initiate outbound
+  // measurements or expose its history as an observer.
+  const auto reverse = makePlacementProbeCall(requester, target, observer, service, roster);
+  for (const auto* action : {"measure", "cache"}) {
+    const auto bytes = reverse.request.getPayload();
+    auto json = ndnsf::di::nativeParseJson(std::string(bytes.begin(), bytes.end()));
+    json["action"] = action;
+    const auto wire = ndnsf::di::nativeCanonicalJson(json);
+    auto request = reverse.request;
+    ndn::Buffer payload(reinterpret_cast<const uint8_t*>(wire.data()), wire.size());
+    request.setPayload(payload, payload.size());
+    std::optional<ResponseMessage> denied;
+    targetMeasurementHandler(requester, target, probeService, ndn::Name("/probe/source-only"),
+                             request, [&](ResponseMessage value) { denied = std::move(value); });
+    BOOST_REQUIRE(denied);
+    BOOST_CHECK(!denied->getStatus());
+    BOOST_CHECK_EQUAL(denied->getErrorInfo(), "measurement source accepts authorization only");
+  }
   std::atomic<std::size_t> targetTargetedHandlerCallCount{0};
   ServiceProvider::AsyncTargetedRequestHandler targetHandler =
     [measurementHandler = std::move(targetMeasurementHandler),
@@ -742,9 +819,6 @@ BOOST_AUTO_TEST_CASE(TargetedPlacementMeasurementUsesOnlyRequestedProviderEdge)
   // The native requester has no reusable ProviderToken for this observer on
   // its first measurement call. Exercise TargetedBootstrapRequest through
   // ACK/Selection so the async targeted handler receives the probe payload.
-  env.user().setUseTokens(true);
-  targetProvider.setUseTokens(true);
-  observerProvider.setUseTokens(true);
   auto call = makePlacementProbeCall(requester, observer, target, service,
                                      roster);
   std::optional<ResponseMessage> authorizationResponse;
@@ -952,8 +1026,6 @@ BOOST_AUTO_TEST_CASE(TargetedPlacementMeasurementUsesOnlyRequestedProviderEdge)
   BOOST_CHECK_EQUAL(probeTargets.size(), 2);
 
   // Closing the probe registration leaves the model's ACK path registered.
-  env.user().setUseTokens(false);
-  observerProvider.setUseTokens(false);
   ordinaryAckReceived = false;
   ordinaryAckAccepted = false;
   const auto modelAfterClose = env.user().RequestService(
@@ -969,8 +1041,6 @@ BOOST_AUTO_TEST_CASE(TargetedPlacementMeasurementUsesOnlyRequestedProviderEdge)
   BOOST_REQUIRE(!modelAfterClose.empty());
   env.pumpUntil([&] { return ordinaryAckReceived; });
   BOOST_CHECK(ordinaryAckAccepted);
-  env.user().setUseTokens(true);
-  observerProvider.setUseTokens(true);
 
   // A newer Controller permission projection withdraws only the probe
   // service. Previously issued probe tokens must not bypass that withdrawal.
@@ -1227,25 +1297,11 @@ BOOST_AUTO_TEST_CASE(Spec197TwoSourceWarmedResponseSurvivesEncryptedSegmentation
     registrations.push_back(provider.addScopedTargetedService(
       probeService, makeNativePlacementMeasurementTargetedHandler(provider)));
   }
-  // This Controller-free fixture installs the same typed status required by
-  // protected Selection; real Controller transport is qualified in MiniNDN.
-  const auto bootstrapStatusTimeMs = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
-      std::chrono::system_clock::now().time_since_epoch()).count());
-  PolicyStatusData status;
-  status.setServiceName(probeService);
-  status.setControllerVersion(ControllerVersion{bootstrapStatusTimeMs, 1});
-  status.setValidity(bootstrapStatusTimeMs - 1000, bootstrapStatusTimeMs + 120000);
-  status.setPolicyDigest("sha256:" + std::string(64, '0'));
-  status.setControllerCertificate(ndn::Name("/controller/spec197/test"));
-  BOOST_REQUIRE(env.user().installControllerStatus(status));
-  const auto userVersion = env.user().getControllerVersion(probeService);
-  BOOST_REQUIRE(userVersion);
-  BOOST_CHECK_EQUAL(userVersion->compare(status.getControllerVersion()), 0);
+  const auto version = installSignedFixtureStatus(env);
+  installSignedFixtureStatus(env, std::nullopt, probeService, version);
+  BOOST_REQUIRE(env.user().getControllerVersion(probeService) == version);
   for (size_t index = 0; index < 3; ++index) {
-    BOOST_REQUIRE(env.provider(index).installControllerStatus(status));
-    const auto version = ServiceProviderTestAccess::controllerVersion(env.provider(index), probeService);
-    BOOST_REQUIRE(version);
-    BOOST_CHECK_EQUAL(version->compare(*userVersion), 0);
+    BOOST_REQUIRE(env.provider(index).getControllerVersion(probeService) == version);
   }
   const auto cryptoReady = [&] {
     if (!env.user().isNacConsumerReadyForTest() || !env.user().isNacProducerReadyForTest()) return false;
@@ -1681,6 +1737,90 @@ BOOST_AUTO_TEST_CASE(AuthorizedProbesUseTimestampedPrefixNamesAndTargetSigner)
     BOOST_CHECK(ndn::security::extractIdentityFromCertName(
       readinessSignature.getKeyLocator().getName()) == target);
   }
+}
+
+BOOST_AUTO_TEST_CASE(ShortTrainUsesAuthorizedDirectionAndExactlyFiveSignedReplies)
+{
+  BootstrapProfile profile;
+  profile.providerCount = 2;
+  NdnsfIntegrationEnvironment env(profile);
+  env.bootstrap();
+  BOOST_REQUIRE_MESSAGE(env.status() == EnvironmentStatus::Ready, env.failureReason());
+  env.pumpUntilReady();
+  env.enableProviderProductionIngressForTest();
+  env.pumpUntilReady();
+
+  auto& source = env.provider(0);
+  auto& receiver = env.provider(1);
+  const auto src = source.getName();
+  const auto dst = receiver.getName();
+  const std::vector<ndn::Name> roster{src, dst};
+  const std::vector<NetworkTelemetryDataEdge> rtt{{dst, src}};
+  const std::vector<NetworkTelemetryDataEdge> edges{{src, dst}};
+  const std::string scope = "sha256:" + std::string(64, 'a');
+  const auto expires = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  for (auto* actor : {&source, &receiver}) {
+    BOOST_REQUIRE(actor->authorizeCandidatePeerObservationScope(
+      scope, roster, rtt, edges, expires, NetworkProbeTrain::SHORT));
+    BOOST_CHECK(!actor->authorizeCandidatePeerObservationScope(scope, roster, rtt, edges, expires));
+  }
+  std::vector<ndn::Data> replies;
+  auto connection = env.providerFace(0).onSendData.connect([&] (const ndn::Data& data) {
+    if (isProbeOperationName(data.getName(), "PROBE-RTT") ||
+        isProbeOperationName(data.getName(), "PROBE-GOODPUT"))
+      replies.push_back(data);
+  });
+  std::optional<ServiceProvider::PeerProbeCollection> result;
+  receiver.collectCandidatePeerObservations(roster, rtt, edges, scope, expires, nullptr,
+    [&] (auto collection) { result = std::move(collection); }, true);
+  env.pumpUntil([&] { return result.has_value(); });
+  BOOST_REQUIRE(result);
+  BOOST_REQUIRE_EQUAL(replies.size(), 5U);
+  for (const auto& data : replies) {
+    BOOST_REQUIRE(data.getSignatureInfo().hasKeyLocator());
+    BOOST_CHECK(ndn::security::extractIdentityFromCertName(
+      data.getSignatureInfo().getKeyLocator().getName()) == src);
+  }
+  BOOST_REQUIRE_EQUAL(result->observations.size(), 2U);
+  for (const auto& row : result->observations) {
+    BOOST_CHECK(row.peerName == src);
+    BOOST_CHECK(row.probeSignatureValid);
+    if (row.kind == NetworkTelemetrySampleKind::ActiveProbeRtt) {
+      BOOST_CHECK_GT(row.rttMs, 0.);
+      continue;
+    }
+    BOOST_CHECK(row.kind == NetworkTelemetrySampleKind::ActiveProbeGoodput);
+    BOOST_CHECK_EQUAL(row.probeProfileDigest, NETWORK_PROBE_SHORT_PROFILE_DIGEST);
+    BOOST_CHECK_EQUAL(row.receivedSegments, 4U);
+    BOOST_CHECK(row.probeComplete && row.probeSourceTimingValidated);
+    BOOST_CHECK_GT(row.probeDataWireBytes[3], 2048U);
+    BOOST_CHECK_EQUAL(row.probeDataWireBytes[4], 0U);
+  }
+  // A startup RTT may still be cached when a request confirms the same
+  // Repo boot. A short pair needs its own RTT for the subsequent model read.
+  const std::string secondScope = "sha256:" + std::string(64, 'b');
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+  for (auto* actor : {&source, &receiver}) {
+    BOOST_REQUIRE(actor->authorizeCandidatePeerObservationScope(
+      secondScope, roster, rtt, edges, deadline, NetworkProbeTrain::SHORT));
+  }
+  std::set<ndn::Name> previous;
+  for (const auto& row : result->observations)
+    previous.insert(row.dataName);
+  replies.clear();
+  result.reset();
+  receiver.collectCandidatePeerObservations(roster, rtt, edges, secondScope, deadline, nullptr,
+    [&](auto collection) { result = std::move(collection); }, true,
+    {{src, source.getProviderBootEpoch()}});
+  env.pumpUntil([&] { return result.has_value(); });
+  BOOST_REQUIRE(result);
+  BOOST_CHECK_EQUAL(replies.size(), 5U);
+  BOOST_REQUIRE_EQUAL(result->observations.size(), 2U);
+  for (const auto& row : result->observations) {
+    BOOST_CHECK(!row.dataName.empty() && !previous.count(row.dataName));
+    BOOST_CHECK_EQUAL(row.peerBootEpoch, source.getProviderBootEpoch());
+  }
+  BOOST_CHECK_EQUAL(ServiceProviderTestAccess::pendingSourceTrains(source), 0U);
 }
 
 BOOST_AUTO_TEST_CASE(AuthorizedProviderPairCollectsBothDirectionsWithinSharedDeadline)

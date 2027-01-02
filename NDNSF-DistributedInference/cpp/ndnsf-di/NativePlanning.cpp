@@ -1472,32 +1472,12 @@ NativeAdapterRegistry::find(const std::string& adapterId) const
   return it == m_adapters.end() ? nullptr : it->second;
 }
 
-namespace {
-
-/** A coordinate is an atom or the explicit word for a fact the preparation did not establish. */
-std::string
-modelPathFact(const std::string& value)
-{
-  if (value.empty())
-    return "unspecified";
-  for (const char c : value) {
-    const auto byte = static_cast<unsigned char>(c);
-    const bool atom = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
-      (byte >= '0' && byte <= '9') || c == '-' || c == '.' || c == '=';
-    if (!atom)
-      throw std::invalid_argument("model path fact is not an atom: " + value);
-  }
-  return value;
-}
-
-} // namespace
-
 NativeModelPathFacts
 nativeModelPathFacts(const std::string& modelName, const std::string& sourceRevision,
                      const std::string& family, const std::string& quantization)
 {
   NativeModelPathFacts facts;
-  facts.family = modelPathFact(family);
+  facts.family = family.empty() ? "unspecified" : family;
   // Match the verified model family against the registered model label,
   // including catalog repository labels such as Qwen/Qwen3-0.6B.
   auto label = modelName.substr(modelName.find_last_of('/') + 1);
@@ -1525,8 +1505,18 @@ nativeModelPathFacts(const std::string& modelName, const std::string& sourceRevi
   else if (quantization == "dynamic_int8")
     facts.quantization = "dynamic-int8";
   else
-    facts.quantization = modelPathFact(quantization);
-  facts.revisionLabel = modelPathFact(sourceRevision);
+    facts.quantization = quantization.empty() ? "unspecified" : quantization;
+  facts.revisionLabel = sourceRevision.empty() ? "unspecified" : sourceRevision;
+
+  // Use the same coordinate validation as the Selection decoder.
+  ndn_service_framework::PublishedContentName content;
+  content.kind = ndn_service_framework::ContentDataKind::ModelFile;
+  content.semanticRole = ndn_service_framework::ContentSemanticRole::ModelManifest;
+  content.modelFamily = facts.family;
+  content.modelSize = facts.size;
+  content.quantization = facts.quantization;
+  content.sourceRevisionLabel = facts.revisionLabel;
+  (void)content.modelPathComponents();
   return facts;
 }
 

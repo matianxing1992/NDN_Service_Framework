@@ -3,6 +3,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/ProviderResourceProbe.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeProviderOfferV4TestAccess.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderRunnerReuseCache.hpp"
@@ -10,6 +11,9 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestPlanner.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/shared-model-source.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeConversationCoordinator.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanSealer.hpp"
@@ -37,6 +41,7 @@
 
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <thread>
@@ -200,6 +205,22 @@ struct Fixture
     context.probeScopeDigest = probeScopeDigest(
       context.candidateArtifactSetDigest);
     return context;
+  }
+
+  ndn_service_framework::NetworkTelemetrySnapshot rttSample() const
+  {
+    ndn_service_framework::NetworkTelemetrySnapshot sample;
+    sample.providerName = ndn::Name(roster[0]);
+    sample.peerName = ndn::Name(roster[1]);
+    sample.kind = ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt;
+    sample.rttMs = 2.5;
+    sample.wireBytes = 196;
+    sample.encodedBytes = 140;
+    sample.receivedSegments = 1;
+    sample.sampleCount = 1;
+    sample.lastUpdatedMs = 2990;
+    sample.peerBootEpoch = "boot-provider-b-1";
+    return sample;
   }
 
   NativeJson rttPairs() const
@@ -553,6 +574,280 @@ BOOST_AUTO_TEST_CASE(DeclaredResourceLimitsRideTheOfferAsAVersionedExtension)
                                      {"disk_bytes", 0}, {"nic_bytes_per_second", 0},
                                      {"disk_media", "unknown"}};
   BOOST_CHECK_THROW(ndnsf::di::detail::validateNativeProviderResourceRowForTest(emptyLimits), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(LinuxProviderResourceProbeReportsOptionalCgroupV2ThrottlingRatio)
+{
+  ProviderResourceProbeConfig config;
+  config.providerName = "/provider/limits";
+  config.providerBootId = "boot-limits";
+  const std::string mount = "/sys/fs/cgroup";
+  const std::string parent = mount + "/job";
+  const std::string child = parent + "/provider";
+  const std::map<std::string, std::string> base{
+    {"/proc/meminfo", "MemTotal: 8000 kB\nMemAvailable: 3000 kB\n"},
+    {"/proc/self/status", "VmRSS: 125 kB\nCpus_allowed_list: 1-2,7\n"},
+    {"/proc/self/cgroup", "0::/slurm/job/provider\n"},
+    {"/proc/self/mountinfo",
+      "33 24 0:33 /slurm /sys/fs/cgroup rw - cgroup2 cgroup rw\n"},
+    {child + "/cpu.max", "200000 100000\n"}};
+  const auto sample = [&] (const std::map<std::string, std::string>& files) {
+    LinuxProviderResourceProbe probe(config,
+      [&files] (const std::string& path, std::chrono::milliseconds) {
+        const auto it = files.find(path);
+        return it == files.end() ? ResourceTextRead{} :
+          ResourceTextRead{ResourceProbeStatus::Measured, it->second, ""};
+      });
+    return probe.sample(std::chrono::milliseconds(250));
+  };
+
+  auto files = base;
+  files[child + "/cpu.stat"] =
+    "usage_usec 1000000\nuser_usec 900000\nsystem_usec 100000\n"
+    "nr_periods 10\nnr_throttled 2\nthrottled_usec 250000\n";
+  auto snapshot = sample(files);
+  BOOST_REQUIRE(snapshot.isMeasured());
+  BOOST_REQUIRE(snapshot.cpuThrottledRatio);
+  BOOST_CHECK_CLOSE(*snapshot.cpuThrottledRatio, 0.25, 0.001);
+  BOOST_CHECK_EQUAL(snapshot.effectiveCpuMillicores(), 2000U);
+  BOOST_CHECK(snapshot.errorCode.empty());
+
+  // The tightest ancestor ratio wins when several cgroups are sampled.
+  files[parent + "/cpu.stat"] = "usage_usec 1000000\nthrottled_usec 600000\n";
+  snapshot = sample(files);
+  BOOST_REQUIRE(snapshot.isMeasured());
+  BOOST_REQUIRE(snapshot.cpuThrottledRatio);
+  BOOST_CHECK_CLOSE(*snapshot.cpuThrottledRatio, 0.6, 0.001);
+
+  // A missing cpu.stat never fails the probe and leaves the optional absent.
+  files = base;
+  snapshot = sample(files);
+  BOOST_REQUIRE(snapshot.isMeasured());
+  BOOST_CHECK(!snapshot.cpuThrottledRatio);
+  BOOST_CHECK(snapshot.errorCode.empty());
+
+  // A zero usage counter cannot yield a ratio.
+  files[child + "/cpu.stat"] = "usage_usec 0\nthrottled_usec 250000\n";
+  snapshot = sample(files);
+  BOOST_REQUIRE(snapshot.isMeasured());
+  BOOST_CHECK(!snapshot.cpuThrottledRatio);
+
+  // cgroup v1 never reads cpu.stat.
+  const std::map<std::string, std::string> v1{
+    {"/proc/meminfo", "MemTotal: 8000 kB\nMemAvailable: 3000 kB\n"},
+    {"/proc/self/status", "VmRSS: 125 kB\nCpus_allowed_list: 0-1\n"},
+    {"/proc/self/cgroup", "5:cpu,cpuacct:/slurm/job/provider\n"},
+    {"/proc/self/mountinfo",
+      "34 24 0:34 /slurm /sys/fs/cgroup/cpu rw - cgroup cgroup rw,cpu,cpuacct\n"},
+    {"/sys/fs/cgroup/cpu/job/provider/cpu.cfs_quota_us", "200000\n"},
+    {"/sys/fs/cgroup/cpu/job/provider/cpu.cfs_period_us", "100000\n"},
+    {"/sys/fs/cgroup/cpu/job/provider/cpu.stat",
+      "usage_usec 1000000\nthrottled_usec 250000\n"}};
+  snapshot = sample(v1);
+  BOOST_REQUIRE(snapshot.isMeasured());
+  BOOST_CHECK(!snapshot.cpuThrottledRatio);
+}
+
+BOOST_AUTO_TEST_CASE(RepoProbeHistoryIsPassiveAndCannotSupplyPeerEdges)
+{
+  using namespace ndn_service_framework;
+  Fixture f;
+  auto config = f.offerConfig();
+  auto telemetry = f.measuredTelemetry(f.roster[0], config.bootEpoch, nativePlanningDigest("cpu"));
+  const ndn::Name observer(config.provider), repo("/repo");
+  NetworkTelemetryStore store;
+  NetworkProbePacketTimes rtt{};
+  NetworkProbeArrivalGaps interests{}, arrivals{};
+  NetworkProbeSourceGaps sends{};
+  NetworkProbeWireSizes sizes{};
+  const auto train = NetworkProbeTrain::SHORT;
+  const auto shape = networkProbeShape(train);
+  for (std::size_t i = 0; i < shape.segments; ++i) {
+    rtt[i] = 10;
+    sizes[i] = 2500;
+    if (i > 0) interests[i - 1] = arrivals[i - 1] = 1.0;
+    if (i > 1) sends[i - 2] = 0.1;
+  }
+  store.updateActiveProbe(observer, repo, "scope", "boot1", ndn::Name("/repo/rtt"), 10);
+  store.updateActiveProbeGoodput(observer, repo, "scope", "boot1", ndn::Name("/repo/train"),
+    shape.segments * shape.payloadBytes, 10000, shape.segments, 1, 12, shape.digest,
+    true, rtt, interests, arrivals, sizes, sends, true);
+  BOOST_CHECK_EQUAL(store.getCachedActiveProbeSamples(observer, {repo}).size(), 1U);
+  auto samples = store.getCachedActiveProbeSamples(observer, {repo}, train);
+  BOOST_REQUIRE_EQUAL(samples.size(), 2U);
+  // A refresh may have collected its RTT while the previous train is still fresh.
+  store.updateActiveProbe(observer, repo, "next", "boot1", ndn::Name("/repo/rtt2"), 9);
+  BOOST_CHECK(store.getCachedActiveProbeSamples(observer, {repo}, train).empty());
+  int queries = 0;
+  config.repoProbeHistory = [&](const std::string&, std::uint64_t now, std::uint64_t expires) {
+    ++queries;
+    auto first = samples[0].first;
+    auto second = samples[1].first;
+    first.lastUpdatedMs = second.lastUpdatedMs = 2950;
+    return makeNativeProviderLinkObservationsV4({first, second}, config.provider,
+      config.bootEpoch, {}, now, std::min<std::uint64_t>(expires, 7950), train);
+  };
+  auto issue = [&](const std::string& target) {
+    return issueNativeProviderOfferV4(f.requestPayload(), config, telemetry, 3000,
+                                      {}, {}, false, target).value();
+  };
+  const auto legacy = issue("");
+  BOOST_CHECK_EQUAL(queries, 0);
+  const auto issued = issue("/repo");
+  BOOST_REQUIRE(!issued.fallbackCapabilityFieldValues.empty());
+  BOOST_CHECK_EQUAL(legacy.capabilityFieldValue, issued.fallbackCapabilityFieldValues.front());
+  const auto& wire = issued.capabilityFieldValue;
+  const auto decoded = decodeNativeProviderOfferV4(wire);
+  BOOST_CHECK(decoded.values.at("link_observations").empty());
+  const auto& history = decoded.values.at("repo_probe_v1");
+  BOOST_CHECK(history[0].at("src_peer") == config.provider);
+  BOOST_CHECK(history[1].at("src_peer") == "/repo");
+  BOOST_CHECK_EQUAL(history[1].at("probe_rtt_ms").size(), 4U);
+  auto verifier = f.makeAdmission();
+  auto binding = f.binding();
+  BOOST_CHECK_THROW(verifier.verifyV4(f.ackFor(wire), binding, 3100), std::exception);
+  auto acquisition = std::make_shared<NativeStoredModelAcquisition>();
+  binding.storedAcquisition = acquisition;
+  acquisition->repoProvider = "/other";
+  BOOST_CHECK_THROW(verifier.verifyV4(f.ackFor(wire), binding, 3100), std::exception);
+  acquisition->repoProvider = "/repo";
+  BOOST_CHECK_NO_THROW(verifier.verifyV4(f.ackFor(wire), binding, 3100));
+  samples[1].first.peerBootEpoch = "boot2";
+  BOOST_CHECK_EQUAL(issue("/repo").capabilityFieldValue, legacy.capabilityFieldValue);
+}
+
+BOOST_AUTO_TEST_CASE(ComputeBenchmarkIsNegotiatedAndBoundToTheSignedOffer)
+{
+  Fixture f;
+  auto config = f.offerConfig();
+  auto telemetry = f.measuredTelemetry(f.roster[0], config.bootEpoch, nativePlanningDigest("cpu"));
+  telemetry.resources.limits.cpuMillicores = 4000;
+  auto row = NativeJson{{"backend", "onnxruntime-cpu"}, {"device", "cpu"},
+    {"threads", 4}, {"cpu_millicores", 4000}, {"measurement_id", nativePlanningDigest("id")},
+    {"config_digest", nativePlanningDigest("config")}, {"suite_digest", nativePlanningDigest("s")},
+    {"measured_at_ms", 2500}, {"expires_at_ms", 5000}, {"score_ms", 15.0},
+    {"parts_ms", {1.0, 2.0, 3.0, 4.0, 5.0}}};
+  config.computeBenchmarks = {row};
+  auto issue = [&] (bool requested) {
+    return issueNativeProviderOfferV4(f.requestPayload(), config, telemetry, 3000, {}, {},
+                                      requested).value();
+  };
+  const auto legacy = issue(false);
+  const auto issued = issue(true);
+  BOOST_REQUIRE(!issued.fallbackCapabilityFieldValues.empty());
+  BOOST_CHECK_EQUAL(legacy.capabilityFieldValue, issued.fallbackCapabilityFieldValues.front());
+  const auto& wire = issued.capabilityFieldValue;
+  const auto decoded = decodeNativeProviderOfferV4(wire);
+  BOOST_CHECK(decoded.values.at("compute_benchmark_v1").front() == row);
+  auto binding = f.binding();
+  auto verifier = f.makeAdmission();
+  BOOST_CHECK_THROW(verifier.verifyV4(f.ackFor(wire), binding, 3100), std::exception);
+  binding.computeBenchmarkRequested = true;
+  BOOST_CHECK_NO_THROW(verifier.verifyV4(f.ackFor(wire), binding, 3100));
+  BOOST_CHECK_NO_THROW(verifier.verifyV4(f.ackFor(legacy.capabilityFieldValue), binding, 3100));
+  const auto ref = makeNativeProviderOfferV4Reference(
+    wire, makeNativeProviderOfferV4ObjectName(config.provider, wire), decoded.bootEpoch,
+    decoded.expiresAtMs);
+  auto refAck = f.ackFor(wire);
+  ndn_service_framework::ProviderCapabilityOffer fields;
+  fields.setField(NATIVE_PROVIDER_OFFER_V4_REF_FIELD, ref);
+  refAck.ack.setProviderCapabilityOffer(fields);
+  binding.placementOfferObjects[parseNativeProviderOfferV4Reference(ref)->digest] = wire;
+  BOOST_CHECK_NO_THROW(verifier.verifyV4(refAck, binding, 3100));
+  for (const auto& bad : {NativeJson(0), NativeJson(-1), NativeJson(12.0),
+                          NativeJson("15"), NativeJson(nullptr)}) {
+    auto copy = decoded.values;
+    copy["compute_benchmark_v1"][0]["score_ms"] = bad;
+    BOOST_CHECK_THROW(decodeNativeProviderOfferV4(nativeCanonicalJson(copy)), std::exception);
+  }
+  auto copy = decoded.values;
+  copy["compute_benchmark_v1"].push_back(row);
+  BOOST_CHECK_THROW(decodeNativeProviderOfferV4(nativeCanonicalJson(copy)), std::exception);
+  copy = decoded.values;
+  copy["compute_benchmark_v1"][0]["config_digest"] = nativePlanningDigest("other");
+  BOOST_CHECK_THROW(verifier.verifyV4(f.ackFor(nativeCanonicalJson(copy)), binding, 3100),
+                    std::exception);
+  config.computeBenchmarks.front()["expires_at_ms"] = 3000;
+  BOOST_CHECK_EQUAL(issue(true).capabilityFieldValue, legacy.capabilityFieldValue);
+  row["device"] = "cuda:0";
+  row["backend"] = "onnxruntime-cuda";
+  row["device_digest"] = nativePlanningDigest("cuda:GPU-A");
+  row["threads"] = 1;
+  config.computeBenchmarks = {row};
+  telemetry.resources.visibleDevices = {"cuda:GPU-B"};
+  BOOST_CHECK(!decodeNativeProviderOfferV4(issue(true).capabilityFieldValue)
+                .values.contains("compute_benchmark_v1"));
+  telemetry.resources.visibleDevices = {"cuda:GPU-A"};
+  BOOST_CHECK(decodeNativeProviderOfferV4(issue(true).capabilityFieldValue)
+                .values.at("compute_benchmark_v1").front() == row);
+}
+
+BOOST_AUTO_TEST_CASE(CpuThrottledRatioRidesTheOfferAsAnOptionalResourceFact)
+{
+  Fixture f;
+  const auto topology = nativePlanningDigest("cpu-throttled-ratio-topology");
+  const auto baseline = f.measuredTelemetry(
+    f.roster[0], "boot-provider-a-1", topology);
+  BOOST_CHECK(!baseline.resources.cpuThrottledRatio);
+  const auto plain = issueNativeProviderOfferV4(
+    f.requestPayload(), f.offerConfig(), baseline, 3000);
+  BOOST_REQUIRE(plain);
+  const auto plainDecoded = decodeNativeProviderOfferV4(
+    plain->capabilityFieldValue);
+  BOOST_CHECK_EQUAL(plainDecoded.values.at("resources_state").get<std::string>(),
+                    "OBSERVED");
+  const auto& plainResources = plainDecoded.values.at("resources");
+  BOOST_CHECK(!plainResources.contains("cpu_throttled_ratio"));
+  BOOST_CHECK(plain->capabilityFieldValue.find("cpu_throttled_ratio") ==
+              std::string::npos);
+  BOOST_CHECK_EQUAL(nativeCanonicalJson(plainResources),
+    nativeCanonicalJson(
+      ndnsf::di::detail::nativeProviderResourceRowForTest(baseline.resources)));
+
+  auto throttled = baseline;
+  throttled.resources.cpuThrottledRatio = 0.25;
+  const auto issued = issueNativeProviderOfferV4(
+    f.requestPayload(), f.offerConfig(), throttled, 3000);
+  BOOST_REQUIRE(issued);
+  const auto decoded = decodeNativeProviderOfferV4(issued->capabilityFieldValue);
+  const auto& resources = decoded.values.at("resources");
+  BOOST_REQUIRE(resources.contains("cpu_throttled_ratio"));
+  BOOST_CHECK_CLOSE(resources.at("cpu_throttled_ratio").get<double>(), 0.25, 0.001);
+  // Removing the optional measured fact restores the exact baseline bytes.
+  auto withoutRatio = resources;
+  withoutRatio.erase("cpu_throttled_ratio");
+  BOOST_CHECK_EQUAL(nativeCanonicalJson(withoutRatio),
+                    nativeCanonicalJson(plainResources));
+
+  // Admission accepts the signed offer carrying the optional fact.
+  const auto admission = f.makeAdmission();
+  const auto admitted = admission.verifyV4(
+    f.ackFor(issued->capabilityFieldValue), f.binding(), 3100);
+  BOOST_CHECK_CLOSE(
+    admitted.observation().values.at("resources")
+      .at("cpu_throttled_ratio").get<double>(), 0.25, 0.001);
+  BOOST_CHECK_NO_THROW(admission.verifyV4(
+    f.ackFor(plain->capabilityFieldValue), f.binding(), 3100));
+
+  // Out-of-range or non-numeric values are refused at the resource boundary.
+  const auto validate = [] (const NativeJson& row) {
+    ndnsf::di::detail::validateNativeProviderResourceRowForTest(row);
+  };
+  BOOST_CHECK_NO_THROW(validate(resources));
+  for (const auto& bad : {NativeJson(1.5), NativeJson(-0.1), NativeJson(1.0001),
+       NativeJson("0.25"), NativeJson(nullptr), NativeJson(true)}) {
+    auto row = resources;
+    row["cpu_throttled_ratio"] = bad;
+    BOOST_CHECK_THROW(validate(row), std::invalid_argument);
+  }
+  // The same range check runs when an offer is decoded and admitted.
+  auto tamperedValues = decoded.values;
+  tamperedValues["resources"]["cpu_throttled_ratio"] = 1.5;
+  const auto tamperedWire = nativeCanonicalJson(tamperedValues);
+  BOOST_CHECK_THROW(decodeNativeProviderOfferV4(tamperedWire), std::invalid_argument);
+  const auto tamperedAck = f.ackFor(tamperedWire);
+  BOOST_CHECK_THROW(admission.verifyV4(tamperedAck, f.binding(), 3100),
+                    std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(AutomaticRequestVersionUsesExistingOfferAdmission)
@@ -923,17 +1218,7 @@ BOOST_AUTO_TEST_CASE(ProbePairScopeDeterministicallyTruncatesAndKeepsUnknownPair
 BOOST_AUTO_TEST_CASE(CoreRttSampleBecomesFreshDirectedV4LinkRow)
 {
   Fixture f;
-  ndn_service_framework::NetworkTelemetrySnapshot sample;
-  sample.providerName = ndn::Name(f.roster[0]);
-  sample.peerName = ndn::Name(f.roster[1]);
-  sample.kind = ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt;
-  sample.rttMs = 2.5;
-  sample.wireBytes = 196;
-  sample.encodedBytes = 140;
-  sample.receivedSegments = 1;
-  sample.sampleCount = 1;
-  sample.lastUpdatedMs = 2990;
-  sample.peerBootEpoch = "boot-provider-b-1";
+  const auto sample = f.rttSample();
   const auto topology = nativePlanningDigest("provider-a-topology");
   const auto telemetry = f.measuredTelemetry(
     f.roster[0], "boot-provider-a-1", topology);
@@ -1419,6 +1704,195 @@ BOOST_AUTO_TEST_CASE(ProbeScopeBindsRequesterIdentityAndOriginalDeadline)
                  original.probeScopeDigest);
   BOOST_CHECK_THROW(encodeNativeRequestEnvelope(model, input, contract, f.requestId, 1,
     10000, std::nullopt, f.roster, inventory, allowlist), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(ColdInventoryCountsSelectedObjectsOnceAndExcludesAssemblyHeadroom)
+{
+  Fixture f;
+  NativeModelObjectKeyIndexV1 index;
+  index.storedPublication = NativeStoredModelReference{
+    ndn::Name("/owner"), ndn::Name("/repository"), ndn::Name("/owner/root"),
+    nativePlanningDigest("root")};
+  const auto add = [&](const char* suffix, std::uint64_t size) {
+    const auto name = ndn::Name("/owner").append(suffix);
+    const auto key = name.toUri(ndn::name::UriFormat::CANONICAL);
+    auto& object = index.storedObjectsByName[key].object;
+    object.name = name;
+    object.plaintextBytes = size;
+    object.ciphertextBytes = size + 28;
+    return key;
+  };
+  index.providerAssemblyMetadataNames = {add("root", 10), add("manifest", 20), add("graph", 30)};
+  index.templatePayloadIds = {"base"};
+  index.payloadIdsByDataName[add("base", 40)] = {"base"};
+  const auto shared = add("weights", 100);
+  index.payloadIdsByDataName[shared] = {"a", "b"};
+  index.payloadIdsByDataName[add("other", 500)] = {"c"};
+  index.payloadIdsByNode[1] = {"a", "b"};
+  index.payloadIdsByNode[2] = {"b"};
+  index.payloadIdsByNode[3] = {"c"};
+
+  NativePreparedPlanningCache cache;
+  NativeSelectionRoleV3 role;
+  role.role = "encoder";
+  role.backend = "onnxruntime";
+  role.artifactDigest = nativePlanningDigest("artifact");
+  role.modelManifestDigest = nativePlanningDigest("manifest");
+  role.graphDigest = f.candidateGraphDigest;
+  role.protectionEpoch = "epoch-1";
+  role.maxAssembledBytes = 1ULL << 32;
+  role.nodeIndices = {1, 2};
+  cache.candidates.resize(3);
+  cache.candidates[0].roles = {role};
+  role.nodeIndices = {2};
+  cache.candidates[1].roles = {role};
+  role.nodeIndices = {3};
+  cache.candidates[2].roles = {role};
+  const auto local = buildNativeCandidateArtifactInventoryV4(cache, 1);
+  BOOST_REQUIRE(local);
+  BOOST_CHECK(!local->identities.front().contains("verified_bytes"));
+
+  const ndn::Name provider("/storage/node");
+  const auto facts = nativeStoredModelAcquisition(index, {}, provider, cache, 3);
+  BOOST_CHECK(ndn::Name(facts->repoProvider) == provider);
+  BOOST_CHECK_EQUAL(facts->bytesByNodes.count({2}), 0U); // bundle crosses the assignment
+  BOOST_CHECK_EQUAL(facts->bytesByNodes.at({3}), 600 + 5 * 28);
+  const auto cold = buildNativeCandidateArtifactInventoryV4(cache, 1, {}, facts.get());
+  BOOST_REQUIRE(cold);
+  BOOST_CHECK_NE(cold->digest, local->digest);
+  BOOST_CHECK_EQUAL(cold->identities.front().at("verified_bytes").get<std::uint64_t>(),
+                    200 + 5 * 28);
+  ProviderArtifactCache artifacts(ProviderArtifactCacheConfig{
+    1024, 1, std::chrono::milliseconds(2000)});
+  const auto miss = artifacts.queryPlacementResidencyV4(cold->identities, "boot", 1000, 2000);
+  BOOST_REQUIRE(miss.complete);
+  BOOST_REQUIRE_EQUAL(miss.rows.size(), 1U);
+  BOOST_CHECK(miss.rows.front().at("acquirable").get<bool>());
+  BOOST_CHECK_EQUAL(miss.rows.front().at("missing_verified_bytes").get<std::uint64_t>(), 340U);
+  const auto unknown = artifacts.queryPlacementResidencyV4(local->identities, "boot", 1000, 2000);
+  BOOST_REQUIRE(unknown.complete);
+  BOOST_CHECK(unknown.rows.empty());
+
+  index.deferredStoredBundles = true;
+  index.storedObjectsByName.erase(shared);
+  BOOST_CHECK_THROW(nativeStoredModelAcquisition(index, {}, provider, cache, 1),
+                    std::invalid_argument);
+  NativeStoredModelBundleReceipts receipts{{shared, {"01", nativePlanningDigest("weights"), 100}}};
+  const auto deferred = nativeStoredModelAcquisition(index, receipts, provider, cache, 1);
+  BOOST_CHECK_EQUAL(deferred->bytesByNodes.size(), 1U);
+  BOOST_CHECK_EQUAL(deferred->bytesByNodes.at({1, 2}), 200 + 5 * 28);
+}
+
+BOOST_AUTO_TEST_CASE(SharedModelSourceRequiresTheWholeAssignmentBeforeReading)
+{
+  namespace fs = std::filesystem;
+  const auto root = fs::temp_directory_path() /
+    ("di-shared-source-" + std::to_string(::getpid()));
+  BOOST_REQUIRE(fs::create_directory(root));
+  struct Cleanup
+  {
+    fs::path root;
+    ~Cleanup() { std::error_code ec; fs::remove_all(root, ec); }
+  } cleanup{root};
+  const ndn::Name producer("/spec295/owner");
+  const NativeStoredModelReference pub{producer, ndn::Name("/repo"),
+    ndn::Name("/spec295/owner/root"), nativePlanningDigest("publication")};
+  const std::vector<std::uint8_t> key(32, 42);
+  std::vector<NativeStoredModelObject> objects(3);
+  std::map<ndn::Name, std::vector<std::uint8_t>> wires;
+  for (std::size_t i = 0; i < objects.size(); ++i) {
+    const auto name = ndn::Name(producer).append(std::to_string(i));
+    wires[name] = nativeSealStoredModelObject(key, producer, name,
+      std::vector<std::uint8_t>(i + 1, 42), objects.at(i));
+  }
+  const auto newLease = [&] {
+    auto lease = std::make_shared<NativeStoredModelObjectKeyLease>(pub, ndn::Name("/replica"));
+    for (const auto& obj : objects)
+      lease->add({obj, 4096}, nativeStoredModelObjectKey(key, producer, obj.name));
+    lease->finalize();
+    return lease;
+  };
+  NativeProviderResidencyIdentityV4 identity{nativePlanningDigest("artifact"),
+    nativePlanningDigest("manifest"), nativePlanningDigest("graph"), "encoder", 0,
+    "onnxruntime-cpu", "epoch", {}};
+  auto candidate = identity.candidateArtifact();
+  std::size_t reads = 0;
+  auto fetch = [&](const ndn::Name& name) { ++reads; return wires.at(name); };
+  auto active = [] { return true; };
+  const auto configure = [&](const std::string& mode, const NativeJson& visible) {
+    return std::make_shared<NativeSharedModelSource>(NativeJson{
+      {"mode", mode}, {"root", root.string()}, {"visible", visible}});
+  };
+  auto seed = configure("prepare", NativeJson::array());
+  auto one = newLease();
+  seed->acquire(*one, candidate, fetch, active);
+  BOOST_CHECK_EQUAL(reads, 3U);
+  // Two Providers can prepare overlapping roles of the same publication.
+  auto peer = candidate;
+  peer["rank"] = 1U;
+  auto second = newLease();
+  seed->acquire(*second, peer, fetch, active);
+  BOOST_CHECK_EQUAL(std::distance(fs::directory_iterator(root), fs::directory_iterator{}), 4);
+  auto empty = configure("shared_verified", NativeJson::array());
+  auto partial = configure("shared_verified", NativeJson::array({objects[0].ciphertextDigest}));
+  auto full = configure("shared_verified", "all");
+  auto quote = [&](const auto& source) {
+    auto row = candidate;
+    row["state"] = "ABSENT_ACQUIRABLE";
+    row["acquirable"] = true;
+    row["verified_bytes"] = 90;
+    row["missing_verified_bytes"] = 90;
+    NativeProviderResidencySnapshotV4 report{true, {row}};
+    source->apply(report);
+    return report.rows.at(0);
+  };
+  BOOST_CHECK(quote(empty).at("missing_verified_bytes") == 90);
+  BOOST_CHECK(quote(partial).at("missing_verified_bytes") == 61);
+  BOOST_CHECK(quote(full).at("state") == "CANONICAL_ONLY");
+  candidate["rank"] = 1U;
+  BOOST_CHECK(quote(partial).at("missing_verified_bytes") == 61);
+  candidate["rank"] = 2U;
+  BOOST_CHECK(quote(partial).at("missing_verified_bytes").is_null());
+  candidate["rank"] = 0U;
+  reads = 0;
+  auto failed = newLease();
+  BOOST_CHECK_THROW(partial->acquire(*failed, candidate, fetch, [&] { return reads < 2; }),
+                    std::runtime_error);
+  BOOST_CHECK(!failed->hasSharedSource());
+  BOOST_CHECK(quote(partial).at("missing_verified_bytes") == 61);
+  BOOST_CHECK_THROW(failed->readShared(objects[1].name), std::exception);
+  auto corrupt = newLease();
+  BOOST_CHECK_THROW(empty->acquire(*corrupt, candidate, [&](const auto& name) {
+    auto wrong = wires.at(name);
+    wrong.back() ^= 1;
+    return wrong;
+  }, active), std::runtime_error);
+  BOOST_CHECK(!corrupt->hasSharedSource());
+  auto broken = newLease();
+  BOOST_CHECK_THROW(empty->acquire(*broken, candidate, [](const auto&) {
+    return std::vector<std::uint8_t>{1};
+  }, active), std::exception);
+  BOOST_CHECK(!broken->hasSharedSource());
+  reads = 0;
+  auto good = newLease();
+  partial->acquire(*good, candidate, fetch, active);
+  BOOST_CHECK_EQUAL(reads, 2U);
+  BOOST_CHECK(good->hasSharedSource());
+  BOOST_CHECK(good->readShared(objects[1].name) == std::vector<std::uint8_t>(2, 42));
+  BOOST_CHECK_THROW(good->readShared(ndn::Name("/outside")), std::exception);
+  BOOST_CHECK(quote(partial).at("missing_verified_bytes") == 61);
+  const auto admitted = good->objectNames();
+  good.reset();
+  partial->complete(admitted);
+  BOOST_CHECK(quote(partial).at("missing_verified_bytes") == 0);
+  BOOST_CHECK(quote(empty).at("missing_verified_bytes") == 90);
+  auto warm = newLease();
+  partial->acquire(*warm, candidate, fetch, active);
+  BOOST_CHECK_EQUAL(reads, 2U);
+  const auto file = root / objects[1].ciphertextDigest.substr(7);
+  fs::permissions(file, fs::perms::owner_write, fs::perm_options::add);
+  std::ofstream(file, std::ios::binary) << std::string(30, 'x');
+  BOOST_CHECK_THROW(warm->readShared(objects[1].name), std::exception);
 }
 
 BOOST_AUTO_TEST_CASE(CandidateInventoryUsesPreparedPrefixAndRejectsIncompleteOrOversizedSet)
@@ -2147,6 +2621,31 @@ BOOST_AUTO_TEST_CASE(PersistentRecipeResidencyIndexUsesExactCandidatePaths)
   BOOST_CHECK_EQUAL(observed.rows.front().at("state").get<std::string>(), "ASSEMBLED");
   BOOST_CHECK_EQUAL(observed.rows.front().at("device_set")[0].get<std::string>(), "cpu");
 
+  NativePersistentRecipeResidencyIndex restarted(root);
+  auto portable = candidate;
+  portable["verified_bytes"] = 1000U;
+  for (const auto* backend : {"onnxruntime-cpu", "onnxruntime"}) {
+    portable["backend"] = backend;
+    const auto saved = restarted.queryPlacementResidencyV4({portable}, "boot-b", 6000, 7000);
+    BOOST_REQUIRE(saved.complete);
+    BOOST_REQUIRE_EQUAL(saved.rows.size(), 1U);
+    const auto& hit = saved.rows.front();
+    BOOST_CHECK_EQUAL(hit.at("backend").get<std::string>(), "onnxruntime-cpu");
+    BOOST_CHECK_EQUAL(hit.at("process_epoch").get<std::string>(), "boot-b");
+    BOOST_CHECK_EQUAL(hit.at("missing_verified_bytes").get<std::uint64_t>(), 0U);
+    BOOST_CHECK(!hit.contains("verified_bytes"));
+  }
+  for (const auto* field : {"backend", "model_manifest_digest", "protection_epoch"}) {
+    auto other = portable;
+    other[field] = std::string(field) == "backend" ? "onnxruntime-cuda" :
+      "sha256:" + std::string(64, 'e');
+    const auto miss = restarted.queryPlacementResidencyV4({other}, "boot-b", 6000, 7000);
+    BOOST_CHECK(miss.complete);
+    BOOST_CHECK(miss.rows.empty());
+  }
+  portable["verified_bytes"] = -1;
+  BOOST_CHECK(!restarted.queryPlacementResidencyV4({portable}, "boot-b", 6000, 7000).complete);
+
   std::filesystem::remove(directory / "model.onnx");
   const auto stale = index.queryPlacementResidencyV4({candidate}, "boot-a", 1000, 5000);
   BOOST_CHECK(stale.complete);
@@ -2230,6 +2729,28 @@ BOOST_AUTO_TEST_CASE(ProductionResidencyQueryRequiresEveryLiveOwner)
     &artifactCache, &runnerCache, &sessionCache, &plaintextCache, &persistentIndex);
   BOOST_CHECK(empty.known);
   BOOST_CHECK(empty.rows.empty());
+
+  auto portable = identity.candidateArtifact();
+  portable["backend"] = "onnxruntime";
+  portable["verified_bytes"] = 4096U;
+  const auto cold = [&](const std::string& backend, std::vector<std::string> devices) {
+    const auto observed = queryNativeProviderResidencyOwnersV4(
+      {portable}, "boot-a", 1000, 5000,
+      &artifactCache, &runnerCache, &sessionCache, &plaintextCache, &persistentIndex,
+      backend, devices);
+    BOOST_REQUIRE(observed.known);
+    BOOST_REQUIRE_EQUAL(observed.rows.size(), 1U);
+    return observed.rows.front();
+  };
+  const auto cpu = cold("onnxruntime-cpu", {});
+  BOOST_CHECK_EQUAL(cpu.at("backend").get<std::string>(), "onnxruntime-cpu");
+  BOOST_CHECK(cpu.at("device_set").empty());
+  const auto gpu = cold("onnxruntime-cuda", {"gpu-a"});
+  BOOST_CHECK_EQUAL(gpu.at("backend").get<std::string>(), "onnxruntime-cuda");
+  BOOST_CHECK_EQUAL(gpu.at("device_set").at(0).get<std::string>(), "gpu-a");
+  const auto multi = cold("onnxruntime-cuda", {"gpu-a", "gpu-b"});
+  BOOST_CHECK_EQUAL(multi.at("backend").get<std::string>(), "onnxruntime");
+  BOOST_CHECK(multi.at("device_set").empty());
 
   const auto unavailable = queryNativeProviderResidencyOwnersV4(
     {identity.candidateArtifact()}, "boot-a", 1000, 5000,
@@ -2397,10 +2918,11 @@ BOOST_AUTO_TEST_CASE(FreezesWholeRosterSnapshotWithBootTopologyAndLifetimeBindin
     {sampleB, sampleA}, cache, 1, 3200), std::invalid_argument);
   BOOST_CHECK_EQUAL(snapshot.value.at("plan_deadline_ms").get<std::uint64_t>(), 10000U);
   BOOST_CHECK_EQUAL(snapshot.capturedAtMs, 3200U);
-  // The 5 s Requester sample (3100 + 5000) expires before the Provider's
-  // 30 s telemetry budget, its signed rows (9000) and the plan (10000).
-  BOOST_CHECK_EQUAL(snapshot.expiresAtMs, 8100U);
-  BOOST_CHECK_EQUAL(snapshot.value.at("expires_at_ms").get<std::uint64_t>(), 8100U);
+  // With MAX_REQUESTER_SAMPLE_AGE_MS = 15 s (3100 + 15000 = 18100) and the
+  // Provider's 30 s budget (33000), the signed rows (9000) bind expiry ahead
+  // of the plan deadline (10000).
+  BOOST_CHECK_EQUAL(snapshot.expiresAtMs, 9000U);
+  BOOST_CHECK_EQUAL(snapshot.value.at("expires_at_ms").get<std::uint64_t>(), 9000U);
   BOOST_REQUIRE_EQUAL(snapshot.value.at("eligible_link_observations").size(), 1U);
   BOOST_CHECK_EQUAL(snapshot.value.at("eligible_link_observations")[0]
     .at("source_kind").get<std::string>(), "ACK_CACHE");
@@ -2480,18 +3002,56 @@ BOOST_AUTO_TEST_CASE(FreezesWholeRosterSnapshotWithBootTopologyAndLifetimeBindin
   const auto inputWire = NativeJson{{"schema", "ndnsf-di-request-envelope-v2"},
     {"input_transport", "INLINE"}, {"input_payload_b64", base64}}.dump();
   inlineInput.wire.assign(inputWire.begin(), inputWire.end());
-  const auto estimateHandoff = [&] {
+  const auto estimateHandoff = [&](const std::string& tokenName = "tokens") {
     const auto bound = buildNativePlacementObservationSnapshotV4(
       binding, nativePlanningDigest("closed-ack-roster"), admitted,
-      {sampleB, sampleA}, graphCache, 1, 3200, &requestGraph, nullptr, &inlineInput);
+      {sampleB, sampleA}, graphCache, 1, 3200, &requestGraph, nullptr, &inlineInput, tokenName);
     return bound.value.at("prepared_role_graph")[0].at("dependencies")[0];
   };
   const auto graphEdge = estimateHandoff();
   BOOST_CHECK_EQUAL(graphEdge.at("estimated_bytes"), 216U);
+  BOOST_CHECK_EQUAL(graphEdge.at("decode_estimated_bytes"), 88U);
+  BOOST_CHECK(estimateHandoff("other").at("decode_estimated_bytes").is_null());
+  BOOST_CHECK(estimateHandoff("").at("decode_estimated_bytes").is_null());
   BOOST_CHECK_EQUAL(graphEdge.at("estimated_bytes_source"), "request-bound-graph-tensor-contract");
   requestGraph.edges.front().tensor.shape[1] = "unbound-seq";
   BOOST_CHECK(estimateHandoff().at("estimated_bytes").is_null());
   requestGraph.edges.front().tensor.shape[1] = "seq";
+  // An abstract activation can include a residual and a forwarded input.
+  handoff.operationKind = "ACTIVATION";
+  handoff.tensors = {"activation-tensor"};
+  auto& producer = graphCache.candidates.front().roles[0];
+  auto& consumer = graphCache.candidates.front().roles[1];
+  producer.expectedOutputs = {{"hidden", "float32", {1, "seq", 16}},
+                              {"residual", "float32", {1, "seq", 16}}};
+  producer.expectedInputs = {{"position", "int64", {1, "seq"}}};
+  consumer.expectedInputs = producer.expectedOutputs;
+  consumer.expectedInputs.push_back(producer.expectedInputs.front());
+  const auto physical = estimateHandoff();
+  const auto encoded = [] (std::int64_t n) {
+    return encodeTensorBundle({
+      NamedTensor{"hidden", TensorElementType::Float32, {1, n, 16},
+                  std::vector<std::uint8_t>(64 * n)},
+      NamedTensor{"residual", TensorElementType::Float32, {1, n, 16},
+                  std::vector<std::uint8_t>(64 * n)},
+      NamedTensor{"position", TensorElementType::Int64, {1, n},
+                  std::vector<std::uint8_t>(8 * n)}}).size();
+  };
+  BOOST_CHECK_EQUAL(physical.at("estimated_bytes_source"), "request-bound-physical-tensor-bundle");
+  BOOST_CHECK_EQUAL(physical.at("estimated_bytes"), encoded(3));
+  BOOST_CHECK_EQUAL(physical.at("decode_estimated_bytes"), encoded(1));
+  // ONNX may infer anonymous axes for position IDs at a real PP cut.
+  producer.expectedInputs.front().shape = {"unk__2", "unk__3"};
+  consumer.expectedInputs.back() = producer.expectedInputs.front();
+  const auto partial = estimateHandoff();
+  BOOST_CHECK_EQUAL(partial.at("estimated_bytes_source"), "request-bound-partial-tensor-bundle");
+  BOOST_CHECK_EQUAL(partial.at("estimated_bytes"), encoded(3) - 24);
+  BOOST_CHECK_EQUAL(partial.at("decode_estimated_bytes"), encoded(1) - 8);
+  BOOST_CHECK(estimateHandoff("other").at("decode_estimated_bytes").is_null());
+  consumer.expectedInputs.resize(1);
+  BOOST_CHECK_EQUAL(estimateHandoff().at("estimated_bytes"), encodeTensorBundle({
+    NamedTensor{"hidden", TensorElementType::Float32, {1, 3, 16},
+                std::vector<std::uint8_t>(192)}}).size());
   inlineInput.logicalInputDigest = nativePlanningDigest("different-input");
   BOOST_CHECK(estimateHandoff().at("estimated_bytes").is_null());
   BOOST_CHECK_EQUAL(snapshot.digest,
@@ -2561,6 +3121,32 @@ BOOST_AUTO_TEST_CASE(FreezesWholeRosterSnapshotWithBootTopologyAndLifetimeBindin
       {sampleA, sampleB}, cache, 1, 3200);
   }();
   BOOST_CHECK_EQUAL(staleLink.expiresAtMs, 5950U);
+
+  // A warm ACK may contain an old RTT while the offer itself remains valid.
+  const auto rttRows = makeNativeProviderLinkObservationsV4(
+    {f.rttSample()}, f.roster[0], "boot-provider-a-1", topologyA, 3000, 7990);
+  BOOST_REQUIRE_EQUAL(rttRows.size(), 1U);
+  const auto cached = issueNativeProviderOfferV4(
+    payload, configA, f.measuredTelemetry(f.roster[0], "boot-provider-a-1", topologyA),
+    3000, rttRows);
+  BOOST_REQUIRE(cached);
+  const std::vector<NativeAdmittedOfferV4> withRtt{
+    admission.verifyV4(f.ackFor(cached->capabilityFieldValue, f.roster[0]), binding, 3100),
+    admission.verifyV4(f.ackFor(issuedB->capabilityFieldValue, f.roster[1]), binding, 3100)};
+  const auto snapshotAt = [&](std::uint64_t now) {
+    return buildNativePlacementObservationSnapshotV4(
+      binding, nativePlanningDigest("closed-ack-roster"), withRtt,
+      {sampleA, sampleB}, cache, 1, now);
+  };
+  const auto fresh = snapshotAt(6989);
+  BOOST_CHECK_EQUAL(fresh.value.at("eligible_link_observations").size(), 1U);
+  BOOST_CHECK_EQUAL(fresh.expiresAtMs, 7990U);
+  for (const auto now : {6990U, 7872U}) {
+    const auto old = snapshotAt(now);
+    BOOST_CHECK(old.value.at("eligible_link_observations").empty());
+    BOOST_CHECK_EQUAL(old.value.at("ineligible_link_observation_count").get<std::size_t>(), 1U);
+    BOOST_CHECK_EQUAL(old.expiresAtMs, 10000U);
+  }
 
   auto staleResidencyRow = f.residencyRow();
   staleResidencyRow["process_epoch"] = "boot-provider-b-1";
@@ -2950,6 +3536,140 @@ BOOST_AUTO_TEST_CASE(WholeRosterV4ProfileSelectionIsAtomicInProductionHelper)
 
   BOOST_CHECK(!trySelectNativePlacementObservationSnapshotV4(
     binding, closure, admission, cache, 1, 8500));
+}
+
+BOOST_AUTO_TEST_CASE(RepoProbeOnlyMeasuresAcquirableMissAndChecksIndependentBoot)
+{
+  using namespace ndn_service_framework;
+  Fixture f;
+  auto binding = f.binding({f.candidateArtifact()});
+  auto source = std::make_shared<NativeStoredModelAcquisition>();
+  source->repoProvider = "/8=repo";
+  binding.storedAcquisition = source;
+  NativePlacementObservationSnapshotV4 snapshot;
+  snapshot.expiresAtMs = 8100;
+  snapshot.value = {{"eligible_link_observations", NativeJson::array()},
+    {"expires_at_ms", snapshot.expiresAtMs}, {"provider_offers", NativeJson::array()}};
+  for (const auto& peer : f.roster) {
+    snapshot.value["provider_offers"].push_back({
+      {"provider", peer}, {"boot_epoch", "worker-1"},
+      {"values", {{"residency", NativeJson::array()}}}});
+  }
+  auto& residency = snapshot.value["provider_offers"][0]["values"]["residency"];
+  residency.push_back({{"state", "EXACT_LOADED"}, {"missing_verified_bytes", 0U}});
+  residency.push_back({{"state", "ABSENT_ACQUIRABLE"}, {"acquirable", false},
+                       {"missing_verified_bytes", 8192U}});
+  binding.placementObservationSnapshot = snapshot.value;
+  BOOST_CHECK(nativeRepoProbeIntentV1(binding).observers.empty());
+  residency.back()["acquirable"] = true;
+  binding.placementObservationSnapshot = snapshot.value;
+  NativePlacementProbeRoundV1 round;
+  round.intent = nativeRepoProbeIntentV1(binding);
+  BOOST_REQUIRE_EQUAL(round.intent.observers.size(), 1U);
+  const auto& observer = f.roster.front();
+  BOOST_CHECK_EQUAL(round.intent.observers.front().observerProvider, observer);
+  BOOST_CHECK_EQUAL(round.intent.repoSource, "/repo");
+  const std::string nonce = "repo-probe-unique-intent";
+  auto roster = f.roster;
+  roster.push_back("/repo");
+  std::sort(roster.begin(), roster.end());
+  const NativeJson scope{
+    {"schema", "ndnsf-di-placement-probe-scope-v1"},
+    {"request_id", f.requestId}, {"attempt", 1},
+    {"requester_identity", f.requesterIdentity}, {"observer_provider", observer},
+    {"service", f.service}, {"provider_roster", roster},
+    {"roster_digest", nativePlanningDigest(nativeCanonicalJson(NativeJson(roster)))},
+    {"rtt_pairs", NativeJson::array({NativeJson{
+      {"src_provider", observer}, {"dst_provider", "/repo"}}})},
+    {"goodput_edges", NativeJson::array({NativeJson{
+      {"src_provider", "/repo"}, {"dst_provider", observer}}})},
+    {"train_profile_digest", NETWORK_PROBE_SHORT_PROFILE_DIGEST},
+    {"deadline_ms", binding.deadlineMs}, {"intent_nonce", nonce}};
+  round.intentNonceByObserver.emplace(observer, nonce);
+  round.repoBootByObserver.emplace(observer, "source-1");
+  NativeJson rtt{{"observer", observer}, {"target", "/repo"},
+    {"kind", "active_probe_rtt"}, {"value", 1.0}, {"target_signature_validated", true},
+    {"peer_boot_epoch", "source-1"}, {"data_name", "/repo/rtt/1"},
+    {"observed_at_ms", 3250U}, {"expires_at_ms", 8250U}};
+  auto rate = rtt;
+  rate.update(NativeJson{{"data_name", "/repo/train/1"}, {"kind", "active_probe_goodput"},
+    {"train_complete", true}, {"probe_profile_validated", true},
+    {"received_segments", 4U}, {"sent_segments", 4U},
+    {"profile_digest", NETWORK_PROBE_SHORT_PROFILE_DIGEST},
+    {"probe_rtt_ms", std::vector<double>(4, 1.3)},
+    {"probe_interest_gaps_ms", std::vector<double>(3, 0.01)},
+    {"probe_data_arrival_gaps_ms", std::vector<double>(3, 2.0)},
+    {"probe_data_wire_bytes", std::vector<std::uint64_t>(4, 2400)},
+    {"payload_bytes", 8192U}, {"wire_bytes", 9600U}, {"elapsed_ms", 8.192}});
+  NetworkTelemetrySnapshot timing;
+  timing.kind = NetworkTelemetrySampleKind::ActiveProbeGoodput;
+  timing.probeComplete = timing.targetSignatureValidated = timing.probeSignatureValid = true;
+  timing.probeSegmentsSent = timing.receivedSegments = 4;
+  timing.probeProfileDigest = NETWORK_PROBE_SHORT_PROFILE_DIGEST;
+  timing.probeSourceTimingValidated = true;
+  timing.probeDataArrivalGapsMs.fill(2.0);
+  timing.probeSourceSendGapsMs.fill(0.1);
+  rate.update(nativeProbeTrainRateMetadataV4(timing));
+  round.responseByObserver[observer] = {
+    {"schema", "ndnsf-di-placement-probe-response-v1"},
+    {"request_id", f.requestId}, {"attempt", 1}, {"requester_identity", f.requesterIdentity},
+    {"observer_provider", observer}, {"service", f.service}, {"observer_boot_epoch", "worker-1"},
+    {"scope_digest", nativePlanningDigest(nativeCanonicalJson(scope))}, {"intent_nonce", nonce},
+    {"deadline_ms", binding.deadlineMs}, {"completed_at_ms", 3300U},
+    {"requested_rtt_count", 1U}, {"requested_goodput_count", 1U},
+    {"observations", NativeJson::array({rtt, rate})}};
+  const auto merge = [&] {
+    return mergeNativePlacementProbeRoundV1(snapshot, round, binding, 3300).value;
+  };
+  const auto result = merge();
+  BOOST_REQUIRE_EQUAL(result.at("repo_path_observations").size(), 2U);
+  BOOST_CHECK(result.at("eligible_link_observations").empty());
+  BOOST_CHECK(result.at("provider_offers") == snapshot.value.at("provider_offers"));
+  const auto& row = result.at("repo_path_observations").back().at("row");
+  BOOST_CHECK_EQUAL(row.at("src_peer").get<std::string>(), "/repo");
+  BOOST_CHECK_CLOSE(row.at("probe_train_goodput_mbps").get<double>(), 8.192, 0.01);
+  auto& previous = round.responseByObserver[observer]["verified_fetch"];
+  previous = {{"source", "/repo"}, {"source_boot", "source-1"}, {"captured_at_ms", 3100U},
+              {"object_count", 2U}, {"encoded_bytes", 101000U}, {"tail_bytes", 100000U},
+              {"first_byte_ms", 2.0}, {"tail_ms", 10.0}};
+  const auto withRead = merge();
+  BOOST_REQUIRE_EQUAL(withRead.at("repo_path_observations").size(), 3U);
+  const auto& read = withRead.at("repo_path_observations").back().at("row");
+  BOOST_CHECK_EQUAL(read.at("kind").get<std::string>(), "DATA_FETCH");
+  BOOST_CHECK_CLOSE(read.at("goodput_mbps").get<double>(), 80.0, 0.001);
+  BOOST_CHECK(withRead.at("eligible_link_observations").empty());
+  auto priced = binding;
+  priced.placementObservationSnapshot = withRead;
+  const auto rates = nativeRepoReadRates(priced, 3300);
+  BOOST_REQUIRE_EQUAL(rates.size(), 1U);
+  BOOST_CHECK_EQUAL(rates.at(observer).estimateMs(0), 0.0);
+  BOOST_CHECK_CLOSE(rates.at(observer).estimateMs(101000), 12.0, 0.001);
+  BOOST_CHECK_CLOSE(rates.at(observer).estimateMs(100), 2.0, 0.001);
+  BOOST_CHECK(nativeRepoReadRates(priced, 33100).empty());
+  auto& offers = priced.placementObservationSnapshot["provider_offers"];
+  offers[0]["boot_epoch"] = "other-boot";
+  BOOST_CHECK(nativeRepoReadRates(priced, 3300).empty());
+  offers[0]["boot_epoch"] = "worker-1";
+  offers.push_back(NativeJson{{"provider", "/unmeasured"}, {"boot_epoch", "another"},
+                              {"values", {{"residency", residency}}}});
+  BOOST_CHECK(nativeRepoReadRates(priced, 3300).empty());
+  for (const auto& mutation : std::vector<NativeJson>{
+       {{"source", "/other"}}, {{"source_boot", "old"}}, {{"captured_at_ms", 3301U}},
+       {{"object_count", 0U}}, {{"encoded_bytes", 100000U}}, {{"tail_ms", 0}},
+       {{"tail_bytes", -2}}}) {
+    const auto saved = previous;
+    previous.update(mutation);
+    BOOST_CHECK_EQUAL(merge().at("repo_path_observations").size(), 2U);
+    previous = saved;
+  }
+  round.repoBootByObserver[observer] = "source-2";
+  BOOST_CHECK(merge().at("repo_path_observations").empty());
+  round.repoBootByObserver[observer] = "source-1";
+  round.responseByObserver[observer]["observations"][1]["profile_digest"] =
+    NETWORK_PROBE_WARMED_PROFILE_DIGEST;
+  BOOST_CHECK(merge().at("repo_path_observations").empty());
+  round.intent.repoSource = "/other";
+  BOOST_CHECK_THROW(merge(), std::invalid_argument);
 }
 
 BOOST_AUTO_TEST_CASE(Spec196MergesOnlyFreshTargetedGoodputBoundToIntentAndProviderBoots)

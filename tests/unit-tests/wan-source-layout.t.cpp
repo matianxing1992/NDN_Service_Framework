@@ -26,6 +26,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeCanonicalJson.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestCatalog.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRequestEnvelope.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeRunnerPreparation.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/TensorBundleCodec.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
@@ -4336,7 +4337,8 @@ BOOST_AUTO_TEST_CASE(ConnectedVideoBlockRunsAttentionAndFeedForwardBeforeTheirRe
     "fp32", "none", "ncdhw", "right", "fixture-epoch", 4U << 20, 32U << 20, 4096};
   NativeCanonicalRolePreparer preparer(inspected, inspection, profile, preparationControl,
                                         mapping);
-  for (const auto* layout : {&denoiser.tensorParallel, &pp, &ppTp, &tpPp}) {
+  auto layouts = NativeJson::array();
+  for (const auto* layout : {&pp, &ppTp, &tpPp, &denoiser.tensorParallel}) {
     const auto requestDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     const NativeRequestControl requestControl{
       "/fixture/wan-preparation", 1, requestDeadline, {}};
@@ -4346,6 +4348,10 @@ BOOST_AUTO_TEST_CASE(ConnectedVideoBlockRunsAttentionAndFeedForwardBeforeTheirRe
                          1U << 20, 1.0};
     const auto candidate = makeWanSplitCandidate(inspected, inspection, *layout, "/fixture/di",
                                                  resources, requestControl);
+    auto stale = candidate;
+    stale.candidateDigest = digest("stale");
+    BOOST_CHECK_THROW(NativeWanSplitStrategy(std::vector<NativeSplitCandidate>{stale}),
+                      std::invalid_argument);
     NativeWanSplitStrategy splitter(candidate);
     const auto candidates = splitter.enumerate(inspected.descriptor, inspected.graph, {},
                                                {requestDeadline, {}});
@@ -4389,6 +4395,10 @@ BOOST_AUTO_TEST_CASE(ConnectedVideoBlockRunsAttentionAndFeedForwardBeforeTheirRe
     auto compiled = compileWanComponent(denoiser.model, *layout, 32U << 20, {}, config,
                                         catalogControl);
     auto encodedConfig = std::move(compiled.configurationJson);
+    auto split = nativeParseJson(encodedConfig).at("splitter");
+    split.erase("kind");
+    split.erase("service_name");
+    layouts.push_back(std::move(split));
     if (layout == &denoiser.tensorParallel) {
       auto wide = nativeParseJson(encodedConfig);
       // This ignored metadata exercises the encrypted catalog boundary while
@@ -4518,6 +4528,85 @@ BOOST_AUTO_TEST_CASE(ConnectedVideoBlockRunsAttentionAndFeedForwardBeforeTheirRe
       BOOST_CHECK_EQUAL(legacyReopened.catalog.planningCache->candidates.at(0).candidate.candidateDigest,
                         frozen.candidate.candidateDigest);
       BOOST_CHECK_EQUAL(materialReads, 0);
+
+      // The four plans share one inspected graph. Discovery must expose the union
+      // of their role recipes, while each selection binds just one candidate.
+      auto grouped = nativeParseJson(encodedConfig);
+      grouped.erase("description");
+      grouped["splitter"] = {{"kind", "ONNX_SOURCE"}, {"service_name", "/fixture/di"},
+                             {"layouts", layouts}};
+      const auto wire = nativeCanonicalJson(grouped);
+      auto collectionControl = catalogControl;
+      collectionControl.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+      const auto multi = NativeRequestCatalog::load(wire, image, collectionControl);
+      const auto& cache = *multi.planningCache;
+      BOOST_REQUIRE_EQUAL(cache.candidates.size(), 4);
+      const auto inventory = buildNativeCandidateArtifactInventoryV4(cache, 4);
+      BOOST_REQUIRE(inventory);
+      const auto probes = buildNativePlacementProbeAllowlistV4(
+        cache, 4, {"/fixture/a", "/fixture/b", "/fixture/c"});
+      BOOST_REQUIRE(probes);
+      BOOST_CHECK_EQUAL(probes->goodputEdges.size(), 6);
+      std::set<std::string> ids;
+      for (const auto& item : cache.candidates) {
+        BOOST_CHECK(ids.insert(item.candidate.candidateDigest).second);
+        BOOST_CHECK_EQUAL(item.candidate.splitter.configurationDigest,
+                          cache.splitter.configurationDigest);
+        for (const auto& role : item.roles) {
+          BOOST_CHECK(std::any_of(inventory->identities.begin(), inventory->identities.end(),
+            [&](const auto& row) {
+              return row.at("artifact_digest") == role.artifactDigest &&
+                     row.at("role") == role.role;
+            }));
+        }
+      }
+      const auto subset = multi.cooperativeSplitter->enumerate(
+        multi.model.descriptor, multi.model.graph, {2, 100, 1}, {collectionControl.deadline, {}});
+      BOOST_REQUIRE_EQUAL(subset.size(), 2);
+      BOOST_CHECK_EQUAL(subset.back().candidateDigest, cache.candidates[1].candidate.candidateDigest);
+      const auto stored = nativePublishStoredPreparedModel(keys, producer,
+        ndn::Name("/fixture/repo"), ndn::Name(producer).append("collection").appendVersion(3),
+        multi, wire, io);
+      const auto restored = nativeOpenStoredPreparedModel(stored.handle, io, collectionControl);
+      const auto& plans = restored.catalog.planningCache->candidates;
+      BOOST_REQUIRE_EQUAL(plans.size(), cache.candidates.size());
+      const auto groupedKeys = nativeBuildStoredModelObjectKeyIndex(
+        restored.objects.publication(), restored.objects, restored.publication.value());
+      for (std::size_t i = 0; i < plans.size(); ++i) {
+        BOOST_CHECK_EQUAL(plans[i].candidate.candidateDigest,
+                          cache.candidates[i].candidate.candidateDigest);
+        for (const auto& role : plans[i].roles) {
+          const auto names = nativeSelectModelObjectKeyDataNames(*groupedKeys, role.nodeIndices);
+          auto expected = groupedKeys->templatePayloadIds;
+          for (auto node : role.nodeIndices) {
+            const auto& payloads = groupedKeys->payloadIdsByNode.at(node);
+            expected.insert(payloads.begin(), payloads.end());
+          }
+          std::set<std::string> received;
+          for (const auto& name : names) {
+            if (groupedKeys->providerAssemblyMetadataNames.count(name)) continue;
+            const auto& payloads = groupedKeys->payloadIdsByDataName.at(name);
+            received.insert(payloads.begin(), payloads.end());
+          }
+          BOOST_CHECK(received == expected);
+        }
+      }
+      BOOST_CHECK_EQUAL(materialReads, 0);
+
+      const auto reject = [&](NativeJson alternatives) {
+        auto invalid = grouped;
+        invalid["splitter"]["layouts"] = std::move(alternatives);
+        BOOST_CHECK_THROW(NativeRequestCatalog::load(nativeCanonicalJson(invalid), image,
+                                                     collectionControl), std::invalid_argument);
+      };
+      reject(NativeJson::array());
+      reject(NativeJson::array({layouts[0], layouts[0]}));
+      auto foreign = layouts;
+      foreign[1]["source"] = "other-graph";
+      reject(std::move(foreign));
+      auto missing = layouts;
+      missing[0].erase("dependencies");
+      reject(std::move(missing));
     }
   }
   // Each materialization below is an independent assembly with its own owner fence.
@@ -7246,6 +7335,32 @@ BOOST_AUTO_TEST_CASE(GenerationTraceBudgetUsesEncodedBoundsWithoutModelWeights)
   options.latentShape = {48, 91, 20, 20};
   options.traceMaxBytes = WAN_FIXTURE_TRACE_MAX_BYTES;
   BOOST_CHECK_THROW(planWanGenerationTraceBytes(options, 512, 512), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(OnlyCompatibleComponentPlacementsEnterTheVideoPool)
+{
+  const ComponentPlacement single{{1}, {"/a"}};
+  const ComponentPlacement tp{{2}, {"/a", "/b"}};
+  const ComponentPlacement pp{{1, 1}, {"/b", "/a"}};
+  const ComponentPlacement hybrid{{1, 2}, {"/b", "/a", "/c"}};
+  const ComponentPlacement vaePp{{1, 1, 1}, {"/a", "/b", "/c"}};
+  const ComponentPlacement repeated{{2}, {"/a", "/a"}};
+  auto other = single;
+  other.providers.front() = "/b";
+  BOOST_CHECK(compatibleVideoPlacement({other, single, single}));
+  BOOST_CHECK(!compatibleVideoPlacement({single, other, single}));
+  BOOST_CHECK(compatibleVideoPlacement({tp, tp, tp}));
+  auto swapped = tp;
+  std::reverse(swapped.providers.begin(), swapped.providers.end());
+  BOOST_CHECK(!compatibleVideoPlacement({tp, swapped, tp}));
+  BOOST_CHECK(compatibleVideoPlacement({tp, pp, swapped}));
+  BOOST_CHECK(compatibleVideoPlacement({pp, hybrid, vaePp}));
+  BOOST_CHECK(!compatibleVideoPlacement({hybrid, pp, vaePp}));
+  BOOST_CHECK(!compatibleVideoPlacement({pp, vaePp, pp}));
+  BOOST_CHECK(!compatibleVideoPlacement({pp, repeated, pp}));
+  auto missing = pp;
+  missing.providers.pop_back();
+  BOOST_CHECK(!compatibleVideoPlacement({missing, tp, tp}));
 }
 
 BOOST_AUTO_TEST_CASE(Wan22LongClipGeometryUsesItsVaeStride)

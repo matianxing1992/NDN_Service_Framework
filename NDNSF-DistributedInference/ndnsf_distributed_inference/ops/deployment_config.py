@@ -11,6 +11,7 @@ import copy
 import hashlib
 import ipaddress
 import json
+import math
 import os
 import re
 import runpy
@@ -119,13 +120,14 @@ def _identifier(value, field):
 
 def _validate_egress(rows, topology, requester):
     field = "platform.egress"
-    if not isinstance(rows, list) or not 1 <= len(rows) <= 12:
-        _fail(field, "expected one to twelve directed links")
+    # Each physical link can contribute at most two distinct directions.
+    if not isinstance(rows, list) or not rows:
+        _fail(field, "expected a non-empty list of directed links")
     links = {frozenset(key.split(':')) for key in topology.options('links')}
     seen = set()
     for row in rows:
         required = {"from", "to", "mbps", "delay_us", "queue_packets"}
-        _object(row, field, required | {"next_mbps"}, required)
+        _object(row, field, required | {"next_mbps", "jitter_us", "loss_percent"}, required)
         pair = tuple(_identifier(row[k], field) for k in ("from", "to"))
         if pair[0] == pair[1] or pair in seen or frozenset(pair) not in links:
             _fail(field, "expected a unique direct link in this topology")
@@ -134,6 +136,13 @@ def _validate_egress(rows, topology, requester):
                              ("queue_packets", 4096), ("next_mbps", 1000)):
             if key in row and _integer(row[key], field + "." + key) > maximum:
                 _fail(field, "link parameter exceeds bound")
+        # Optional netem jitter and loss for directional link shaping. A zero
+        # jitter is harmless and keeps the existing defaults unchanged when the
+        # fields are absent. tc accepts loss percentages in [0, 100].
+        if "jitter_us" in row and _integer(row["jitter_us"], field + ".jitter_us", 0) > 100000:
+            _fail(field, "link parameter exceeds bound")
+        if "loss_percent" in row:
+            _number(row["loss_percent"], field + ".loss_percent", 0, 100)
         if "next_mbps" in row and _object(requester.get("request", {}), "request").get(
                 "independent_requests") is not True:
             _fail(field, "switching links requires two independent requests")
@@ -143,6 +152,60 @@ def _integer(value, field, minimum=1):
     if type(value) is not int or value < minimum:
         _fail(field, f"expected integer >= {minimum}")
     return value
+
+
+def _number(value, field, minimum=None, maximum=None):
+    if (isinstance(value, bool) or not isinstance(value, (int, float)) or
+            not math.isfinite(value)):
+        _fail(field, "expected finite number")
+    if minimum is not None and value < minimum:
+        _fail(field, f"expected number >= {minimum}")
+    if maximum is not None and value > maximum:
+        _fail(field, f"expected number <= {maximum}")
+    return value
+
+
+# Spec 295 adaptive splitter catalog fields. The native planner owns layout
+# derivation; configuration only rejects a malformed profile before launch.
+ADAPTIVE_SCORE_MODE = "request-cost-v2"
+CALIBRATION_SCHEMAS = ("ndnsf-di-cpu-calibration-v1", "ndnsf-di-cpu-calibration-v2",
+                       "ndnsf-di-hetero-calibration-v1")
+LAYER_RESOURCE_PROFILE_KEYS = frozenset({
+    "layers", "hidden", "vocab", "weight_bytes", "embedding_bytes",
+    "kv_bytes_per_token", "kv_bytes_at_ref_context", "ref_context_tokens",
+    "activation_bytes", "workspace_bytes", "transient_bytes"})
+LAYER_RESOURCE_REQUIRED = (
+    "layers", "hidden", "vocab", "weight_bytes", "embedding_bytes",
+    "activation_bytes", "workspace_bytes", "transient_bytes")
+
+
+def _validate_calibration_content(path, field):
+    """Reject an unknown calibration schema before native admission parses it."""
+    try:
+        content = json.loads(path.read_bytes())
+    except (UnicodeError, json.JSONDecodeError, RecursionError):
+        _fail(field, "malformed calibration JSON")
+    if not isinstance(content, dict):
+        _fail(field, "expected calibration object")
+    if "schema" in content and content["schema"] not in CALIBRATION_SCHEMAS:
+        _fail(field, "unsupported calibration schema")
+
+
+def _validate_layer_resource_profile(profile, field):
+    profile = _object(profile, field, LAYER_RESOURCE_PROFILE_KEYS)
+    for key in LAYER_RESOURCE_REQUIRED:
+        if key not in profile:
+            _fail(field, "missing fields " + key)
+    _integer(profile["layers"], field + ".layers")
+    for key in LAYER_RESOURCE_REQUIRED[1:]:
+        _integer(profile[key], field + "." + key, 0)
+    if "kv_bytes_per_token" in profile:
+        _integer(profile["kv_bytes_per_token"], field + ".kv_bytes_per_token", 0)
+    elif "kv_bytes_at_ref_context" in profile and "ref_context_tokens" in profile:
+        _integer(profile["kv_bytes_at_ref_context"], field + ".kv_bytes_at_ref_context", 0)
+        _integer(profile["ref_context_tokens"], field + ".ref_context_tokens")
+    else:
+        _fail(field, "requires kv_bytes_per_token or kv_bytes_at_ref_context with ref_context_tokens")
 
 
 def _boolean(value, field):
@@ -348,13 +411,13 @@ def load_deployment(path, *, prepare_only=False):
     platform = _object(config["platform"], "platform", {
         "kind", "sif", "sif_sha256", "sif_source", "build_record", "apptainer", "slurm",
         "topology", "topology_sha256", "egress", "forwarder", "mtu", "source_cache_payloads", "source_cache_objects",
-        "gguf_shard_source"}, {"kind"})
+        "gguf_shard_source", "uplink"}, {"kind"})
     if not isinstance(platform["kind"], str) or platform["kind"] not in (
             "host", "minindn", "slurm-apptainer"):
         _fail("platform.kind", "unsupported platform")
     if 'service_window_seconds' in config:
-        if platform['kind'] != 'slurm-apptainer' or config.get('operation', 'run') != 'run':
-            _fail('service_window_seconds', 'requires a Slurm inference deployment')
+        if platform['kind'] == 'host' or config.get('operation', 'run') != 'run':
+            _fail('service_window_seconds', 'requires a Slurm inference deployment or a MiniNDN peer')
         _integer(config['service_window_seconds'], 'service_window_seconds', 1)
     namespaced = platform["kind"] == "minindn"
     local = platform["kind"] != "slurm-apptainer"
@@ -371,7 +434,7 @@ def load_deployment(path, *, prepare_only=False):
     if 'mtu' in platform and (
             not namespaced or _integer(platform['mtu'], 'platform.mtu', 68) > 65535):
         _fail('platform.mtu', 'expected a MiniNDN IPv4 interface MTU of 68..65535')
-    if namespaced and platform.keys() - {"egress", "forwarder", "mtu"} != {"kind", "topology", "topology_sha256"}:
+    if namespaced and platform.keys() - {"egress", "forwarder", "mtu", "uplink"} != {"kind", "topology", "topology_sha256"}:
         _fail("platform", "minindn requires kind, topology and topology_sha256")
     if not local and platform.keys() & {"topology", "topology_sha256", "egress"}:
         _fail("platform", "Slurm cannot declare MiniNDN inputs")
@@ -720,13 +783,19 @@ def load_deployment(path, *, prepare_only=False):
     for kind in ("controller", "requester"):
         if len(by_kind[kind]) != 1:
             _fail("actors", "requires exactly one " + kind)
+    window_peers = ('requester', 'provider', 'repo') if 'requester_edge' in config else (
+        'requester', 'provider')
     if 'service_window_seconds' in config and (
             not by_kind['requester'][0]['external'] or
-            any(actor['external'] and actor['kind'] not in ('requester', 'provider')
+            any(actor['external'] and actor['kind'] not in window_peers
                 for actor in actors.values())):
         _fail('service_window_seconds', 'requires an external Requester and owned services')
     external_providers = [actor for actor in by_kind['provider'] if actor['external']]
-    if 'service_window_seconds' in config and external_providers:
+    if 'service_window_seconds' in config and namespaced:
+        if ('requester_edge' not in config or 'uplink' in platform or fast_nodes or
+                not any(not a['external'] for a in by_kind['provider'])):
+            _fail('service_window_seconds', 'requires a managed MiniNDN edge and owned Providers')
+    elif 'service_window_seconds' in config and external_providers:
         if (len(external_providers) != 1 or 'requester_edge' not in config or
                 not any(not actor['external'] for actor in by_kind['provider'])):
             _fail('service_window_seconds',
@@ -837,11 +906,53 @@ def load_deployment(path, *, prepare_only=False):
                    for a in by_kind["provider"]):
                 _fail("route.prefix", "conflicts with Fast tensor forwarding")
 
+    local_providers = [a for a in by_kind['provider'] if not a['external']]
+    repo_provisioned = bool(by_kind['repo']) and all(
+        a['parameters'].get('selection-provisioned') is True and
+        'cache-compatibility-source-dir' not in a['parameters'] for a in local_providers)
+    if 'uplink' in platform:
+        field = 'platform.uplink'
+        spec = _object(platform['uplink'], field,
+                       {'node', 'directory', 'port', 'configuration_sha256', 'release_sha256',
+                        'deployment_id'},
+                       {'node', 'directory', 'port', 'configuration_sha256', 'release_sha256'})
+        if 'deployment_id' in spec:
+            _identifier(spec['deployment_id'], field + '.deployment_id')
+        gateway = _identifier(spec['node'], field + '.node')
+        cache_mode = model_input.get('mode') == 'source-cache' and not by_kind['repo']
+        repo_mode = (repo_provisioned and
+                     model_input.get('mode') in ('source', 'stored') and 'repo_target' in model_input)
+        if (not namespaced or fast_nodes or fast or gateway not in nodes or benchmark or
+                any(a.get('node') == gateway for a in actors.values()) or
+                not controller['external'] or not by_kind['artifact-authority'] or
+                not by_kind['artifact-authority'][0]['external'] or
+                by_kind['requester'][0]['external'] or not external_providers or
+                ('deployment_id' not in spec and not any(not a['external'] for a in by_kind['provider'])) or
+                not (cache_mode or repo_mode) or 'uplink' in actors):
+            _fail(field, 'requires a MiniNDN workstation with source-cache or Repo and a dedicated NFD gateway')
+        port = _integer(spec['port'], field + '.port', 1024)
+        if port > 65535 or port == nodes[gateway]['nfd']['port']:
+            _fail(field + '.port', 'expected distinct local TCP port')
+        if any(not re.fullmatch('[a-f0-9]{64}', _string(spec[key], field + '.' + key))
+               for key in ('configuration_sha256', 'release_sha256')):
+            _fail(field, 'expected remote configuration and release SHA256')
+        directory = Path(resolve(spec['directory'], field + '.directory', exists=True, directory=True))
+        if (directory.stat().st_uid != os.geteuid() or directory.stat().st_mode & 0o077 or
+                len(os.fsencode(directory / 'forward.sock')) >= 108 or
+                not re.fullmatch(r'[A-Za-z0-9_./-]+', str(directory))):
+            _fail(field, 'expected short private directory owned by the deployment user')
+        spec['directory'] = str(directory)
+        if network['routes']:
+            _fail(field, 'external origins are derived from the actor list')
+
     if 'requester_edge' in config:
         field = 'requester_edge'
         if 'service_window_seconds' not in config:
             _fail(field, 'requires an external Requester window')
-        edge = _object(config[field], field, {'node', 'peer_ipv4'}, {'node', 'peer_ipv4'})
+        keys = {'node', 'peer_ipv4'}
+        if namespaced:
+            keys.add('directory')
+        edge = _object(config[field], field, keys, keys)
         node_id = _identifier(edge['node'], field + '.node')
         if node_id not in nodes or nodes[node_id]['nfd']['mode'] != 'managed':
             _fail(field + '.node', 'requires a managed allocation node')
@@ -852,7 +963,26 @@ def load_deployment(path, *, prepare_only=False):
                 _fail(field + '.' + key, 'expected IPv4 address')
             if address.is_unspecified or address.is_multicast:
                 _fail(field + '.' + key, 'requires a unicast address')
-        for actor in [by_kind['requester'][0], *external_providers]:
+        if namespaced:
+            if (edge['peer_ipv4'] != '127.0.0.1' or nodes[node_id]['nfd']['address'] != '127.0.0.1'
+                    or fast or network['routes'] or 'requester-edge' in actors
+                    or any(a.get('node') == node_id for a in actors.values())):
+                _fail(field, 'requires a dedicated loopback gateway with derived routes')
+            directory = Path(resolve(edge['directory'], field + '.directory', exists=True, directory=True))
+            info = directory.stat()
+            if (info.st_uid != os.geteuid() or info.st_mode & 0o066 or
+                    not re.fullmatch(r'[A-Za-z0-9_./-]+', str(directory)) or
+                    len(os.fsencode(directory / 'edge.sock')) >= 108):
+                _fail(field, 'expected a short deployment-owned directory without public read/write')
+            edge['directory'] = str(directory)
+            if not repo_provisioned and (by_kind['repo'] or any(
+                    not a['parameters'].get('cache-compatibility-source-dir') for a in local_providers)):
+                _fail(field, 'MiniNDN peer requires explicit local source caches or a Selection Repo')
+        external_repos = [actor for actor in by_kind['repo'] if actor['external']]
+        if external_repos and not repo_provisioned:
+            _fail(field, 'an external Repo requires Selection-provisioned Providers')
+        origins = [by_kind['requester'][0], *external_providers, *external_repos]
+        for actor in ([] if namespaced else origins):
             prefix = actor['identity']
             wire = _name(prefix, field)
             routes = [row for row in network['routes'] if _name(row['prefix'], 'route.prefix') == wire]
@@ -885,6 +1015,34 @@ def load_deployment(path, *, prepare_only=False):
         writes.append((storage["actor_log_root"], True, "storage.actor_log_root"))
     protected_roots = [Path(release["prefix"])] + [
         Path(actor["credential_home"]) for actor in actors.values() if not actor["external"]]
+    shared_source = None
+    for actor in by_kind['provider']:
+        params = actor.get('parameters', {})
+        if 'experiment-shared-model' not in params:
+            continue
+        field = 'provider.parameters.experiment-shared-model'
+        if (platform['kind'] != 'minindn' or actor['external'] or
+                (model_input.get('mode') not in ('source', 'stored') and
+                 not ('requester_edge' in config and repo_provisioned)) or
+                params.get('selection-provisioned') is not True or
+                any(k in params for k in ('cache-compatibility-source-dir', 'artifact-cache-dir'))):
+            _fail(field, 'requires local MiniNDN Selection with independent role caches')
+        path = resolve(params['experiment-shared-model'], field, exists=True)
+        params['experiment-shared-model'] = path
+        view = _object(_read_json(Path(path)), field, required={'mode', 'root', 'visible'})
+        source_root = Path(resolve(view['root'], field, exists=True, directory=True))
+        if (str(source_root) != view['root'] or
+                (shared_source is not None and source_root != shared_source) or
+                any(source_root == other or source_root in other.parents or
+                    other in source_root.parents for other in roots + protected_roots)):
+            _fail(field, 'requires one separate absolute source directory')
+        if view['mode'] == 'shared_verified':
+            resolve(str(source_root / 'source.json'), field, exists=True)
+        elif view['mode'] != 'prepare' or view['visible'] != []:
+            _fail(field, 'invalid source preparation mode')
+        shared_source = source_root
+    if shared_source:
+        protected_roots.append(shared_source)
     if "controller_recovery_checkpoint" in security:
         checkpoint = Path(security["controller_recovery_checkpoint"])
         parent = checkpoint.parent
@@ -964,7 +1122,7 @@ def _translate_native(config, by_kind, resolve):
         if requester.get('model_input', {}).get('mode') == 'source-cache':
             for provider in by_kind['provider']:
                 if provider['external']:
-                    if split_wan_host:
+                    if split_wan_host or "uplink" in config["platform"]:
                         continue
                     _fail('requester.model_input', 'source-cache requires managed Providers')
                 _bind(provider['parameters'], 'cache-compatibility-source-dir',
@@ -996,25 +1154,125 @@ def _translate_native(config, by_kind, resolve):
             _fail("requester.request.require_resource_evidence", "expected boolean")
         if "probe_refresh" in request and (
                 config["platform"]["kind"] != "minindn" or
-                request["probe_refresh"] not in ("off", "periodic", "short-period")):
+                request["probe_refresh"] not in ("off", "periodic", "short-period", "paired-short")):
             _fail("requester.request.probe_refresh", "invalid MiniNDN refresh policy")
+        catalog_config = requester.get("catalog")
+        splitter_config = (catalog_config.get("splitter")
+                           if isinstance(catalog_config, dict) else None)
+        adaptive = False
+        profile_present = False
+        if isinstance(splitter_config, dict):
+            if "adaptive" in splitter_config:
+                adaptive = _boolean(splitter_config["adaptive"],
+                                    "requester.catalog.splitter.adaptive")
+            if "layer_resource_profile" in splitter_config:
+                profile_present = True
+                _validate_layer_resource_profile(
+                    splitter_config["layer_resource_profile"],
+                    "requester.catalog.splitter.layer_resource_profile")
+        elif isinstance(catalog_config, dict) and "layer_resource_profile" in catalog_config:
+            # A catalog-root profile is only meaningful when no splitter object
+            # shadows it; the native catalog parses it under splitter.
+            profile_present = True
+            _validate_layer_resource_profile(
+                catalog_config["layer_resource_profile"],
+                "requester.catalog.layer_resource_profile")
+        if adaptive and not profile_present:
+            _fail("requester.catalog.splitter.layer_resource_profile",
+                  "adaptive splitter requires a layer resource profile")
+        if "expected_turns" in request:
+            _integer(request["expected_turns"], "requester.request.expected_turns")
+        if "queue_wait_bound_ms_per_item" in request:
+            bound = _number(request["queue_wait_bound_ms_per_item"],
+                            "requester.request.queue_wait_bound_ms_per_item", 0)
+            if not bound > 0:
+                _fail("requester.request.queue_wait_bound_ms_per_item",
+                      "expected positive number")
+        if adaptive:
+            # The adaptive strategy materializes at most a bounded Top-B; the
+            # V4 snapshot anchors cap at 32, so 16 is the supported ceiling.
+            if "max_candidates" not in request:
+                _fail("requester.request.max_candidates",
+                      "adaptive placement requires a bounded candidate budget")
+            candidates = _integer(request["max_candidates"],
+                                  "requester.request.max_candidates")
+            if not 2 <= candidates <= 16:
+                _fail("requester.request.max_candidates",
+                      "adaptive placement requires 2..16 candidates")
         mode = request.get("placement_score_mode", "preparation-and-network")
         advisor = request.get("placement_advisor", "off")
+        if "sampling" in request:
+            field = "requester.request.sampling"
+            sampling = request["sampling"]
+            wan_sampling = ("wan_generation" in requester and
+                            isinstance(splitter_config, dict) and
+                            splitter_config.get("kind") == "ONNX_SOURCE" and
+                            not requester["wan_generation"].get("single_request", False) and
+                            "fixed_placement" not in requester)
+            if (not (adaptive or wan_sampling) or advisor != "off" or
+                    request.get("placement_strategy") != "native-observation-aware-v4" or
+                    request.get("require_resource_evidence") is not True or
+                    not isinstance(sampling, dict) or
+                    sampling.get("mode") not in ("RANDOM_FEASIBLE", "FIXED_CONTROL") or
+                    sampling.get("phase") != "AFTER_ACK" or
+                    sampling.get("without_replacement") is not True or
+                    sampling.get("use_policy_scores") is not False or
+                    sampling.get("frozen_only") is not False or
+                    any(key in request or key in sampling for key in ("automatic", "candidates"))):
+                _fail(field, "requires independent adaptive V4 collection")
+            if sampling["mode"] == "FIXED_CONTROL":
+                action = sampling.get("control_action")
+                if (sampling.get("split") != "control" or sampling.get("purpose") != "control"
+                        or sampling.get("draw") != 0 or sampling.get("prior_attempts", 0) != 0
+                        or not isinstance(action, list) or len(action) != 4):
+                    _fail(field, "fixed control requires a separate action and an empty history")
+            elif ("control_action" in sampling or sampling.get("purpose") == "control" or
+                  sampling.get("split") not in ("train", "val")):
+                _fail(field, "random collection cannot pin a control")
+            for key in ("seed_hex", "order_seed_hex"):
+                seed = sampling.get(key)
+                if not isinstance(seed, str) or not re.fullmatch(r"[0-9a-f]{16}", seed):
+                    _fail(field, "invalid sampling seed")
+            history = sampling.get("history")
+            if (not isinstance(history, list) or len(history) > 4 or
+                    len(history) != _integer(sampling.get("draw"), field, 0) or
+                    (history and not sampling.get("pool_digest")) or
+                    _integer(sampling.get("check_budget"), field) > 4096):
+                _fail(field, "invalid sampling history or budget")
+        adaptive_score = mode == ADAPTIVE_SCORE_MODE
         if advisor not in ("off", "shadow", "online") or (
                 advisor != "off" and (
                     config["platform"]["kind"] != "minindn" or
-                    mode not in ("request-cost", "preparation-and-network") or
+                    mode not in ("request-cost", ADAPTIVE_SCORE_MODE,
+                                 "preparation-and-network") or
                     request.get("placement_strategy") != "native-observation-aware-v4" or
                     request.get("independent_requests") is not True or
                     type(request.get("max_candidates")) is not int or request["max_candidates"] < 2 or
                     any(row["resources"]["gpu_devices"] for row in by_kind["provider"]))):
             _fail("requester.request.placement_advisor", "requires independent CPU placement")
         learned = mode in ("learned-cost", "linear-rank")
-        if ((not learned and mode not in ("preparation-and-network", "network-only", "request-cost")) or
+        if ((not learned and mode not in ("preparation-and-network", "network-only",
+                                           "request-cost", ADAPTIVE_SCORE_MODE)) or
                 (mode != "preparation-and-network" and
                  request.get("placement_strategy") != "native-observation-aware-v4")):
             _fail("requester.request.placement_score_mode", "invalid V4 placement objective")
-        if mode == "request-cost" or learned or (
+        if adaptive or adaptive_score:
+            # The adaptive splitter and request-cost-v2 bound the joint policy
+            # search; the native runtime requires an explicit budget and a
+            # legacy 60s default would defeat the bounded search.
+            if "max_policy_ms" not in request:
+                _fail("requester.request.max_policy_ms",
+                      "requires an explicit adaptive policy bound")
+            if _integer(request["max_policy_ms"],
+                        "requester.request.max_policy_ms") > 2000:
+                _fail("requester.request.max_policy_ms",
+                      "exceeds native policy limit 2000 ms")
+        elif "max_policy_ms" in request:
+            if _integer(request["max_policy_ms"],
+                        "requester.request.max_policy_ms") > 60000:
+                _fail("requester.request.max_policy_ms",
+                      "exceeds native policy limit 60000 ms")
+        if mode in ("request-cost", ADAPTIVE_SCORE_MODE) or learned or (
                 mode == "preparation-and-network" and advisor != "off"):
             field = "requester.request.placement_calibration"
             if (config["platform"]["kind"] != "minindn" or
@@ -1027,6 +1285,7 @@ def _translate_native(config, by_kind, resolve):
             if (not 0 < path.stat().st_size <= 1024 * 1024 or
                     "sha256:" + _digest_file(path) != source["sha256"]):
                 _fail(field, "invalid calibration size or digest")
+            _validate_calibration_content(path, field)
         elif "placement_calibration" in request:
             _fail("requester.request.placement_calibration", "unused calibration")
         if learned:
@@ -1099,8 +1358,9 @@ def _translate_native(config, by_kind, resolve):
                 "exact-packet-disk-mib",
                 "tensor-segment-bytes",
                 "statistics-file",
-                "cache-compatibility-source-dir",
-                "gguf-chat-runtime-config",
+                "cache-compatibility-source-dir", "experiment-shared-model",
+                "compute-benchmark", "compute-benchmark-digest", "compute-benchmark-store",
+                "gguf-chat-runtime-config", "gguf-strata-cache-root",
                 "allow-selection-generation-options", "sample-kv-state-values",
                 "capture-ort-profiles",
                 "declared-cpu-ops", "cuda-arena-strategy", "cuda-gpu-mem-limit-mb",
@@ -1115,7 +1375,12 @@ def _translate_native(config, by_kind, resolve):
                 "grant-authority-public-key", "recipient-key-map", "repo-fetch-timeout-ms",
                 "assembly-timeout-ms", "core-work-timeout-ms", "core-svs-periodic-sync-ms",
                 "conversation-retention-ms", "kv-handoff-config",
-                "wan-denoise-loop"})
+                "wan-denoise-loop", "experiment-repo-probe"})
+            if "experiment-repo-probe" in parameters and (
+                    config["platform"]["kind"] != "minindn" or len(by_kind["repo"]) != 1 or
+                    parameters["experiment-repo-probe"] not in ("request-only", "startup", "periodic")):
+                _fail("provider.parameters.experiment-repo-probe",
+                      "expected request-only, startup or periodic on MiniNDN with one Repo")
             if "wan-denoise-loop" in parameters:
                 # The DiT Provider owns the whole denoise schedule, so its
                 # bounded loop is part of the sealed configuration rather than
@@ -1181,6 +1446,33 @@ def _translate_native(config, by_kind, resolve):
                         or parameters.get("execution-policy") == "LEGACY_READY_SET_V1"):
                     _fail("provider.parameters.selection-provisioned",
                           "requires role-free startup with data-driven execution")
+            compute_keys = {"compute-benchmark", "compute-benchmark-digest", "compute-benchmark-store"}
+            if compute_keys.intersection(parameters):
+                field = "provider.parameters.compute-benchmark"
+                gpu = actor["resources"]["gpu_devices"]
+                backend = parameters.get("offer-backend", "onnxruntime-cpu")
+                device_counts = {"onnxruntime-cpu": 0, "onnxruntime-cuda": 1,
+                                 "gguf-llama-folder-cpu": 0, "gguf-llama-folder-cuda": 1,
+                                 "gguf-strata-folder-cuda": 1}
+                if (not compute_keys <= parameters.keys() or not parameters.get("selection-provisioned")
+                        or not isinstance(backend, str) or device_counts.get(backend) != len(gpu)):
+                    _fail(field, "requires a suite, digest and store for a matching role-free device")
+                expected = _string(parameters["compute-benchmark-digest"], field)
+                if not DIGEST.fullmatch(expected):
+                    _fail(field, "invalid benchmark digest")
+                paths(parameters, ("compute-benchmark", "compute-benchmark-store"),
+                      "provider.parameters", directory=True)
+                root = Path(parameters["compute-benchmark"])
+                store = Path(parameters["compute-benchmark-store"])
+                if root == store or root in store.parents or store in root.parents:
+                    _fail(field, "store must be separate from the suite")
+                if local:
+                    source_file = Path(resolve(str(root / "suite.json"), field, exists=True))
+                    if (source_file.stat().st_size > 8192 or
+                            "sha256:" + _digest_file(source_file) != expected):
+                        _fail(field, "benchmark suite digest mismatch")
+                    if store.stat().st_mode & 0o077 or not os.access(store, os.W_OK):
+                        _fail(field, "benchmark store must be private and writable")
             if "tensor-auth" in parameters:
                 auth = parameters["tensor-auth"]
                 if auth not in ("hmac-salt", "rsa", "ecdsa", "rsa-manifest", "ecdsa-manifest"):
@@ -1331,6 +1623,13 @@ def _translate_native(config, by_kind, resolve):
             if parameters.get("execution-policy") == "LEGACY_READY_SET_V1" and not parameters.get("require-execution-lease"):
                 _fail("provider.parameters.execution-policy", "legacy policy requires execution lease")
             paths(parameters, ("selection-offer-key-file", "kv-handoff-config"), "provider.parameters")
+            strata = (parameters.get('selection-provisioned') is True and
+                      parameters.get('offer-backend') == 'gguf-strata-folder-cuda')
+            if strata != ('gguf-strata-cache-root' in parameters) or (strata and
+                    len(actor['resources']['gpu_devices']) != 1):
+                _fail('provider.parameters.gguf-strata-cache-root',
+                      'requires a selection-provisioned Strata Provider with one GPU')
+            paths(parameters, ('gguf-strata-cache-root',), 'provider.parameters', directory=True)
             paths(parameters, ('gguf-chat-runtime-config',), 'provider.parameters')
             chat_runtime = 'gguf-chat-runtime-config' in parameters
             if (parameters.get('offer-backend') == 'llama-server-cpu') != chat_runtime or (
@@ -1489,6 +1788,10 @@ def _translate_requester(requester, network, security, controller, requester_ide
     if mode not in ('source', 'publish-stored', 'stored', 'source-cache'):
         _fail('requester.model_input.mode', 'expected source, publish-stored, stored or source-cache')
     limits = _object(requester.get('limits', {}), 'requester.limits')
+    if 'large_data_ims_limit' in limits:
+        field = 'requester.limits.large_data_ims_limit'
+        if _integer(limits['large_data_ims_limit'], field) > 1000000:
+            _fail(field, 'exceeds 1000000 packets')
     if 'publication_ms' in limits:
         field = 'requester.limits.publication_ms'
         if _integer(limits['publication_ms'], field) > 86400000:
@@ -1669,7 +1972,8 @@ def _translate_requester(requester, network, security, controller, requester_ide
         tokenizer_digest = _string(publication['tokenizer_digest'], field)
         if not DIGEST.fullmatch(tokenizer_digest) or request.get('tokenizer_digest') != tokenizer_digest:
             _fail(field, 'must match the request tokenizer sha256 digest')
-        if mode in ('source', 'publish-stored'):
+        if mode in ('source', 'publish-stored', 'source-cache'):
+            _string(request.get('tokenizer_file'), 'requester.request.tokenizer_file')
             paths(request, ('tokenizer_file',), 'requester.request')
     if mode == 'publish-stored':
         # The publish-only path returns before the general offer_admission block,

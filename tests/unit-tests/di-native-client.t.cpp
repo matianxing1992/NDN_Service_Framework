@@ -1304,7 +1304,12 @@ BOOST_AUTO_TEST_CASE(PlacementRosterBoundsAreRejectedBeforeSubmission)
   };
 
   NativeRequestOptions options;
-  options.providerNames = {ndn::Name("/provider/a")};
+  BOOST_CHECK_EXCEPTION(
+    submit(options, std::make_shared<NativeObservationAwarePlacementV4>()),
+    NativeDiError,
+    [](const NativeDiError& error) { return error.code() == "INVALID_REQUEST"; });
+
+  options.providerNames = {ndn::Name("/provider/a"), ndn::Name("/provider/a")};
   BOOST_CHECK_EXCEPTION(
     submit(options, std::make_shared<NativeObservationAwarePlacementV4>()),
     NativeDiError,
@@ -1325,6 +1330,13 @@ BOOST_AUTO_TEST_CASE(PlacementRosterBoundsAreRejectedBeforeSubmission)
     [](const NativeDiError& error) { return error.code() == "INVALID_REQUEST"; });
   BOOST_CHECK(work.empty());
   BOOST_CHECK(timers.empty());
+
+  options.preferredProvidersByRole.clear();
+  options.providerNames = {ndn::Name("/provider/a")};
+  auto single = submit(options, std::make_shared<NativeObservationAwarePlacementV4>());
+  BOOST_CHECK(single.status() == NativeRequestStatus::Pending);
+  BOOST_CHECK(!work.empty());
+  single.cancel();
 }
 
 BOOST_AUTO_TEST_CASE(DispatchExceptionIsContainedAndRemovesTimer)

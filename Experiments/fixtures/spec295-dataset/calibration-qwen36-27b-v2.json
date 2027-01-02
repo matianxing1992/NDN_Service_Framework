@@ -1,0 +1,25 @@
+{
+  "schema": "ndnsf-di-cpu-calibration-v2",
+  "unit": "ms",
+  "source_digest": "sha256:5f6ebabfc1d433115bcffcf6e8e00717ba1680e9b52859ccb99776f749c1624c",
+  "backend": "onnxruntime-cpu",
+  "precision": "float32",
+  "quantization": "weight_only_int4",
+  "cpu": "Intel(R) Xeon(R) W-2295 CPU @ 3.00GHz",
+  "max_input_tokens": 4,
+  "max_context_tokens": 8,
+  "result_ms": 0.0,
+  "total_layers": 64,
+  "rows": [
+    {
+      "degree": 1,
+      "threads": 4,
+      "samples": 2,
+      "cold_ms": 296268.911,
+      "warm_ms": 3.811,
+      "assembled_ms": 296268.911,
+      "prefill_ms_per_layer": 55.173037515625,
+      "decode_ms_per_layer": 20.0679810234375
+    }
+  ]
+}

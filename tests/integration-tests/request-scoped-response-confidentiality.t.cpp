@@ -377,13 +377,16 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
                            StagingPolicy stagingPolicy = StagingPolicy::NONE,
                            bool signedManifest = false,
                            bool checkExactReservationAfterResponse = false,
-                           size_t expectedWindowOnLoss = 0)
+                           size_t expectedWindowOnLoss = 0,
+                           size_t dropIndexAttempts = 0)
 {
   // Callback dependencies outlive the environment and all of its worker teardown.
   std::atomic<bool> releaseSegment{terminalDuringFetch.empty()};
   std::atomic<size_t> heldSegments{0};
   std::atomic<size_t> segmentInterests{0};
   std::set<ndn::Name> indexes;
+  size_t indexInterests = 0;
+  size_t droppedIndexes = 0;
   std::set<ndn::Name> manifestRoots;
   std::set<ndn::Name> manifestPages;
   std::set<ndn::Name> manifestSources;
@@ -421,6 +424,11 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
   test::FaultProfile faults;
   faults.dropDataPredicate = [&] (const ndn::Data& data) {
     const auto& name = data.getName();
+    if (dropIndexAttempts && !name.empty() && name[-1].isVersion() && isLargeResponse(name) &&
+        indexInterests <= dropIndexAttempts) {
+      ++droppedIndexes;
+      return true;
+    }
     if (expectedWindowOnLoss && name.size() >= 2 && name[-1].isSegment() &&
         name[-1].toSegment() == 0 && name[-2].toUri() == "DATA" && isLargeResponse(name)) {
       // The bridge offers each Data to the User and the peer Provider. Drop
@@ -463,6 +471,7 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
         const auto& name = interest.getName();
         BOOST_CHECK(!interest.getCanBePrefix());
         if (name.at(-1).isVersion()) {
+          ++indexInterests;
           indexes.insert(name);
         }
         else if (name.at(-1).toUri() == "MANIFEST") {
@@ -825,6 +834,23 @@ runFullRuntimeResponseCase(bool useLargeResponse, bool revokeAfterExecution = fa
   } while (!terminal() && std::chrono::steady_clock::now() < watchdog);
   BOOST_REQUIRE(terminal());
 
+  if (dropIndexAttempts) {
+    BOOST_CHECK_GT(droppedIndexes, 0U);
+    BOOST_CHECK_EQUAL(indexes.size(), 1U);
+    BOOST_CHECK_EQUAL(requestExecutions.load(), 1U);
+    BOOST_CHECK_EQUAL(responseCallbacks.load(), 1U);
+    BOOST_CHECK_EQUAL(timeoutCallbacks.load(), 0U);
+    if (dropIndexAttempts == 3) {
+      BOOST_CHECK_EQUAL(indexInterests, 3U);
+      BOOST_CHECK(!responseReceived);
+      BOOST_CHECK_EQUAL(responseError, "result fetch failed: result unavailable");
+      BOOST_CHECK(manifestRoots.empty());
+      environment.updateRequestResidue(scope, {});
+      environment.resetRequest(scope);
+      return;
+    }
+    BOOST_CHECK_EQUAL(indexInterests, dropIndexAttempts + 1);
+  }
   if (revokeAfterExecution) {
     BOOST_CHECK(requestTimedOut);
     BOOST_CHECK(!responseReceived);
@@ -998,6 +1024,16 @@ BOOST_AUTO_TEST_CASE(SignedManifestResponseFetchBudgetAccountsForSequentialGroup
   const auto maxSegments = static_cast<uint32_t>(MAX_REQUEST_RESPONSE_SEGMENTS);
   BOOST_CHECK_EQUAL(getRequestResponseManifestFetchTimeout(UINT32_MAX).count(),
                     getRequestResponseManifestFetchTimeout(maxSegments).count());
+}
+
+BOOST_AUTO_TEST_CASE(SignedResultIndexRecoversWithoutExecutingAgain)
+{
+  runFullRuntimeResponseCase(true, false, {}, 9000, {}, StagingPolicy::NONE, true, false, 0, 1);
+}
+
+BOOST_AUTO_TEST_CASE(SignedResultIndexLossStopsAtOriginalDeadline)
+{
+  runFullRuntimeResponseCase(true, false, {}, 9000, {}, StagingPolicy::NONE, true, false, 0, 3);
 }
 
 BOOST_AUTO_TEST_CASE(SignedManifestResponseLeavesCapacityForNextCollaboration)

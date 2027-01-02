@@ -254,6 +254,7 @@ namespace ndn_service_framework
     struct ServiceProvider::SourceGoodputTrain
     {
         std::array<std::optional<ndn::Interest>, NETWORK_PROBE_WARMED_SEGMENTS> interests;
+        std::array<std::optional<ndn::Data>, NETWORK_PROBE_WARMED_SEGMENTS - 1> preparedData;
         std::shared_ptr<boost::asio::steady_timer> timer;
         std::chrono::steady_clock::time_point deadline;
     };
@@ -884,7 +885,6 @@ namespace ndn_service_framework
         };
 
         constexpr size_t ACTIVE_GOODPUT_SEGMENT_COUNT = NETWORK_PROBE_WARMED_SEGMENTS;
-        constexpr size_t ACTIVE_GOODPUT_CONTENT_BYTES = NETWORK_PROBE_WARMED_PAYLOAD_BYTES;
         constexpr size_t ACTIVE_GOODPUT_MAX_CONTENT_BYTES = NETWORK_PROBE_WARMED_MAX_CONTENT_BYTES;
         constexpr size_t ACTIVE_GOODPUT_MAX_INTEREST_WIRE_BYTES = 2048;
         constexpr size_t ACTIVE_GOODPUT_MAX_DATA_WIRE_BYTES = 6144;
@@ -892,11 +892,9 @@ namespace ndn_service_framework
         constexpr auto ACTIVE_GOODPUT_COLLECTOR_DEADLINE = std::chrono::milliseconds(1000);
         constexpr auto ACTIVE_PEER_PROBE_SCOPE_POLL_INTERVAL =
             std::chrono::milliseconds(40);
-        constexpr const char* ACTIVE_GOODPUT_PROFILE_DIGEST =
-            NETWORK_PROBE_TRAIN_PROFILE_DIGEST;
 
         std::string
-        makeActiveGoodputPayload(const std::string& runNonce, size_t segment)
+        makeActiveGoodputPayload(const std::string& runNonce, size_t segment, size_t bytes)
         {
             std::uint64_t state = 1469598103934665603ULL;
             for (const unsigned char c : runNonce) {
@@ -906,7 +904,7 @@ namespace ndn_service_framework
             if (state == 0) {
                 state = 1;
             }
-            std::string payload(ACTIVE_GOODPUT_CONTENT_BYTES, '\0');
+            std::string payload(bytes, '\0');
             for (auto& byte : payload) {
                 state ^= state << 13;
                 state ^= state >> 7;
@@ -2029,7 +2027,7 @@ namespace ndn_service_framework
         const std::vector<ndn::Name>& candidateProviders,
         const std::vector<NetworkTelemetryDataEdge>& authorizedRttPairs,
         const std::vector<NetworkTelemetryDataEdge>& authorizedGoodputEdges,
-        std::chrono::steady_clock::time_point expiresAt)
+        std::chrono::steady_clock::time_point expiresAt, NetworkProbeTrain train)
     {
         std::shared_ptr<std::atomic<bool>> registrationCancelled;
         {
@@ -2045,7 +2043,7 @@ namespace ndn_service_framework
         }
         const bool accepted = m_networkTelemetry.authorizeActiveProbeRequest(
             requestScopeDigest, candidateProviders, authorizedRttPairs,
-            authorizedGoodputEdges, expiresAt, std::move(registrationCancelled));
+            authorizedGoodputEdges, expiresAt, std::move(registrationCancelled), train);
         return accepted;
     }
 
@@ -2261,6 +2259,149 @@ namespace ndn_service_framework
         for (const auto& source : goodputSources) {
             readinessRequirements[source].second = true;
         }
+        struct RttFirstPhase
+        {
+            boost::asio::io_context* ioContext = nullptr;
+            std::chrono::steady_clock::time_point reverseReleaseAt;
+            std::chrono::steady_clock::time_point goodputReleaseAt;
+            std::mutex mutex;
+            size_t pendingRtt = 0;
+            bool rttActive = false;
+            bool goodputActive = false;
+            bool reverseWaveReleased = false;
+            bool reverseTimerArmed = false;
+            bool goodputWaveReleased = false;
+            bool goodputTimerArmed = false;
+            std::deque<std::function<void(std::function<void()>)>> deferredRtts;
+            std::deque<std::function<void(std::function<void()>)>> deferredReverseRtts;
+            std::deque<std::function<void(std::function<void()>)>> deferredGoodputs;
+
+            static void launchNext(const std::shared_ptr<RttFirstPhase>& phase)
+            {
+                std::function<void(std::function<void()>)> next;
+                bool isRtt = false;
+                boost::asio::io_context* armIo = nullptr;
+                std::chrono::steady_clock::time_point armAt;
+                bool armReverse = false;
+                {
+                    std::lock_guard<std::mutex> lock(phase->mutex);
+                    const auto now = std::chrono::steady_clock::now();
+                    if (!phase->rttActive && !phase->deferredRtts.empty()) {
+                        phase->rttActive = true;
+                        isRtt = true;
+                        next = std::move(phase->deferredRtts.front());
+                        phase->deferredRtts.pop_front();
+                    }
+                    else if (!phase->rttActive && !phase->deferredReverseRtts.empty()) {
+                        if (phase->reverseWaveReleased || now >= phase->reverseReleaseAt) {
+                            phase->reverseWaveReleased = true;
+                            phase->rttActive = true;
+                            isRtt = true;
+                            next = std::move(phase->deferredReverseRtts.front());
+                            phase->deferredReverseRtts.pop_front();
+                        }
+                        else if (!phase->reverseTimerArmed && phase->ioContext != nullptr) {
+                            phase->reverseTimerArmed = true;
+                            armIo = phase->ioContext;
+                            armAt = phase->reverseReleaseAt;
+                            armReverse = true;
+                        }
+                        else {
+                            return;
+                        }
+                    }
+                    else if (phase->pendingRtt == 0 && !phase->goodputActive &&
+                             !phase->deferredGoodputs.empty()) {
+                        if (phase->goodputWaveReleased || now >= phase->goodputReleaseAt) {
+                            phase->goodputWaveReleased = true;
+                            phase->goodputActive = true;
+                            next = std::move(phase->deferredGoodputs.front());
+                            phase->deferredGoodputs.pop_front();
+                        }
+                        else if (!phase->goodputTimerArmed && phase->ioContext != nullptr) {
+                            phase->goodputTimerArmed = true;
+                            armIo = phase->ioContext;
+                            armAt = phase->goodputReleaseAt;
+                            armReverse = false;
+                        }
+                        else {
+                            return;
+                        }
+                    }
+                    else {
+                        return;
+                    }
+                }
+                if (armIo != nullptr) {
+                    auto timer = std::make_shared<boost::asio::steady_timer>(*armIo);
+                    timer->expires_at(armAt);
+                    timer->async_wait([timer, phase, armReverse](
+                        const boost::system::error_code& error) {
+                        if (error) {
+                            return;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(phase->mutex);
+                            if (armReverse) {
+                                phase->reverseWaveReleased = true;
+                            }
+                            else {
+                                phase->goodputWaveReleased = true;
+                            }
+                        }
+                        RttFirstPhase::launchNext(phase);
+                    });
+                    return;
+                }
+                next([phase, isRtt] {
+                    {
+                        std::lock_guard<std::mutex> lock(phase->mutex);
+                        if (isRtt) {
+                            phase->rttActive = false;
+                            if (phase->pendingRtt > 0) {
+                                --phase->pendingRtt;
+                            }
+                        }
+                        else {
+                            phase->goodputActive = false;
+                        }
+                    }
+                    RttFirstPhase::launchNext(phase);
+                });
+            }
+        };
+        auto rttPhase = std::make_shared<RttFirstPhase>();
+        rttPhase->ioContext = &m_face.getIoContext();
+        {
+            const auto phaseNow = std::chrono::steady_clock::now();
+            if (deadline - phaseNow <= std::chrono::milliseconds(120)) {
+                rttPhase->reverseWaveReleased = true;
+                rttPhase->goodputWaveReleased = true;
+            }
+            else {
+                rttPhase->reverseReleaseAt = phaseNow + std::chrono::milliseconds(20);
+                rttPhase->goodputReleaseAt = phaseNow + std::chrono::milliseconds(40);
+            }
+        }
+        for (const auto& item : readinessRequirements) {
+            if (item.second.first) {
+                ++rttPhase->pendingRtt;
+            }
+        }
+        const auto completeRttPhase = [rttPhase] {
+            bool drained = false;
+            {
+                std::lock_guard<std::mutex> lock(rttPhase->mutex);
+                if (rttPhase->pendingRtt == 0) {
+                    return;
+                }
+                --rttPhase->pendingRtt;
+                drained = (rttPhase->pendingRtt == 0);
+            }
+            if (drained) {
+                RttFirstPhase::launchNext(rttPhase);
+            }
+        };
         const auto callbackState =
             std::weak_ptr<PeerProbeCallbackState>(m_peerProbeCallbackState);
         const auto observerProvider = identity;
@@ -2270,7 +2411,7 @@ namespace ndn_service_framework
             const bool requireGoodput = item.second.second;
             const auto runMeasurements =
                 [callbackState, observerProvider, target, requestScopeDigest, deadline,
-                 cancelled, requireRtt, requireGoodput, finishOne]
+                 cancelled, requireRtt, requireGoodput, finishOne, rttPhase, completeRttPhase]
                 (bool ready, std::string confirmedBootEpoch) {
                     NDN_LOG_WARN("NDNSF_DI_PROVIDER_PEER_PROBE_READINESS"
                                  << " observerProvider=" << observerProvider.toUri()
@@ -2294,28 +2435,42 @@ namespace ndn_service_framework
                     };
                     if (!ready) {
                         finishUnavailable();
+                        if (requireRtt) {
+                            completeRttPhase();
+                        }
                         return;
                     }
                     PeerProbeCallbackLease lease(callbackState);
                     if (!lease) {
                         finishUnavailable();
+                        if (requireRtt) {
+                            completeRttPhase();
+                        }
                         return;
                     }
                     auto* const provider = lease.get();
-                    const auto reusable = [&](ndn_service_framework::NetworkTelemetrySampleKind kind) {
+                    // Check the same reuse policy on entry and when the RTT queue drains.
+                    // A short train needs a fresh RTT to bind the subsequent fetch to this boot.
+                    const auto reusableRtt = [observerProvider, target, requestScopeDigest,
+                                              deadline, cancelled, confirmedBootEpoch]
+                                             (ServiceProvider& owner)
+                                             -> std::optional<NetworkTelemetrySnapshot> {
+                        const auto& store = owner.m_networkTelemetry;
                         const auto active = [&] {
                             return !confirmedBootEpoch.empty() &&
                               std::chrono::steady_clock::now() < deadline &&
                               !(cancelled && cancelled->load(std::memory_order_relaxed)) &&
-                              provider->m_networkTelemetry.isActiveProbeCollectionOpen(requestScopeDigest) &&
-                              (kind == ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt
-                                ? provider->m_networkTelemetry.isActiveProbeAuthorized(
-                                    requestScopeDigest, observerProvider, target)
-                                : provider->m_networkTelemetry.isActiveProbeGoodputAuthorized(
-                                    requestScopeDigest, target, observerProvider));
+                              store.isActiveProbeCollectionOpen(requestScopeDigest) &&
+                              store.isActiveProbeAuthorized(requestScopeDigest, observerProvider,
+                                                            target);
                         };
-                        if (!active()) return std::optional<NetworkTelemetrySnapshot>{};
-                        auto sample = provider->m_networkTelemetry.getReusableActiveProbe(
+                        if (!active()) return std::nullopt;
+                        const auto shape = store.activeProbeShape(requestScopeDigest);
+                        if (!shape || std::string_view(shape->digest) !=
+                                        NETWORK_PROBE_TRAIN_PROFILE_DIGEST)
+                            return std::nullopt;
+                        constexpr auto kind = NetworkTelemetrySampleKind::ActiveProbeRtt;
+                        auto sample = store.getReusableActiveProbe(
                             observerProvider, target, kind, confirmedBootEpoch);
                         if (!active()) return std::optional<NetworkTelemetrySnapshot>{};
                         if (sample) {
@@ -2329,54 +2484,140 @@ namespace ndn_service_framework
                         }
                         return sample;
                     };
+                    if (requireGoodput) {
+                        auto startGoodput = [callbackState, observerProvider, target,
+                                             requestScopeDigest, deadline, cancelled,
+                                             confirmedBootEpoch, finishOne]
+                                            (std::function<void()> onDone) {
+                            PeerProbeCallbackLease goodputLease(callbackState);
+                            if (!goodputLease) {
+                                (*finishOne)(
+                                  ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeGoodput,
+                                  std::nullopt);
+                                onDone();
+                                return;
+                            }
+                            auto* const goodputProvider = goodputLease.get();
+                            const auto active = [&] {
+                                return !confirmedBootEpoch.empty() &&
+                                  std::chrono::steady_clock::now() < deadline &&
+                                  !(cancelled && cancelled->load(std::memory_order_relaxed)) &&
+                                  goodputProvider->m_networkTelemetry.isActiveProbeCollectionOpen(
+                                      requestScopeDigest) &&
+                                  goodputProvider->m_networkTelemetry.isActiveProbeGoodputAuthorized(
+                                      requestScopeDigest, target, observerProvider);
+                            };
+                            std::optional<NetworkTelemetrySnapshot> sample;
+                            if (active()) {
+                                sample = goodputProvider->m_networkTelemetry.getReusableActiveProbe(
+                                    observerProvider, target,
+                                    ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeGoodput,
+                                    confirmedBootEpoch);
+                                const auto shape = goodputProvider->m_networkTelemetry
+                                    .activeProbeShape(requestScopeDigest);
+                                if (!active() || !shape ||
+                                    (sample && sample->probeProfileDigest != shape->digest)) {
+                                    sample.reset();
+                                }
+                            }
+                            if (sample) {
+                                NDN_LOG_WARN("NDNSF_DI_PROVIDER_PEER_PROBE_CACHE"
+                                             << " observerProvider=" << observerProvider.toUri()
+                                             << " targetProvider=" << target.toUri()
+                                             << " requestScope=" << requestScopeDigest
+                                             << " kind="
+                                             << ndn_service_framework::toString(
+                                                  ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeGoodput)
+                                             << " observedAtMs=" << sample->lastUpdatedMs
+                                             << " status=hit");
+                                (*finishOne)(
+                                  ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeGoodput,
+                                  std::move(sample));
+                                onDone();
+                            }
+                            else {
+                                goodputProvider->probePeerGoodput(
+                                    target, requestScopeDigest, deadline, cancelled,
+                                    [finishOne, observerProvider, target, requestScopeDigest,
+                                     onDone = std::move(onDone)]
+                                    (std::optional<NetworkTelemetrySnapshot> result) {
+                                        NDN_LOG_WARN("NDNSF_DI_PROVIDER_PEER_PROBE_RESULT"
+                                                     << " observerProvider="
+                                                     << observerProvider.toUri()
+                                                     << " targetProvider=" << target.toUri()
+                                                     << " requestScope=" << requestScopeDigest
+                                                     << " kind=goodput status="
+                                                     << (result ? "sampled" : "unavailable"));
+                                        (*finishOne)(
+                                          ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeGoodput,
+                                          std::move(result));
+                                        onDone();
+                                    });
+                            }
+                        };
+                        {
+                            std::lock_guard<std::mutex> lock(rttPhase->mutex);
+                            rttPhase->deferredGoodputs.push_back(std::move(startGoodput));
+                        }
+                        RttFirstPhase::launchNext(rttPhase);
+                    }
                     if (requireRtt) {
-                        auto sample = reusable(
-                            ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt);
+                        auto sample = reusableRtt(*provider);
                         if (sample) {
                             (*finishOne)(ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt,
                                          std::move(sample));
+                            completeRttPhase();
                         }
                         else {
-                            provider->probePeerRtt(
-                                target, requestScopeDigest, deadline, cancelled,
-                                [finishOne, observerProvider, target, requestScopeDigest]
-                                (std::optional<NetworkTelemetrySnapshot> sample) {
-                                    NDN_LOG_WARN("NDNSF_DI_PROVIDER_PEER_PROBE_RESULT"
-                                                 << " observerProvider="
-                                                 << observerProvider.toUri()
-                                                 << " targetProvider=" << target.toUri()
-                                                 << " requestScope=" << requestScopeDigest
-                                                 << " kind=rtt status="
-                                                 << (sample ? "sampled" : "unavailable"));
+                            auto startRtt = [callbackState, observerProvider, target,
+                                             requestScopeDigest, deadline, cancelled,
+                                             reusableRtt, finishOne]
+                                            (std::function<void()> onDone) {
+                                PeerProbeCallbackLease rttLease(callbackState);
+                                if (!rttLease) {
                                     (*finishOne)(
                                       ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt,
-                                      std::move(sample));
-                                });
-                        }
-                    }
-                    if (requireGoodput) {
-                        auto sample = reusable(
-                            ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeGoodput);
-                        if (sample) {
-                            (*finishOne)(ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeGoodput,
-                                         std::move(sample));
-                        }
-                        else {
-                            provider->probePeerGoodput(
-                                target, requestScopeDigest, deadline, cancelled,
-                                [finishOne, observerProvider, target, requestScopeDigest]
-                                (std::optional<NetworkTelemetrySnapshot> sample) {
-                                    NDN_LOG_WARN("NDNSF_DI_PROVIDER_PEER_PROBE_RESULT"
-                                                 << " observerProvider="
-                                                 << observerProvider.toUri()
-                                                 << " targetProvider=" << target.toUri()
-                                                 << " requestScope=" << requestScopeDigest
-                                                 << " kind=goodput status="
-                                                 << (sample ? "sampled" : "unavailable"));
+                                      std::nullopt);
+                                    onDone();
+                                    return;
+                                }
+                                auto* const rttProvider = rttLease.get();
+                                if (auto cached = reusableRtt(*rttProvider)) {
                                     (*finishOne)(
-                                      ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeGoodput,
-                                      std::move(sample));
-                                });
+                                      ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt,
+                                      std::move(cached));
+                                    onDone();
+                                }
+                                else {
+                                    rttProvider->probePeerRtt(
+                                        target, requestScopeDigest, deadline, cancelled,
+                                        [finishOne, observerProvider, target, requestScopeDigest,
+                                         onDone = std::move(onDone)]
+                                        (std::optional<NetworkTelemetrySnapshot> result) {
+                                            NDN_LOG_WARN("NDNSF_DI_PROVIDER_PEER_PROBE_RESULT"
+                                                         << " observerProvider="
+                                                         << observerProvider.toUri()
+                                                         << " targetProvider=" << target.toUri()
+                                                         << " requestScope=" << requestScopeDigest
+                                                         << " kind=rtt status="
+                                                         << (result ? "sampled" : "unavailable"));
+                                            (*finishOne)(
+                                              ndn_service_framework::NetworkTelemetrySampleKind::ActiveProbeRtt,
+                                              std::move(result));
+                                            onDone();
+                                        });
+                                }
+                            };
+                            {
+                                std::lock_guard<std::mutex> lock(rttPhase->mutex);
+                                if (observerProvider < target) {
+                                    rttPhase->deferredRtts.push_back(std::move(startRtt));
+                                }
+                                else {
+                                    rttPhase->deferredReverseRtts.push_back(std::move(startRtt));
+                                }
+                            }
+                            RttFirstPhase::launchNext(rttPhase);
                         }
                     }
                 };
@@ -2909,7 +3150,8 @@ namespace ndn_service_framework
         const std::string& scope, const std::string& runNonce, size_t segment)
     {
         const auto scopeDeadline = m_networkTelemetry.activeProbeScopeDeadline(scope);
-        if (!scopeDeadline || segment >= ACTIVE_GOODPUT_SEGMENT_COUNT)
+        const auto shape = m_networkTelemetry.activeProbeShape(scope);
+        if (!shape || !scopeDeadline || segment >= shape->segments)
             return;
         const auto key = observer.toUri() + "\n" + scope + "\n" + runNonce;
         auto found = m_sourceGoodputTrains.find(key);
@@ -2948,33 +3190,24 @@ namespace ndn_service_framework
             m_sourceGoodputTrains.erase(found);
             return;
         }
-        if (train->interests[segment])
-            return;
-        train->interests[segment] = interest;
-        if (std::any_of(train->interests.begin(), train->interests.end(),
-                        [] (const auto& entry) { return !entry.has_value(); }))
-            return;
-
-        // Only the local variable now owns this completed train. Cancelling
-        // its weak timer and erasing the map cannot form a self-reference.
-        cancelTimerQuietly(*train->timer);
-        m_sourceGoodputTrains.erase(found);
-        std::array<std::chrono::steady_clock::time_point, ACTIVE_GOODPUT_SEGMENT_COUNT - 1> sentAt;
-        const auto buildData = [&] (size_t index) {
+        const auto buildData = [&] (
+            size_t index,
+            const std::array<std::chrono::steady_clock::time_point,
+                             ACTIVE_GOODPUT_SEGMENT_COUNT - 1>* sentAt) {
             PeerNetworkGoodputProbeResponse response;
             response.setField("observerProvider", observer.toUri());
             response.setField("targetProvider", identity.toUri());
             response.setField("requestScopeDigest", scope);
             response.setField("runNonce", runNonce);
             response.setField("segment", std::to_string(index));
-            response.setField("segmentCount", std::to_string(ACTIVE_GOODPUT_SEGMENT_COUNT));
+            response.setField("segmentCount", std::to_string(shape->segments));
             response.setField("targetBootEpoch", getProviderBootEpoch());
-            response.setField("payload", makeActiveGoodputPayload(runNonce, index));
-            response.setField("probeProfileDigest", ACTIVE_GOODPUT_PROFILE_DIGEST);
-            if (index == ACTIVE_GOODPUT_SEGMENT_COUNT - 1) {
-                for (size_t gap = 0; gap < ACTIVE_GOODPUT_SEGMENT_COUNT - 2; ++gap) {
+            response.setField("payload", makeActiveGoodputPayload(runNonce, index, shape->payloadBytes));
+            response.setField("probeProfileDigest", shape->digest);
+            if (index == shape->segments - 1) {
+                for (size_t gap = 0; gap < shape->segments - 2; ++gap) {
                     const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                        sentAt[gap + 1] - sentAt[gap]).count();
+                        (*sentAt)[gap + 1] - (*sentAt)[gap]).count();
                     if (ns < 0 || ns > 500000000)
                         throw std::runtime_error("source probe timing exceeds profile");
                     response.setField("sourceSendGap" + std::to_string(gap) + "Ns",
@@ -2993,27 +3226,42 @@ namespace ndn_service_framework
                 throw std::runtime_error("source probe Data exceeds budget");
             return data;
         };
-        std::array<ndn::Data, ACTIVE_GOODPUT_SEGMENT_COUNT - 1> burst;
-        for (size_t index = 0; index < burst.size(); ++index) {
-            if (!stillAuthorized())
+        if (train->interests[segment])
+            return;
+        train->interests[segment] = interest;
+        if (segment < shape->segments - 1) {
+            if (!stillAuthorized()) {
+                m_sourceGoodputTrains.erase(found);
                 return;
-            burst[index] = buildData(index);
+            }
+            // Pre-sign burst segments as Interests arrive so releasing the
+            // completed train does not stall behind the synchronous signatures.
+            train->preparedData[segment] = buildData(segment, nullptr);
         }
-        for (size_t index = 0; index < burst.size(); ++index) {
-            if (!stillAuthorized())
+        if (std::any_of(train->interests.begin(), train->interests.begin() + shape->segments,
+                        [] (const auto& entry) { return !entry.has_value(); }))
+            return;
+
+        // Only the local variable now owns this completed train. Cancelling
+        // its weak timer and erasing the map cannot form a self-reference.
+        cancelTimerQuietly(*train->timer);
+        m_sourceGoodputTrains.erase(found);
+        std::array<std::chrono::steady_clock::time_point, ACTIVE_GOODPUT_SEGMENT_COUNT - 1> sentAt;
+        for (size_t index = 0; index < shape->segments - 1; ++index) {
+            if (!stillAuthorized() || !train->preparedData[index])
                 return;
             sentAt[index] = std::chrono::steady_clock::now();
-            m_face.put(burst[index]);
+            m_face.put(*train->preparedData[index]);
         }
         if (!stillAuthorized())
             return;
-        auto report = buildData(ACTIVE_GOODPUT_SEGMENT_COUNT - 1);
+        auto report = buildData(shape->segments - 1, &sentAt);
         if (!stillAuthorized())
             return;
         m_face.put(report);
         NDN_LOG_WARN("NDNSF_DI_PROVIDER_PEER_PROBE_RESPONSE provider=" << identity.toUri()
                      << " observerProvider=" << observer.toUri()
-                     << " kind=goodput status=sent profile=" << ACTIVE_GOODPUT_PROFILE_DIGEST);
+                     << " kind=goodput status=sent profile=" << shape->digest);
     }
 
     void ServiceProvider::probePeerGoodput(
@@ -3031,13 +3279,23 @@ namespace ndn_service_framework
             std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                 ACTIVE_GOODPUT_COLLECTOR_DEADLINE);
         deadline = std::min(deadline, started + goodputCap);
+        const auto shape = m_networkTelemetry.activeProbeShape(requestScopeDigest);
+        if (!shape) {
+            callback(std::nullopt);
+            return;
+        }
         const auto stageObserver = m_peerGoodputStageObserver;
         struct TrainState
         {
             std::mutex mutex;
             std::function<void(std::optional<NetworkTelemetrySnapshot>)> callback;
             std::array<std::shared_ptr<const ndn::Data>, ACTIVE_GOODPUT_SEGMENT_COUNT> capturedData{};
-            size_t captureRemaining = ACTIVE_GOODPUT_SEGMENT_COUNT;
+            explicit TrainState(NetworkProbeShape profile)
+              : shape(profile), captureRemaining(profile.segments), remaining(profile.segments)
+            {
+            }
+            const NetworkProbeShape shape;
+            size_t captureRemaining;
             bool validationStarted = false;
             std::array<bool, ACTIVE_GOODPUT_SEGMENT_COUNT> received{};
             std::array<std::chrono::steady_clock::time_point,
@@ -3047,7 +3305,7 @@ namespace ndn_service_framework
             std::array<size_t, ACTIVE_GOODPUT_SEGMENT_COUNT> dataWireBytes{};
             NetworkProbeSourceGaps sourceSendGapsMs{};
             bool sourceTimingValidated = false;
-            size_t remaining = ACTIVE_GOODPUT_SEGMENT_COUNT;
+            size_t remaining;
             size_t payloadBytes = 0;
             size_t wireBytes = 0;
             std::chrono::steady_clock::time_point started;
@@ -3057,7 +3315,7 @@ namespace ndn_service_framework
             bool completed = false;
         };
 
-        auto state = std::make_shared<TrainState>();
+        auto state = std::make_shared<TrainState>(*shape);
         state->callback = std::move(callback);
         auto finish = [state,
                        callbackState = std::weak_ptr<PeerProbeCallbackState>(
@@ -3073,10 +3331,10 @@ namespace ndn_service_framework
             std::chrono::steady_clock::time_point firstData;
             std::chrono::steady_clock::time_point lastData;
             std::chrono::steady_clock::time_point firstInterest;
-            std::array<double, ACTIVE_GOODPUT_SEGMENT_COUNT> probeRttMs{};
-            std::array<double, ACTIVE_GOODPUT_SEGMENT_COUNT - 1> interestGapsMs{};
-            std::array<double, ACTIVE_GOODPUT_SEGMENT_COUNT - 1> dataArrivalGapsMs{};
-            std::array<size_t, ACTIVE_GOODPUT_SEGMENT_COUNT> dataWireSizes{};
+            NetworkProbePacketTimes probeRttMs{};
+            NetworkProbeArrivalGaps interestGapsMs{};
+            NetworkProbeArrivalGaps dataArrivalGapsMs{};
+            NetworkProbeWireSizes dataWireSizes{};
             bool probeSignatureValid = false;
             size_t capturedCount = 0;
             std::string peerBootEpoch;
@@ -3093,7 +3351,7 @@ namespace ndn_service_framework
                 }
                 state->completed = true;
                 callback = std::move(state->callback);
-                capturedCount = ACTIVE_GOODPUT_SEGMENT_COUNT - state->captureRemaining;
+                capturedCount = state->shape.segments - state->captureRemaining;
                 state->capturedData.fill(nullptr);
                 sourceSendGapsMs = state->sourceSendGapsMs;
                 sourceTimingValidated = state->sourceTimingValidated;
@@ -3106,14 +3364,14 @@ namespace ndn_service_framework
                     payloadBytes = state->payloadBytes;
                     wireBytes = state->wireBytes;
                     firstData = *std::min_element(state->dataReceivedAt.begin(),
-                                                  state->dataReceivedAt.end());
+                                                  state->dataReceivedAt.begin() + state->shape.segments);
                     lastData = *std::max_element(state->dataReceivedAt.begin(),
-                                                 state->dataReceivedAt.end());
+                                                 state->dataReceivedAt.begin() + state->shape.segments);
                     firstInterest = state->started;
                     peerBootEpoch = state->peerBootEpoch;
                     dataName = state->dataName;
                     probeSignatureValid = true;
-                    for (size_t i = 0; i < ACTIVE_GOODPUT_SEGMENT_COUNT; ++i) {
+                    for (size_t i = 0; i < state->shape.segments; ++i) {
                         const auto rtt = state->dataReceivedAt[i] -
                                          state->interestSentAt[i];
                         probeRttMs[i] = std::chrono::duration<double, std::milli>(rtt).count();
@@ -3127,7 +3385,7 @@ namespace ndn_service_framework
                             probeSignatureValid = false;
                         }
                     }
-                    for (size_t i = 0; i + 1 < ACTIVE_GOODPUT_SEGMENT_COUNT; ++i) {
+                    for (size_t i = 0; i + 1 < state->shape.segments; ++i) {
                         interestGapsMs[i] = std::chrono::duration<double, std::milli>(
                             state->interestSentAt[i + 1] - state->interestSentAt[i]).count();
                         dataArrivalGapsMs[i] = std::chrono::duration<double, std::milli>(
@@ -3143,9 +3401,9 @@ namespace ndn_service_framework
 
             std::optional<NetworkTelemetrySnapshot> sample;
             if (publish) {
-                const auto gapsText = [] (const auto& values) {
+                const auto gapsText = [&] (const auto& values) {
                     std::ostringstream text;
-                    for (size_t i = 0; i < values.size(); ++i) {
+                    for (size_t i = 0; i + 1 < state->shape.segments; ++i) {
                         if (i != 0) text << ',';
                         text << values[i];
                     }
@@ -3184,9 +3442,9 @@ namespace ndn_service_framework
                             provider->m_networkTelemetry.updateActiveProbeGoodput(
                                 observerProvider, sourceProvider, requestScopeDigest,
                                 peerBootEpoch, dataName, payloadBytes,
-                                wireBytes, ACTIVE_GOODPUT_SEGMENT_COUNT, firstByte,
+                                wireBytes, state->shape.segments, firstByte,
                                 elapsed,
-                                ACTIVE_GOODPUT_PROFILE_DIGEST,
+                                state->shape.digest,
                                 probeSignatureValid, probeRttMs, interestGapsMs,
                                 dataArrivalGapsMs, dataWireSizes,
                                 sourceSendGapsMs, sourceTimingValidated);
@@ -3242,11 +3500,11 @@ namespace ndn_service_framework
             ndn::Name expectedDataName;
             size_t wireBytes = 0;
         };
-        auto preparedSegments = std::make_shared<std::array<
-            PreparedGoodputSegment, ACTIVE_GOODPUT_SEGMENT_COUNT>>();
+        auto preparedSegments =
+            std::make_shared<std::vector<PreparedGoodputSegment>>(state->shape.segments);
         try {
             for (size_t segment = 0;
-                 segment < ACTIVE_GOODPUT_SEGMENT_COUNT; ++segment) {
+                 segment < state->shape.segments; ++segment) {
                 PeerNetworkGoodputProbe probe;
                 probe.setField("observerProvider", identity.toUri());
                 probe.setField("targetProvider", sourceProvider.toUri());
@@ -3254,14 +3512,14 @@ namespace ndn_service_framework
                 probe.setField("runNonce", runNonce);
                 probe.setField("segment", std::to_string(segment));
                 probe.setField("segmentCount",
-                               std::to_string(ACTIVE_GOODPUT_SEGMENT_COUNT));
+                               std::to_string(state->shape.segments));
                 probe.setField("contentBytes",
-                               std::to_string(ACTIVE_GOODPUT_CONTENT_BYTES));
+                               std::to_string(state->shape.payloadBytes));
 
                 const auto probeName = makePeerProbeRpcName(PeerProbeCall{
                     "PROBE-GOODPUT", identity, sourceProvider, requestScopeDigest,
-                    runNonce, segment, ACTIVE_GOODPUT_SEGMENT_COUNT,
-                    ACTIVE_GOODPUT_CONTENT_BYTES, false, true});
+                    runNonce, segment, state->shape.segments,
+                    state->shape.payloadBytes, false, true});
                 auto& prepared = (*preparedSegments)[segment];
                 prepared.interest = ndn::Interest(probeName);
                 prepared.interest.setCanBePrefix(true);
@@ -3316,7 +3574,7 @@ namespace ndn_service_framework
             }
             {
                 std::lock_guard<std::mutex> lock(state->mutex);
-                if (state->completed || segment >= ACTIVE_GOODPUT_SEGMENT_COUNT) {
+                if (state->completed || segment >= state->shape.segments) {
                     return;
                 }
             }
@@ -3402,7 +3660,7 @@ namespace ndn_service_framework
                             if (state->completed || state->validationStarted ||
                                 state->capturedData[segment])
                                 return;
-                            constexpr size_t trainWireCap = ACTIVE_GOODPUT_SEGMENT_COUNT *
+                            const size_t trainWireCap = state->shape.segments *
                                 (ACTIVE_GOODPUT_MAX_INTEREST_WIRE_BYTES +
                                  ACTIVE_GOODPUT_MAX_DATA_WIRE_BYTES);
                             captureFailed = state->wireBytes > trainWireCap ||
@@ -3415,7 +3673,7 @@ namespace ndn_service_framework
                                 --state->captureRemaining;
                                 startValidation = state->captureRemaining == 0;
                                 state->validationStarted = startValidation;
-                                capturedCount = ACTIVE_GOODPUT_SEGMENT_COUNT - state->captureRemaining;
+                                capturedCount = state->shape.segments - state->captureRemaining;
                             }
                         }
                         if (captureFailed) {
@@ -3437,7 +3695,7 @@ namespace ndn_service_framework
                         }
                         // Collect every arrival before any train signature validation or
                         // payload parsing can delay the following packet's callback.
-                        for (size_t segment = 0; segment < ACTIVE_GOODPUT_SEGMENT_COUNT; ++segment) {
+                        for (size_t segment = 0; segment < state->shape.segments; ++segment) {
                             std::shared_ptr<const ndn::Data> capturedData;
                             std::chrono::steady_clock::time_point dataReceivedAt;
                             size_t retainedCount = 0;
@@ -3500,7 +3758,7 @@ namespace ndn_service_framework
                                     std::lock_guard<std::mutex> lock(state->mutex);
                                     if (state->completed)
                                         return;
-                                    capturedCount = ACTIVE_GOODPUT_SEGMENT_COUNT - state->captureRemaining;
+                                    capturedCount = state->shape.segments - state->captureRemaining;
                                     retainedCount = std::count_if(state->capturedData.begin(),
                                         state->capturedData.end(), [] (const auto& packet) {
                                             return static_cast<bool>(packet);
@@ -3535,11 +3793,11 @@ namespace ndn_service_framework
                                         response.getVersion() ==
                                             DeploymentControlMessage::VERSION &&
                                         response.getFields().size() ==
-                                            (segment == ACTIVE_GOODPUT_SEGMENT_COUNT - 1 ?
-                                              9 + ACTIVE_GOODPUT_SEGMENT_COUNT - 2 : 9) &&
+                                            (segment == state->shape.segments - 1 ?
+                                              9 + state->shape.segments - 2 : 9) &&
                                         response.hasField("probeProfileDigest") &&
                                         response.getField("probeProfileDigest") ==
-                                            ACTIVE_GOODPUT_PROFILE_DIGEST &&
+                                            state->shape.digest &&
                                         response.hasField("observerProvider") &&
                                         response.hasField("targetProvider") &&
                                         response.hasField("requestScopeDigest") &&
@@ -3556,9 +3814,9 @@ namespace ndn_service_framework
                                         response.getField("segment") ==
                                             std::to_string(segment) &&
                                         response.getField("segmentCount") ==
-                                            std::to_string(ACTIVE_GOODPUT_SEGMENT_COUNT) &&
+                                            std::to_string(state->shape.segments) &&
                                         response.getField("payload") ==
-                                            makeActiveGoodputPayload(runNonce, segment) &&
+                                            makeActiveGoodputPayload(runNonce, segment, state->shape.payloadBytes) &&
                                         !response.getField("targetBootEpoch").empty() &&
                                         response.getField("targetBootEpoch").size() <= 128 &&
                                         provider->m_networkTelemetry.isActiveProbeGoodputAuthorized(
@@ -3569,9 +3827,9 @@ namespace ndn_service_framework
                                         targetBootEpoch =
                                             response.getField("targetBootEpoch");
                                         accepted = true;
-                                        if (segment == ACTIVE_GOODPUT_SEGMENT_COUNT - 1) {
+                                        if (segment == state->shape.segments - 1) {
                                             sourceTimingValidated = true;
-                                            for (size_t gap = 0; gap < ACTIVE_GOODPUT_SEGMENT_COUNT - 2; ++gap) {
+                                            for (size_t gap = 0; gap < state->shape.segments - 2; ++gap) {
                                                 const auto field = "sourceSendGap" +
                                                     std::to_string(gap) + "Ns";
                                                 if (!response.hasField(field)) {
@@ -3609,7 +3867,7 @@ namespace ndn_service_framework
                                         return;
                                     }
                                     state->received[segment] = true;
-                                    if (segment == ACTIVE_GOODPUT_SEGMENT_COUNT - 1) {
+                                    if (segment == state->shape.segments - 1) {
                                         state->sourceSendGapsMs = sourceSendGapsMs;
                                         state->sourceTimingValidated = sourceTimingValidated;
                                     }
@@ -3663,7 +3921,7 @@ namespace ndn_service_framework
                         const ndn::Interest&) {
                         finish(true);
                     });
-                if (segment + 1 < ACTIVE_GOODPUT_SEGMENT_COUNT) {
+                if (segment + 1 < state->shape.segments) {
                     // All train Interests are signed before collection
                     // starts. Face::expressInterest posts its actual send;
                     // queue the next admission behind that send so a cancel
@@ -3881,24 +4139,25 @@ namespace ndn_service_framework
                     size_t segment = 0;
                     const auto parsedSegment = std::from_chars(
                         segmentText.data(), segmentText.data() + segmentText.size(), segment);
-                    const bool segmentShapeValid =
+                    const auto shape = provider->m_networkTelemetry.activeProbeShape(scope);
+                    const bool segmentShapeValid = shape &&
                         parsedSegment.ec == std::errc() &&
                         parsedSegment.ptr == segmentText.data() + segmentText.size() &&
-                        segment < ACTIVE_GOODPUT_SEGMENT_COUNT &&
+                        segment < shape->segments &&
                         !runNonce.empty() && runNonce.size() <= 20 &&
                         std::all_of(runNonce.begin(), runNonce.end(),
                                     [] (unsigned char c) { return std::isdigit(c); }) &&
                         probe.getField("segmentCount") ==
-                            std::to_string(ACTIVE_GOODPUT_SEGMENT_COUNT) &&
+                            std::to_string(shape->segments) &&
                         probe.getField("contentBytes") ==
-                            std::to_string(ACTIVE_GOODPUT_CONTENT_BYTES) &&
+                            std::to_string(shape->payloadBytes) &&
                         ndn::Name(probe.getField("targetProvider")) == provider->identity &&
                         ndn::Name(probe.getField("observerProvider")) == requesterIdentity &&
                         !scope.empty() && scope.size() <= 128 &&
                         matchesPeerProbeRpcName(validated, PeerProbeCall{
                             "PROBE-GOODPUT", requesterIdentity, provider->identity,
-                            scope, runNonce, segment, ACTIVE_GOODPUT_SEGMENT_COUNT,
-                            ACTIVE_GOODPUT_CONTENT_BYTES, false, true});
+                            scope, runNonce, segment, shape->segments,
+                            shape->payloadBytes, false, true});
                     if (!segmentShapeValid) {
                         return;
                     }
@@ -3918,7 +4177,7 @@ namespace ndn_service_framework
                     const bool newSegmentAccepted =
                         provider->m_networkTelemetry.acceptActiveProbeGoodputSegment(
                             scope, provider->identity, requesterIdentity, runNonce,
-                            segment, ACTIVE_GOODPUT_SEGMENT_COUNT);
+                            segment, shape->segments);
                     if (!newSegmentAccepted) {
                         return;
                     }
@@ -6756,7 +7015,7 @@ namespace ndn_service_framework
         const ndn::Name& dataPrefix, const ndn::Name& expectedProducer,
         std::size_t expectedSegments, std::uint32_t segmentBytes,
         std::uint64_t expectedBytes, std::chrono::steady_clock::time_point deadline,
-        const ndn::Name& forwardingHint)
+        const ndn::Name& forwardingHint, CollaborationTransferMetrics* metrics)
     {
         constexpr std::size_t MAX_DIGEST_OBJECT_SEGMENTS = 1U << 18;
         const auto expectedSegmentCount = segmentBytes == 0 ? 0 :
@@ -6777,12 +7036,49 @@ namespace ndn_service_framework
         const auto current = currentWorkPredicate(deadline);
         if (!current())
             return std::nullopt;
+        // Concurrent cold roles may pull the same large objects from one service.
+        // Share the initial burst budget even when this read is not being sampled.
+        CollaborationTransferMetrics local;
+        if (!metrics)
+            metrics = &local;
+        const auto roles = std::max<std::size_t>(1, m_assignment.roleProviders.size());
+        metrics->deliveryWindow = forwardingHint.empty() ? 64 : std::max<std::size_t>(1, 16 / roles);
         auto result = m_provider.fetchCollaborationLargeData(
-            collaborationKey(), {}, dataPrefix, timeoutMs, expectedSegments, nullptr,
+            collaborationKey(), {}, dataPrefix, timeoutMs, expectedSegments, metrics,
             expectedProducer, current, true, segmentBytes, expectedBytes, forwardingHint);
         if (!result || !current())
             return std::nullopt;
         return result;
+    }
+
+    std::string
+    ServiceProvider::CollaborationContext::observedPeerBoot(const ndn::Name& peer) const
+    {
+        for (const auto& entry : m_provider.getCachedPeerProbeSamples({peer})) {
+            if (entry.first.kind == NetworkTelemetrySampleKind::ActiveProbeRtt)
+                return entry.first.peerBootEpoch;
+        }
+        return {};
+    }
+
+    void
+    ServiceProvider::CollaborationContext::recordVerifiedFetch(
+        const ndn::Name& source, const std::string& sourceBoot,
+        size_t bytes, size_t firstBytes, const CollaborationTransferMetrics& metrics)
+    {
+        if (metrics.transportPayloadBytes != bytes || bytes == 0 || firstBytes == 0 ||
+            metrics.deliveryWindow == 0 || (bytes - 1) / firstBytes < metrics.deliveryWindow)
+            return;
+        m_provider.m_networkTelemetry.recordVerifiedFetch(
+            m_provider.identity, m_requesterName, source, sourceBoot, m_requestId, bytes, firstBytes,
+            metrics.firstSegmentMs, metrics.deliveryMs);
+        if (isTruthyEnv("NDNSF_PHASE_TIMING")) {
+            NDN_LOG_WARN("NDNSF_VERIFIED_FETCH requestId=" << m_requestId
+                         << " receiver=" << m_provider.identity << " source=" << source
+                         << " sourceBoot=" << sourceBoot << " encoded_bytes=" << bytes
+                         << " first_bytes=" << firstBytes << " first_ms=" << metrics.firstSegmentMs
+                         << " delivery_ms=" << metrics.deliveryMs);
+        }
     }
 
     LargeDataFetchResult
@@ -10154,6 +10450,37 @@ namespace ndn_service_framework
         std::string providerToken;
         if (decision.status) {
             std::lock_guard<std::mutex> lock(m_pendingRequestMutex);
+            if (requestMessage.usesExclusiveAck()) {
+              const auto token = m_pendingRequestTokenHashes.find(pendingKey);
+              if (token == m_pendingRequestTokenHashes.end() ||
+                  token->second != replayTokenHash("REQUEST", requesterIdentity, serviceName,
+                                                   requestMessage.getUserToken()) ||
+                  !m_exclusiveAck.offer(pendingKey, acceptedAt,
+                                        acceptedAt + std::chrono::milliseconds(ttlMs))) {
+                return;
+              }
+              const auto until = m_exclusiveAck.deadline();
+              logScopedInputStage("EXCLUSIVE_ACK_OFFERED", requesterIdentity, identity,
+                                  serviceName, requestId, 1);
+              // Keep the execution and replay deadlines independent of the offer.
+              m_scheduler.schedule(ndn::time::milliseconds(
+                std::chrono::ceil<std::chrono::milliseconds>(until - acceptedAt).count()),
+                [this, pendingKey, until, requesterIdentity, serviceName, requestId] {
+                  std::lock_guard lock(m_pendingRequestMutex);
+                  const auto pending = pendingRequests.find(pendingKey);
+                  if (pending == pendingRequests.end() || !pending->second->usesExclusiveAck() ||
+                      !m_exclusiveAck.expire(pendingKey, until, std::chrono::steady_clock::now())) {
+                    return;
+                  }
+                  logScopedInputStage("EXCLUSIVE_ACK_EXPIRED", requesterIdentity, identity,
+                                      serviceName, requestId, 1);
+                  pendingRequests.erase(pending);
+                  pendingProviderTokens.erase(pendingKey);
+                  m_pendingRegistrationStates.erase(pendingKey);
+                  pendingReservationLeases.erase(pendingKey);
+                  m_selectionDecryptsInFlight.erase(pendingKey);
+                });
+            }
             auto pending = std::make_shared<RequestMessage>(requestMessage);
             if (requestMessage.isInvocationV3() && !decision.payload.empty()) {
                 pending->m_localAckMetaData = std::make_shared<const ndn::Buffer>(decision.payload);
@@ -12559,6 +12886,11 @@ namespace ndn_service_framework
             }
             releaseDataV1Subscriptions(m_svsps || !m_isLocalMock ? pendingKey : requestId);
             retireCollaborationInput(m_svsps || !m_isLocalMock ? pendingKey : requestId);
+            std::lock_guard lock(m_pendingRequestMutex);
+            if (m_exclusiveAck.release(pendingKey)) {
+              logScopedInputStage("EXCLUSIVE_ACK_DONE", requesterName, providerName,
+                                  serviceName, requestId, 1);
+            }
         });
         ResponseMessage response;
         auto releaseR1Reservation = [this, &requesterName, &serviceName,
@@ -15981,6 +16313,8 @@ namespace ndn_service_framework
             std::atomic<std::size_t> sentInterests{0};
             bool retryQueued = false;
             std::size_t lastClaimedRetryAttempt = 0;
+            std::size_t tailProbes = 0;
+            std::weak_ptr<std::function<void(const char*, std::size_t)>> retry;
             // Face-thread only. Readiness renewal and the final repair RTO
             // are mutually exclusive for a given attempt.
             ndn::scheduler::EventId attemptEvent;
@@ -16005,11 +16339,19 @@ namespace ndn_service_framework
             std::atomic<std::size_t> wireBytes{0};
             std::atomic<std::size_t> issuedBarriers{0};
             std::atomic<std::uint64_t> readinessRenewals{0};
+            std::atomic<std::uint64_t> tailLossProbes{0};
             std::atomic<std::size_t> retainedWireBytes{0};
             std::atomic<std::size_t> peakRetainedWireBytes{0};
             std::size_t maxRetainedWireBytes = 0;
             bool strict = false;
             bool splitReads = false;
+            // Face-thread only: bounded tail-loss probe for atomic whole batches
+            // after at least one sibling Data packet proves publication.
+            ndn::scheduler::EventId tailProbeEvent;
+            ExactClock::time_point lastArrivalAt{};
+            std::int64_t maxInterArrivalMs = 0;
+            std::size_t arrivedSlots = 0;
+            std::size_t tailProbeRounds = 0;
             std::vector<ndn::Name> authorizedLocations;
             std::mutex mutex;
             std::promise<std::optional<ExactDataBatchResult>> result;
@@ -16112,10 +16454,13 @@ namespace ndn_service_framework
             (memberAuth && !manifestRead && maxRetainedWireBytes != 0);
         const bool canConfirmPublication = phase == ExactDataFetchPhase::AwaitPublication &&
             !strict && !manifestRead;
-        const bool backsOffReadiness = canConfirmPublication && batchSize > 1;
+        const bool backsOffAwaitPublication = phase == ExactDataFetchPhase::AwaitPublication &&
+            !manifestRead && !recoverMissing;
+        const bool backsOffReadiness = (canConfirmPublication || backsOffAwaitPublication) &&
+            batchSize > 1;
         // Bound both speculative readiness probes and confirmed transport recovery.
         // The exact operation still owns its original cancellation and deadlines.
-        const auto maximumRtoMs = canConfirmPublication
+        const auto maximumRtoMs = (canConfirmPublication || backsOffAwaitPublication)
             ? std::min<std::int64_t>(timeoutMs, 4LL * initialRtoMs) : initialRtoMs;
         auto state = std::make_shared<ExactFetchState>(batchSize, capacity,
             ndn::time::milliseconds(initialRtoMs), ndn::time::milliseconds(maximumRtoMs));
@@ -16189,6 +16534,78 @@ namespace ndn_service_framework
         if (canConfirmPublication) {
             operation->confirmBatchPublication = [state] {
                 state->publicationConfirmed.store(true, std::memory_order_release);
+            };
+        }
+        const bool enableTailProbe = !state->manifest && !recoverMissing &&
+            batchSize > 1 && phase == ExactDataFetchPhase::AwaitPublication;
+        auto scheduleTailProbe = std::make_shared<std::function<void(std::int64_t)>>();
+        if (enableTailProbe) {
+            std::weak_ptr<ExactFetchState> weakStateForProbe = state;
+            std::weak_ptr<std::function<void(std::int64_t)>> weakScheduleTailProbe =
+                scheduleTailProbe;
+            *scheduleTailProbe = [this, weakStateForProbe, weakScheduleTailProbe, ownedRequest,
+                                  interestLifetimeMs](std::int64_t delayMs) {
+                auto st = weakStateForProbe.lock();
+                if (!st || st->completed.load()) return;
+                st->tailProbeEvent.cancel();
+                st->tailProbeEvent = m_scheduler.schedule(
+                    ndn::time::milliseconds(delayMs),
+                    [weakStateForProbe, weakScheduleTailProbe, ownedRequest,
+                     interestLifetimeMs, delayMs] {
+                        constexpr std::size_t MAX_TLP_SLOTS_PER_ROUND = 16;
+                        constexpr std::size_t MAX_TAIL_PROBES_PER_SLOT = 6;
+                        auto st = weakStateForProbe.lock();
+                        if (!st || st->completed.load()) return;
+                        if (ExactClock::now() >= st->deadline ||
+                            (ownedRequest->shouldCancel && ownedRequest->shouldCancel())) {
+                            return;
+                        }
+                        std::vector<std::pair<
+                            std::shared_ptr<std::function<void(const char*, std::size_t)>>,
+                            std::size_t>> toProbe;
+                        bool hasRemaining = false;
+                        bool hasMoreEligible = false;
+                        std::int64_t nextDelayMs = 0;
+                        {
+                            std::lock_guard<std::mutex> lock(st->mutex);
+                            if (st->completed.load()) return;
+                            for (auto& s : st->slots) {
+                                if (s.optional || s.completed.load() || s.receivedAt) continue;
+                                hasRemaining = true;
+                                if (!s.inFlight || s.tailProbes >= MAX_TAIL_PROBES_PER_SLOT) {
+                                    continue;
+                                }
+                                if (toProbe.size() >= MAX_TLP_SLOTS_PER_ROUND) {
+                                    hasMoreEligible = true;
+                                    continue;
+                                }
+                                const auto expectedAttempt =
+                                    s.attempts.load(std::memory_order_relaxed);
+                                if (auto fn = s.retry.lock()) {
+                                    ++s.tailProbes;
+                                    toProbe.emplace_back(std::move(fn), expectedAttempt);
+                                }
+                            }
+                            if (hasMoreEligible) {
+                                nextDelayMs = 25;
+                            }
+                            else if (hasRemaining && st->tailProbeRounds < MAX_TAIL_PROBES_PER_SLOT) {
+                                ++st->tailProbeRounds;
+                                nextDelayMs = std::min<std::int64_t>(
+                                    interestLifetimeMs,
+                                    delayMs << std::min<std::size_t>(2, st->tailProbeRounds));
+                            }
+                        }
+                        for (auto& [fn, expectedAttempt] : toProbe) {
+                            st->tailLossProbes.fetch_add(1, std::memory_order_relaxed);
+                            (*fn)("publication-refresh", expectedAttempt);
+                        }
+                        if (nextDelayMs > 0 && !st->completed.load()) {
+                            if (auto sched = weakScheduleTailProbe.lock()) {
+                                (*sched)(nextDelayMs);
+                            }
+                        }
+                    });
             };
         }
 
@@ -16687,6 +17104,7 @@ namespace ndn_service_framework
                     }
                     boost::asio::dispatch(m_face.getIoContext(), [owner, state] {
                         // A scheduled callback retains the batch and its read keys.
+                        state->tailProbeEvent.cancel();
                         for (auto& member : state->slots) {
                             member.attemptEvent.cancel();
                         }
@@ -16758,6 +17176,10 @@ namespace ndn_service_framework
                             state->congestion.decreases()},
                            {"core.exact-data.rtt.samples", state->congestion.rttSamples()}}}) {
                         localWorkObserver.addCount(localWorkObserver.owner, name, value);
+                    }
+                    if (const auto probes = state->tailLossProbes.load(std::memory_order_relaxed)) {
+                        localWorkObserver.addCount(localWorkObserver.owner,
+                                                   "core.exact-data.tail-loss-probes", probes);
                     }
                 }
                 catch (...) {
@@ -17249,6 +17671,7 @@ namespace ndn_service_framework
             auto retry = std::make_shared<std::function<void(const char*, std::size_t)>>();
             std::weak_ptr<std::function<void()>> weakExpress = express;
             std::weak_ptr<std::function<void(const char*, std::size_t)>> weakRetry = retry;
+            slot->retry = weakRetry;
             const bool recoveryEnabled = static_cast<bool>(recoverMissing) && !slot->optional;
             *retry = [this, state, slot, finish, finishSlot, weakExpress, ownedRequest,
                       recoveryEnabled, inBandRecovery, index, refill, slotPhase](
@@ -17372,7 +17795,8 @@ namespace ndn_service_framework
                         reportFirstRead, observeFirstRead = static_cast<bool>(onFirstReadStarted),
                         cancelPending, slotPhase, weakRetry,
                         localWorkObserver, retainOriginalWire, signatureRejected,
-                        recoverMissing, hybridKeyBootstrap, inBandRecovery, index] {
+                        recoverMissing, hybridKeyBootstrap, inBandRecovery,
+                        enableTailProbe, batchSize, scheduleTailProbe, index] {
                 const auto& dataName = ownedRequest->dataNames[index];
                 if (state->completed.load() || slot->completed.load()) {
                     return;
@@ -17498,7 +17922,8 @@ namespace ndn_service_framework
                 auto dataHandler =
                     [this, state, slot, finish, ownedRequest, index, attempt, weakOperation,
                      localWorkObserver, retainOriginalWire, signatureRejected,
-                     hybridKeyBootstrap, inBandRecovery]
+                     hybridKeyBootstrap, inBandRecovery,
+                     enableTailProbe, batchSize, interestLifetimeMs, scheduleTailProbe]
                     (const ndn::Interest& interest, const ndn::Data& data) {
                         const auto& dataName = ownedRequest->dataNames[index];
                         const auto& requestId = ownedRequest->requestId;
@@ -17526,6 +17951,9 @@ namespace ndn_service_framework
                                        dataName.toUri());
                             return;
                         }
+                        bool updateTailProbe = false;
+                        bool cancelTailProbe = false;
+                        std::int64_t tailIdleMs = 0;
                         {
                             std::lock_guard<std::mutex> lock(state->mutex);
                             if (state->completed.load() || slot->completed.load() || slot->receivedAt)
@@ -17538,6 +17966,34 @@ namespace ndn_service_framework
                                 slot->pendingAttempt = 0;
                             }
                             slot->congestionMark = data.getCongestionMark();
+                            if (enableTailProbe) {
+                                ++state->arrivedSlots;
+                                if (state->arrivedSlots > 1) {
+                                    const auto gapMs = std::chrono::duration_cast<
+                                        std::chrono::milliseconds>(
+                                            receivedAt - state->lastArrivalAt).count();
+                                    if (gapMs > state->maxInterArrivalMs) {
+                                        state->maxInterArrivalMs = gapMs;
+                                    }
+                                }
+                                state->lastArrivalAt = receivedAt;
+                                state->tailProbeRounds = 0;
+                                if (state->arrivedSlots < batchSize && !state->completed.load()) {
+                                    tailIdleMs = std::clamp<std::int64_t>(
+                                        std::max<std::int64_t>(25, 3 * state->maxInterArrivalMs),
+                                        25, std::min<std::int64_t>(interestLifetimeMs, 100));
+                                    updateTailProbe = true;
+                                }
+                                else {
+                                    cancelTailProbe = true;
+                                }
+                            }
+                        }
+                        if (updateTailProbe) {
+                            (*scheduleTailProbe)(tailIdleMs);
+                        }
+                        else if (cancelTailProbe) {
+                            state->tailProbeEvent.cancel();
                         }
                         state->wireBytes.fetch_add(data.wireEncode().size(),
                                                    std::memory_order_relaxed);
@@ -18031,7 +18487,8 @@ namespace ndn_service_framework
                         slot->attemptEvent.cancel();
                     }
                     if (awaitsPublication &&
-                        issuedLifetimeMs > readinessIntervalMs && (!state->strict || attempt < 6)) {
+                        issuedLifetimeMs > readinessIntervalMs &&
+                        (!state->strict || !recoverMissing || attempt < 6)) {
                         // Renew a long-lived readiness Interest before it expires.
                         // Back off bulk probes while the same names remain pending.
                         // After publication, the replacement uses the published RTO.
@@ -18312,11 +18769,13 @@ namespace ndn_service_framework
                                       5000)));
         const double fetchInitCwnd = static_cast<double>(
             std::max(1, intEnvOrDefault("NDNSF_COLLAB_LARGE_FETCH_INIT_CWND", 8)));
+        const int defaultWindow = allowDigestSha256Segments && metrics && metrics->deliveryWindow
+            ? static_cast<int>(metrics->deliveryWindow) : 64;
         const size_t exactSegmentWindow = static_cast<size_t>(
-            std::max(1, intEnvOrDefault("NDNSF_COLLAB_LARGE_EXACT_SEGMENT_WINDOW", 64)));
+            std::max(1, intEnvOrDefault("NDNSF_COLLAB_LARGE_EXACT_SEGMENT_WINDOW", defaultWindow)));
         const bool fetchTimingEnabled = isTruthyEnv("NDNSF_COLLAB_LARGE_FETCH_TIMING");
-        const bool telemetryExportEnabled =
-            isTruthyEnv("NDNSF_NETWORK_TELEMETRY_EXPORT");
+        const bool telemetryExportEnabled = isTruthyEnv("NDNSF_NETWORK_TELEMETRY_EXPORT") ||
+            (allowDigestSha256Segments && isTruthyEnv("NDNSF_PHASE_TIMING"));
         const bool exactSegmentFetch = allowDigestSha256Segments ||
             (expectedSegments > 0 &&
              boolEnvOrDefault("NDNSF_COLLAB_LARGE_EXACT_SEGMENT_FETCH", true));
@@ -18705,7 +19164,12 @@ namespace ndn_service_framework
                             finishIfComplete();
                             (*issueMoreSegments)();
                         };
-                    state->pending.emplace(i, m_face.expressInterest(
+                    // Keep remote Repo segments off the Face that handles incoming requests.
+                    const auto& faces = m_registrationControl->readFaces;
+                    const bool splitReads = allowDigestSha256Segments && !forwardingHint.empty() &&
+                        forwardingHint != identity && expectedProducer != identity && faces.front();
+                    auto& readFace = splitReads ? *faces[i % faces.size()] : m_face;
+                    state->pending.emplace(i, readFace.expressInterest(
                         interest,
                         [dataValidator, state, fetchStats, failOnce, processValidated, i,
                          issueMoreSegments, fetchTimingEnabled, fetchStart, requestId,
@@ -19193,8 +19657,16 @@ namespace ndn_service_framework
         const double elapsedMs = elapsedMsSince(fetchStart, fetchComplete);
         const double firstSegmentMs = fetchStats->receivedSegments == 0 ? 0.0 :
             elapsedMsSince(fetchStart, fetchStats->firstSegmentReceived);
+        if (metrics && allowDigestSha256Segments) {
+            metrics->firstSegmentMs = firstSegmentMs;
+            metrics->deliveryMs = elapsedMs;
+            metrics->deliveryWindow = exactSegmentWindow;
+        }
         ndn::Name producerProvider;
-        if (auto parsed = parseCollaborationDataName(dataName)) {
+        if (allowDigestSha256Segments) {
+            producerProvider = expectedProducer;
+        }
+        else if (auto parsed = parseCollaborationDataName(dataName)) {
             producerProvider = parsed->producerName;
         }
         m_networkTelemetry.updateLargeDataFetch(
@@ -19222,6 +19694,8 @@ namespace ndn_service_framework
                          << toString(NetworkTelemetrySampleKind::LargeDataFetch)
                          << " consumerProvider=" << identity.toUri()
                          << " producerProvider=" << producerProvider.toUri()
+                         << " forwardingHint=" << forwardingHint.toUri()
+                         << " window=" << exactSegmentWindow
                          << " keyScope=" << keyScope
                          << " dataName=" << dataName.toUri()
                          << " elapsed_ms=" << elapsedMs
@@ -20753,6 +21227,16 @@ namespace ndn_service_framework
             m_recentProviderRequestTokenHashes.erase(tokenHashIt->second);
             m_pendingRequestTokenHashes.erase(tokenHashIt);
         }
+        if (m_exclusiveAck.release(pendingKey) && m_selectedProviderTokenHashes.count(pendingKey)) {
+          // A rank that does not send the final response completes here. Its
+          // consumed Selection must remain fenced until the original deadline.
+          preserveReplayTombstone = true;
+          const auto parsed = parseRequestNameV3(pendingKey, pendingKey.getPrefix(-4));
+          if (parsed) {
+            logScopedInputStage("EXCLUSIVE_ACK_DONE", parsed->requesterName, identity,
+                                parsed->serviceName, parsed->requestId, 1);
+          }
+        }
         pendingRequests.erase(pendingKey);
         // spec182: the registration-generation binding shares the pending
         // request's lifetime exactly; release it together.
@@ -20836,6 +21320,7 @@ namespace ndn_service_framework
             m_recentProviderRequestTokenHashes.erase(tokenHashIt->second);
             m_pendingRequestTokenHashes.erase(tokenHashIt);
         }
+        m_exclusiveAck.release(pendingKey);
         pendingRequests.erase(pendingKey);
         // spec182: expire the registration-generation binding with the
         // pending request it mirrors.
@@ -21991,6 +22476,7 @@ void ServiceProvider::finishDecodedRequestOnEventLoop(
                  << requesterIdentity.toUri()
                  << " for " << serviceName.toUri());
     const ndn::Name pendingKey = makeRequestNameV2(requesterIdentity, serviceName, requestId);
+    bool unavailable = false;
     const std::string requestTokenHash =
         m_useTokens ? replayTokenHash("REQUEST", requesterIdentity,
                                       serviceName, requestMessage.getUserToken()) : "";
@@ -22019,6 +22505,13 @@ void ServiceProvider::finishDecodedRequestOnEventLoop(
                       << std::endl;
             return;
         }
+        if (requestMessage.usesExclusiveAck() &&
+            (m_selectedOutstandingRequests.load(std::memory_order_relaxed) != 0 ||
+             !m_exclusiveAck.acquire(pendingKey))) {
+          // Record the replay guard even for a busy Provider. Re-delivery must
+          // not turn a missed request into a new offer when execution completes.
+          unavailable = true;
+        }
         m_recentProviderRequests.insert(pendingKey);
         if (!requestTokenHash.empty()) {
             m_recentProviderRequestTokenHashes.insert(requestTokenHash);
@@ -22026,6 +22519,11 @@ void ServiceProvider::finishDecodedRequestOnEventLoop(
         }
     }
     schedulePendingRequestCleanup(pendingKey);
+    if (unavailable) {
+        logScopedInputStage("EXCLUSIVE_ACK_BUSY", requesterIdentity, identity,
+                            serviceName, requestId, 1);
+        return;
+    }
 
     if (requestMessage.getRequestMode() == tlv::TargetedRequest) {
         if (requestMessage.isInvocationV3()) {
@@ -25303,6 +25801,9 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                 if (pending == pendingRequests.end() || state == m_pendingRegistrationStates.end() ||
                     pending->second->getUserToken() != userToken || pendingProviderTokens.count(key))
                     return;
+                if (pending->second->usesExclusiveAck()) {
+                  publication->workLimit = m_exclusiveAck.deadline();
+                }
                 publication->ackOwner = pending->second;
                 publication->registration = state->second;
                 publication->version = pending->second->getControllerVersion();
@@ -27481,6 +27982,37 @@ void ServiceProvider::processNDNSDServiceInfoCallback(const ndnsd::discovery::De
                       message.getAttempt() != 1 || selectedRequest.getTargetProvider() != identity))) {
                     m_selectionDecryptsInFlight.erase(key);
                     return;
+                }
+                if (selectedRequest.usesExclusiveAck()) {
+                  if (message.getAttempt() != 1 ||
+                      !m_exclusiveAck.decide(key, std::chrono::steady_clock::now(),
+                                             !message.isNotSelected())) {
+                    m_selectionDecryptsInFlight.erase(key);
+                    return;
+                  }
+                  logScopedInputStage(message.isNotSelected() ? "EXCLUSIVE_ACK_NOT_SELECTED" :
+                                      "EXCLUSIVE_ACK_SELECTED", requesterName, providerName,
+                                      serviceName, msgId, 1);
+                  if (message.isNotSelected()) {
+                    updateSelectionExecutionStatus(selectionDigest, SelectionExecutionState::Cancelled,
+                                                   providerName, serviceName, msgId, "NOT_SELECTED");
+                    m_scheduler.schedule(ndn::time::seconds(5), [this, selectionDigest] {
+                      std::lock_guard lock(m_selectionExecutionStatusMutex);
+                      m_selectionExecutionStatuses.erase(selectionDigest);
+                    });
+                    // Preserve the Request replay guard until its original expiry.
+                    ++m_tokenConsumeCount;
+                    pendingRequests.erase(it);
+                    pendingProviderTokens.erase(key);
+                    pendingReservationLeases.erase(key);
+                    m_pendingRegistrationStates.erase(key);
+                    m_selectionDecryptsInFlight.erase(key);
+                    return;
+                  }
+                }
+                else if (message.isNotSelected()) {
+                  m_selectionDecryptsInFlight.erase(key);
+                  return;
                 }
                 selectedRequest.m_executionAttempt = message.getAttempt();
             }

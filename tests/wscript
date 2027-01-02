@@ -1140,6 +1140,9 @@ def build(bld):
             'NDNSF-DistributedInference/cpp/ndnsf-di/native-kv-restore-repo.cpp',
         ]),
     ]
+    # Folder and Strata registration also run without the optional GGML kernels.
+    gguf_stage_runner = bld.path.parent.find_node(
+        'NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage-runner.cpp')
     di_integration_sources = bld.path.parent.ant_glob(
         'NDNSF-DistributedInference/cpp/ndnsf-di/*.cpp',
         excl=di_integration_excludes) + \
@@ -1151,7 +1154,7 @@ def build(bld):
             'NDNSF-DistributedInference/cpp/adapters/qwen/*.cpp') + \
         bld.path.parent.ant_glob(
             'NDNSF-DistributedInference/cpp/adapters/deepseek/*.cpp',
-            excl='**/gguf-cpu-*.cpp') + \
+            excl='**/gguf-cpu-*.cpp') + [gguf_stage_runner] + \
         bld.path.parent.ant_glob(
             'NDNSF-DistributedInference/cpp/adapters/llama/*.cpp') + \
         bld.path.parent.ant_glob(
@@ -2227,6 +2230,8 @@ def build(bld):
     bld.program(target='../async-ack-lifecycle',
                 name='async-ack-lifecycle',
                 source=[bld.path.find_node('main.cpp'),
+                        bld.path.find_node('unit-tests/invocation-wire.t.cpp'),
+                        bld.path.find_node('unit-tests/generic-dynamic-api-selection.t.cpp'),
                         bld.path.find_node('unit-tests/di-native-provider-host.t.cpp')],
                 includes=['..', '../ndn-service-framework',
                           '../NDNSF-DistributedInference/cpp/adapters/onnx'],
@@ -2431,7 +2436,8 @@ def build(bld):
                             # the last aggregate build.
                             'NDNSF-DistributedInference/cpp/adapters/wan/*.cpp',
                         ], excl='**/gguf-cpu-*.cpp') +
-                        [bld.path.parent.find_node('examples/DI_NetworkProbeCalibration.cpp'),
+                        [gguf_stage_runner,
+                         bld.path.parent.find_node('examples/DI_NetworkProbeCalibration.cpp'),
                          # The ONNX reference oracle is a library (no `main`), and one unit case
                          # calls its validator directly. Two other targets already compile it.
                          bld.path.parent.find_node('examples/spec220-onnx-reference-oracle.cpp')]),
@@ -2801,6 +2807,34 @@ def build(bld):
                     framework_use + ' ONNXRUNTIME',
                 defines=['HAVE_TESTS'], cxxflags=['-fPIC', '-O0', '-g0'],
                 linkflags=['-Wl,--no-relax'], rpath=[bld.bldnode.abspath()], install_path=None)
+
+    # Spec 295 adaptive whole-model splitter: catalog-owned materialization of
+    # dynamic joint layouts (PP/TP/Hybrid) against a real four-layer Qwen source.
+    bld.program(target='../adaptive-split', name='adaptive-split',
+                source=[bld.path.find_node('main.cpp'),
+                        bld.path.find_node('unit-tests/adaptive-split.t.cpp'),
+                        bld.path.find_node('unit-tests/provider-compute-benchmark.t.cpp'),
+                        bld.path.find_node('../examples/provider-compute-benchmark.cpp')],
+                includes=framework_includes,
+                use=di_integration_use + 'ndnsf-distributed-inference ndn-service-framework ' +
+                    framework_use + ' ONNXRUNTIME',
+                defines=['HAVE_TESTS',
+                         'NDNSF_TEST_SOURCE_DIR="%s"' % bld.srcnode.abspath()],
+                cxxflags=['-fPIC', '-O0', '-g0'],
+                linkflags=['-Wl,--no-relax'], rpath=[bld.bldnode.abspath()], install_path=None)
+
+    # Spec 295 Tier A offline full-chain runner: evaluates all strategies across
+    # Experiments/fixtures/spec295-dataset/tier-a-2000.jsonl against the real
+    # coordinator, calibration parser, and cold-capacity lease helpers.
+    study_flags = ['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] \
+        if bld.env.sanitize_di else []
+    bld.program(target='../spec295-tier-a-runner', name='spec295-tier-a-runner',
+                source=[bld.path.find_node('standalone/spec295-tier-a-runner.cpp')],
+                includes=framework_includes,
+                use='ndnsf-distributed-inference ndn-service-framework ' + framework_use,
+                defines=['HAVE_TESTS'], cxxflags=['-fPIC', '-O0' if study_flags else '-O2', '-g0'] + study_flags,
+                linkflags=['-Wl,--no-relax'] + study_flags,
+                rpath=[bld.bldnode.abspath()], install_path=None)
 
     # Declare resources after native targets: Waf counts install generators in the
     # per-directory index, which must not move native object paths when a fixture is added.

@@ -81,9 +81,13 @@ BOOST_AUTO_TEST_CASE(ManagedRecordRetainsExactNativeAndLaunchBindings)
   test::ScopedEnvironmentValue boot("NDNSF_DEPLOYMENT_BOOT_ID", "launch-123");
   test::ScopedEnvironmentValue digest("NDNSF_DEPLOYMENT_CONFIG_SHA256", sha.c_str());
   ReadinessOutput output;
+  const std::string fragment = "partial log";
+  BOOST_REQUIRE_EQUAL(::write(STDOUT_FILENO, fragment.data(), fragment.size()),
+                      static_cast<ssize_t>(fragment.size()));
   ndnsf::di::detail::emitDeploymentReadiness("/provider", "native-boot");
   const auto bytes = output.read();
-  const auto record = ndnsf::di::NativeJson::parse(bytes);
+  BOOST_REQUIRE_EQUAL(bytes.substr(0, fragment.size() + 2), fragment + "\n{");
+  const auto record = ndnsf::di::NativeJson::parse(bytes.substr(fragment.size() + 1));
   BOOST_CHECK_EQUAL(record.at("event").get<std::string>(), "NDNSF_DEPLOYMENT_READY");
   BOOST_CHECK_EQUAL(record.at("actor_id").get<std::string>(), "provider-1");
   BOOST_CHECK_EQUAL(record.at("boot_id").get<std::string>(), "launch-123");
@@ -91,7 +95,7 @@ BOOST_AUTO_TEST_CASE(ManagedRecordRetainsExactNativeAndLaunchBindings)
   BOOST_CHECK_EQUAL(record.at("identity").get<std::string>(), "/provider");
   BOOST_CHECK_EQUAL(record.at("native_boot_id").get<std::string>(), "native-boot");
   BOOST_CHECK_EQUAL(record.at("pid").get<int>(), ::getpid());
-  BOOST_CHECK_EQUAL(std::count(bytes.begin(), bytes.end(), '\n'), 1);
+  BOOST_CHECK_EQUAL(std::count(bytes.begin(), bytes.end(), '\n'), 2);
 }
 
 BOOST_AUTO_TEST_CASE(PartialAndInvalidBindingsEmitNoReadyRecord)
@@ -128,7 +132,7 @@ BOOST_AUTO_TEST_CASE(WithdrawalRetainsLaunchAndNativeBindingsAndRequiresOperatio
   BOOST_CHECK_EQUAL(record.at("native_boot_id").get<std::string>(), "native-boot");
   BOOST_CHECK_EQUAL(record.at("withdrawal_id").get<std::string>(), "withdraw-123");
   BOOST_CHECK_EQUAL(record.at("pid").get<int>(), ::getpid());
-  BOOST_CHECK_EQUAL(std::count(bytes.begin(), bytes.end(), '\n'), 1);
+  BOOST_CHECK_EQUAL(std::count(bytes.begin(), bytes.end(), '\n'), 2);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

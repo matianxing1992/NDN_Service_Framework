@@ -63,10 +63,41 @@ inline constexpr const char* NETWORK_PROBE_WARMED_PROFILE_DIGEST =
 inline constexpr const char* NETWORK_PROBE_TRAIN_PROFILE_DIGEST =
   NETWORK_PROBE_WARMED_PROFILE_DIGEST;
 
+inline constexpr const char* NETWORK_PROBE_SHORT_PROFILE =
+  "ndnsf-network-probe-short-train-v1;segments=4;payload=2048;arrival-window=0..2;"
+  "report=3;source-pending-ms=500;collector-ms=1000;arrival-capture=before-validation;"
+  "validation=after-train;gap-min-ms=0.01;gap-ratio-max=2;source-ratio-max=0.2;"
+  "content-max=5632;interest-wire-max=2048;data-wire-max=6144";
+inline constexpr const char* NETWORK_PROBE_SHORT_PROFILE_DIGEST =
+  "sha256:8c9dff5b0a80233b08fbf316f41424a7a237833559a935f2baeba97f253aadf5";
+
+enum class NetworkProbeTrain { WARMED, SHORT };
+
+struct NetworkProbeShape
+{
+  std::size_t segments;
+  std::size_t payloadBytes;
+  const char* digest;
+};
+
+constexpr NetworkProbeShape
+networkProbeShape(NetworkProbeTrain train)
+{
+  return train == NetworkProbeTrain::SHORT ?
+    NetworkProbeShape{4, NETWORK_PROBE_PAYLOAD_BYTES, NETWORK_PROBE_SHORT_PROFILE_DIGEST} :
+    NetworkProbeShape{NETWORK_PROBE_WARMED_SEGMENTS, NETWORK_PROBE_WARMED_PAYLOAD_BYTES,
+                      NETWORK_PROBE_WARMED_PROFILE_DIGEST};
+}
+
 using NetworkProbePacketTimes = std::array<double, NETWORK_PROBE_WARMED_SEGMENTS>;
 using NetworkProbeArrivalGaps = std::array<double, NETWORK_PROBE_WARMED_SEGMENTS - 1>;
 using NetworkProbeSourceGaps = std::array<double, NETWORK_PROBE_WARMED_SEGMENTS - 2>;
 using NetworkProbeWireSizes = std::array<std::size_t, NETWORK_PROBE_WARMED_SEGMENTS>;
+
+/** Use only the active prefix of the bounded capture arrays for the authorized profile. */
+NetworkProbeRateEstimate estimateActiveNetworkProbeRate(
+  NetworkProbeTrain train, const NetworkProbeArrivalGaps& arrivalGapsMs,
+  const NetworkProbeSourceGaps& sourceSendGapsMs, bool sourceTimingValidated);
 
 /** Estimate a complete authenticated warmed train's payload goodput.
  * Data 0..1 are warmup; they do not prove burst exhaustion or steady state.

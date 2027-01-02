@@ -4,6 +4,7 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeProviderOfferV4.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanning.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeTensorTransportDeclaration.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/model-object-keys.hpp"
 #include "ndn-service-framework/ServiceUser.hpp"
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -434,6 +435,16 @@ NativeAdmittedOfferV4 NativeOfferAdmission::verifyV4Impl(
   if (decodeCache) decoded = decodeCache->decode(wire);
   else fresh = decodeNativeProviderOfferV4(wire);
   const auto& offer = decoded ? *decoded : *fresh;
+  require(context.computeBenchmarkRequested || !offer.values.contains("compute_benchmark_v1"),
+          "DI_UNREQUESTED_COMPUTE_BENCHMARK");
+  if (offer.values.contains("repo_probe_v1")) {
+    const auto repo = offer.values.at("repo_probe_v1")[0].at("dst_peer").get<std::string>();
+    require(context.storedAcquisition && !context.storedAcquisition->repoProvider.empty() &&
+            ndn::Name(context.storedAcquisition->repoProvider) == ndn::Name(repo) &&
+            std::none_of(context.candidateProviders.begin(), context.candidateProviders.end(),
+                         [&](const auto& peer) { return ndn::Name(peer) == ndn::Name(repo); }),
+            "DI_UNREQUESTED_REPO_PROBE");
+  }
   if (offerReference) {
     require(offer.bootEpoch == offerReference->bootEpoch,
             "DI_NATIVE_V4_OFFER_REFERENCE_BOOT_MISMATCH");

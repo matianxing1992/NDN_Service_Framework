@@ -1,0 +1,55 @@
+{
+  "schema": "ndnsf-di-cpu-calibration-v2",
+  "unit": "ms",
+  "source_digest": "sha256:8eb17a80e52cbf79110c881ecf0fcaa5df36304792666e0a50381333f28a6ad5",
+  "precision": "float32",
+  "quantization": "weight_only_int4",
+  "backend": "onnxruntime-cpu",
+  "cpu": "Intel(R) Xeon(R) W-2295 CPU @ 3.00GHz",
+  "max_input_tokens": 256,
+  "max_context_tokens": 1024,
+  "result_ms": 1.0,
+  "total_layers": 28,
+  "rows": [
+    {
+      "degree": 1,
+      "threads": 1,
+      "samples": 60,
+      "cold_ms": 19742.636,
+      "assembled_ms": 3052.848,
+      "warm_ms": 1.7355,
+      "prefill_ms_per_layer": 46.922413,
+      "decode_ms_per_layer": 4.316482
+    },
+    {
+      "degree": 1,
+      "threads": 2,
+      "samples": 60,
+      "cold_ms": 19756.426,
+      "assembled_ms": 2999.467,
+      "warm_ms": 1.769,
+      "prefill_ms_per_layer": 24.657523,
+      "decode_ms_per_layer": 2.450872
+    },
+    {
+      "degree": 1,
+      "threads": 4,
+      "samples": 60,
+      "cold_ms": 19838.356,
+      "assembled_ms": 3024.129,
+      "warm_ms": 1.8135,
+      "prefill_ms_per_layer": 13.263519,
+      "decode_ms_per_layer": 1.504383
+    },
+    {
+      "degree": 1,
+      "threads": 8,
+      "samples": 60,
+      "cold_ms": 19648.216,
+      "assembled_ms": 2989.197,
+      "warm_ms": 1.7955,
+      "prefill_ms_per_layer": 9.780674,
+      "decode_ms_per_layer": 1.115604
+    }
+  ]
+}

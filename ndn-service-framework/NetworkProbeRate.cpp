@@ -5,11 +5,11 @@
 
 namespace ndn_service_framework {
 
-NetworkProbeRateEstimate
-estimateNetworkProbeTrainRate(const std::array<double, 3>& arrivalGapsMs,
-                             const std::array<double, 2>& sourceSendGapsMs,
-                             std::size_t payloadBytesPerSegment,
-                             bool sourceTimingValidated)
+static NetworkProbeRateEstimate
+estimateFourPacketRate(const std::array<double, 3>& arrivalGapsMs,
+                       const std::array<double, 2>& sourceSendGapsMs,
+                       std::size_t payloadBytesPerSegment,
+                       bool sourceTimingValidated, double minimumGapMs)
 {
   const auto unknown = [] (const char* reason) {
     return NetworkProbeRateEstimate{NetworkProbeRateStatus::Unknown, 0.0, reason};
@@ -28,7 +28,7 @@ estimateNetworkProbeTrainRate(const std::array<double, 3>& arrivalGapsMs,
   }
   const auto shortest = std::min(arrivalGapsMs[0], arrivalGapsMs[1]);
   const auto longest = std::max(arrivalGapsMs[0], arrivalGapsMs[1]);
-  if (shortest < 0.2)
+  if (shortest < minimumGapMs)
     return unknown("CLOCK_RESOLUTION");
   if (longest > shortest * 2.0)
     return unknown("ARRIVAL_DISPERSION_UNSTABLE");
@@ -44,6 +44,28 @@ estimateNetworkProbeTrainRate(const std::array<double, 3>& arrivalGapsMs,
   if (!std::isfinite(rate) || rate <= 0.0)
     return unknown("INVALID_RATE");
   return {NetworkProbeRateStatus::MeasuredGoodput, rate, "MEASURED_PACKET_TRAIN"};
+}
+
+NetworkProbeRateEstimate
+estimateNetworkProbeTrainRate(const std::array<double, 3>& arrivalGapsMs,
+                              const std::array<double, 2>& sourceSendGapsMs,
+                              std::size_t payloadBytesPerSegment,
+                              bool sourceTimingValidated)
+{
+  return estimateFourPacketRate(arrivalGapsMs, sourceSendGapsMs, payloadBytesPerSegment,
+                                sourceTimingValidated, 0.2);
+}
+
+NetworkProbeRateEstimate
+estimateActiveNetworkProbeRate(NetworkProbeTrain train, const NetworkProbeArrivalGaps& arrivals,
+                               const NetworkProbeSourceGaps& sends, bool validated)
+{
+  if (train == NetworkProbeTrain::SHORT) {
+    return estimateFourPacketRate({arrivals[0], arrivals[1], arrivals[2]}, {sends[0], sends[1]},
+                                  NETWORK_PROBE_PAYLOAD_BYTES, validated, 0.01);
+  }
+  return estimateWarmedNetworkProbeTrainRate(arrivals, sends, NETWORK_PROBE_WARMED_PAYLOAD_BYTES,
+                                            validated);
 }
 
 double

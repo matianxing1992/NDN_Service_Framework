@@ -5,12 +5,12 @@
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-expert-supply.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/deepseek-v41-gguf-logits-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-strata-session.hpp"
+#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage-runner.hpp"
 #ifdef NDNSF_TEST_GGUF_CPU_EXPERT
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-expert.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-indexer.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-kv-compressor.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-layer.hpp"
-#include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage-runner.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-stage.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/deepseek/gguf-cpu-swa.hpp"
 #include "examples/onnx-kv-state-probe.hpp"
@@ -126,6 +126,23 @@ errorCode(const std::filesystem::path& path)
 }
 
 BOOST_AUTO_TEST_SUITE(Spec273DeepSeekGguf)
+
+BOOST_AUTO_TEST_CASE(FolderBackendsDoNotRequireInProcessGgml)
+{
+  RegistryNativeModelRunnerFactory factory;
+  registerMaintainedNativeProviderBackends(factory, nullptr);
+  factory.freeze();
+  BOOST_CHECK(factory.hasBackend(GGUF_STRATA_CUDA_BACKEND));
+  BOOST_CHECK(factory.hasBackend(GGUF_FOLDER_CPU_BACKEND));
+  BOOST_CHECK(factory.hasBackend(GGUF_FOLDER_CUDA_BACKEND));
+#ifdef NDNSF_TEST_GGUF_CPU_EXPERT
+  BOOST_CHECK(factory.hasBackend(GGUF_CPU_STAGE_BACKEND));
+  BOOST_CHECK(factory.hasBackend(GGUF_CUDA_STAGE_BACKEND));
+#else
+  BOOST_CHECK(!factory.hasBackend(GGUF_CPU_STAGE_BACKEND));
+  BOOST_CHECK(!factory.hasBackend(GGUF_CUDA_STAGE_BACKEND));
+#endif
+}
 
 BOOST_AUTO_TEST_CASE(PreparedGgufFolderPreservesSplitNamesAndRejectsChangedPayload)
 {
@@ -636,6 +653,52 @@ BOOST_AUTO_TEST_CASE(PreparedGgufFolderPreservesSplitNamesAndRejectsChangedPaylo
   BOOST_CHECK_EQUAL(*frontOutputWidth, std::int64_t{14});
   BOOST_CHECK_EQUAL(*backInputWidth, std::int64_t{14});
   BOOST_CHECK_EQUAL(*backLogitsWidth, std::int64_t{4});
+
+  // A role-free Provider sees only its cache root until Selection chooses a range.
+  const NativeStrataCache cache(entry.parent_path());
+  const std::string engine = "toy engine";
+  const NativeJson profile{{"schema", GGUF_STRATA_SCHEMA}, {"sourceDigest", pin},
+    {"arguments", {"{root}/engine", "--max-context", "16", "--ple-gguf", "{ple}"}},
+    {"files", {{{"path", "engine"}, {"bytes", engine.size()},
+                {"digest", nativePlanningDigest(engine)}}}}};
+  const auto profileWire = nativeCanonicalJson(profile);
+  const auto profileId = nativePlanningDigest(profileWire);
+  const auto runtime = cache.root / "profiles" / profileId.substr(7);
+  std::filesystem::create_directories(runtime);
+  std::ofstream(runtime / "profile.json") << profileWire;
+  std::ofstream(runtime / "engine") << engine;
+  for (const auto& stage : strataRoles) {
+    auto selected = projection;
+    selected.assembly = stage;
+    selected.assembly.deviceSet = {"cuda:0"};
+    selected.assembly.artifactProfileDigest = profileId;
+    auto& generation = selected.generationContract;
+    generation.maxGeneratedTokens = 2;
+    generation.samplingMode = "Greedy";
+    generation.samplingTemperature = 0;
+    generation.samplingRepetitionPenalty = 1;
+    generation.eosTokenIds = {opened.eosTokenId};
+    const auto bound = cache.resolve(selected.assembly);
+    BOOST_CHECK_EQUAL(bound.shardDirectory, entry);
+    const auto prepared = prepareMaintainedNativeRole(
+      selected, onnx, {{stage.selectedRole, bound}});
+    BOOST_REQUIRE(prepared.ggufPipelineMaterials);
+    const auto& material = *prepared.ggufPipelineMaterials;
+    BOOST_REQUIRE(material.strata);
+    BOOST_CHECK(material.residentSlot == cache.residentSlot);
+    BOOST_CHECK_EQUAL(material.strata->contextTokens, 16);
+    const auto& args = material.strata->arguments;
+    BOOST_CHECK_EQUAL(requireStrataOption(args, "--ple-gguf"), (entry / first).string());
+    BOOST_CHECK_EQUAL(requireStrataOption(args, "--ndnsf-stage-begin"),
+                      std::to_string(stage.layerBegin));
+    BOOST_CHECK_EQUAL(requireStrataOption(args, "--ndnsf-stage-end"),
+                      std::to_string(stage.layerEnd));
+    selected.assembly.artifactProfileDigest = "sha256:../outside";
+    BOOST_CHECK_THROW(cache.resolve(selected.assembly), std::invalid_argument);
+    selected.assembly = stage;
+    selected.assembly.modelManifestDigest = nativePlanningDigest("other source");
+    BOOST_CHECK_THROW(cache.resolve(selected.assembly), std::invalid_argument);
+  }
 
   auto brokenSplit = splitCatalog;
   brokenSplit["splitter"]["cuts"] = {std::uint64_t{2}};
@@ -1528,6 +1591,19 @@ BOOST_AUTO_TEST_CASE(RequestCatalogSealsGgufStagesUsingOnlyThePinnedMetadataShar
                                     std::string_view::npos; });
   };
   // The valid request reaches the next gate. This fixture has no grant client.
+  plan(generation, {0, 15}, "native request runtime/ACK binding is incomplete");
+  // A warm request advertises last turn's layout only for residency queries.
+  // Its generation facts must still come from the original sealed catalog.
+  auto previous = prepared;
+  previous.candidate.candidateDigest = nativePlanningDigest("previous-cut");
+  runtime.includePreviousLayout(previous);
+  BOOST_REQUIRE_EQUAL(runtime.residencyCandidates().candidates.size(), 2u);
+  BOOST_CHECK_EQUAL(runtime.residencyCandidates().candidates.back().candidate.candidateDigest,
+                    previous.candidate.candidateDigest);
+  BOOST_CHECK(!runtime.residencyCandidates().validatedTemplate(*ownedModel,
+                                                               catalog.cooperativeSplitter.get()));
+  BOOST_REQUIRE(runtime.planningCache == catalog.planningCache);
+  BOOST_CHECK_EQUAL(runtime.planningCache->candidates.size(), 1u);
   plan(generation, {0, 15}, "native request runtime/ACK binding is incomplete");
   auto altered = generation;
   altered.stateInputNames = stateInputs;
@@ -4586,6 +4662,44 @@ while True:
     std::filesystem::perms::owner_read | std::filesystem::perms::owner_write,
     std::filesystem::perm_options::add);
   return runner;
+}
+
+BOOST_AUTO_TEST_CASE(StrataChildKeepsOnlyDriverAllocationAndDeploymentBindings)
+{
+  const auto environment = strataChildEnvironment();
+  const auto contains = [&] (const std::string& field) {
+    return std::find(environment.begin(), environment.end(), field) != environment.end();
+  };
+  BOOST_CHECK(contains("STRATA_NO_ARENA_THP=1"));
+  BOOST_CHECK(contains("STRATA_PREFILL_CPU_SHARE=0"));
+  std::size_t expected = 2;
+  for (const auto* name : {"LD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER",
+                           "CUDA_MPS_PIPE_DIRECTORY", "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE",
+                           "CUDA_MPS_PINNED_DEVICE_MEM_LIMIT", "NDNSF_DEPLOYMENT_ACTOR_ID",
+                           "NDNSF_DEPLOYMENT_BOOT_ID", "NDNSF_DEPLOYMENT_CONFIG_SHA256"}) {
+    if (const auto* value = std::getenv(name)) {
+      BOOST_CHECK(contains(std::string(name) + "=" + value));
+      ++expected;
+    }
+  }
+  BOOST_CHECK_EQUAL(environment.size(), expected);
+}
+
+BOOST_AUTO_TEST_CASE(StrataStageDistinguishesEarlyExitFromTimeout)
+{
+  GgufStrataStageProtocol protocol;
+  protocol.contextTokens = 4;
+  protocol.timeoutMs = 2000;
+  protocol.layers = {0, 1};
+  protocol.totalLayers = 2;
+  protocol.vocabularySize = 7;
+  protocol.prefillWidth = 3;
+  protocol.verifyWidth = 2;
+  protocol.maxPrefillChunk = 2;
+  BOOST_CHECK_EXCEPTION(GgufServeBackend({"/bin/false"}, protocol),
+                        std::runtime_error, [] (const auto& error) {
+    return std::string_view(error.what()) == "GGUF_STRATA_STAGE_EOF";
+  });
 }
 
 BOOST_AUTO_TEST_CASE(StrataStageProtocolCarriesPrefillStepResetAndBoundaries)

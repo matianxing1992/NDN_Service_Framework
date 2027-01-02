@@ -7,6 +7,36 @@ namespace ndn_service_framework::test {
 
 BOOST_AUTO_TEST_SUITE(Spec197NetworkProbeRate)
 
+BOOST_AUTO_TEST_CASE(ShortProfileUsesOnlyFirstTwoIntervalsAndRejectsUnreliableSamples)
+{
+  constexpr auto train = NetworkProbeTrain::SHORT;
+  const auto shape = networkProbeShape(train);
+  BOOST_REQUIRE_EQUAL(shape.segments, 4U);
+  BOOST_REQUIRE_EQUAL(shape.payloadBytes, 2048U);
+  NetworkProbeArrivalGaps arrivals{};
+  NetworkProbeSourceGaps sends{};
+  for (const double rate : {10., 50., 100., 400., 500., 1000.}) {
+    arrivals[0] = arrivals[1] = 16.384 / rate;
+    arrivals[2] = 19.;
+    sends[0] = sends[1] = .001;
+    const auto estimate = estimateActiveNetworkProbeRate(train, arrivals, sends, true);
+    BOOST_REQUIRE(estimate.status == NetworkProbeRateStatus::MeasuredGoodput);
+    BOOST_CHECK_CLOSE(estimate.goodputMbps, rate, 1e-6);
+  }
+  const auto reason = [&] (bool validated = true) {
+    return estimateActiveNetworkProbeRate(train, arrivals, sends, validated).reason;
+  };
+  BOOST_CHECK_EQUAL(reason(false), "SOURCE_TIMING_UNVERIFIED");
+  sends[0] = .01;
+  BOOST_CHECK_EQUAL(reason(), "SOURCE_LIMITED");
+  arrivals[0] = .009;
+  BOOST_CHECK_EQUAL(reason(), "CLOCK_RESOLUTION");
+  arrivals[0] = .04;
+  BOOST_CHECK_EQUAL(reason(), "ARRIVAL_DISPERSION_UNSTABLE");
+  arrivals[2] = -1.;
+  BOOST_CHECK_EQUAL(reason(), "INVALID_ARRIVAL_GAP");
+}
+
 BOOST_AUTO_TEST_CASE(TrainGoodputExcludesReportDelay)
 {
   const auto fastReport = estimateNetworkProbeTrainRate({4.0, 4.0, 0.01},

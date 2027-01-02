@@ -116,12 +116,16 @@ def build(bld):
                 includes=['include', '..'],
                 use='ndnsf-distributed-repo ndn-service-framework NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD OPENSSL sqlite3 DL',
                 install_path='${BINDIR}')
+    with_di = 'di' in bld.env.NDNSF_COMPONENTS
     bld.program(name='DistributedRepoServer',
                 target='DistributedRepoServer',
                 source=['apps/DistributedRepoServer.cpp'],
                 rpath=[bld.env.LIBDIR],
                 includes=['include', '..'],
-                use='ndnsf-distributed-repo ndn-service-framework NDN_CXX NDN_SVS BOOST NAC-ABE NDNSD OPENSSL sqlite3 DL',
+                defines=['NDNSF_REPO_WITH_DI_PROBES'] if with_di else [],
+                use=(('ndnsf-distributed-inference ' if with_di else '') +
+                     'ndnsf-distributed-repo ndn-service-framework NDN_CXX NDN_SVS '
+                     'BOOST NAC-ABE NDNSD OPENSSL sqlite3 DL'),
                 install_path='${BINDIR}')
 
     bld.program(name='ndnsf-repo-import',

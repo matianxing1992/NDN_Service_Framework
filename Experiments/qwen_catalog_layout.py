@@ -19,6 +19,20 @@ class LayoutError(ValueError):
     """A catalog/layout combination the native planner would reject."""
 
 
+def hybrid_state_bytes_by_layer(config, context):
+    """FP32 state for one sequence in the mixed-attention ONNX export."""
+    kinds = config["layer_types"]
+    if (not kinds or set(kinds) - {"linear_attention", "full_attention"} or
+            type(context) is not int or not 0 < context <= config["max_position_embeddings"]):
+        raise LayoutError("invalid attention layout or context length")
+    keys = config["linear_num_key_heads"] * config["linear_key_head_dim"]
+    values = config["linear_num_value_heads"] * config["linear_value_head_dim"]
+    history = (2 * keys + values) * (config["linear_conv_kernel_dim"] - 1)
+    recurrent = values * config["linear_key_head_dim"]
+    kv = 2 * config["num_key_value_heads"] * config["head_dim"] * context
+    return [4 * (history + recurrent if kind == "linear_attention" else kv) for kind in kinds]
+
+
 def planning_graph_digest(model_name, revision, precision, layer_ranges):
     """Reproduce NativeQwenLayerSplit::inspectGraph's graph identity."""
     layers = layer_ranges[-1][1]

@@ -21,6 +21,8 @@ class OnnxRuntimeSessionCache;
 class NativeProtectedPlaintextCache;
 class NativePersistentRecipeResidencyIndex;
 
+inline constexpr char NATIVE_REPO_PROBE_V1[] = "DI_REPO_PROBE_V1";
+inline constexpr char NATIVE_COMPUTE_BENCHMARK_V1[] = "DI_COMPUTE_BENCHMARK_V1";
 inline constexpr char NATIVE_PROVIDER_OFFER_V4_FIELD[] =
   "ndnsf.di.placement.v4";
 /** Optional transport declaration covered by the enclosing Core ACK signature. */
@@ -54,6 +56,11 @@ struct NativeProviderOfferV4Config
   bool segmentManifestEnabled = true;
   /** Optional conservative wait bound per queued item, in milliseconds. */
   double queueWaitBoundMsPerItem = 0.0;
+  /** Immutable local timings. No measurement is performed during ACK processing. */
+  std::vector<NativeJson> computeBenchmarks;
+  /** Passive query for the configured Repo only. Never initiates network activity. */
+  std::function<std::vector<NativeJson>(const std::string&, std::uint64_t, std::uint64_t)>
+    repoProbeHistory;
 };
 
 struct NativeProviderOfferV4Decision
@@ -79,7 +86,9 @@ NativeProviderResidencySnapshotV4 queryNativeProviderResidencyOwnersV4(
   const NativeProviderRunnerReuseCache* runnerCache,
   const OnnxRuntimeSessionCache* sessionCache,
   const NativeProtectedPlaintextCache* protectedPlaintextCache,
-  const NativePersistentRecipeResidencyIndex* persistentRecipeIndex);
+  const NativePersistentRecipeResidencyIndex* persistentRecipeIndex,
+  const std::string& offeredBackend = {},
+  const std::vector<std::string>& offeredDevices = {});
 
 using NativeProviderResidencyQueryV4 = std::function<NativeProviderResidencySnapshotV4(
   const std::vector<NativeJson>& candidateArtifacts,
@@ -131,7 +140,8 @@ std::vector<NativeJson> makeNativeProviderLinkObservationsV4(
   const std::string& bootEpoch,
   const std::string& topologyDigest,
   std::uint64_t nowMs,
-  std::uint64_t expiresAtMs);
+  std::uint64_t expiresAtMs,
+  ndn_service_framework::NetworkProbeTrain train = ndn_service_framework::NetworkProbeTrain::WARMED);
 
 /**
  * Issue the request-scoped, separately signed V4 observation extension.
@@ -175,6 +185,8 @@ issueNativeProviderOfferV4(const std::vector<std::uint8_t>& requestPayload,
                            const NativeProviderTelemetrySnapshot& telemetry,
                            std::uint64_t nowMs,
                            const std::vector<NativeJson>& linkObservations = {},
-                           const NativeProviderResidencySnapshotV4& residency = {});
+                           const NativeProviderResidencySnapshotV4& residency = {},
+                           bool benchmarkRequested = false,
+                           const std::string& repoTarget = {});
 
 } // namespace ndnsf::di

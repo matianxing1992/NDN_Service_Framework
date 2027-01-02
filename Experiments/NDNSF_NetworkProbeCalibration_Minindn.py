@@ -43,6 +43,8 @@ def measurement_cells(smoke, control, authorization_case=None):
     if control is not None:
         if smoke:
             raise ValueError("control campaigns require repeated samples")
+        if control in ("short-train", "warmed-train"):
+            return [(rate, 0.05, None) for rate in (10, 50, 100, 400, 500, 1000)]
         if control == "high-bandwidth":
             return [(1000, 10, None)]
         if control in ("aligned-face-mtu", "sustained-reference"):
@@ -116,7 +118,7 @@ def policy_services(role, authorization_case):
     return PROBE + "\n/NDNSF/Calibration"
 
 
-def trust_schema(certificate):
+def trust_schema(certificate, split_signing=False):
     # Provider certificates are signed by the Controller, whose identity is
     # a sibling of Provider/User identities. Hierarchical checking is wrong
     # for those certificates; all chains must still end at this file anchor.
@@ -131,10 +133,14 @@ def trust_schema(certificate):
             ("peer probes", "interest",
              "^<example><probe-calibration><provider><>*<NDNSF><RPC>[<PROBE-RTT><PROBE-GOODPUT><PROBE-READY>]<>*$",
              "^<example><probe-calibration><provider>[^<KEY>]*<KEY><>{1,3}$")]:
-        rules.append('rule { id "%s" for %s filter { type name regex "%s" } '
-                     'checker { type customized sig-type rsa-sha256 '
-                     'key-locator { type name regex "%s" } } }' %
-                     (label, kind, pattern, signer))
+        algorithms = ["rsa-sha256"]
+        if split_signing and label != "certificates":
+            algorithms.append("ecdsa-sha256")
+        checkers = " ".join('checker { type customized sig-type %s '
+                            'key-locator { type name regex "%s" } }' % (algorithm, signer)
+                            for algorithm in algorithms)
+        rules.append('rule { id "%s" for %s filter { type name regex "%s" } %s }' %
+                     (label, kind, pattern, checkers))
     return "\n".join(rules) + '\ntrust-anchor { type file file-name "%s" }\n' % certificate
 
 
@@ -177,17 +183,18 @@ def run_network(parser, args, network):
     if legacy and args.lp_state:
         raise ValueError("--lp-state requires --bootstrap lp")
     matrix = measurement_cells(args.smoke, args.control, args.authorization_case)
+    train_control = args.control in ("short-train", "warmed-train")
     if os.geteuid() != 0:
         raise RuntimeError("MiniNDN calibration requires root")
     output = Path(args.output_dir).resolve()
-    output.mkdir(parents=True, exist_ok=False)
+    output.mkdir(mode=0o700, parents=True, exist_ok=False)
     tools = {}
     required = ("DI_NetworkProbeCalibration", "App_ServiceController", "tc")
     if not args.no_capture:
         required += ("tcpdump",)
-    if legacy:
+    if legacy or train_control:
         required += ("ndnsec",)
-    else:
+    if not legacy:
         tools["lp-bootstrap"] = lp_bootstrap.lp_binary()
     if uses_sustained_reference(args.control, args.authorization_case):
         required += ("iperf",)
@@ -206,10 +213,14 @@ def run_network(parser, args, network):
         identities["iperf"]["version_exit_code"] = version.returncode
     write_json(output / "candidate-tools.json", identities)
     topology = output / "topology.conf"
-    topology.write_text("[nodes]\npc: _\nps: _\npo: _\npu: _\n[links]\n"
-                        "pc:ps delay=1ms bw=100\npc:po delay=1ms bw=100\n"
-                        "pc:pu delay=1ms bw=100\nps:po delay=10ms bw=4\n")
-    ndn = Minindn(parser=parser, topoFile=str(topology), workDir=str(network))
+    links = ("pc:ps delay=0.05ms bw=1000\npc:po delay=0.05ms bw=1000\n"
+             "pc:pu delay=0.05ms bw=1000\n" if train_control else
+             "pc:ps delay=1ms bw=100\npc:po delay=1ms bw=100\n"
+             "pc:pu delay=1ms bw=100\nps:po delay=10ms bw=4\n")
+    topology.write_text("[nodes]\npc: _\nps: _\npo: _\npu: _\n[links]\n" + links)
+    write_json(output / "topology.json", {"sha256": hashlib.sha256(topology.read_bytes()).hexdigest(),
+                                          "links": links.splitlines()})
+    ndn = Minindn(parser=parser, topoFile=str(topology), workDir=str(network), controller=None)
     owned = []
     logs = []
     cleanup = {"processes": [], "network_stopped": False}
@@ -241,7 +252,8 @@ def run_network(parser, args, network):
         return process
 
     def command(node, argv, timeout=15):
-        process = getPopen(node, argv, shell=False, stdout=subprocess.PIPE,
+        env = actors.get(node.name, {}) if argv[0] == tools.get("ndnsec") else {}
+        process = getPopen(node, argv, envDict=env, shell=False, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, start_new_session=True,
                            mncmd=["mnexec", "-a", str(node.pid)])
         owned.append(("command:" + argv[0], process))
@@ -260,20 +272,23 @@ def run_network(parser, args, network):
         ndn.start()
         nfd_manager = AppManager(ndn, ndn.net.hosts, Nfd, logLevel="INFO")
         wait_for_nfd_sockets(ndn, output, timeout_s=20)
-        routing = NdnRoutingHelper(ndn.net, "udp", "link-state")
-        for node_name, identity in IDENTITIES.items():
-            routing.addOrigin([ndn.net[node_name]], [identity, identity + "/KEY"])
-        routing.calculateRoutes()
-        # The control star has lower delay than the measured direct edge.
-        # Pin only probe names, leaving certificates and targeted invocations
-        # on their ordinary routes. Longest-prefix matching selects this face.
+        # The MiniNDN v0.7 route calculator truncates delays to integer ms.
+        # Keep the fractional link settings intact and use the unique star path.
+        if not train_control:
+            routing = NdnRoutingHelper(ndn.net, "udp", "link-state")
+            for node_name, identity in IDENTITIES.items():
+                routing.addOrigin([ndn.net[node_name]], [identity, identity + "/KEY"])
+            routing.calculateRoutes()
         probe_routes = []
-        for node_name, peer in (("ps", "po"), ("po", "ps")):
+        # In the star, every probe traverses the router on pc. Pin both hops.
+        hops = ([("ps", "pc", "po"), ("po", "pc", "ps"), ("pc", "po", "po"), ("pc", "ps", "ps")]
+                if train_control else [("ps", "po", "po"), ("po", "ps", "ps")])
+        for node_name, peer, destination in hops:
             node = ndn.net[node_name]
             face = Nfdc.createFace(node, NdnRoutingHelper.getNeighborIP(node)[peer], protocol="udp")
             if str(face) == "-1":
                 raise RuntimeError("cannot create measured-edge face")
-            if args.control == "aligned-face-mtu":
+            if args.control == "aligned-face-mtu" or train_control:
                 intf = node.connectionsTo(ndn.net[peer])[0][0]
                 interface_mtu = int(command(node, ["cat", "/sys/class/net/" + intf.name + "/mtu"]).strip())
                 face_mtu = interface_mtu - 28  # IPv4 and UDP headers.
@@ -283,16 +298,16 @@ def run_network(parser, args, network):
                 command(node, ["nfdc", "face", "create", "remote", remote, "mtu", str(face_mtu)])
                 state = command(node, ["nfdc", "face", "list", "remote", remote])
                 verify_probe_face_mtu(state, face, remote, face_mtu)
-                write_json(output / (node_name + "-probe-face.json"),
+                write_json(output / ((node_name + "-" + peer if train_control else node_name) + "-probe-face.json"),
                            {"face_id": int(face), "remote": remote, "interface_mtu": interface_mtu,
                             "face_mtu": face_mtu, "readback": state})
             for suffix in ("PROBE-RTT", "PROBE-GOODPUT", "PROBE-READY"):
-                prefix = IDENTITIES[peer] + "/NDNSF/RPC/" + suffix
+                prefix = IDENTITIES[destination] + "/NDNSF/RPC/" + suffix
                 command(node, ["nfdc", "route", "add", "prefix", prefix,
                                "nexthop", str(face), "cost", "0", "capture"])
                 probe_routes.append({"node": node_name, "prefix": prefix, "face": str(face)})
         write_json(output / "probe-routes.json", probe_routes)
-        for node_name in ("ps", "po"):
+        for node_name in sorted({entry["node"] for entry in probe_routes}):
             fib = command(ndn.net[node_name], ["nfdc", "fib", "list"])
             (output / (node_name + "-fib.txt")).write_text(fib)
             for route in (row for row in probe_routes if row["node"] == node_name):
@@ -306,6 +321,12 @@ def run_network(parser, args, network):
                 face = Nfdc.createFace(node, neighbors[peer], protocol="udp")
                 if str(face) == "-1":
                     raise RuntimeError("cannot create control face")
+                if train_control:
+                    destinations_on_face = [peer] if node_name == "pc" else [
+                        name for name in IDENTITIES if name != node_name]
+                    for destination in destinations_on_face:
+                        command(node, ["nfdc", "route", "add", "prefix", IDENTITIES[destination],
+                                       "nexthop", str(face), "cost", "1"])
                 Nfdc.registerRoute(node, ROOT + "/group", str(face))
             Nfdc.setStrategy(node, ROOT + "/group", "multicast")
 
@@ -319,7 +340,20 @@ def run_network(parser, args, network):
             actors = resources.enter_context(lp_bootstrap.provision(
                 ndn.net, IDENTITIES, "pc", output, args.lp_state))
         schema = output / "trust.conf"
-        schema.write_text(trust_schema(certificate))
+        schema.write_text(trust_schema(certificate, train_control))
+        if train_control:
+            for node_name in ("ps", "po", "pu"):
+                node = ndn.net[node_name]
+                identity = IDENTITIES[node_name]
+                if legacy:
+                    command(node, [tools["ndnsec"], "key-gen", "-t", "r", identity])
+                csr = output / (node_name + "-ec.req")
+                csr.write_text(command(node, [tools["ndnsec"], "key-gen", "-n", "-t", "e", identity]))
+                cert = output / (node_name + "-ec.cert")
+                cert.write_text(command(ndn.net["pc"], [tools["ndnsec"], "cert-gen", "-s",
+                                        IDENTITIES["pc"], "-i", "ECDSA", "-S",
+                                        time.strftime("%Y%m%d%H%M%S", time.gmtime()), str(csr)]))
+                command(node, [tools["ndnsec"], "cert-install", "-K", str(cert)])
         policy = output / "policy.info"
         grants = []
         for role, nodes in (("provider", ("ps", "po")), ("user", ("pu",))):
@@ -352,7 +386,7 @@ def run_network(parser, args, network):
                 raise RuntimeError("Controller startup failed")
             time.sleep(0.1)
 
-        common = {"controller": IDENTITIES["pc"], "controller_certificate": str(certificate),
+        common = {"require_ec": train_control, "controller": IDENTITIES["pc"], "controller_certificate": str(certificate),
                   "trust_schema": str(schema), "group": ROOT + "/group"}
         providers = []
         for node in ("ps", "po"):
@@ -368,19 +402,38 @@ def run_network(parser, args, network):
                     raise RuntimeError("Provider authorization bootstrap failed: " + node)
                 time.sleep(0.1)
         campaign_deadline = time.monotonic() + 660
-        source_intf, observer_intf = ndn.net["ps"].connectionsTo(ndn.net["po"])[0]
+        if train_control:
+            from ndnsf_di_launcher import _bind_package_root
+            _bind_package_root()
+            from ndnsf_distributed_inference.ops.minindn import egress_netem_arguments
+
+            source_intf, to_source = ndn.net["ps"].connectionsTo(ndn.net["pc"])[0]
+            observer_intf, to_observer = ndn.net["po"].connectionsTo(ndn.net["pc"])[0]
+            interfaces = (("ps", source_intf), ("po", observer_intf),
+                          ("pc-ps", to_source), ("pc-po", to_observer))
+        else:
+            source_intf, observer_intf = ndn.net["ps"].connectionsTo(ndn.net["po"])[0]
+            interfaces = (("ps", source_intf), ("po", observer_intf))
         for index, (bandwidth, delay, configured_burst) in enumerate(matrix):
             if controller.poll() is not None or any(p.poll() is not None for p in providers):
                 raise RuntimeError("Controller or Provider exited before measurement")
-            cell = output / ("cell-%02d-%dMbps-%dms" % (index + 1, bandwidth, delay))
+            cell = output / ("cell-%02d-%dMbps-%gms" % (index + 1, bandwidth, delay))
             cell.mkdir()
-            for node, intf in ((ndn.net["ps"], source_intf), (ndn.net["po"], observer_intf)):
-                intf.config(bw=bandwidth, delay=str(delay) + "ms", max_queue_size=100)
+            for label, intf in interfaces:
+                node = intf.node
                 mtu = int(command(node, ["cat", "/sys/class/net/" + intf.name + "/mtu"]).strip())
-                burst = mtu if configured_burst is None else configured_burst
-                command(node, [tools["tc"], "class", "change", "dev", intf.name, "parent", "5:",
-                               "classid", "5:1", "htb", "rate", str(bandwidth) + "mbit",
-                               "ceil", str(bandwidth) + "mbit", "burst", str(burst), "cburst", str(burst)])
+                if train_control:
+                    # Match the DI deployment on both hops and both directions.
+                    row = dict(delay_us=round(delay * 1000), queue_packets=4096,
+                               jitter_us=0, loss_percent=0)
+                    command(node, egress_netem_arguments(row, bandwidth, intf.name))
+                    burst = None
+                else:
+                    intf.config(bw=bandwidth, delay=str(delay) + "ms", max_queue_size=100)
+                    burst = mtu if configured_burst is None else configured_burst
+                    command(node, [tools["tc"], "class", "change", "dev", intf.name, "parent", "5:",
+                                   "classid", "5:1", "htb", "rate", str(bandwidth) + "mbit",
+                                   "ceil", str(bandwidth) + "mbit", "burst", str(burst), "cburst", str(burst)])
                 state = {"interface": intf.name, "mtu": mtu, "bandwidth_mbps": bandwidth,
                          "one_way_delay_ms": delay, "burst": burst, "cburst": burst,
                          "qdisc": json.loads(command(node, [tools["tc"], "-j", "qdisc", "show", "dev", intf.name])),
@@ -390,7 +443,10 @@ def run_network(parser, args, network):
                                    [tools["tc"], "-s", "-d", "class", "show", "dev", intf.name])},
                          "link": json.loads(command(node, ["ip", "-j", "-d", "link", "show", "dev", intf.name])),
                          "offload": node_cmd(node, "ethtool -k " + shlex.quote(intf.name) + " 2>&1")}
-                write_json(cell / (node.name + "-link.json"), state)
+                if train_control and not any(q.get("kind") == "netem" and q.get("handle") == "7:"
+                                             and q.get("root") for q in state["qdisc"]):
+                    raise RuntimeError("Missing netem root at " + label)
+                write_json(cell / (label + "-link.json"), state)
             if not args.no_capture:
                 capture = start(ndn.net["ps"], cell.name + "-capture", [tools["tcpdump"], "--immediate-mode", "-U", "-n", "-i",
                                 source_intf.name, "-s", "256", "-w", str(cell / "probe.pcap"), "ip", "proto", "17"])
@@ -414,6 +470,9 @@ def run_network(parser, args, network):
                           authorization_case=args.authorization_case or "measure",
                           revoke_trigger_file=str(trigger),
                           expected_bandwidth_mbps=bandwidth, require_accuracy=False)
+            if train_control:
+                config.update(train_profile=args.control.split("-")[0], interval_ms=3000,
+                              period_seed=2950501 + index)
             config_path = role_config(cell / "user.json", "pu", config)
             user = start(ndn.net["pu"], cell.name + "-user",
                          [tools["DI_NetworkProbeCalibration"], "--config", config_path])
@@ -541,6 +600,21 @@ def run_network(parser, args, network):
                 errors.append(label + ": " + str(error))
             cleanup["processes"].append({"label": label, "pid": process.pid,
                                           "returncode": process.poll()})
+        # MiniNDN's default Application.stop uses SIGKILL. Let NFD drain and
+        # unlink its own socket before MiniNDN tears down the namespaces.
+        if nfd_manager is not None:
+            for app in nfd_manager:
+                process = app.process
+                if process is None:
+                    continue
+                try:
+                    if process.poll() is None:
+                        process.terminate()
+                    process.wait(timeout=8)
+                except Exception as error:
+                    errors.append("NFD " + app.node.name + ": " + str(error))
+                cleanup["processes"].append({"label": "nfd." + app.node.name, "pid": process.pid,
+                                              "returncode": process.poll()})
         try:
             resources.close()
         except Exception as error:
@@ -580,7 +654,7 @@ if __name__ == "__main__":
     parser.add_argument("--output-dir", required=True)
     parser.add_argument("--smoke", action="store_true", help="One functional round; no accuracy qualification")
     parser.add_argument("--no-capture", action="store_true", help="Skip tcpdump in functional smoke only")
-    parser.add_argument("--control", choices=("high-bandwidth", "default-burst", "aligned-face-mtu", "sustained-reference", "sustained-reference-burst"),
+    parser.add_argument("--control", choices=("short-train", "warmed-train", "high-bandwidth", "default-burst", "aligned-face-mtu", "sustained-reference", "sustained-reference-burst"),
                         help="Separate repeated control campaign; cannot combine with --smoke")
     parser.add_argument("--authorization-case", choices=("deny", "revoke"),
                         help="Separate native Controller authorization campaign")

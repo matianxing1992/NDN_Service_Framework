@@ -154,7 +154,8 @@ def byte_tensor_bundle(name, payload):
 
 
 def prepare_run(work, output, prefix, folder, missing_material, semantic_cache, placement_campaign,
-                smoke_rounds=(), *, extra_requesters=None, live_cache_hints=False):
+                smoke_rounds=(), *, extra_requesters=None, live_cache_hints=False,
+                whole_providers=None):
     net = folder["SPEC273_MODULE"]
     sha, digest, save = (folder[name] for name in ("sha", "digest", "save"))
     trust_fixture = runpy.run_path(str(ROOT / "tests/standalone/run-spec182-native-grant-process.py"))
@@ -174,7 +175,7 @@ def prepare_run(work, output, prefix, folder, missing_material, semantic_cache, 
         hint_key.chmod(0o600)
     caches = prepare_toy_folders(cache_root, tokenizer_digest, sha, digest, net["canonical_bytes"])
     options = SimpleNamespace(
-        cut=1 if placement_campaign else None, strata_profile=None,
+        cut=1 if placement_campaign and not whole_providers else None, strata_profile=None,
         quantization="fixture", context_tokens=CONTEXT_TOKENS,
         model_name=MODELS[0], device_budget_mib=32, gguf_runner=sidecar, threads=1,
         moe_cache_mib=0, runner_timeout_ms=15000, gpu_layers=0, moe_cache_cpu_share_pct=0,
@@ -187,7 +188,7 @@ def prepare_run(work, output, prefix, folder, missing_material, semantic_cache, 
     # This group runs complete chat rather than token streaming.
     profile = folder["prepare_profile"](
         work, env, trust_fixture, caches[0], tokenizer, reference, BACKEND, options,
-        extra_requesters=extra_requesters)
+        extra_requesters=extra_requesters, whole_providers=whole_providers)
     runtime = {"schema": "ndnsf-di-gguf-chat-runtime-v1", "cache_root": str(cache_root),
                "executable": str(sidecar), "executable_digest": sha(sidecar.read_bytes()),
                "context_tokens": CONTEXT_TOKENS}
@@ -234,7 +235,7 @@ def prepare_run(work, output, prefix, folder, missing_material, semantic_cache, 
         pin = cache["sourceDigest"]
         doc = json.loads(original)
         catalog = doc["catalog"]
-        if placement_campaign:
+        if placement_campaign and not whole_providers:
             splitter = catalog["splitter"]
             resources = splitter["resources_by_role"]["Stage0"]
             splitter.update(roles=["Whole"], resources_by_role={"Whole": resources})

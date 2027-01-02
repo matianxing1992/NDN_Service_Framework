@@ -12,11 +12,12 @@
 namespace ndn_service_framework {
 namespace {
 
-bool atom(const std::string& value)
+bool atom(const std::string& value, bool allowUnderscore = false)
 {
-  return !value.empty() && std::all_of(value.begin(), value.end(), [](unsigned char c) {
+  return !value.empty() && std::all_of(value.begin(), value.end(), [allowUnderscore](unsigned char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '-' || c == '=' || c == '.';
+           (c >= '0' && c <= '9') || c == '-' || c == '=' || c == '.' ||
+           (allowUnderscore && c == '_');
   });
 }
 
@@ -117,7 +118,9 @@ void validateSemanticCoordinates(const PublishedContentName& value)
     // A semantic role promises the N4 row, so it must carry the coordinates that row names.
     requireCoordinate(value.modelFamily, "modelFamily");
     requireCoordinate(value.modelSize, "modelSize");
-    requireCoordinate(value.quantization, "quantization");
+    // Preserve GGUF format names such as UD-IQ4_XS as one distinct component.
+    if (value.quantization.size() > 64 || !atom(value.quantization, true))
+      throw std::invalid_argument("invalid semantic coordinate: quantization");
     requireCoordinate(value.sourceRevisionLabel, "sourceRevisionLabel");
   }
   if (value.bundleIndex.has_value() != (value.semanticRole == ContentSemanticRole::MaterialBundle))

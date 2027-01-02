@@ -48,6 +48,18 @@ struct NativeGgufPipelineDeployment
 std::map<std::string, NativeGgufPipelineDeployment>
 nativeGgufPipelineDeployments(const std::map<std::string, NativeModelRunnerSpec>& specs);
 
+/** Read-only material root and a single resident process shared across admitted roles. */
+struct NativeStrataCache
+{
+  explicit NativeStrataCache(std::filesystem::path directory);
+
+  NativeGgufPipelineDeployment
+  resolve(const NativeSelectionRoleV3& role) const;
+
+  std::filesystem::path root;
+  std::shared_ptr<deepseek::GgufResidentSlot> residentSlot;
+};
+
 /** Provider-local GGUF cache and CPU chat backend. No model is bound at startup. */
 struct NativeGgufChatDeployment
 {

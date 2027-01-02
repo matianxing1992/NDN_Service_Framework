@@ -116,6 +116,18 @@ class CalibrationRunnerInfrastructure(unittest.TestCase):
         self.assertEqual(policy("user", None), both)
         self.assertEqual(policy("user", "revoke"), both)
 
+    def test_matched_train_controls_use_the_same_six_rates_and_split_signing(self):
+        cells = namespace["measurement_cells"]
+        for mode in ("short-train", "warmed-train"):
+            self.assertEqual(cells(False, mode), [(rate, 0.05, None)
+                             for rate in (10, 50, 100, 400, 500, 1000)])
+            self.assertFalse(namespace["uses_sustained_reference"](mode, None))
+            with self.assertRaises(ValueError):
+                cells(True, mode)
+        schema = namespace["trust_schema"]("root.cert", True)
+        self.assertIn("sig-type ecdsa-sha256", schema)
+        self.assertIn("sig-type rsa-sha256", schema)
+
     def test_control_campaigns_are_separate_from_accuracy_matrix(self):
         cells = namespace["measurement_cells"]
         self.assertEqual(cells(False, None), [(1, 10, "15k"), (4, 10, "15k"),

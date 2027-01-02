@@ -91,7 +91,8 @@ payloadAudiences(const Manifest& manifest, const NativeJson& config,
     // per-role assignments: the canonical ONNX step template and the
     // versioned DeepSeek whole-layer layout both carry them in the planning
     // cache, so one role-scoped bundle serves each complete assignment.
-    require(((split.at("kind") == "ONNX_SOURCE" && split.contains("step_template_v2")) ||
+    require(((split.at("kind") == "ONNX_SOURCE" &&
+              (split.contains("step_template_v2") || split.contains("layouts"))) ||
              split.at("kind") == "DEEPSEEK_V41") &&
             catalog.planningCache && !catalog.planningCache->candidates.empty());
     // Catalog roles authorize complete assignments independently of Provider or device.
@@ -187,7 +188,7 @@ sourceFreeConfiguration(const std::string& configuration)
   const auto& kind = split.at("kind");
   const auto mode = split.find("selection_mode");
   const bool restorableOnnx = kind == "ONNX_SOURCE" &&
-    (split.contains("step_template_v2") ||
+    (split.contains("step_template_v2") || split.contains("layouts") ||
      (mode != split.end() && (*mode == "component" || *mode == "tensor_parallel")));
   // C6: the DeepSeek route keeps its versioned model facts, node ownership,
   // state map, role recipe and source digests in the source-free configuration.

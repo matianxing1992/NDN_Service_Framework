@@ -6,11 +6,14 @@
 #include "NDNSF-DistributedInference/cpp/adapters/qwen/native-qwen-tensor-split.hpp"
 #include "NDNSF-DistributedInference/cpp/adapters/yolo/NativeYoloMergeRunner.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/training-bindings.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
 
 #include <ndn-cxx/name.hpp>
 
 #include <cctype>
+#include <cmath>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <regex>
 #include <set>
@@ -39,6 +42,56 @@ cachedGraphMetadata(const std::string& json)
 }
 
 } // namespace
+} // namespace
+
+struct NativeCanonicalRolePreparer::SourceBoundaryCache
+{
+  using Key = std::pair<std::vector<std::uint64_t>, std::vector<std::string>>;
+  std::mutex mutex;
+  std::map<Key, NativeSourceRegionBoundary> boundaries;
+  std::map<std::uint64_t, qwen::QwenTpShape> qwenShapes;
+
+  NativeSourceRegionBoundary
+  inspectBoundary(const NativeGraphSnapshot& graph, const NativeJson& metadata,
+                  const std::set<std::uint64_t>& owned,
+                  const std::vector<std::string>& additionalOutputs,
+                  const std::function<void()>& requireActive)
+  {
+    Key key{std::vector<std::uint64_t>(owned.begin(), owned.end()), additionalOutputs};
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      const auto found = boundaries.find(key);
+      if (found != boundaries.end())
+        return found->second;
+    }
+    auto computed = inspectNativeSourceBoundary(
+      graph, metadata, owned, additionalOutputs, requireActive);
+    std::lock_guard<std::mutex> lock(mutex);
+    if (boundaries.size() >= 32)
+      boundaries.clear();
+    boundaries.emplace(std::move(key), computed);
+    return computed;
+  }
+
+  qwen::QwenTpShape
+  qwenTpShape(const std::string& graphMetadataJson, std::uint64_t totalLayers,
+              const std::map<std::string, std::vector<std::uint64_t>>& initializerConsumers)
+  {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      const auto found = qwenShapes.find(totalLayers);
+      if (found != qwenShapes.end())
+        return found->second;
+    }
+    auto computed = qwen::deriveQwenTpShapeFromGraphMetadata(
+      graphMetadataJson, totalLayers, initializerConsumers);
+    std::lock_guard<std::mutex> lock(mutex);
+    qwenShapes.emplace(totalLayers, computed);
+    return computed;
+  }
+};
+
+namespace {
 
 bool digest(const std::string& s)
 {
@@ -246,6 +299,7 @@ NativeCanonicalRolePreparer::NativeCanonicalRolePreparer(NativeInspectedModel mo
   m_sourceGraph = inspectNativeOnnxSourceGraph(source, m_model.descriptor, bounded);
   if (!m_sourceGraph.graphMetadataJson.empty())
     m_graphMetadata = cachedGraphMetadata(m_sourceGraph.graphMetadataJson);
+  m_sourceCache = std::make_shared<SourceBoundaryCache>();
   checkOnnxAssemblerDescriptorBinding(p.assemblerDescriptorDigest, source, bounded);
   validateFrozen(control);
 }
@@ -260,6 +314,7 @@ NativeCanonicalRolePreparer::NativeCanonicalRolePreparer(NativeInspectedModel mo
   control.requireActive();
   if (!m_sourceGraph.graphMetadataJson.empty())
     m_graphMetadata = cachedGraphMetadata(m_sourceGraph.graphMetadataJson);
+  m_sourceCache = std::make_shared<SourceBoundaryCache>();
   validateFrozen(control);
 }
 
@@ -337,8 +392,11 @@ NativeCanonicalRolePreparer::sourceRegion(const std::vector<std::string>& nodeId
   const auto& metadata = *m_graphMetadata;
   if (additionalOutputs.size() > metadata.at("tensors").size())
     throw std::invalid_argument("native source region exceeds its output tensor bound");
-  auto result = inspectNativeSourceBoundary(m_sourceGraph.graph, metadata, owned, additionalOutputs,
-                                                   [&] { control.requireActive(); });
+  auto result = m_sourceCache
+    ? m_sourceCache->inspectBoundary(m_sourceGraph.graph, metadata, owned, additionalOutputs,
+                                     [&] { control.requireActive(); })
+    : inspectNativeSourceBoundary(m_sourceGraph.graph, metadata, owned, additionalOutputs,
+                                  [&] { control.requireActive(); });
   const auto ports = [&control] (const auto& contracts) {
     auto values = NativeJson::object();
     for (const auto& [name, contract] : contracts) {
@@ -620,8 +678,12 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
       const auto totalLayers = std::count_if(m_model.graph.topologicalOrder.begin(),
         m_model.graph.topologicalOrder.end(),
         [&](const auto& node) { return std::regex_match(node, layerPattern); });
-      qwenShape = qwen::deriveQwenTpShapeFromGraphMetadata(m_sourceGraph.graphMetadataJson,
-        static_cast<std::uint64_t>(totalLayers), m_sourceGraph.initializerConsumers);
+      qwenShape = m_sourceCache
+        ? m_sourceCache->qwenTpShape(m_sourceGraph.graphMetadataJson,
+                                     static_cast<std::uint64_t>(totalLayers),
+                                     m_sourceGraph.initializerConsumers)
+        : qwen::deriveQwenTpShapeFromGraphMetadata(m_sourceGraph.graphMetadataJson,
+            static_cast<std::uint64_t>(totalLayers), m_sourceGraph.initializerConsumers);
     }
     return *qwenShape;
   };
@@ -660,8 +722,11 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
     const auto stateOutputs = candidate.roleStateOutputsByRole.find(name);
     if (stateOutputs != candidate.roleStateOutputsByRole.end())
       for (const auto& item : stateOutputs->second) additionalOutputs.push_back(item.name);
-    const auto boundary = inspectNativeSourceBoundary(m_sourceGraph.graph, metadata, owned, additionalOutputs,
-                                                   [&] { control.requireActive(); });
+    const auto boundary = m_sourceCache
+      ? m_sourceCache->inspectBoundary(m_sourceGraph.graph, metadata, owned, additionalOutputs,
+                                       [&] { control.requireActive(); })
+      : inspectNativeSourceBoundary(m_sourceGraph.graph, metadata, owned, additionalOutputs,
+                                    [&] { control.requireActive(); });
     const auto& inputs = boundary.inputs;
     const auto& outputs = boundary.outputs;
     if (sourceProgram) {
@@ -731,6 +796,11 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
       }
     }
     std::optional<qwen::QwenTpRankRange> expandedSlice;
+    // Exact source-derived initializer bytes this role consumes. The assembled
+    // ceiling is derived from it (C11) instead of charging the whole model to
+    // every stage. A role whose bytes are not derived (a native postprocessing
+    // egress or a multi-rank non-transformed role) keeps the profile ceiling.
+    std::optional<std::uint64_t> assembledConsumedBytes;
     const auto& requirement = candidate.requirementsByRole.at(name);
     // This is a source-derived lower bound, not backend peak memory. Rank
     // sharding and native postprocessing do not load this full ONNX weight set.
@@ -897,14 +967,16 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         if (!slice.bias.empty()) material.insert(slice.bias);
         for (const auto& initializer : material) charge(initializer, slice.extent, width);
       }
+      if (residentBytes != 0)
+        assembledConsumedBytes = residentBytes;
     }
     else if (degree == 1 && !(name == candidate.resultEgressRole &&
                         candidate.mergeKind == "NATIVE_POSTPROCESS")) {
       std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> slices;
       if (shardDegree > 1 && model.descriptor.adapterId == "qwen") {
         // One Provider hosts this preexpanded rank, so its placement degree is one.
-        // Assembly still narrows every packed projection to the sealed shard, so
-        // charging the full model weight would reject an otherwise feasible rank.
+        // The assembler first opens the stage's source tensors. Only the runtime
+        // weight check uses the narrower projections of the sealed rank.
         const auto& shape = qwenTpShape();
         expandedSlice = tensorIdentity->second.tensorShardV1.empty()
           ? qwen::resolveQwenTpRankRanges(shape,
@@ -941,6 +1013,7 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
           }
         }
       }
+      std::uint64_t stageBytes = 0;
       std::uint64_t consumedBytes = 0;
       for (const auto& initializer : initializers) {
         const auto& initializerConsumers = m_sourceGraph.initializerConsumers;
@@ -956,6 +1029,9 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         if (!bytes.is_number_unsigned())
           throw std::invalid_argument("native role initializer memory is unknown");
         auto count = bytes.get<std::uint64_t>();
+        if (count > std::numeric_limits<std::uint64_t>::max() - stageBytes)
+          throw std::overflow_error("native role source initializers exceed uint64");
+        stageBytes += count;
         if (const auto slice = slices.find(initializer); slice != slices.end()) {
           const auto& [extent, width] = slice->second;
           count = nativeFfnSliceBytes(count, extent, width);
@@ -969,6 +1045,8 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         throw std::invalid_argument("Qwen tensor rank recipe omits a sliced initializer");
       if (!requirement.weightBytes || *requirement.weightBytes < consumedBytes)
         throw std::invalid_argument("native role weight budget is below its consumed initializers");
+      if (stageBytes != 0)
+        assembledConsumedBytes = stageBytes;
     }
     const auto peak = requirement.estimatedPeakGpuMemoryBytes();
     if (!peak) throw std::invalid_argument("native role requires a known runtime memory bound");
@@ -1029,7 +1107,16 @@ std::vector<NativeSelectionRoleV3> NativeCanonicalRolePreparer::prepare(const Na
         role.assemblerDescriptorDigest = m_profile.assemblerDescriptorDigest; role.backendAbi = m_profile.backendAbi;
         role.precision = m_profile.precision; role.quantization = m_profile.quantization;
         role.layout = m_profile.layout; role.padding = m_profile.padding;
-        role.maxSourceBytes = m_profile.maxSourceBytes; role.maxAssembledBytes = m_profile.maxAssembledBytes; role.maxNodes = m_profile.maxNodes;
+        role.maxSourceBytes = m_profile.maxSourceBytes; role.maxNodes = m_profile.maxNodes;
+        // C11: an exact consumed-initializer bound keeps a stage's staging and
+        // assembly working set proportional to its own layers. The runtime peak
+        // stays a lower bound because the assembled role must also hold the
+        // execution working set. Roles without derived bytes keep the profile
+        // ceiling, preserving legacy catalogs byte-for-byte.
+        role.maxAssembledBytes = assembledConsumedBytes
+          ? detail::roleMaxAssembledBytes(*assembledConsumedBytes, *peak,
+                                          m_profile.maxAssembledBytes)
+          : m_profile.maxAssembledBytes;
         // Two ranks of one tensor-parallel stage own the same layer interval and
         // therefore the same node set, so the plain recipe JSON would derive one
         // digest for both. Bind the rank identity; a pipeline role leaves the

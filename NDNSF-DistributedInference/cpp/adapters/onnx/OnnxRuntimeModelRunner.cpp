@@ -30,6 +30,7 @@
 #include <cstring>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1138,9 +1139,11 @@ makeSessionOptions(
   void* cudaComputeStream,
   OnnxTensorExchange* tensorExchange,
   const std::vector<std::pair<std::string, std::shared_ptr<SharedGpuInitializer>>>&
-    sharedInitializers, bool pooledCpu)
+    sharedInitializers, bool pooledCpu, bool benchmark)
 {
   Ort::SessionOptions options;
+  if (benchmark)
+    options.AddConfigEntry("session.record_ep_graph_assignment_info", "1");
   const bool cpu = selection.selectedProvider == "cpu";
   const auto threads = cpu ? spec.onnxCpuThreads : detail::ONNX_RUNTIME_ROLE_THREADS;
   if (!threads || threads > 4096)
@@ -2123,7 +2126,8 @@ public:
   };
 
   explicit SharedSession(const NativeModelRunnerSpec& spec,
-                         const std::shared_ptr<OnnxProviderCpuPool>& pool = {})
+                         const std::shared_ptr<OnnxProviderCpuPool>& pool = {},
+                         bool benchmark = false)
     : automaticIo(readAutomaticOnnxRunnerIo(spec))
     , automaticSource(readAutomaticSourceBinding(spec))
     , environment(pool ? pool->environment
@@ -2150,7 +2154,7 @@ public:
                      std::make_unique<OnnxTensorExchange>())
     , sessionOptions(makeSessionOptions(selection, spec, graphMetadata, cudaDeviceContext.get(),
                                         cudaComputeStream.get(), tensorExchange.get(),
-                                        sharedGpuInitializers, pool != nullptr))
+                                        sharedGpuInitializers, pool != nullptr, benchmark))
     , session(*environment, spec.path.c_str(), sessionOptions)
   {
     detail::verifyOnnxRuntimeGraphMetadataSource(spec.path, graphMetadata);
@@ -2215,6 +2219,157 @@ public:
   bool warmupSkippedUnrankedInput = false;
   bool warmupDeferredDependencyInput = false;
 };
+
+NativeJson
+OnnxRuntimeModelRunner::benchmark(const NativeModelRunnerSpec& config,
+                                  const std::string& suiteDigest)
+{
+#if ORT_API_VERSION >= 24
+  using Clock = std::chrono::steady_clock;
+  using Milliseconds = std::chrono::duration<double, std::milli>;
+  const auto started = Clock::now();
+  const bool gpu = config.backend == "onnxruntime-cuda";
+  if ((!gpu && config.backend != "onnxruntime-cpu") || !config.onnxCpuThreads ||
+      config.onnxCpuThreads > 4096 || suiteDigest.size() != 71)
+    throw std::invalid_argument("invalid benchmark configuration");
+  const std::filesystem::path root(config.path);
+  const auto read = [&] (const std::string& name, const std::string& digest, size_t limit) {
+    const auto path = root / name;
+    const auto size = std::filesystem::file_size(path);
+    if (!size || size > limit)
+      throw std::invalid_argument("benchmark size: " + name);
+    std::ifstream file(path, std::ios::binary);
+    std::string bytes(size, '\0');
+    if (!file.read(bytes.data(), size) || nativePlanningDigest(bytes) != digest)
+      throw std::invalid_argument("benchmark digest: " + name);
+    return bytes;
+  };
+  const auto suite = nativeParseJson(read("suite.json", suiteDigest, 8192), 5);
+  const auto& cases = suite.at("cases");
+  constexpr std::array names{"dense-row", "dense-batch", "prefill", "decode", "denoise"};
+  if (suite.at("version") != 1 || suite.at("precision") != "FP32" ||
+      suite.at("warmup") != 1 || suite.at("atol") != 0.0002 || suite.at("rtol") != 0.0005 ||
+      !cases.is_array() || cases.size() != names.size())
+    throw std::invalid_argument("unsupported compute suite");
+
+  auto pool = !gpu && config.onnxCpuThreads > 1
+    ? std::make_shared<OnnxProviderCpuPool>(config.onnxCpuThreads) : nullptr;
+  std::optional<CudaRuntimeApi> cuda;
+  std::optional<ScopedFeedbackCudaDevice> device;
+  auto memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+  std::string uuid;
+  if (gpu) {
+    const int ordinal = std::stoi(config.metadata.at("deviceId"));
+    cuda.emplace();
+    device.emplace(*cuda, ordinal);
+    uuid = queryCudaDeviceUuid(ordinal);
+    memory = Ort::MemoryInfo("Cuda", OrtArenaAllocator, ordinal, OrtMemTypeDefault);
+  }
+  struct Work
+  {
+    std::shared_ptr<SharedSession> owner;
+    Ort::Allocator allocator{nullptr};
+    Ort::Value input{nullptr};
+    Ort::Value output{nullptr};
+    Ort::IoBinding binding{nullptr};
+    std::vector<float> expected;
+    unsigned repeats = 0;
+    size_t nodes = 0;
+    double ms = 0;
+  };
+  std::array<Work, names.size()> work;
+  Ort::RunOptions options;
+  const std::string ep = gpu ? "CUDAExecutionProvider" : "CPUExecutionProvider";
+  for (size_t i = 0; i < work.size(); ++i) {
+    const auto& entry = cases.at(i);
+    const std::string name = names[i];
+    auto& w = work[i];
+    if (entry.at("name") != name || !entry.at("repeats").is_number_unsigned() ||
+        entry.at("repeats") < 1 || entry.at("repeats") > 100000)
+      throw std::invalid_argument("invalid compute work: " + name);
+    w.repeats = entry.at("repeats").get<unsigned>();
+    auto spec = config;
+    spec.path = (root / (name + ".onnx")).string();
+    read(name + ".onnx", entry.at("onnx"), 40 * 1024 * 1024);
+    w.owner = std::make_shared<SharedSession>(spec, pool, true);
+    auto& session = w.owner->session;
+    if (w.owner->selection.usedCpuFallback || session.GetInputCount() != 1 ||
+        session.GetOutputCount() != 1)
+      throw std::invalid_argument("unexpected benchmark execution: " + name);
+    for (const auto& part : session.GetEpGraphAssignmentInfo()) {
+      if (part.GetEpName() != ep)
+        throw std::runtime_error("benchmark fallback: " + name + " " + part.GetEpName());
+      w.nodes += part.GetNodes().size();
+    }
+    if (!w.nodes)
+      throw std::runtime_error("missing benchmark execution provider: " + name);
+
+    w.allocator = Ort::Allocator(session, memory);
+    auto tensor = [&] (const Ort::TypeInfo& type, const char* key) {
+      auto info = type.GetTensorTypeAndShapeInfo();
+      const auto shape = info.GetShape();
+      if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
+          shape.size() != 2 || shape[0] < 1 || shape[0] > 512 || shape[1] < 1 ||
+          shape[1] > 1024 || entry.at(key) != shape)
+        throw std::invalid_argument("invalid benchmark tensor: " + name);
+      return Ort::Value::CreateTensor<float>(w.allocator, shape.data(), shape.size());
+    };
+    w.input = tensor(session.GetInputTypeInfo(0), "input_shape");
+    w.output = tensor(session.GetOutputTypeInfo(0), "output_shape");
+    const auto inputSize = w.input.GetTensorTypeAndShapeInfo().GetElementCount() * sizeof(float);
+    const auto x = read(name + ".input", entry.at("input"), inputSize);
+    w.expected.resize(w.output.GetTensorTypeAndShapeInfo().GetElementCount());
+    const auto y = read(name + ".output", entry.at("output"), w.expected.size() * sizeof(float));
+    if (x.size() != inputSize || y.size() != w.expected.size() * sizeof(float))
+      throw std::invalid_argument("truncated benchmark tensor: " + name);
+    std::memcpy(w.expected.data(), y.data(), y.size());
+    if (gpu) {
+      if (cuda->memcpy(w.input.GetTensorMutableRawData(), x.data(), x.size(),
+                       cudaMemcpyHostToDevice) != 0)
+        throw std::runtime_error("benchmark upload failed");
+    }
+    else {
+      std::memcpy(w.input.GetTensorMutableRawData(), x.data(), x.size());
+    }
+    w.binding = Ort::IoBinding(session);
+    w.binding.BindInput(w.owner->defaultInputNames.front().c_str(), w.input);
+    w.binding.BindOutput(w.owner->defaultOutputNames.front().c_str(), w.output);
+    w.binding.SynchronizeInputs();
+    session.Run(options, w.binding);
+    w.binding.SynchronizeOutputs();
+  }
+  const auto start = Clock::now();
+  auto last = start;
+  for (auto& w : work) {
+    for (unsigned j = 0; j < w.repeats; ++j)
+      w.owner->session.Run(options, w.binding);
+    w.binding.SynchronizeOutputs();
+    const auto now = Clock::now();
+    w.ms = Milliseconds(now - last).count();
+    last = now;
+  }
+  NativeJson timings = NativeJson::array();
+  for (size_t i = 0; i < work.size(); ++i) {
+    const auto& w = work[i];
+    std::vector<float> result(w.expected.size());
+    copyOrtTensorToHost(w.output, result.data(), result.size() * sizeof(float));
+    double maxError = 0;
+    for (size_t j = 0; j < result.size(); ++j) {
+      const double error = std::abs(static_cast<double>(result[j]) - w.expected[j]);
+      if (!std::isfinite(error) || error > 0.0002 + 0.0005 * std::abs(w.expected[j]))
+        throw std::runtime_error("benchmark mismatch: " + std::string(names[i]));
+      maxError = std::max(maxError, error);
+    }
+    timings.push_back({{"name", names[i]}, {"repeats", w.repeats}, {"nodes", w.nodes},
+                       {"elapsed_ms", w.ms}, {"max_abs_error", maxError}});
+  }
+  return {{"suite_digest", suiteDigest}, {"ort", Ort::GetVersionString()}, {"ep", ep},
+          {"uuid", uuid}, {"cases", timings}, {"score_ms", Milliseconds(last - start).count()},
+          {"prepare_ms", Milliseconds(start - started).count()}};
+#else
+  throw std::runtime_error("benchmark requires ORT graph assignment evidence");
+#endif
+}
 
 class OnnxRuntimeModelRunner::Impl
 {
@@ -5049,6 +5204,12 @@ OnnxRuntimeModelRunner::makeStateFeedback(const std::vector<NamedTensorView>& ra
 // Runtime development package.  The public header therefore has the same
 // layout in enabled and disabled builds; only construction/execution reports
 // that the backend is unavailable.
+NativeJson
+OnnxRuntimeModelRunner::benchmark(const NativeModelRunnerSpec&, const std::string&)
+{
+  throw std::runtime_error("compute benchmark requires ONNX Runtime");
+}
+
 class OnnxRuntimeModelRunner::Impl
 {
 };

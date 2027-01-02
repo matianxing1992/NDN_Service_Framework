@@ -23,10 +23,13 @@ namespace ndnsf::di::detail {
 struct PlacementRefreshScope
 {
   static constexpr std::chrono::milliseconds WINDOW{1500};
+  // Four intersecting paths must fit one cadence, including grant time.
+  static constexpr std::chrono::milliseconds PAIR_WINDOW{500};
   static constexpr char TAG[] = "refresh1.";
   static constexpr std::size_t BOOT_LENGTH = 24;
   std::map<std::string, std::string> boots;
   std::string prefix;
+  std::chrono::milliseconds window = WINDOW;
 
   static std::string
   bootTag(const std::string& epoch)
@@ -63,6 +66,18 @@ public:
   static constexpr auto TRAIN_SPACING = std::chrono::milliseconds(
     ((2 * (CONTROL + TRAIN) - BURST) * 60000 + PER_MINUTE - 1) / PER_MINUTE);
 
+  // One RTT and one four-packet train share one grant. A full window
+  // between grants also bounds failed/early completions across all users.
+  bool
+  admitPair(Clock::time_point now, Clock::time_point deadline)
+  {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    if (deadline <= now || now < m_busyUntil)
+      return false;
+    m_busyUntil = std::max(deadline, now + PlacementRefreshScope::PAIR_WINDOW);
+    return true;
+  }
+
   bool
   admit(bool throughput, Clock::time_point now, Clock::time_point deadline)
   {
@@ -96,11 +111,16 @@ public:
   using Clock = std::chrono::steady_clock;
   using Duration = std::chrono::milliseconds;
 
+  explicit PlacementProbeRefresh(std::uint32_t seed)
+    : m_random(seed)
+  {
+  }
+
   PlacementProbeRefresh(const std::map<std::string, std::string>& boots,
                         const std::vector<NativeJson>& rttPairs,
                         const std::vector<NativeJson>& goodputEdges,
                         bool shortPeriod, Clock::time_point now, std::uint32_t seed)
-    : m_random(seed)
+    : PlacementProbeRefresh(seed)
   {
     const auto append = [&](const auto& pairs, bool throughput, Duration period) {
       for (const auto& pair : pairs) {
@@ -124,6 +144,14 @@ public:
     Duration period;
     Clock::time_point due;
     unsigned failures = 0;
+    std::string pairedPeerBoot = {};
+    Clock::time_point available{};
+
+    Clock::time_point
+    dispatchAt() const
+    {
+      return std::max(due, available);
+    }
 
     bool
     overlaps(const Item& other) const
@@ -138,18 +166,47 @@ public:
     }
   };
 
+  void
+  addInferencePairs(const std::map<std::string, std::string>& boots,
+                    const std::vector<NativeJson>& rttPairs,
+                    const std::vector<NativeJson>& goodputEdges, Clock::time_point now)
+  {
+    for (const auto& edge : goodputEdges) {
+      const auto source = edge.at("src_provider").get<std::string>();
+      const auto receiver = edge.at("dst_provider").get<std::string>();
+      if (boots.count(source) && boots.count(receiver) &&
+          std::any_of(rttPairs.begin(), rttPairs.end(), [&](const NativeJson& rtt) {
+            return rtt.at("src_provider") == receiver && rtt.at("dst_provider") == source;
+          }))
+        addPair(source, receiver, boots.at(source), now);
+    }
+  }
+
+  void
+  addPair(const std::string& source, const std::string& receiver,
+          const std::string& peerBoot, Clock::time_point now)
+  {
+    if (source == receiver || peerBoot.empty())
+      return;
+    const Duration period{3000};
+    m_items.push_back({{receiver, {{receiver, source}}, {{source, receiver}}},
+                       period, now + jitter(period, true), 0, peerBoot});
+  }
+
   Item*
   next()
   {
     if (m_items.empty())
       return nullptr;
     auto first = std::min_element(m_items.begin(), m_items.end(), [](const auto& a, const auto& b) {
-      return a.due < b.due;
+      if (a.dispatchAt() == b.dispatchAt())
+        return a.due < b.due;
+      return a.dispatchAt() < b.dispatchAt();
     });
     // An RTT grant would fence the same endpoints until its deadline. Let
     // an imminent train use its own jittered slot instead of starving it.
     auto chosen = first;
-    if (!first->observer.rttPairs.empty()) {
+    if (first->pairedPeerBoot.empty() && !first->observer.rttPairs.empty()) {
       for (auto it = m_items.begin(); it != m_items.end(); ++it) {
         if (it->failures == 0 && !it->observer.goodputEdges.empty() && first->overlaps(*it) &&
             it->due < first->due + PlacementRefreshScope::WINDOW &&
@@ -170,6 +227,12 @@ public:
     for (auto& pending : m_items) {
       if (!pending.overlaps(item))
         continue;
+      // Preserve the oldest due time on a busy shared endpoint. Clamping
+      // every overdue edge to the same time would favor insertion order.
+      if (!item.pairedPeerBoot.empty()) {
+        pending.available = now + PlacementRefreshScope::PAIR_WINDOW;
+        continue;
+      }
       const bool twoTrains = success && !item.observer.goodputEdges.empty() &&
                              !pending.observer.goodputEdges.empty();
       const auto gap = twoTrains ? PlacementRefreshBudget::TRAIN_SPACING :

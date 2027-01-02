@@ -8,6 +8,7 @@ from contextlib import ExitStack
 import os
 from pathlib import Path
 import secrets
+import shutil
 import signal
 import subprocess
 import sys
@@ -151,9 +152,12 @@ def main() -> int:
     processes = []
     ndn = None
 
-    Minindn.verifyDependencies()
+    # Routes are installed by NdnRoutingHelper. This run uses neither NLSR nor ndnping.
+    for tool in ("nfd", "nfdc", "infoedit", "ndnsec"):
+        if not shutil.which(tool):
+            raise RuntimeError("missing installed executable: " + tool)
     try:
-        ndn = Minindn(topoFile=args.topology_file)
+        ndn = Minindn(topoFile=args.topology_file, controller=None)
         ndn.start()
         AppManager(ndn, ndn.net.hosts, Nfd, logLevel=args.nfd_log_level)
         perf.wait_for_nfd_sockets(ndn, output_dir)
