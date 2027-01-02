@@ -2375,8 +2375,8 @@ BOOST_AUTO_TEST_CASE(ActualGtkRefusesShutdownWhileFontMapIsRetained)
   }
   auto* map = pango_cairo_font_map_get_default();
   BOOST_REQUIRE(map != nullptr);
-  std::unique_ptr<PangoFontMap, decltype(&g_object_unref)> held(g_object_ref(map),
-                                                               g_object_unref);
+  g_object_ref(map);
+  std::unique_ptr<PangoFontMap, decltype(&g_object_unref)> held(map, g_object_unref);
   for (int attempt = 0; attempt < 2; ++attempt) {
     BOOST_REQUIRE(!ndnsf::examples::uav::finishUavGtkRuntime());
     BOOST_REQUIRE(pango_cairo_font_map_get_default() == held.get());

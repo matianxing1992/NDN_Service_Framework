@@ -4578,7 +4578,7 @@ private:
       NDN_LOG_WARN("PATROL_STOP_UNCONFIRMED task=" << expected.missionId
                    << " part=" << expected.partId << " provider=" << droneId);
     }
-    Glib::signal_timeout().connect_once(sigc::track_object([this, droneIndex] {
+    Glib::signal_timeout().connect_once(sigc::track_obj([this, droneIndex] {
       schedulePatrolLandSequence(droneIndex + 1);
     }, *this), 1800);
   }
