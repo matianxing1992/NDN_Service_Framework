@@ -4818,6 +4818,11 @@ void runPublicClientScenario(int scenario, bool spoofTargetedSigner,
       const auto bytes = m_pendingCalls.at(id).requestMessage.getPayload();
       return std::string(bytes.begin(), bytes.end());
     }
+    std::string privateRequestWire(const ndn::Name& id) const
+    {
+      const auto& plaintext = m_pendingCalls.at(id).requestScopedPlaintext.value();
+      return std::string(plaintext.begin(), plaintext.end());
+    }
     void deliver(const ndn::Name& id, const ndn::Name& provider, const ResponseMessage& response) {
       handleResponse(id, provider, response);
     }
@@ -5025,8 +5030,8 @@ void runPublicClientScenario(int scenario, bool spoofTargetedSigner,
   // wrapping, but the LocalMock fixture has no Controller/AA to answer it.
   user->prepareHybridSendKeyForTest(ndn::Name("/service"), "REQUEST-LARGE");
   user->prepareHybridSendKeyForTest(ndn::Name("/service"), "SELECTION");
+  PermissionResponse permissions;
   if (scenario == 14 || scenario == 15 || scenario == 16) {
-    PermissionResponse permissions;
     permissions.setTargetIdentity(ndn::Name("/requester").toUri());
     permissions.setPermissionKind(tlv::UserPermission);
     permissions.setPolicyEpoch(1);
@@ -5044,13 +5049,14 @@ void runPublicClientScenario(int scenario, bool spoofTargetedSigner,
         permissions.addEntry(entry);
       }
     }
-    user->applyPermissionResponse(permissions);
   }
   else {
-    user->applyPermissionResponse(test::makePermissionResponse(
+    permissions = test::makePermissionResponse(
       ndn::Name("/requester"), tlv::UserPermission,
-      ndn::Name("/provider/a"), ndn::Name("/service")));
+      ndn::Name("/provider/a"), ndn::Name("/service"));
   }
+  permissions.setControllerVersion({100, 1});
+  user->applyPermissionResponse(permissions);
   // This fixture needs the requester key for protected signing, but it does
   // not need the asynchronous NAC consumer/producer bootstrap.  The latter
   // belongs to full integration fixtures and leaves cross-scenario work on
@@ -5068,24 +5074,14 @@ void runPublicClientScenario(int scenario, bool spoofTargetedSigner,
     conversations = std::make_shared<NativeConversationCoordinator>(
       std::move(conversationConfig));
   }
-  // Selection commits require a publisher even when the fixture intercepts
-  // REQUEST dispatch. Keep a real local SVS publisher on the DummyClientFace.
-  {
-    ndn::svs::SecurityOptions security(keyChain);
-    security.interestSigner = std::make_shared<ndn::svs::BaseSigner>();
-    security.dataSigner->signingInfo = ndn::security::signingByCertificate(requesterCert);
-    security.pubSigner->signingInfo = ndn::security::signingByCertificate(requesterCert);
-    security.validator = std::make_shared<ndn::svs::BaseValidator>();
-    security.encapsulatedDataValidator = std::make_shared<ndn::svs::BaseValidator>();
-    ndn::svs::SVSPubSubOptions svsOptions;
-    svsOptions.useTimestamp = false;
-    auto pubSub = std::make_shared<ndn::svs::SVSPubSub>(
-      ndn::Name("/spec182/public/sync"), ndn::Name("/spec182/public/user/0"), face,
-      [] (const std::vector<ndn::svs::MissingDataInfo>&) {}, svsOptions, security);
-    user->attachLocalMockPubSubForTest(std::move(pubSub));
-  }
-  if ((scenario >= 3 && scenario <= 13) || scenario == 15 || scenario == 16) {
-    for (const auto& provider : {ndn::Name("/provider/a").toUri(), ndn::Name("/provider/b").toUri()}) {
+  // LocalServiceUser publishes Selection through its unit handler. Attaching SVS
+  // would switch this intercepted request to the Controller-backed invocation path.
+  BOOST_REQUIRE(!user->usesInvocationV3());
+  if (scenario != 14) {
+    std::vector<std::string> recipients{ndn::Name("/provider/a").toUri()};
+    if (scenario >= 3)
+      recipients.push_back(ndn::Name("/provider/b").toUri());
+    for (const auto& provider : recipients) {
       const auto cert = keyChain.createIdentity(ndn::Name(provider), ndn::RsaKeyParams(2048))
         .getDefaultKey().getDefaultCertificate();
       const auto bytes = cert.getPublicKey();
@@ -5628,6 +5624,19 @@ void runPublicClientScenario(int scenario, bool spoofTargetedSigner,
     BOOST_REQUIRE(user->committed(id));
     if (scenario == 13) {
       BOOST_REQUIRE(conversation.has_value());
+      // The conversation commit publishes control Data through SVS after Selection.
+      ndn::svs::SecurityOptions security(keyChain);
+      security.interestSigner = std::make_shared<ndn::svs::BaseSigner>();
+      security.dataSigner->signingInfo = ndn::security::signingByCertificate(requesterCert);
+      security.pubSigner->signingInfo = ndn::security::signingByCertificate(requesterCert);
+      security.validator = std::make_shared<ndn::svs::BaseValidator>();
+      security.encapsulatedDataValidator = std::make_shared<ndn::svs::BaseValidator>();
+      ndn::svs::SVSPubSubOptions svsOptions;
+      svsOptions.useTimestamp = false;
+      auto pubSub = std::make_shared<ndn::svs::SVSPubSub>(
+        ndn::Name("/spec182/public/sync"), ndn::Name("/spec182/public/user/0"), face,
+        [] (const std::vector<ndn::svs::MissingDataInfo>&) {}, svsOptions, security);
+      user->attachLocalMockPubSubForTest(std::move(pubSub));
       const auto role = input.roles.front().selectedRole;
       const auto planRoleMapDigest = conversation->planRoleMapDigest;
       const auto planDigest = user->assignmentField(id, ndn::Name("/provider/a"), "plan_digest");
@@ -5774,11 +5783,13 @@ void runPublicClientScenario(int scenario, bool spoofTargetedSigner,
           const auto replacement = std::find_if(ids.begin(), ids.end(), [&](const auto& value) { return value != id; });
           BOOST_REQUIRE(replacement != ids.end());
           const auto nextId = *replacement;
-          const auto request = nativeParseJson(user->requestWire(nextId));
+          // Recovery state is private input. The discovery summary omits token IDs.
+          const auto recoveryWire = user->privateRequestWire(nextId);
+          const auto request = nativeParseJson(recoveryWire);
           if (const auto path = std::getenv("NDNSF_STREAM_REQUEST_WIRE")) {
             std::ofstream output(path, std::ios::app);
             BOOST_REQUIRE(output.good());
-            output << user->requestWire(nextId) << '\n';
+            output << recoveryWire << '\n';
           }
           const auto& recovery = request.at("task").at("generation_recovery");
           BOOST_CHECK_EQUAL(recovery.at("attempt"), 2);
