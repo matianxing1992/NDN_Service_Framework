@@ -1,4 +1,5 @@
 #include "NativeJointSplitPlacementCoordinator.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/generation-step-shape.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-host-memory.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-probe-budget.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/ExecutionLeaseService.hpp"
@@ -2194,13 +2195,8 @@ stepBundleBytes(const NativeStepSlotSpec& slot, std::uint64_t sequence,
       }
       else {
         const auto& variable = std::get<std::string>(dim);
-        // Hybrid source ports keep ONNX dimension names. Only the current
-        // input length is known here, never the total or past KV length.
-        if (variable == "batch" || variable == "batch_size")
-          shape.push_back(1);
-        else if ((variable == "sequence" || variable == "sequence_length") &&
-                 sequence > 0 && sequence <= INT64_MAX)
-          shape.push_back(static_cast<std::int64_t>(sequence));
+        if (const auto extent = detail::generationStepExtent(variable, sequence, true))
+          shape.push_back(extent);
         else {
           const auto fact = input.elementsPerToken.find({slot.producerStepId, slot.producerSlotId});
           if (fact == input.elementsPerToken.end() || !sequence || !fact->second ||

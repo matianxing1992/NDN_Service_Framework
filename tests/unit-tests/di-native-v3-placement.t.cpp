@@ -1,4 +1,5 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeExecutionPlanJson.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/generation-step-shape.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/placement-probe-budget.hpp"
 #include "tests/fixtures/test-resource-paths.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeV3Placement.hpp"
@@ -4505,6 +4506,8 @@ BOOST_AUTO_TEST_CASE(SharedTpPlanningUsesSignedAckAndReopensFixedSelections)
     const auto decode = roleSpecFromSelectionProjectionV3(projection, projection.provider, 1);
     for (const auto& edge : prefill.inputs) {
       if (edge.operationKind != "TENSOR_PARTIAL") continue;
+      BOOST_REQUIRE_EQUAL(edge.bundleTensorNames.size(), 1U);
+      BOOST_CHECK_EQUAL(edge.bundleTensorNames.front(), edge.producerSlotId);
       const auto next = std::find_if(decode.inputs.begin(), decode.inputs.end(), [&](const auto& input) {
         return input.producerStepId == edge.producerStepId && input.producerRole == edge.producerRole;
       });
@@ -8023,6 +8026,14 @@ BOOST_AUTO_TEST_CASE(RequestCostEnumeratesTheSixLayerDomainAndPricesFeedback)
   BOOST_CHECK_CLOSE(joined(1).placementDecisionV4->at("score_ms").get<double>(), 21.5, 0.0001);
   BOOST_CHECK_CLOSE(joined(3).placementDecisionV4->at("score_ms").get<double>(), 38.5, 0.0001);
   auto& shape = input.split.executionPlan.steps.back().inputSlots.front().shape;
+  using ndnsf::di::detail::generationStepExtent;
+  BOOST_CHECK_EQUAL(generationStepExtent("batch_size", 16, true), 1);
+  BOOST_CHECK_EQUAL(generationStepExtent("batch_size", 16, false), 0);
+  BOOST_CHECK_EQUAL(generationStepExtent("sequence_length", 16, true), 16);
+  BOOST_CHECK_EQUAL(generationStepExtent("sequence_length", 1, true), 1);
+  BOOST_CHECK_EQUAL(generationStepExtent("sequence_length", UINT64_MAX, true), 0);
+  BOOST_CHECK_EQUAL(generationStepExtent("past_sequence_length", 16, true), 0);
+  BOOST_CHECK_EQUAL(generationStepExtent("total_sequence_length", 16, true), 0);
   shape[0] = std::string("batch_size");
   shape[1] = std::string("sequence_length");
   BOOST_CHECK_CLOSE(joined(3).placementDecisionV4->at("score_ms").get<double>(), 38.5, 0.0001);

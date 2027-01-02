@@ -2750,8 +2750,11 @@ NativePlannedRequest planNativeRequestImpl(
     ports.splitterIdentity.name == "native-wan-canonical" &&
     context.placementObservationSnapshot.is_object() && context.preparedPlanningTemplate;
   if (runtime.sampling && ((!adaptiveDynamic && !preparedSampling) || conversationTurn ||
-      ports.placementIdentity.name != "native-observation-aware-v4"))
+      ports.placementIdentity.name != "native-observation-aware-v4")) {
+    if (!context.placementObservationSnapshot.is_object() && !snapshotUnavailableReason.empty())
+      throw std::invalid_argument("DI_SAMPLING_OBSERVATION_UNAVAILABLE:" + snapshotUnavailableReason);
     throw std::invalid_argument("DI_SAMPLING_REQUIRES_ADAPTIVE_V4");
+  }
   std::optional<NativeFeasibleSampler::Draw> sampled;
   const auto probePeers = [&](NativeJointSplitPlacementRequest& jointRequest)
     -> std::optional<NativePlannedRequest> {

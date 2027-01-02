@@ -2192,8 +2192,8 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
   if (fullK && !sourceBoundTensorPlan)
     throw std::invalid_argument("full-K projection requires a source-bound tensor plan");
   const auto rankWeights = tensorRankWeights(split, sourceBoundTensorPlan);
-  const auto planningGraphInspection = sourceBoundTensorPlan || groupedTensorPlan ||
-    adaptiveRequested ? entry.sourceGraphInspection : std::optional<NativeOnnxGraphInspection>{};
+  const auto planningGraphInspection = tensorShape ? entry.sourceGraphInspection
+                                                   : std::optional<NativeOnnxGraphInspection>{};
   const bool shareLegacyQwenEmbedding = legacyQwen && !sourceBoundTensorPlan &&
     split.at("tensor_degrees").at(0).get<std::uint64_t>() > 1 &&
     entry.sourceGraphInspection && qwen::supportsQwenSharedInitEmbedding(
@@ -2613,9 +2613,9 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     // Keep V1 for ordinary single-stage catalogs without explicit shard axes.
     const auto& degrees = split.at("tensor_degrees");
     const auto& stageRoles = split.at("roles");
+    if (!planningGraphInspection)
+      throw std::invalid_argument("Qwen tensor catalog requires inspected source port facts");
     if (sourceBoundTensorPlan) {
-      if (!planningGraphInspection)
-        throw std::invalid_argument("hybrid Qwen catalog requires inspected source port facts");
       const qwen::QwenTpSourceRegionPort region = [&] (const auto& nodes, const auto& outputs) {
         return result.preparation->sourceRegion(result.model, nodes, outputs, planningControl);
       };
@@ -2696,6 +2696,21 @@ NativeRequestCatalog::loadImpl(const std::string& configurationJson, NativeCanon
     projectedCandidate = qwen::buildQwenTpCandidate(
       result.model.graph, shape, units, "entry", egressUnit, result.model.descriptor,
       artifactByUnit, requirementByUnit, shareLegacyQwenEmbedding);
+    // V1 uses logical step slots. The ONNX runner preserves the original
+    // graph name inside each bundle, including its length on the wire.
+    const auto entriesByRank = qwen::describeQwenTpEntryContracts(
+      *planningGraphInspection, shape.layers, units, 0, shape.layers, egressUnit);
+    std::map<std::string, std::string> partialByEntry;
+    for (const auto& contract : entriesByRank) {
+      for (const auto& [name, slot] : contract.outputSlotByGraphName) {
+        if (slot == "partial" && !partialByEntry.emplace(contract.entryId, name).second)
+          throw std::invalid_argument("ambiguous Qwen tensor contribution");
+      }
+    }
+    for (auto& edge : projectedCandidate->executionPlan.dependencies) {
+      if (edge.operationKind == "TENSOR_PARTIAL")
+        edge.tensors = {partialByEntry.at(edge.producerStepId)};
+    }
     // The candidate belongs to the strategy that built it, and the planner compares that
     // identity against the registered strategy before it places anything. A projected
     // candidate carries its own builder name, which is not the registered strategy, so the

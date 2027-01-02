@@ -1,5 +1,6 @@
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativePlanProjectionBuilder.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/NativeGenerationLimits.hpp"
+#include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/generation-step-shape.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/step-cardinality.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativeSelectionJsonValues.hpp"
 #include "NDNSF-DistributedInference/cpp/ndnsf-di/detail/NativePhaseTiming.hpp"
@@ -319,8 +320,8 @@ stepBundleBytes(const NativeStepSlotSpec& output, const NativeTensorEndpointV3& 
 
 std::uint64_t
 generationStepBytes(const NativeStepSlotSpec& output, const NativeTensorEndpointV3& endpoint,
-                       const NativeGenerationExecutionContractV1& generation,
-                       std::size_t newTokens, const char* transition)
+                    const NativeGenerationExecutionContractV1& generation,
+                    std::size_t newTokens, const char* transition, bool singleBatch)
 {
   if (newTokens == 0 || newTokens > std::numeric_limits<std::uint32_t>::max() ||
       generation.generationId.empty() || endpoint.bundleTensorNames.size() > 1) return 0;
@@ -330,11 +331,11 @@ generationStepBytes(const NativeStepSlotSpec& output, const NativeTensorEndpoint
       if (*dimension <= 0) return 0;
       shape.push_back(*dimension);
     }
-    else if (std::get<std::string>(extent) == "sequence") {
-      shape.push_back(static_cast<std::int64_t>(newTokens));
-    }
     else {
-      return 0;
+      const auto value = detail::generationStepExtent(std::get<std::string>(extent), newTokens,
+                                                       singleBatch);
+      if (value == 0) return 0;
+      shape.push_back(value);
     }
   }
   return stepBundleBytes(output, endpoint, generation, newTokens, transition, shape);
@@ -806,7 +807,9 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
         projectedGeneration = allowManifest;
         const auto* output = exactStepPorts(core.executionPlan, dependency).first;
         const auto bytes = [&](std::size_t tokens, const char* kind) {
-          return generationStepBytes(*output, e, core.generationContract, tokens, kind);
+          // prefillTokenCount is nonzero only for a verified [1, tokens] input.
+          return generationStepBytes(*output, e, core.generationContract, tokens, kind,
+                                     context.prefillTokenCount > 0);
         };
         const auto prefill = bytes(context.prefillTokenCount, GenerationEpochLineageV1::PREFILL);
         const auto decode = bytes(1, GenerationEpochLineageV1::DECODE);
@@ -1156,6 +1159,12 @@ NativePlanProjectionBuilder::buildFromValidatedSealed(
             // The sealed training edge names its own logical object; a replica role
             // exposes no boundary ports this edge could be derived from.
             e.bundleTensorNames = dependency.tensors;
+          }
+          else if (dependency.operationKind == "TENSOR_PARTIAL" &&
+                   !dependency.producerStepId.empty() && dependency.redistributions.empty()) {
+            // A v1 rank publishes one step output, even when the two whole
+            // roles share several graph inputs. Keep the v1 layout digests.
+            e.bundleTensorNames = {transfer.tensor};
           }
           else {
             for (const auto& output : producerAssembly.expectedOutputs)

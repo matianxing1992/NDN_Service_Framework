@@ -120,6 +120,7 @@ LAYOUTS = {
     "tp-2-sym": {"layer_counts": [28], "tensor_degrees": [2], "roles": 2},
     "tp-2-asym": {"layer_counts": [28], "tensor_degrees": [2], "roles": 2},
     "tp-4-sym": {"layer_counts": [28], "tensor_degrees": [4], "roles": 4},
+    "hybrid-2-1": {"layer_counts": [14, 14], "tensor_degrees": [2, 1], "roles": 3},
     "adaptive-joint": {"layer_counts": [28], "tensor_degrees": [1], "roles": 1},
 }
 STRATEGY_LAYOUT = {

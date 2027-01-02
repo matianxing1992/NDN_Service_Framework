@@ -65,6 +65,7 @@ def make_adaptive_profile(
     adaptive: bool = True,
     expected_turns: int = 2,
     prefix: Optional[Path] = None,
+    provider_lease_ms: Optional[int] = None,
     input_family: str = "v13-hybrid-shared",
 ) -> Path:
     """Build a valid ndnsf-experiment-local-profile-v1 reusing s295.build_profile."""
@@ -132,6 +133,11 @@ def make_adaptive_profile(
         base_pp_budgets=base_pp_budgets,
         prefix=prefix, use_native=prefix is not None,
     )
+    # Assembly and CUDA session warmup run inside the activated execution lease.
+    # The Requester's timeout alone cannot extend the Provider's deadline.
+    if provider_lease_ms is not None:
+        for provider in profile["providers"]:
+            provider["resources"]["admission-lease-ttl-ms"] = provider_lease_ms
     for name, content in artifacts.items():
         (profile_dir / name).write_bytes(content)
     # Only H1-H5 parity checks share the legacy fixture. Field groups supply their own seed.
@@ -189,6 +195,14 @@ def fix_placement(config, provider_ids):
     requester = config["requester"]
     splitter = requester["catalog"]["splitter"]
     roles = splitter["roles"]
+    degrees = splitter.get("tensor_degrees", [1] * len(roles))
+    require(roles and len(roles) == len(degrees) and all(type(d) is int and d > 0 for d in degrees)
+            and sum(degrees) == len(provider_ids), "expected one owner per role or rank")
+    if any(d > 1 for d in degrees):
+        # NativeQwenLayerSplit lowers every hybrid stage to rank roles,
+        # including the one-rank suffix.
+        roles = [f"{role}/Tensor/Rank/{rank}" for role, degree in zip(roles, degrees)
+                 for rank in range(degree)]
     if splitter.get("adaptive") or len(roles) != len(provider_ids):
         raise ValueError("a fixed control requires a concrete layout and one owner per role")
     identities = {p["id"]: p["identity"] for p in config["actors"] if p["kind"] == "provider"}

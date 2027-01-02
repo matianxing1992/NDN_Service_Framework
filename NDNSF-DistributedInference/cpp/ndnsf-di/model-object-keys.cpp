@@ -41,9 +41,12 @@ epochMs()
 }
 
 void
-require(bool condition)
+require(bool condition, int line = __builtin_LINE())
 {
-  if (!condition) throw std::invalid_argument("DI_MODEL_OBJECT_KEYS_INVALID");
+  if (!condition) {
+    logRuntimeEvidence("NDNSF_DI_MODEL_OBJECT_KEYS_REJECT line=" + std::to_string(line));
+    throw std::invalid_argument("DI_MODEL_OBJECT_KEYS_INVALID");
+  }
 }
 
 void

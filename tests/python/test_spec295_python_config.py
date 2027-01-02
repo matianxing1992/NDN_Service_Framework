@@ -1031,8 +1031,12 @@ def test_cross_site_fixed_and_adaptive_share_assembly_ceiling(tmp_path, monkeypa
                         (suite.derive_layout_catalog(source, counts, degrees), "fixture"))
     for layout in ("adaptive-joint", "single", "pp-equal", "pp-offset"):
         root = tmp_path / layout
-        make_adaptive_profile(root, layout, 2, 16, {}, root / "topo.conf",
-                              layout=layout, adaptive=layout == "adaptive-joint", prefix=tmp_path)
+        lease = None if layout == "single" else 180000
+        path = make_adaptive_profile(root, layout, 2, 16, {}, root / "topo.conf",
+                                     layout=layout, adaptive=layout == "adaptive-joint",
+                                     prefix=tmp_path, provider_lease_ms=lease)
+        providers = json.loads(path.read_text())["providers"]
+        assert [p["resources"].get("admission-lease-ttl-ms") for p in providers] == [lease] * 2
         catalog = json.loads((root / "catalog.json").read_text())
         assert catalog["recipe"]["max_assembled_bytes"] == suite.FULL_MAX_ASSEMBLED_BYTES
         assert bool(catalog["splitter"].get("resources_from_whole_model")) == layout.startswith("pp-")
@@ -1130,6 +1134,14 @@ def test_cross_site_fixed_control_preserves_order_and_rejects_adaptive_catalog()
     fix_placement(config, ["gpu", "cpu"])
     assert requester["fixed_placement"]["role_providers"] == {"/first": "/gpu", "/last": "/cpu"}
     assert request == {"max_candidates": 8}
+    config["actors"].append({"id": "gpu2", "identity": "/gpu2", "kind": "provider"})
+    split["tensor_degrees"] = [2, 1]
+    with pytest.raises(ValueError, match="one owner"):
+        fix_placement(config, ["gpu", "cpu"])
+    fix_placement(config, ["gpu", "gpu2", "cpu"])
+    assert requester["fixed_placement"]["role_providers"] == {
+        "/first/Tensor/Rank/0": "/gpu", "/first/Tensor/Rank/1": "/gpu2",
+        "/last/Tensor/Rank/0": "/cpu"}
 
 
 def test_tiger_exclusive_gpu_bindings_across_turns():

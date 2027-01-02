@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plot the Spec 290 Qwen3-0.6B INT4 PP-2 MiniNDN results.
+"""Plot the Qwen3-0.6B INT4 PP-2 MiniNDN results.
 
 The primary output is one multi-panel figure covering all 18 star network
 states. Each panel plots the warm-turn end-to-end latency against split k and
@@ -240,7 +240,7 @@ def main() -> int:
                 ax.set_xlabel("k (stage 0 layers; stage 1 = 28-k)", fontsize=8)
             if col_index == 0:
                 ax.set_ylabel("warm e2e (s)", fontsize=8)
-    fig.suptitle("Spec 290 Qwen3-0.6B INT4 PP-2 MiniNDN: warm-cache network sensitivity (provisional)\n"
+    fig.suptitle("Qwen3-0.6B INT4 PP-2 MiniNDN: warm-cache network sensitivity (provisional)\n"
                  "(points: T1 warm; baseline panel: T2 mean; error bars: T2 repeats; red x: T1 named failure)",
                  fontsize=13)
     fig.tight_layout(rect=(0, 0, 1, 0.96))
@@ -277,7 +277,7 @@ def main() -> int:
             ax.set_xlim(0.5, 27.5)
             ax.set_xticks([1, 7, 14, 21, 27])
             ax.grid(alpha=0.25)
-        cold_fig.suptitle("Spec 290 cold-start baseline (1 Gbps, 1 ms, 0% loss); separate from warm-cache matrix",
+        cold_fig.suptitle("Qwen3-0.6B INT4 PP-2 MiniNDN: cold-start baseline (1 Gbps, 1 ms, 0% loss); separate from warm-cache matrix",
                           fontsize=12)
         cold_fig.tight_layout(rect=(0, 0, 1, 0.94))
         cold_png = args.output.parent / "qwen06b-pp2-cold-baseline.png"
@@ -339,7 +339,7 @@ def main() -> int:
                 ax.set_ylabel("warm e2e (s)")
     grid_axes[0][0].legend(fontsize=7, loc="best")
     grid_fig.suptitle(
-        "Spec 290 warm-cache network sensitivity (provisional): x=k, y=warm e2e; "
+        "Qwen3-0.6B INT4 PP-2 MiniNDN: warm-cache network sensitivity (provisional): x=k, y=warm e2e; "
         "rows=delay, columns=bandwidth, lines=loss\n"
         "baseline 1 Gbps/1 ms/0% highlighted; red x = T1 failed/missing",
         fontsize=13,
@@ -392,7 +392,7 @@ def main() -> int:
     cbar.set_label("partition k (Stage 0 layers; Stage 1 = 28-k)")
     cbar.set_ticks([1, 7, 14, 21, 27])
     one_fig.suptitle(
-        "Spec 290 warm-cache network sensitivity (provisional): one panel, colors = partition k\n"
+        "Qwen3-0.6B INT4 PP-2 MiniNDN: warm-cache network sensitivity (provisional): one panel, colors = partition k\n"
         "x = network state (1 Gbps/1 ms/0% baseline first); y = warm e2e; gaps = failed/missing cells (red x)",
         fontsize=13,
     )
@@ -454,7 +454,7 @@ def main() -> int:
         borderaxespad=0.0, frameon=True,
     )
     condition_fig.suptitle(
-        "Spec 290 warm-cache network sensitivity (provisional): x=k, y=warm e2e, "
+        "Qwen3-0.6B INT4 PP-2 MiniNDN: warm-cache network sensitivity (provisional): x=k, y=warm e2e, "
         "one curve per network condition\n"
         "black bold = baseline 1 Gbps/1 ms/0%; solid/dashed/dotted = 0/0.01/1% loss; "
         "cell means/error bars use 10 sequential repeats where available, otherwise T1 single; "
@@ -495,7 +495,7 @@ def main() -> int:
     volume_ax.grid(alpha=0.25)
     volume_ax.legend(fontsize=7, ncol=1, loc="upper left", bbox_to_anchor=(1.01, 1.0))
     volume_fig.suptitle(
-        "Spec 290 exchanged data volume per 2-turn trial (T1, mean over 18 network states per k)\n"
+        "Qwen3-0.6B INT4 PP-2 MiniNDN: exchanged data volume per 2-turn trial (T1, mean over 18 network states per k)\n"
         f"overall mean: activation tensor payload {tensor_mean / 1048576:.3f} MiB; "
         f"NDN wire bytes {wire_mean / 1048576:.3f} MiB; "
         f"provider control counters {control_mean / 1048576:.3f} MiB",
